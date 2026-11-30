@@ -36,6 +36,7 @@ import {
   isValidEVMTransactionHash,
   parseBalance,
   sleep,
+  SPONSOR_QUOTE_EXPIRED_CODE,
   SPONSOR_SUBMIT_UNKNOWN_CODE,
   SWAP_QUOTE_EXPIRED_ERROR,
   validateNumber,
@@ -180,6 +181,15 @@ const serializeCalls = calls =>
 const sameAddress = (a, b) =>
   typeof a === 'string' && a.toLowerCase() === String(b).toLowerCase();
 
+// A deadline still ahead and no further out than the app allows.
+const isLiveSponsorDeadline = deadline => {
+  const now = Math.floor(Date.now() / 1000);
+  return (
+    Number(deadline) > now &&
+    Number(deadline) <= now + SPONSORED_MAX_DEADLINE_SECONDS
+  );
+};
+
 // Rejects a quote that would redirect, switch or inflate the fee before it is signed.
 const isTrustedSponsorQuote = (
   quote,
@@ -195,8 +205,7 @@ const isTrustedSponsorQuote = (
     !sameAddress(fee.token, feeTokenAddress) ||
     !sameAddress(quote.batchContract, batchContract) ||
     Number(fee.feeBps) > SPONSORED_MAX_FEE_BPS ||
-    Number(fee.deadline) >
-      Math.floor(Date.now() / 1000) + SPONSORED_MAX_DEADLINE_SECONDS
+    !isLiveSponsorDeadline(fee.deadline)
   ) {
     return false;
   }
@@ -532,8 +541,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     if (batchNonce == null || isNaN(Number(batchNonce))) {
       throw new Error('Cannot sign sponsored batch without a batch nonce');
     }
-    if (!fee?.deadline) {
-      throw new Error('Cannot sign sponsored batch without fee terms');
+    // Checked again here: the quote can expire while the user reviews it.
+    if (!isLiveSponsorDeadline(fee?.deadline)) {
+      const expired = new Error('Sponsored gas quote expired');
+      expired.code = SPONSOR_QUOTE_EXPIRED_CODE;
+      throw expired;
     }
     const domain = {
       name: 'BatchCallAndSponsor',

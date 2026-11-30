@@ -132,7 +132,11 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   isEip7702SupportedChain: jest.fn(() => true),
   isLayer2Chain: jest.fn(() => false),
   isSwapBlockingError: jest.fn(() => false),
+  parseBalance: (value, decimals) =>
+    (Number(value) / 10 ** decimals).toString(),
   sleep: jest.fn(() => Promise.resolve()),
+  SPONSOR_QUOTE_EXPIRED_CODE: 'QUOTE_EXPIRED',
+  validateNumber: value => Number(value),
 }));
 
 const loadChain = chainName => {
@@ -146,6 +150,11 @@ const loadChain = chainName => {
 };
 
 const calls = [{to: TO, value: 1n, data: '0x'}];
+const feeData = jest.fn(async () => ({
+  gasPrice: 2000000000n,
+  maxFeePerGas: 3000000000n,
+  maxPriorityFeePerGas: 1000000000n,
+}));
 const sendBatch = chain =>
   chain.sendBatchTransaction({
     calls,
@@ -203,16 +212,19 @@ describe('EVMChain EIP-7702 authorizations', () => {
     );
   });
 
-  // Fee calculation is not stubbed here; only the estimate request matters.
   it('estimates without signing anything with the user key', async () => {
-    await loadChain('ethereum')
-      .getEstimateFeeForBatchTransaction({
-        calls,
-        privateKey: '0xkey',
-        existingNonce: 7,
-      })
-      .catch(() => {});
+    provider.send = rpcSend(tx =>
+      tx.authorizationList ? '0x186a0' : '0x10d0e',
+    );
+    provider.getFeeData = feeData;
 
+    const fees = await loadChain('ethereum').getEstimateFeeForBatchTransaction({
+      calls,
+      privateKey: '0xkey',
+      existingNonce: 7,
+    });
+
+    expect(fees).toMatchObject({nonce: 7});
     expect(authorizeSigners).toEqual([THROWAWAY]);
     expect(authorizeCalls).toEqual([
       {address: BATCH, nonce: 0, chainId: CHAIN_ID},
@@ -346,12 +358,36 @@ describe('EVMChain EIP-7702 authorizations', () => {
     expect(authorizeCalls).toHaveLength(0);
   });
 
-  // The authorization is signed before the (unstubbed) fee lookup.
   it('revokes with the zero address and the chain id', async () => {
-    await loadChain('base')
-      .revokeDelegation({privateKey: '0xkey'})
-      .catch(() => {});
+    provider.getFeeData = feeData;
+
+    const sent = await loadChain('base').revokeDelegation({
+      privateKey: '0xkey',
+    });
 
     expect(authorizeCalls).toEqual([{address: ZERO, nonce: 8, chainId: 84532}]);
+    expect(sent.tx).toMatchObject({
+      type: 4,
+      to: FROM,
+      nonce: 7,
+      authorizationList: [expect.objectContaining({address: ZERO, nonce: 8})],
+    });
+  });
+
+  it('refuses to sign a sponsored batch whose quote has expired', async () => {
+    const expired = {
+      quoteToken: 'token',
+      batchNonce: '0',
+      fee: {deadline: Math.floor(Date.now() / 1000) - 1},
+    };
+
+    await expect(
+      loadChain('ethereum').sendSponsoredBatchTransaction({
+        calls: [[TO, 1n, '0x']],
+        privateKey: '0xkey',
+        sponsoredQuote: expired,
+      }),
+    ).rejects.toMatchObject({code: 'QUOTE_EXPIRED'});
+    expect(authorizeCalls).toHaveLength(0);
   });
 });

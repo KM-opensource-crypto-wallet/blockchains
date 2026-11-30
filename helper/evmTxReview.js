@@ -107,7 +107,7 @@ const toData = raw => {
   if (raw == null || raw === '' || raw === '0x' || raw === '0x0') {
     return '0x';
   }
-  if (typeof raw !== 'string' || !ethers.isHexString(raw)) {
+  if (typeof raw !== 'string' || !ethers.isHexString(raw, true)) {
     fail('Invalid data: not hex calldata', 'data');
   }
   return raw.toLowerCase();

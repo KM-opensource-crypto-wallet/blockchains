@@ -60,6 +60,21 @@ describe('decodeEvmCalldata', () => {
     });
   });
 
+  it('flags arguments that fail to decode instead of throwing', () => {
+    const data = new ethers.Interface(erc20Abi).encodeFunctionData('approve', [
+      TO,
+      1n,
+    ]);
+    const dirtyAddress = `${data.slice(0, 10)}${'f'.repeat(24)}${data.slice(
+      34,
+    )}`;
+    expect(decodeEvmCalldata(dirtyAddress)).toEqual({
+      kind: 'unknown',
+      selector: '0x095ea7b3',
+      data: dirtyAddress,
+    });
+  });
+
   it('flags non-hex data instead of throwing', () => {
     expect(decodeEvmCalldata('not hex')).toEqual({
       kind: 'unknown',
@@ -95,6 +110,11 @@ describe('decodeBatchExecuteCalls', () => {
       'sponsored execute(calls, fee, signature)',
       'execute((address,uint256,bytes)[],(address,address,uint256,uint256,uint256,uint256,uint16,uint256),bytes)',
       calls => [calls, [TO, TO, 0n, 0n, 0n, 0n, 0, 0n], '0x'],
+    ],
+    [
+      'OP-Stack sponsored execute(calls, fee, signature)',
+      'execute((address,uint256,bytes)[],(address,address,uint256,uint256,uint256,uint256,uint256,uint16,uint256),bytes)',
+      calls => [calls, [TO, TO, 0n, 0n, 0n, 0n, 0n, 0, 0n], '0x'],
     ],
     [
       'legacy executeSponsored(batch, signature, feeRecipient)',

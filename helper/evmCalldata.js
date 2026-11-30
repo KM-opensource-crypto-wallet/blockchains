@@ -53,25 +53,23 @@ export const decodeEvmCalldata = data => {
     iface: new ethers.Interface(abi),
   }));
   for (const {standard, iface} of interfaces) {
-    let parsed;
+    // ethers decodes arguments lazily, so reading a malformed one throws here.
     try {
-      parsed = iface.parseTransaction({data});
-    } catch (e) {
-      parsed = null;
-    }
-    if (parsed) {
-      const args = {};
-      parsed.fragment.inputs.forEach((input, index) => {
-        args[input.name || `arg${index}`] = stringifyArg(parsed.args[index]);
-      });
-      return {
-        kind: 'decoded',
-        standard,
-        method: parsed.name,
-        signature: parsed.signature,
-        args,
-      };
-    }
+      const parsed = iface.parseTransaction({data});
+      if (parsed) {
+        const args = {};
+        parsed.fragment.inputs.forEach((input, index) => {
+          args[input.name || `arg${index}`] = stringifyArg(parsed.args[index]);
+        });
+        return {
+          kind: 'decoded',
+          standard,
+          method: parsed.name,
+          signature: parsed.signature,
+          args,
+        };
+      }
+    } catch (e) {}
   }
   return {kind: 'unknown', selector, data};
 };

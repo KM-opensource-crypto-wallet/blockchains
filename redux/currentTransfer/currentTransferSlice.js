@@ -83,6 +83,8 @@ const initialState = {
     gasTokenSymbol: null,
     gasTokenContractAddress: null,
     sponsoredQuote: null,
+    // requestId of the latest calculateEstimateFee; older results are dropped.
+    estimateRequestId: null,
   },
   pendingTransferData: {
     isLoading: false,
@@ -94,6 +96,11 @@ const initialState = {
   },
   updateTransactionData: initialUpdateTransactionData,
 };
+
+// A newer estimate or draft replaced this one while it ran.
+const isSupersededEstimate = thunkAPI =>
+  getTransferData(thunkAPI.getState())?.estimateRequestId !==
+  thunkAPI.requestId;
 
 export const calculateEstimateFee = createAsyncThunk(
   'currentTransfer/calculateEstimateFee',
@@ -188,14 +195,14 @@ export const calculateEstimateFee = createAsyncThunk(
               }),
             ];
         // The app's own prices, to check the rate the worker quotes before signing it.
-        const userCoins = selectUserCoins(currentState);
-        const nativeRate = userCoins.find(
+        // Hidden coins keep their prices and the fee picker offers them, so look in the whole wallet.
+        const walletCoins = selectCoinsForCurrentWallet(currentState);
+        const nativeRate = walletCoins.find(
           item =>
             item?.symbol === transfer?.currentCoin?.chain_symbol &&
             item?.chain_name === chain_name,
         )?.currencyRate;
-        // The fee picker offers hidden coins too, so look in the whole wallet.
-        const feeTokenCoin = selectCoinsForCurrentWallet(currentState).find(
+        const feeTokenCoin = walletCoins.find(
           item =>
             item?.chain_name === chain_name &&
             item?.contractAddress?.toLowerCase() ===
@@ -227,6 +234,9 @@ export const calculateEstimateFee = createAsyncThunk(
           additionalL1FeePercentage: additionalL1FeePercentage[chain_name],
         });
       }
+      if (isSupersededEstimate(thunkAPI)) {
+        return null;
+      }
       // A chain that resolves without a fee has failed even though it did not
       // throw. Without this the thunk prices the transaction off
       // `new BigNumber(undefined)` -- NaN, silently -- and reports success, so
@@ -248,7 +258,7 @@ export const calculateEstimateFee = createAsyncThunk(
       const l1Fees = respData?.l1Fees || 0;
       const allUserCoins = selectUserCoins(currentState);
       const foundCoin = isSponsoredGas
-        ? allUserCoins.find(
+        ? selectCoinsForCurrentWallet(currentState).find(
             item =>
               item?.chain_name === transfer?.currentCoin?.chain_name &&
               item?.contractAddress?.toLowerCase() ===
@@ -380,6 +390,9 @@ export const calculateEstimateFee = createAsyncThunk(
       dispatch(setCurrentTransferSuccess(true));
       return true;
     } catch (e) {
+      if (isSupersededEstimate(thunkAPI)) {
+        return null;
+      }
       dispatch(setCurrentTransferSuccess(false));
       console.error('Error in calculateEstimateFee', e);
       if (isSwapBlockingError(e?.message)) {
@@ -720,6 +733,11 @@ export const currentTransferSlice = createSlice({
     resetUpdateTransactionData(state) {
       state.updateTransactionData = initialUpdateTransactionData;
     },
+  },
+  extraReducers: builder => {
+    builder.addCase(calculateEstimateFee.pending, (state, action) => {
+      state.transferData.estimateRequestId = action.meta.requestId;
+    });
   },
 });
 

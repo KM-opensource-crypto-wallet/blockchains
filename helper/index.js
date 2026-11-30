@@ -131,7 +131,7 @@ function formatUnits(value, decimals) {
 
 export function parseBalance(tokenPrice, tokenDecimals) {
   try {
-    if (!tokenPrice || !tokenDecimals) {
+    if (!tokenPrice || tokenDecimals == null || tokenDecimals === '') {
       return '0';
     }
     const bnTokenPrice = new BigNumber(tokenPrice).toFixed(0);
@@ -362,7 +362,12 @@ export const SPONSOR_EMPTY_CODE = 'SPONSOR_EMPTY';
 // The worker may have broadcast before the reply was lost, so a retry could pay twice.
 export const SPONSOR_SUBMIT_UNKNOWN_CODE = 'SPONSOR_SUBMIT_UNKNOWN';
 
-const SPONSOR_QUOTE_CODES = ['QUOTE_USED', 'QUOTE_EXPIRED', 'TX_PENDING'];
+export const SPONSOR_QUOTE_EXPIRED_CODE = 'QUOTE_EXPIRED';
+const SPONSOR_QUOTE_CODES = [
+  'QUOTE_USED',
+  SPONSOR_QUOTE_EXPIRED_CODE,
+  'TX_PENDING',
+];
 
 // The worker refused the quote before broadcasting, so nothing executed.
 export const isSponsoredQuoteError = code => SPONSOR_QUOTE_CODES.includes(code);
