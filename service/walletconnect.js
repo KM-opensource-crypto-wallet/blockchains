@@ -13,7 +13,7 @@ import {getSdkError} from '@walletconnect/utils';
 import {
   CHAIN_CONFIG,
   config,
-  isSupportedWalletConnectMethod,
+  isWalletConnectMethodForChain,
 } from 'dok-wallet-blockchain-networks/config/config';
 import {
   buildWalletSendCallsBatch,
@@ -112,6 +112,32 @@ export const subscribeWalletConnect = async appSessions => {
 
 export const getWalletConnect = () => {
   return walletConnect;
+};
+
+// The user rejected a request on screen. Never rejects: WalletKit throws when
+// the request is already gone (expired, or the session ended) and the dApp
+// has stopped waiting anyway, so there is nothing left to tell it. Callers
+// fire and forget; an unawaited rejection here was DOKWALLET-WALLET-WEB-1T.
+export const rejectSessionRequest = async ({id, topic}) => {
+  if (!walletConnect) {
+    return;
+  }
+  try {
+    await walletConnect.respondSessionRequest({
+      topic,
+      response: {
+        id,
+        jsonrpc: '2.0',
+        error: {code: 5000, message: 'User rejected.'},
+      },
+    });
+  } catch (e) {
+    logWalletConnectEvent('warn', 'session_request.reject_reply_failed', {
+      requestId: id,
+      topic,
+      message: e?.message,
+    });
+  }
 };
 
 // wallet_sendCalls (EIP-5792) is only atomic where a batch contract is
@@ -300,10 +326,10 @@ export const subscribeWalletConnectEvent = () => {
           ? getSendCallsError(requestSessionData, params)
           : null;
 
-      // Reject methods this wallet cannot answer before any UI opens.
-      // JSON-RPC -32601 ("Method not found") is what the WalletKit docs use
-      // for unsupported session_request methods.
-      if (!isSupportedWalletConnectMethod(request?.method)) {
+      // Reject methods this wallet cannot answer, or that belong to another
+      // chain's namespace, before any UI opens. JSON-RPC -32601 ("Method not
+      // found") is what the WalletKit docs use for unsupported methods.
+      if (!isWalletConnectMethodForChain(request?.method, params?.chainId)) {
         logWalletConnectEvent('warn', 'session_request.unsupported_method', {
           method: request?.method,
           chainId: params?.chainId,
