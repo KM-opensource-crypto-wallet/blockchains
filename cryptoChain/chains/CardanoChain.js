@@ -1,6 +1,6 @@
 import {
-  BlockfrostProvider,
   DEFAULT_PROTOCOL_PARAMETERS,
+  KoiosProvider,
   MeshWallet,
   Transaction,
 } from '@meshsdk/core';
@@ -20,7 +20,7 @@ import {
 let providerInstance;
 const provider = () => {
   if (!providerInstance) {
-    providerInstance = new BlockfrostProvider(buildScanProxyUrl('cardano'));
+    providerInstance = new KoiosProvider(buildScanProxyUrl('cardano'));
     providerInstance._axiosInstance.defaults.adapter = rpcSessionAdapter;
   }
   return providerInstance;
