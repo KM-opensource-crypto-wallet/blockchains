@@ -19,7 +19,7 @@ import {
  *   - config/moralis.js         Moralis SDK owns its axios; hooked via
  *                               installRpcSessionForMoralis()
  *   - config/electrumServers.js host/port data, not an HTTP client
- *   - Blockfrost, TronWeb, ethers FetchRequest, TonClient, Solana fetch —
+ *   - Koios, TronWeb, ethers FetchRequest, TonClient, Solana fetch —
  *     see their adapter hooks in cryptoChain/chains/*
  *
  * @param {string}  [proxy]    Worker route name; baseURL becomes
