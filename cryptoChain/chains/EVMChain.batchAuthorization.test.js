@@ -223,7 +223,7 @@ describe('EVMChain EIP-7702 authorizations', () => {
         type: '0x4',
         from: FROM,
         to: FROM,
-        data: '0xexecute:1',
+        data: '0xexecute((address,uint256,bytes)[]):1',
         authorizationList: [
           {
             chainId: '0xaa36a7',
@@ -257,7 +257,7 @@ describe('EVMChain EIP-7702 authorizations', () => {
       }),
     ).rejects.toThrow(/did not price the batch authorization/);
     expect(provider.send).toHaveBeenCalledWith('eth_estimateGas', [
-      {from: FROM, to: FROM, data: '0xexecute:1'},
+      {from: FROM, to: FROM, data: '0xexecute((address,uint256,bytes)[]):1'},
       BLOCK,
       {
         [FROM]: {code: '0xef0100' + BATCH.slice(2)},
