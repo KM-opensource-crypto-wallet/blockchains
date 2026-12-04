@@ -103,6 +103,7 @@ import {
   EVM_MESSAGE_SIGN_METHODS,
   reviewEvmSignMessage,
 } from 'dok-wallet-blockchain-networks/helper/evmSignReview';
+import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {clearWalletConnectTransactionData} from 'dok-wallet-blockchain-networks/redux/walletConnect/walletConnectSlice';
 import {
   fetchEVMNftApi,
@@ -1512,6 +1513,18 @@ export const walletConnect = createAsyncThunk(
         if (isWalletConnectRequestExpired(connector, id)) {
           return rejectAsExpired();
         }
+        // A site origin signed into a message (aptos_signMessage
+        // `application`) must be one WalletConnect Verify confirmed for this
+        // request. It is read from the store's pending request; `domain` is
+        // the URL the dApp claims in its metadata.
+        const pendingRequest =
+          thunkAPI.getState()?.walletConnect?.transactionRequestData;
+        const verify =
+          pendingRequest?.id === id
+            ? getWalletConnectVerifyStatus(pendingRequest.verifyContext)
+            : null;
+        const verifiedOrigin =
+          verify?.status === 'verified' ? verify.origin : undefined;
         tx = await executor[wcMethod]({
           payload: canonicalTx
             ? {...payload, transactionData: canonicalTx}
@@ -1519,6 +1532,7 @@ export const walletConnect = createAsyncThunk(
           chain_name,
           chainId,
           domain,
+          verifiedOrigin,
           signTypeData: signTypeData,
           privateKey: privateKey,
         });

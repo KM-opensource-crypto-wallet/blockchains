@@ -214,6 +214,92 @@ describe('reviewEvmTypedData', () => {
     expect(row(review, 'Amount')).toBe('42');
   });
 
+  // A dApp can send an amount as a JSON number. String(1e60) is "1e+60",
+  // which BigInt rejects, but the signer still signs it as 10^60.
+  it('marks a permit whose value is a huge JSON number as unlimited', () => {
+    const review = reviewEvmTypedData(
+      typed(
+        'Permit',
+        {
+          owner: OWNER,
+          spender: SPENDER,
+          value: 1e60,
+          nonce: 0,
+          deadline: DEADLINE,
+        },
+        {verifyingContract: TOKEN},
+      ),
+      {chainId: 'eip155:1'},
+    );
+    expect(review.level).toBe('danger');
+    expect(row(review, 'Amount')).toBe('Unlimited');
+  });
+
+  it('keeps a bounded permit value sent as a JSON number a warning', () => {
+    const review = reviewEvmTypedData(
+      typed(
+        'Permit',
+        {
+          owner: OWNER,
+          spender: SPENDER,
+          value: 1000000,
+          nonce: 0,
+          deadline: DEADLINE,
+        },
+        {verifyingContract: TOKEN},
+      ),
+      {chainId: 'eip155:1'},
+    );
+    expect(review.level).toBe('warn');
+    expect(row(review, 'Amount')).toBe('1000000');
+  });
+
+  it('marks Permit2 amounts that are huge JSON numbers as unlimited', () => {
+    const single = reviewEvmTypedData(
+      typed('PermitSingle', {
+        details: {token: TOKEN, amount: 1e60, expiration: DEADLINE, nonce: 0},
+        spender: SPENDER,
+        sigDeadline: DEADLINE,
+      }),
+      {chainId: 'eip155:1'},
+    );
+    expect(single.level).toBe('danger');
+    expect(row(single, 'Amount')).toBe('Unlimited');
+
+    const transfer = reviewEvmTypedData(
+      typed('PermitTransferFrom', {
+        permitted: {token: TOKEN, amount: 1e60},
+        spender: SPENDER,
+        nonce: 1,
+        deadline: DEADLINE,
+      }),
+      {chainId: 'eip155:1'},
+    );
+    expect(transfer.level).toBe('danger');
+    expect(row(transfer, 'Amount')).toBe('Unlimited');
+  });
+
+  it('treats an amount that cannot be read as unlimited', () => {
+    for (const value of ['lots', 1.5, -1]) {
+      const review = reviewEvmTypedData(
+        typed(
+          'Permit',
+          {
+            owner: OWNER,
+            spender: SPENDER,
+            value,
+            nonce: 0,
+            deadline: DEADLINE,
+          },
+          {verifyingContract: TOKEN},
+        ),
+        {chainId: 'eip155:1'},
+      );
+      expect(review.level).toBe('danger');
+      expect(row(review, 'Amount')).toBe(`${value} (could not be read)`);
+    }
+  });
+
   it('marks a Seaport order as danger and lists what is paid to the signer', () => {
     const review = reviewEvmTypedData(
       typed(

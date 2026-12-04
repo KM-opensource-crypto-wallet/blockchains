@@ -132,8 +132,11 @@ export const AptosChain = () => {
       };
     },
     // AIP-62 (as Petra): sign the "APTOS\n…" full message text and return it
-    // as `fullMessage`.
-    signMessage: ({signTypeData, privateKey, chainId, domain}) => {
+    // as `fullMessage`. The `application` line is the origin WalletConnect
+    // Verify confirmed (`verifiedOrigin`), never the URL the dApp claims in
+    // its metadata; without a verified origin the line is left out, so the
+    // signature cannot be passed off as one made for another site.
+    signMessage: ({signTypeData, privateKey, chainId, verifiedOrigin}) => {
       try {
         const input =
           typeof signTypeData === 'string'
@@ -148,7 +151,10 @@ export const AptosChain = () => {
         const nonce = input.nonce == null ? '' : String(input.nonce);
         const account = getAccountFromPrivateKey(privateKey);
         const address = account.accountAddress.toString();
-        const application = input.application ? toOrigin(domain) : undefined;
+        const application =
+          input.application && verifiedOrigin
+            ? toOrigin(verifiedOrigin)
+            : undefined;
         const aptosChainId = input.chainId
           ? Number(String(chainId).split(':').pop())
           : undefined;

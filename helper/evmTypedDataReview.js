@@ -3,9 +3,10 @@
  * throws). Permit-style signatures (EIP-2612, DAI, Permit2) let a spender move
  * tokens without an on-chain approval, and marketplace orders (Seaport, Blur)
  * can sell items from the wallet, so they are summarised and graded like the
- * approvals in evmTxReview: unlimited → danger, bounded → warn. A domain chain
- * other than the session chain is danger too. Other typed data keeps level
- * 'none', so the screen behaves as before for it.
+ * approvals in evmTxReview: unlimited → danger, bounded → warn (an amount that
+ * cannot be read counts as unlimited). A domain chain other than the session
+ * chain is danger too. Other typed data keeps level 'none', so the screen
+ * behaves as before for it.
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -20,27 +21,40 @@ const PERMIT2_BATCH_TRANSFER_TYPES = [
   'PermitBatchWitnessTransferFrom',
 ];
 
+// A JSON number is converted directly: String(1e60) is "1e+60", which BigInt
+// rejects, but the signer encodes the number as 10^60.
 const toBigInt = value => {
   try {
-    return value === undefined || value === null || value === ''
-      ? null
-      : BigInt(String(value));
+    if (value === undefined || value === null || value === '') {
+      return null;
+    }
+    if (typeof value === 'number') {
+      return Number.isInteger(value) ? BigInt(value) : null;
+    }
+    return BigInt(String(value));
   } catch (e) {
     return null;
   }
 };
 
-const describeAmount = value => {
+// An amount that is missing, not a whole number or negative cannot be shown
+// as a real limit, so it is treated as unlimited.
+const readAmount = value => {
   const amount = toBigInt(value);
+  return amount === null || amount < 0n ? null : amount;
+};
+
+const describeAmount = value => {
+  const amount = readAmount(value);
   if (amount === null) {
-    return String(value);
+    return `${String(value)} (could not be read)`;
   }
   return amount >= UNLIMITED ? 'Unlimited' : amount.toString();
 };
 
 const isUnlimited = value => {
-  const amount = toBigInt(value);
-  return amount !== null && amount >= UNLIMITED;
+  const amount = readAmount(value);
+  return amount === null || amount >= UNLIMITED;
 };
 
 const describeTime = seconds => {
