@@ -205,6 +205,38 @@ const extractChainExistingCoins = (chain_existing_coin, coins) => {
   return chainWallets;
 };
 
+const CATALOG_FIELDS = [
+  'name',
+  'icon',
+  'order',
+  'chainId',
+  'chain_symbol',
+  'chain_display_name',
+  'token_type',
+];
+
+const refreshCoinsFromCatalog = (coins, catalog) => {
+  if (!Array.isArray(catalog) || !catalog.length) {
+    return coins;
+  }
+  const latestByKey = new Map(
+    catalog.map(item => [generateUniqueKeyForChain(item), item]),
+  );
+  return coins.map(coin => {
+    const latest = latestByKey.get(generateUniqueKeyForChain(coin));
+    if (!latest) {
+      return coin;
+    }
+    const updates = {};
+    CATALOG_FIELDS.forEach(field => {
+      if (latest[field] !== undefined) {
+        updates[field] = latest[field];
+      }
+    });
+    return {...coin, ...updates};
+  });
+};
+
 export const RELOCK_OPTIONS = {
   RELAUNCH: 'RELAUNCH',
   BACKGROUND: 'BACKGROUND',
@@ -988,7 +1020,7 @@ export const syncCoinsWithServer = createAsyncThunk(
         message: 'New coins are added to the wallets.',
         toastId,
       });
-      return {allNewCoins: finalAllCoins};
+      return {allNewCoins: finalAllCoins, catalog: newCoins};
     } catch (e) {
       console.error('Error in sync', e);
       showToast({
@@ -3831,7 +3863,10 @@ export const walletsSlice = createSlice({
         for (let i = 0; i < allWallets.length; i++) {
           const tempWallet = allWallets[i];
           const newCoins = allNewCoins[i];
-          tempWallet.coins = [...tempWallet.coins, ...newCoins];
+          tempWallet.coins = refreshCoinsFromCatalog(
+            [...tempWallet.coins, ...newCoins],
+            payload?.catalog,
+          );
           tempWallet.chain_existing_coin = extractChainExistingCoins(
             tempWallet.chain_existing_coin,
             tempWallet.coins,
