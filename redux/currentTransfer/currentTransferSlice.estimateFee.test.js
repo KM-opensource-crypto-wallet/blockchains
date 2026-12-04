@@ -104,3 +104,65 @@ describe('calculateEstimateFee: a balance that cannot cover the fee', () => {
     },
   );
 });
+
+describe('calculateEstimateFee: an estimate that finishes late', () => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise(r => {
+      resolve = r;
+    });
+    return {promise, resolve};
+  };
+  const estimate = store =>
+    store.dispatch(
+      calculateEstimateFee({
+        fromAddress: 'from',
+        toAddress: 'to',
+        amount: '10',
+        currentCoin: trx,
+      }),
+    );
+
+  it('never overwrites the result of a newer estimate', async () => {
+    const older = deferred();
+    const newer = deferred();
+    const getEstimateFee = jest
+      .fn()
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+    getNativeCoin.mockResolvedValue({getEstimateFee});
+    const store = makeStore();
+
+    const first = estimate(store);
+    const second = estimate(store);
+    await new Promise(setImmediate);
+    newer.resolve({fee: '0.5'});
+    await second;
+    older.resolve({fee: '0.9'});
+    await first;
+
+    expect(store.getState().currentTransfer.transferData.transactionFee).toBe(
+      '0.5',
+    );
+  });
+
+  it('drops a result that arrives after the draft was replaced', async () => {
+    const late = deferred();
+    getNativeCoin.mockResolvedValue({getEstimateFee: () => late.promise});
+    const store = makeStore();
+
+    const pending = estimate(store);
+    store.dispatch(
+      currentTransferSlice.actions.updateCurrentTransferData({
+        currentCoin: trx,
+        amount: '20',
+      }),
+    );
+    late.resolve({fee: '0.9'});
+    await pending;
+
+    expect(store.getState().currentTransfer.transferData.transactionFee).toBe(
+      0,
+    );
+  });
+});

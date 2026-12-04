@@ -482,6 +482,9 @@ describe('wallet_sendCalls batch review', () => {
     expect(codeOf(build(sendCalls({calls: [{to: TO, data: 'zz'}]})))).toBe(
       -32602,
     );
+    expect(codeOf(build(sendCalls({calls: [{to: TO, data: '0xabc'}]})))).toBe(
+      -32602,
+    );
   });
 
   it('accepts optional capabilities', () => {
@@ -499,8 +502,18 @@ describe('wallet_sendCalls batch review', () => {
       ...batch,
       calls: [{...batch.calls[0], value: '0x11'}, batch.calls[1]],
     };
+    const changedTo = {
+      ...batch,
+      calls: [{...batch.calls[0], to: FROM.toLowerCase()}, batch.calls[1]],
+    };
+    const changedData = {
+      ...batch,
+      calls: [batch.calls[0], {...batch.calls[1], data: '0x01'}],
+    };
     const reordered = {...batch, calls: [batch.calls[1], batch.calls[0]]};
     expect(getWalletSendCallsDigest(changedValue)).not.toBe(digest);
+    expect(getWalletSendCallsDigest(changedTo)).not.toBe(digest);
+    expect(getWalletSendCallsDigest(changedData)).not.toBe(digest);
     expect(getWalletSendCallsDigest(reordered)).not.toBe(digest);
     expect(
       getWalletSendCallsDigest(
