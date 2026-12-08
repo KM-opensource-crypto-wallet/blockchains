@@ -1,0 +1,44 @@
+name: General issue
+description: Anything that is not a bug report or a feature request.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never share your recovery phrase, private keys, wallet password or backup file. Found a security issue? [Report it privately](https://github.com/KM-opensource-crypto-wallet/blockchains/security/advisories/new) instead.
+  - type: textarea
+    id: about
+    attributes:
+      label: What is this about?
+      placeholder: As a user, I ...
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Scenario
+      placeholder: |
+        GIVEN a user is in x state
+        WHEN a user does x
+        THEN x should occur
+  - type: textarea
+    id: technical-details
+    attributes:
+      label: Technical details
+      placeholder: Code, configuration or implementation notes that help.
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      placeholder: What must be true for this issue to be closed?
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Links, related issues, screenshots or recordings.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this has not been raised yet.
+          required: true
