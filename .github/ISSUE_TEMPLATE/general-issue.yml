@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Never share your recovery phrase, private keys, wallet password or backup file. Found a security issue? [Report it privately](https://github.com/KM-opensource-crypto-wallet/blockchains/security/advisories/new) instead.
+        Never share your recovery phrase, private keys, wallet password or backup file. Found a security issue? [Report it privately](https://github.com/KM-opensource-crypto-wallet/blockchains/blob/main/SECURITY.md#reporting-a-vulnerability) instead.
   - type: textarea
     id: about
     attributes:

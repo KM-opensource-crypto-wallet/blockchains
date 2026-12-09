@@ -10,7 +10,7 @@ body:
 
         **Never share your recovery phrase, private keys, wallet password or backup file**, here or anywhere else. We will never ask for them.
 
-        Found a security issue? Do not open an issue. [Report it privately](https://github.com/KM-opensource-crypto-wallet/blockchains/security/advisories/new) instead.
+        Found a security issue? Do not open an issue. [Report it privately](https://github.com/KM-opensource-crypto-wallet/blockchains/blob/main/SECURITY.md#reporting-a-vulnerability) instead.
   - type: dropdown
     id: app
     attributes:
