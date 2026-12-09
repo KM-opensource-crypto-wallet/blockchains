@@ -327,6 +327,109 @@ describe('walletConnect thunk: review binding for EVM transactions', () => {
   });
 });
 
+// aptos_signMessage may sign the site's origin into the message. Only an
+// origin WalletConnect Verify confirmed for this request reaches the signer,
+// read from the store's pending request, never the dApp's claimed URL.
+describe('walletConnect thunk: verified origin for signing', () => {
+  const APTOS_CHAIN = 'aptos:1';
+  const APTOS_ADDRESS = '0x' + 'a1'.repeat(32);
+  const VERIFIED_ORIGIN = 'https://dapp.verified';
+  const aptosCoin = {
+    _id: 'apt',
+    chain_name: 'aptos',
+    type: 'coin',
+    address: APTOS_ADDRESS,
+    symbol: 'APT',
+  };
+  const aptosExecutor = {signMessage: jest.fn(async () => ({signature: 's'}))};
+  const aptosParams = {message: 'hello', nonce: '1', application: true};
+  const aptosPending = (overrides = {}) => ({
+    id: REQUEST_ID,
+    topic: TOPIC,
+    chainId: APTOS_CHAIN,
+    method: 'aptos_signMessage',
+    params: aptosParams,
+    ...overrides,
+  });
+  const aptosStore = pending => {
+    const state = makeState(pending);
+    state.wallets.allWallets = [
+      {...wallet, coins: [aptosCoin], selectedCoin: 'apt'},
+    ];
+    return configureMockStore([thunk])(state);
+  };
+  const signAptos = store =>
+    store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'aptos',
+          chainId: APTOS_CHAIN,
+          method: 'aptos_signMessage',
+          walletAddress: APTOS_ADDRESS,
+          signTypeData: aptosParams,
+          domain: 'https://dapp.claimed',
+        }),
+      ),
+    );
+  const signerArgs = () => aptosExecutor.signMessage.mock.calls[0][0];
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getWalletConnect.mockReturnValue(connector);
+    getCoin.mockResolvedValue({chain: aptosExecutor});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it('passes the origin Verify confirmed for this request', async () => {
+    await signAptos(
+      aptosStore(
+        aptosPending({
+          verifyContext: {
+            verified: {validation: 'VALID', origin: VERIFIED_ORIGIN},
+          },
+        }),
+      ),
+    );
+    expect(aptosExecutor.signMessage).toHaveBeenCalledTimes(1);
+    expect(signerArgs().verifiedOrigin).toBe(VERIFIED_ORIGIN);
+    // TON sign-data still reads the claimed domain, so it is passed as is.
+    expect(signerArgs().domain).toBe('https://dapp.claimed');
+  });
+
+  it('passes no origin when Verify could not confirm the site', async () => {
+    for (const verified of [
+      {validation: 'UNKNOWN', origin: VERIFIED_ORIGIN},
+      {validation: 'INVALID', origin: VERIFIED_ORIGIN},
+      {validation: 'VALID', origin: VERIFIED_ORIGIN, isScam: true},
+      {validation: 'VALID'},
+      undefined,
+    ]) {
+      aptosExecutor.signMessage.mockClear();
+      await signAptos(aptosStore(aptosPending({verifyContext: {verified}})));
+      expect(aptosExecutor.signMessage).toHaveBeenCalledTimes(1);
+      expect(signerArgs().verifiedOrigin).toBeUndefined();
+    }
+  });
+
+  it('ignores the Verify result of a different pending request', async () => {
+    await signAptos(
+      aptosStore(
+        aptosPending({
+          id: REQUEST_ID + 1,
+          verifyContext: {
+            verified: {validation: 'VALID', origin: VERIFIED_ORIGIN},
+          },
+        }),
+      ),
+    );
+    expect(aptosExecutor.signMessage).toHaveBeenCalledTimes(1);
+    expect(signerArgs().verifiedOrigin).toBeUndefined();
+  });
+});
+
 // wallet_getCallsStatus answers only for batch ids recorded here, so the
 // record has to exist before the dApp can receive the id.
 describe('walletConnect thunk: wallet_sendCalls batch record', () => {

@@ -37,12 +37,15 @@ const verifies = (bytes, signature) =>
     signature: new Ed25519Signature(signature),
   });
 
+// `domain` is the URL the dApp claims in its metadata; `verifiedOrigin` is the
+// origin WalletConnect Verify confirmed. Only the latter may be signed.
 const sign = (signTypeData, extra = {}) =>
   AptosChain().signMessage({
     signTypeData,
     privateKey,
     chainId: 'aptos:1',
-    domain: 'https://dapp.example/swap?x=1',
+    domain: 'https://claimed.example',
+    verifiedOrigin: 'https://dapp.example/swap?x=1',
     ...extra,
   });
 
@@ -83,6 +86,18 @@ describe('AptosChain.signMessage', () => {
       application: 'https://dapp.example',
       chainId: 1,
     });
+    expect(
+      verifies(Buffer.from(result.fullMessage, 'utf8'), result.signature),
+    ).toBe(true);
+  });
+
+  it('leaves the application line out when the site is not verified', async () => {
+    const result = await sign(
+      {message: 'hello', nonce: '42', application: true},
+      {verifiedOrigin: undefined},
+    );
+    expect(result.fullMessage).toBe('APTOS\nmessage: hello\nnonce: 42');
+    expect(result.application).toBeUndefined();
     expect(
       verifies(Buffer.from(result.fullMessage, 'utf8'), result.signature),
     ).toBe(true);
