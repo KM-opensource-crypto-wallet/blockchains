@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Error reporting setting in the settings slice: `errorReporting` (`null` until the user chooses), `setErrorReporting` and `getErrorReporting`, used by the consent prompt and the Settings switch in both apps ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
-- Security policy (`SECURITY.md`) describing how the shared code protects keys and transactions and how to report a vulnerability privately; the bug bounty and a guide to reporting issues are in the README ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
+- Security policy (`SECURITY.md`) describing how the shared code protects keys and transactions and how to report a vulnerability privately; the bug bounty (at least $100 for a critical issue that can lose user funds) and a guide to reporting issues are in the README ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
 - Issue templates for bug reports, feature requests and general issues ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
 - Cardano data through Koios ([#120](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/120)).
 - Default coins, used when no active currencies are available ([#121](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/121)).

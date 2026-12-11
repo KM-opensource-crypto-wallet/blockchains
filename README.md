@@ -73,11 +73,11 @@ For help with your own wallet, funds or account, contact [DOK Wallet](https://do
 
 ## Security
 
-How the shared code protects keys and transactions, and how to report a vulnerability privately, is described in [SECURITY.md](./SECURITY.md). Valid reports are rewarded under the [bug bounty](#bug-bounty).
+How the shared code protects keys and transactions, and how to report a vulnerability privately, is described in [SECURITY.md](./SECURITY.md). The [bug bounty](#bug-bounty) pays at least $100 for a critical issue that can lose user funds.
 
 ## Bug bounty
 
-DOK Wallet (Moreover4u2 Ltd) and KIML Wallet (KIML View Ltd) pay rewards for valid security reports. Report them privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
+DOK Wallet (Moreover4u2 Ltd) and KIML Wallet (KIML View Ltd) pay at least $100 for a critical issue that can lose user funds. Report every security issue privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
 
 ### Scope
 
@@ -115,7 +115,11 @@ We are most interested in issues that could:
 
 ### Rewards
 
-We pay a reward for every valid, in-scope report that is new to us. The amount depends on the severity and impact of the issue, and on the quality of the report. The first person to report an issue receives the reward.
+We pay at least **$100 (USD)** for a critical issue: one that can lose user funds, for example by exposing a recovery phrase or private key, or by moving funds or signing a transaction the user did not approve.
+
+Other valid reports may receive a reward at our discretion. Above the minimum, the amount depends on the severity and impact of the issue and on the quality of the report.
+
+A reward is paid only for a valid, in-scope report that is new to us, and only to the first person who reports the issue.
 
 ### Disclosure
 

@@ -11,7 +11,7 @@ Do not open a public issue, discussion or pull request for a security problem. R
 
 Describe what you found, which app, version or service it affects, the steps to reproduce it or a proof of concept, and what an attacker could do with it. We reply within 3 business days, keep you updated while we work on a fix, and tell you when it is released.
 
-Valid reports are rewarded under our bug bounty. Its scope, rules, rewards and safe harbor are in the [README](./README.md#bug-bounty).
+Our bug bounty pays at least $100 for a critical issue that can lose user funds. Its scope, rules, rewards and safe harbor are in the [README](./README.md#bug-bounty).
 
 ## Security architecture
 
