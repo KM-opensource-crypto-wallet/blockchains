@@ -242,7 +242,7 @@ give you permission to combine this program with the following third-party
 software components, each distributed under its own, non-GPL license terms,
 and to convey the resulting combined work:
 
-  - The WalletConnect / Reown SDK packages (including but not limited to
+  - The WalletConnect / Reown SDK packages (namely
     @reown/walletkit, @walletconnect/core, @walletconnect/sign-client,
     @walletconnect/utils, @walletconnect/types, @walletconnect/pay, and
     @walletconnect/react-native-compat), distributed under the WalletConnect

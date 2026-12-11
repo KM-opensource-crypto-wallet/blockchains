@@ -19,6 +19,7 @@ import {
   addToken,
   createWallet,
   refreshCoins,
+  refreshCurrentCoin,
   setCurrentCoin,
   setCurrentWalletClientId,
   addOrToggleCoinInWallet,
@@ -605,6 +606,76 @@ describe('walletsSlice tesets', () => {
 
         store.dispatch(refreshCoins.fulfilled(result('1.0'), 'req1', arg));
         expect(store.getState().allWallets[0].coins[0].totalAmount).toBe('1.0');
+      });
+    });
+
+    describe('refresh results captured before a catalog sync', () => {
+      const syncedCoin = {
+        _id: 'eth',
+        symbol: 'ETH',
+        chain_name: 'ethereum',
+        type: 'coin',
+        name: 'Ethereum',
+        icon: 'https://cdn.example/eth-v2.png',
+        order: 1,
+        totalAmount: '0',
+      };
+      const snapshot = {
+        ...syncedCoin,
+        name: 'Ether',
+        icon: 'https://cdn.example/eth-v1.png',
+        order: 7,
+        totalAmount: '1.5',
+      };
+      const makeSliceStore = () =>
+        configureStore({
+          reducer: walletsSlice.reducer,
+          preloadedState: {
+            ...walletsSlice.getInitialState(),
+            allWallets: [
+              {
+                clientId: 'client1',
+                walletName: 'Wallet 1',
+                coins: [syncedCoin],
+              },
+            ],
+            currentWalletClientId: 'client1',
+          },
+        });
+      const expectSyncedCatalogWithNewBalance = store => {
+        const [coin] = store.getState().allWallets[0].coins;
+        expect(coin).toMatchObject({
+          name: 'Ethereum',
+          icon: 'https://cdn.example/eth-v2.png',
+          order: 1,
+          totalAmount: '1.5',
+        });
+      };
+
+      it('refreshCoins keeps the synced catalog fields', () => {
+        const store = makeSliceStore();
+        const arg = {walletClientId: 'client1'};
+        store.dispatch(refreshCoins.pending('req1', arg));
+        store.dispatch(
+          refreshCoins.fulfilled(
+            {coinData: [snapshot], currentWalletClientId: 'client1'},
+            'req1',
+            arg,
+          ),
+        );
+        expectSyncedCatalogWithNewBalance(store);
+      });
+
+      it('refreshCurrentCoin keeps the synced catalog fields', () => {
+        const store = makeSliceStore();
+        store.dispatch(
+          refreshCurrentCoin.fulfilled(
+            {updatedCurrentCoin: snapshot, walletClientId: 'client1'},
+            'req1',
+            {},
+          ),
+        );
+        expectSyncedCatalogWithNewBalance(store);
       });
     });
 

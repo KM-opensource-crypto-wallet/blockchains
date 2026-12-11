@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Bug in the mobile app
+    url: https://github.com/KM-opensource-crypto-wallet/mobile_app/issues/new/choose
+    about: Screens, buttons or anything else that is not about a specific blockchain.
+  - name: Bug in the web wallet
+    url: https://github.com/KM-opensource-crypto-wallet/web_wallet/issues/new/choose
+    about: Pages, browser problems or anything else that is not about a specific blockchain.
+  - name: DOK Wallet support
+    url: https://dokwallet.com/contact
+    about: Questions about your wallet, funds or account. Not for bug reports.
+  - name: KIML Wallet support
+    url: https://kimlwallet.com/contact
+    about: Questions about your wallet, funds or account. Not for bug reports.

@@ -26,3 +26,5 @@ export const getWalletsSortOption = state =>
 
 export const getHideSmallTransactions = state =>
   state.settings.hideSmallTransactions ?? false;
+
+export const getErrorReporting = state => state.settings.errorReporting ?? null;

@@ -1,0 +1,95 @@
+name: Bug report
+description: A blockchain, token, fee, balance or transaction problem in the shared chain code.
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Never share your recovery phrase, private keys, wallet password or backup file**, here or anywhere else. We will never ask for them.
+
+        Found a security issue? Do not open an issue. [Report it privately](https://github.com/KM-opensource-crypto-wallet/blockchains/blob/main/SECURITY.md#reporting-a-vulnerability) instead.
+  - type: dropdown
+    id: app
+    attributes:
+      label: App
+      options:
+        - DOK Wallet
+        - KIML Wallet
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - iOS
+        - Android
+        - Web
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version or commit
+      description: App version from About > About App, or the commit you are building from.
+      placeholder: 2.34.1
+    validations:
+      required: true
+  - type: input
+    id: chains
+    attributes:
+      label: Blockchains or tokens involved
+      placeholder: Ethereum, USDT
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      placeholder: A clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open '...'
+        2. Send '...'
+        3. See error
+    validations:
+      required: true
+  - type: input
+    id: tx-hash
+    attributes:
+      label: Transaction hash
+      description: Optional. Only if you are happy to make it public.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message
+      description: Paste the exact error text, if any.
+      render: shell
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and this bug has not been reported yet.
+          required: true
+        - label: This report contains no recovery phrase, private key, wallet password or backup file.
+          required: true

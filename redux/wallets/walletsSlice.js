@@ -216,6 +216,21 @@ const CATALOG_FIELDS = [
   'token_type',
 ];
 
+const pickCatalogFields = source => {
+  const fields = {};
+  CATALOG_FIELDS.forEach(field => {
+    if (source[field] !== undefined) {
+      fields[field] = source[field];
+    }
+  });
+  return fields;
+};
+
+// A refresh snapshot copies the coin as it was when the refresh started; a
+// catalog sync that landed since then owns these fields.
+const keepCatalogFields = (snapshot, stored) =>
+  stored ? {...snapshot, ...pickCatalogFields(stored)} : snapshot;
+
 const refreshCoinsFromCatalog = (coins, catalog) => {
   if (!Array.isArray(catalog) || !catalog.length) {
     return coins;
@@ -225,16 +240,7 @@ const refreshCoinsFromCatalog = (coins, catalog) => {
   );
   return coins.map(coin => {
     const latest = latestByKey.get(generateUniqueKeyForChain(coin));
-    if (!latest) {
-      return coin;
-    }
-    const updates = {};
-    CATALOG_FIELDS.forEach(field => {
-      if (latest[field] !== undefined) {
-        updates[field] = latest[field];
-      }
-    });
-    return {...coin, ...updates};
+    return latest ? {...coin, ...pickCatalogFields(latest)} : coin;
   });
 };
 
@@ -3841,7 +3847,9 @@ export const walletsSlice = createSlice({
         );
         const coins = coinData.map(coin => {
           const stored = storedById.get(coin?._id);
-          return isStaleBeforeRepair(coin, stored) ? stored : coin;
+          return isStaleBeforeRepair(coin, stored)
+            ? stored
+            : keepCatalogFields(coin, stored);
         });
         currentWallet.coins = coins;
         currentWallet.chain_existing_coin = extractChainExistingCoins(
@@ -3912,14 +3920,20 @@ export const walletsSlice = createSlice({
           // Same guard as refreshCoins.fulfilled: a snapshot taken before the
           // coin's contract was repaired must not overwrite the repaired coin.
           if (!isStaleBeforeRepair(updatedCurrentCoin, allCoins[foundIndex])) {
-            allCoins[foundIndex] = updatedCurrentCoin;
+            allCoins[foundIndex] = keepCatalogFields(
+              updatedCurrentCoin,
+              allCoins[foundIndex],
+            );
           }
           if (updatedNativeCoin) {
             const foundNativeCoinIndex = allCoins.findIndex(
               item => item?._id === updatedNativeCoin?._id,
             );
             if (foundNativeCoinIndex !== -1) {
-              allCoins[foundNativeCoinIndex] = updatedNativeCoin;
+              allCoins[foundNativeCoinIndex] = keepCatalogFields(
+                updatedNativeCoin,
+                allCoins[foundNativeCoinIndex],
+              );
             }
           }
           currentWallet.coins = allCoins;
