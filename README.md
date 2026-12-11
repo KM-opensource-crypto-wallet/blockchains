@@ -119,7 +119,7 @@ We pay a reward for every valid, in-scope report that is new to us. The amount d
 
 ### Disclosure
 
-Please keep the details private until we have released a fix, or for 90 days from your report, whichever comes first. Fixes reach users through App Store, Google Play and web updates. With your agreement, we credit you when we publish the fix.
+Please keep the details private until 30 days after we have released a fix, so users have time to update: fixes reach users through App Store, Google Play and web updates, and many install them late. If we have not released a fix 90 days after your report, you may publish then. With your agreement, we credit you when we publish the fix.
 
 ### Safe harbor
 
