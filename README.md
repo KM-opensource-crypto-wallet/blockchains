@@ -115,9 +115,9 @@ We are most interested in issues that could:
 
 ### Rewards
 
-We pay at least **$100 (USD)** for a critical issue: one that can lose user funds, for example by exposing a recovery phrase or private key, or by moving funds or signing a transaction the user did not approve.
+We pay at least **$100 (USD)** and up to **$1,000 (USD)** for a critical issue: one that can lose user funds, for example by exposing a recovery phrase or private key, or by moving funds or signing a transaction the user did not approve.
 
-Other valid reports may receive a reward at our discretion. Above the minimum, the amount depends on the severity and impact of the issue and on the quality of the report.
+Other valid reports may receive a reward at our discretion, up to $1,000. Above the minimum, the amount depends on the severity and impact of the issue and on the quality of the report.
 
 A reward is paid only for a valid, in-scope report that is new to us, and only to the first person who reports the issue.
 
