@@ -51,6 +51,30 @@ describe('getBatchTransferItems', () => {
     ]);
   });
 
+  it('keeps the amount of a token with no decimals', () => {
+    const ticket = {
+      contractAddress: TOKEN.toLowerCase(),
+      symbol: 'TKT',
+      decimal: 0,
+    };
+    const items = getBatchTransferItems(
+      batch.encodeFunctionData('execute', [
+        [
+          {
+            to: TOKEN,
+            value: 0n,
+            data: erc20.encodeFunctionData('transfer', [RECIPIENT, 7n]),
+          },
+        ],
+      ]),
+      {coins: [ticket], nativeSymbol: 'ETH'},
+    );
+
+    expect(items).toEqual([
+      {coinInfo: ticket, transferData: {amount: '7', to: RECIPIENT}},
+    ]);
+  });
+
   it('returns no rows when the input is not a batch', () => {
     expect(getBatchTransferItems('0x', {nativeSymbol: 'ETH'})).toEqual([]);
   });

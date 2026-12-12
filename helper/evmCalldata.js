@@ -53,34 +53,42 @@ export const decodeEvmCalldata = data => {
     iface: new ethers.Interface(abi),
   }));
   for (const {standard, iface} of interfaces) {
-    let parsed;
+    // ethers decodes arguments lazily, so reading a malformed one throws here.
     try {
-      parsed = iface.parseTransaction({data});
-    } catch (e) {
-      parsed = null;
-    }
-    if (parsed) {
-      const args = {};
-      parsed.fragment.inputs.forEach((input, index) => {
-        args[input.name || `arg${index}`] = stringifyArg(parsed.args[index]);
-      });
-      return {
-        kind: 'decoded',
-        standard,
-        method: parsed.name,
-        signature: parsed.signature,
-        args,
-      };
-    }
+      const parsed = iface.parseTransaction({data});
+      if (parsed) {
+        const args = {};
+        parsed.fragment.inputs.forEach((input, index) => {
+          args[input.name || `arg${index}`] = stringifyArg(parsed.args[index]);
+        });
+        return {
+          kind: 'decoded',
+          standard,
+          method: parsed.name,
+          signature: parsed.signature,
+          args,
+        };
+      }
+    } catch (e) {}
   }
   return {kind: 'unknown', selector, data};
 };
 
-/** Calls of an `execute((address,uint256,bytes)[])` batch; [] for other data. */
+// executeSponsored carries the calls in its batch struct, and the legacy 7-arg
+// execute(feeToken, feeRecipient, feeAmount, calls, ...) at index 3.
+const batchCallsOf = decoded => {
+  const args = decoded?.args;
+  if (decoded?.fragment?.name === 'executeSponsored') {
+    return args?.[0]?.[0];
+  }
+  return args?.length === 7 ? args[3] : args?.[0];
+};
+
+/** Calls of a batch `execute` (in-app or sponsored, any version); [] for other data. */
 export const decodeBatchExecuteCalls = data => {
   try {
     batchInterface ??= new ethers.Interface(batchAbi);
-    const calls = batchInterface.parseTransaction({data})?.args?.[0];
+    const calls = batchCallsOf(batchInterface.parseTransaction({data}));
     return Array.isArray(calls)
       ? calls.map(call => ({
           to: call[0],

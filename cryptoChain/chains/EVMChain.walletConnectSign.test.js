@@ -38,7 +38,10 @@ jest.mock('ethers', () => {
   class Wallet {
     constructor(privateKey) {
       this.privateKey = privateKey;
-      this.address = '0x2222222222222222222222222222222222222222';
+      // A real 32-byte key gets its real address, so case variants differ.
+      this.address = /^0x[0-9a-f]{64}$/i.test(privateKey)
+        ? jest.requireActual('ethers').computeAddress(privateKey)
+        : '0x2222222222222222222222222222222222222222';
     }
     connect(provider) {
       this.provider = provider;
@@ -59,7 +62,7 @@ jest.mock('ethers', () => {
     }
   }
   return {
-    ethers: {Wallet},
+    ethers: {Wallet, getAddress: jest.requireActual('ethers').getAddress},
     FetchRequest,
     JsonRpcProvider,
     Transaction: {from: () => ({hash: '0x' + 'ab'.repeat(32)})},
@@ -238,6 +241,63 @@ describe('EVMChain WalletConnect signers', () => {
         privateKey: '0xkey',
       });
       expect(res).toBe(HASH);
+    });
+  });
+
+  describe('signTypedData (eth_signTypedData_v4)', () => {
+    const KEY = '0x' + '11'.repeat(32);
+    const SIGNER = '0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
+    const decimalWithLetter = address => {
+      const digits = BigInt(address).toString();
+      const [tens, ones] = digits.slice(-2);
+      return `${digits.slice(0, -2)}${Number(tens) - 1}${String.fromCharCode(
+        97 + Number(ones),
+      )}`;
+    };
+    const typedData = verifyingContract =>
+      JSON.stringify({
+        types: {
+          EIP712Domain: [{name: 'verifyingContract', type: 'address'}],
+          Mail: [{name: 'body', type: 'string'}],
+        },
+        primaryType: 'Mail',
+        domain: {verifyingContract},
+        message: {body: 'hi'},
+      });
+
+    // The signer hashes all of these to the same address as the account itself.
+    it.each([
+      ['lowercase', SIGNER],
+      ['upper case', '0x' + SIGNER.slice(2).toUpperCase()],
+      ['zero-padded to 32 bytes', '0x' + SIGNER.slice(2).padStart(64, '0')],
+      ['decimal', BigInt(SIGNER).toString()],
+      // eth-sig-util reads a letter as a base-10 digit, so this still encodes the signer.
+      ['decimal with a letter', decimalWithLetter(SIGNER)],
+    ])(
+      'refuses a domain bound to the signer account (%s)',
+      async (_label, verifyingContract) => {
+        await expect(
+          loadChain().signTypedData({
+            privateKey: KEY,
+            signTypeData: typedData(verifyingContract),
+          }),
+        ).rejects.toBe('Refusing to sign this request');
+      },
+    );
+
+    it('signs a domain bound to another contract', async () => {
+      const {signTypedData} = require('@metamask/eth-sig-util');
+      signTypedData.mockReturnValueOnce('0xsig');
+
+      await expect(
+        loadChain().signTypedData({
+          privateKey: KEY,
+          signTypeData: typedData(TO),
+        }),
+      ).resolves.toBe('0xsig');
+      expect(signTypedData).toHaveBeenCalledWith(
+        expect.objectContaining({version: 'V4'}),
+      );
     });
   });
 });

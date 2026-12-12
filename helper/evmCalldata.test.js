@@ -60,6 +60,21 @@ describe('decodeEvmCalldata', () => {
     });
   });
 
+  it('flags arguments that fail to decode instead of throwing', () => {
+    const data = new ethers.Interface(erc20Abi).encodeFunctionData('approve', [
+      TO,
+      1n,
+    ]);
+    const dirtyAddress = `${data.slice(0, 10)}${'f'.repeat(24)}${data.slice(
+      34,
+    )}`;
+    expect(decodeEvmCalldata(dirtyAddress)).toEqual({
+      kind: 'unknown',
+      selector: '0x095ea7b3',
+      data: dirtyAddress,
+    });
+  });
+
   it('flags non-hex data instead of throwing', () => {
     expect(decodeEvmCalldata('not hex')).toEqual({
       kind: 'unknown',
@@ -87,6 +102,38 @@ describe('decodeBatchExecuteCalls', () => {
     expect(decodeBatchExecuteCalls(data)).toEqual([
       {to: ethers.getAddress(TO), value: '7', data: '0x'},
       {to: ethers.getAddress(FROM), value: '0', data: transfer},
+    ]);
+  });
+
+  it.each([
+    [
+      'sponsored execute(calls, fee, signature)',
+      'execute((address,uint256,bytes)[],(address,address,uint256,uint256,uint256,uint256,uint16,uint256),bytes)',
+      calls => [calls, [TO, TO, 0n, 0n, 0n, 0n, 0, 0n], '0x'],
+    ],
+    [
+      'OP-Stack sponsored execute(calls, fee, signature)',
+      'execute((address,uint256,bytes)[],(address,address,uint256,uint256,uint256,uint256,uint256,uint16,uint256),bytes)',
+      calls => [calls, [TO, TO, 0n, 0n, 0n, 0n, 0n, 0, 0n], '0x'],
+    ],
+    [
+      'legacy executeSponsored(batch, signature, feeRecipient)',
+      'executeSponsored(((address,uint256,bytes)[],uint256,address,address,uint256,uint256,uint256),bytes,address)',
+      calls => [[calls, 0n, TO, TO, 0n, 0n, 0n], '0x', TO],
+    ],
+    [
+      'legacy 7-arg execute(feeToken, feeRecipient, feeAmount, calls, ...)',
+      'execute(address,address,uint256,(address,uint256,bytes)[],uint256,uint256,bytes)',
+      calls => [TO, TO, 0n, calls, 0n, 0n, '0x'],
+    ],
+  ])('returns the calls of a %s', (_label, signature, args) => {
+    const sponsored = new ethers.Interface([`function ${signature}`]);
+    const data = sponsored.encodeFunctionData(
+      signature.slice(0, signature.indexOf('(')),
+      args([[TO, 7n, '0x']]),
+    );
+    expect(decodeBatchExecuteCalls(data)).toEqual([
+      {to: ethers.getAddress(TO), value: '7', data: '0x'},
     ]);
   });
 

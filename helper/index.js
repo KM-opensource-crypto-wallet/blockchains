@@ -9,11 +9,11 @@ import {
   IS_SANDBOX,
   CHAIN_CONFIG,
   BATCH_TRANSACTION_CONTRACT_ADDRESS,
+  SPONSORED_GAS_TOKENS,
 } from 'dok-wallet-blockchain-networks/config/config';
 
 import bs58 from 'bs58';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
-import {rpcSessionAdapter} from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
 import {
   decodeBatchExecuteCalls,
   decodeEvmCalldata,
@@ -131,7 +131,7 @@ function formatUnits(value, decimals) {
 
 export function parseBalance(tokenPrice, tokenDecimals) {
   try {
-    if (!tokenPrice || !tokenDecimals) {
+    if (!tokenPrice || tokenDecimals == null || tokenDecimals === '') {
       return '0';
     }
     const bnTokenPrice = new BigNumber(tokenPrice).toFixed(0);
@@ -358,6 +358,19 @@ export const SWAP_QUOTE_EXPIRED_ERROR =
 export const isSwapBlockingError = message =>
   message === SWAP_QUOTE_EXPIRED_ERROR;
 
+export const SPONSOR_EMPTY_CODE = 'SPONSOR_EMPTY';
+// The worker may have broadcast before the reply was lost, so a retry could pay twice.
+export const SPONSOR_SUBMIT_UNKNOWN_CODE = 'SPONSOR_SUBMIT_UNKNOWN';
+
+export const SPONSOR_QUOTE_EXPIRED_CODE = 'QUOTE_EXPIRED';
+const SPONSOR_QUOTE_CODES = [
+  'QUOTE_USED',
+  SPONSOR_QUOTE_EXPIRED_CODE,
+  'TX_PENDING',
+];
+
+// The worker refused the quote before broadcasting, so nothing executed.
+export const isSponsoredQuoteError = code => SPONSOR_QUOTE_CODES.includes(code);
 // Prefix of the error SolanaChain throws when every RPC refused a
 // transaction in its preflight check (nothing was forwarded); sendFunds
 // matches on it to show the network's reason instead of a generic error.
@@ -388,6 +401,30 @@ export const isUnclaimDepositSupportedChain = chain_name =>
 export const isEip7702SupportedChain = chain_name =>
   EIP_7702_SUPPORTED_CHAIN.includes(chain_name);
 
+export const isSponsoredGasChain = chain_name =>
+  !!BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
+
+export const getSponsoredGasTokenSymbol = (chain_name, contractAddress) => {
+  if (!contractAddress || !isSponsoredGasChain(chain_name)) {
+    return null;
+  }
+  return (
+    SPONSORED_GAS_TOKENS[chain_name]?.[contractAddress.toLowerCase()] ?? null
+  );
+};
+
+export const getSponsoredGasCoins = (chain_name, coins) =>
+  (coins ?? [])
+    .filter(
+      coin =>
+        coin?.chain_name === chain_name &&
+        Number(coin?.totalAmount) > 0 &&
+        getSponsoredGasTokenSymbol(chain_name, coin?.contractAddress),
+    )
+    .map(coin => ({
+      symbol: getSponsoredGasTokenSymbol(chain_name, coin?.contractAddress),
+      contractAddress: coin?.contractAddress,
+    }));
 export const isBatchSupportedChain = chain_name =>
   !!BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
 
@@ -1110,18 +1147,6 @@ export async function fetchRequest(url, options) {
     }
     throw e;
   }
-}
-
-export async function fetchRPCRequest(url, method, params) {
-  const data = await fetchRequest(url, {
-    method: 'post',
-    data: {jsonrpc: '2.0', id: 1, method, params},
-    adapter: rpcSessionAdapter,
-  });
-  if (data?.error) {
-    throw new Error(data.error?.message || 'RPC error');
-  }
-  return data?.result;
 }
 
 export const isNewerVersion = (v1, v2) => {
