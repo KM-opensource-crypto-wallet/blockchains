@@ -80,6 +80,53 @@ const parseTypedData = signTypeData => {
   }
 };
 
+const hasOwn = (object, key) =>
+  Object.prototype.hasOwnProperty.call(object, key);
+
+// Only declared fields are signed, so the review reads nothing else: a value
+// is cut down to the fields its type declares, through nested structs and
+// arrays of them. An undeclared field then reads as missing ("could not be
+// read"). The copies have no prototype, so a field named `__proto__` is just
+// a field.
+const ARRAY_TYPE = /^(.+)\[\d*\]$/;
+const signedValue = (types, type, value) => {
+  const array = ARRAY_TYPE.exec(String(type));
+  if (array) {
+    return Array.isArray(value)
+      ? value.map(item => signedValue(types, array[1], item))
+      : value;
+  }
+  const declared =
+    types && hasOwn(types, type) && Array.isArray(types[type])
+      ? types[type]
+      : null;
+  if (!declared || !value || typeof value !== 'object') {
+    return value;
+  }
+  const fields = Object.create(null);
+  declared.forEach(field => {
+    const name = field?.name;
+    if (typeof name === 'string' && hasOwn(value, name)) {
+      fields[name] = signedValue(types, field?.type, value[name]);
+    }
+  });
+  return fields;
+};
+
+// The message cut down to what the primary type declares; empty when the
+// type or the message is missing.
+const signedFields = (data, primaryType) => {
+  const types =
+    data.types && typeof data.types === 'object' ? data.types : null;
+  const declared =
+    types && hasOwn(types, primaryType) && Array.isArray(types[primaryType]);
+  const message =
+    data.message && typeof data.message === 'object' ? data.message : null;
+  return declared && message && !Array.isArray(message)
+    ? signedValue(types, primaryType, message)
+    : Object.create(null);
+};
+
 const sameAddress = (a, b) =>
   typeof a === 'string' &&
   typeof b === 'string' &&
@@ -121,9 +168,8 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
     return result;
   }
   const domain = data.domain || {};
-  const message =
-    data.message && typeof data.message === 'object' ? data.message : {};
   const primaryType = data.primaryType;
+  const message = signedFields(data, primaryType);
 
   const sessionChain = toBigInt(String(chainId || '').split(':')[1]);
   const domainChain = toBigInt(domain.chainId);
@@ -158,24 +204,23 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
   if (primaryType === 'Permit') {
     result.kind = 'permit';
     const spender = message.spender;
-    // Only fields the schema declares are signed, so DAI's `allowed` counts
-    // only when the Permit type declares it.
-    const declared = Array.isArray(data.types?.[primaryType])
-      ? data.types[primaryType]
-      : [];
-    const isDai = declared.some(field => field?.name === 'allowed');
+    // `message` holds declared fields only, so DAI's `allowed` counts only
+    // when the Permit type declares it.
+    const isDai = hasOwn(message, 'allowed');
     if (isDai && !message.allowed) {
       result.kind = 'revoke';
       result.rows.push({label: 'Spender', value: String(spender)});
       return result;
     }
-    const unlimited = isDai || isUnlimited(message.value);
+    // EIP-2612 names the amount `value`; some tokens name it `amount`.
+    const amount = hasOwn(message, 'value') ? message.value : message.amount;
+    const unlimited = isDai || isUnlimited(amount);
     result.rows.push(
       {label: 'Spender', value: String(spender)},
       {label: 'Token', value: String(tokenLabel)},
       {
         label: 'Amount',
-        value: isDai ? 'Unlimited' : describeAmount(message.value),
+        value: isDai ? 'Unlimited' : describeAmount(amount),
       },
       {
         label: 'Signature valid until',

@@ -3,9 +3,11 @@
  * are decoded exactly as SolanaChain signs them (base64 VersionedTransaction).
  * Refused: assigning the wallet account to another program, and handing the
  * owner or close authority of a token account the wallet controls to someone
- * else. Token delegations are graded like EVM approvals; instructions for
- * programs the wallet cannot read are danger. The fee payer always comes from
- * the transaction itself.
+ * else. SOL leaving the wallet (transfers, new accounts it funds, closed token
+ * accounts) is shown; System instructions for the wallet that it cannot read
+ * are danger. Token delegations are graded like EVM approvals; instructions
+ * for programs the wallet cannot read are danger. The fee payer always comes
+ * from the transaction itself.
  */
 import {PublicKey, VersionedTransaction} from '@solana/web3.js';
 import {Buffer} from 'buffer';
@@ -22,13 +24,27 @@ const READ_ONLY_PROGRAMS = [
   'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr',
   'Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo',
 ];
+const SYSTEM_CREATE_ACCOUNT = 0;
 const SYSTEM_ASSIGN = 1;
 const SYSTEM_TRANSFER = 2;
+const SYSTEM_CREATE_ACCOUNT_WITH_SEED = 3;
+const SYSTEM_ADVANCE_NONCE = 4;
+// Instructions the review reads itself; any other System instruction that
+// names the wallet is shown as one it cannot read.
+const SYSTEM_READ = [
+  SYSTEM_CREATE_ACCOUNT,
+  SYSTEM_TRANSFER,
+  SYSTEM_CREATE_ACCOUNT_WITH_SEED,
+  SYSTEM_ADVANCE_NONCE,
+];
 const TOKEN_TRANSFER = 3;
 const TOKEN_APPROVE = 4;
 const TOKEN_SET_AUTHORITY = 6;
+const TOKEN_BURN = 8;
+const TOKEN_CLOSE_ACCOUNT = 9;
 const TOKEN_TRANSFER_CHECKED = 12;
 const TOKEN_APPROVE_CHECKED = 13;
+const TOKEN_BURN_CHECKED = 15;
 // spl-token AuthorityType: AccountOwner = 2, CloseAccount = 3.
 const TOKEN_ACCOUNT_AUTHORITIES = [2, 3];
 const CLOSE_ACCOUNT_AUTHORITY = 3;
@@ -53,6 +69,23 @@ const readU64 = (data, offset) => {
     value = (value << 8n) + BigInt(data[offset + i] ?? 0);
   }
   return value;
+};
+
+// System instructions start with a u32 (little-endian) index.
+const readU32 = (data, offset) => Number(readU64(data, offset) % 0x100000000n);
+
+// The lamports at `offset`, or null when the data is too short to hold them
+// (readU64 alone would read the missing bytes as zero).
+const readLamports = (data, offset) =>
+  offset + 8 <= data.length ? readU64(data, offset) : null;
+
+// CreateAccountWithSeed: index, base pubkey, seed (u64 length + bytes),
+// lamports, space, owner.
+const createWithSeedLamports = data => {
+  const seedLength = readU64(data, 36);
+  return seedLength > BigInt(data.length)
+    ? null
+    : readLamports(data, 44 + Number(seedLength));
 };
 
 const formatUnits = (amount, decimals) => {
@@ -153,12 +186,43 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix) => {
       return;
     }
     if (ix.program === SYSTEM_PROGRAM) {
-      if (ix.data[0] === SYSTEM_TRANSFER && ix.accounts[0] === wallet) {
-        const [destination] = shown(ix.accounts[1]);
+      const index = readU32(ix.data, 0);
+      const fromWallet = ix.accounts[0] === wallet;
+      if (
+        fromWallet &&
+        [
+          SYSTEM_TRANSFER,
+          SYSTEM_CREATE_ACCOUNT,
+          SYSTEM_CREATE_ACCOUNT_WITH_SEED,
+        ].includes(index)
+      ) {
+        // A transfer, or a new account funded from the wallet.
+        const lamports =
+          index === SYSTEM_CREATE_ACCOUNT_WITH_SEED
+            ? createWithSeedLamports(ix.data)
+            : readLamports(ix.data, 4);
+        const [address] = shown(ix.accounts[1]);
+        const target =
+          index === SYSTEM_TRANSFER ? address : `new account ${address}`;
         result.rows.push({
           label: label('Sends'),
-          value: `${formatSol(readU64(ix.data, 4))} to ${destination}`,
+          value:
+            lamports === null
+              ? `an amount the wallet cannot read to ${target}`
+              : `${formatSol(lamports)} to ${target}`,
         });
+        if (lamports === null) {
+          raise('danger', 'This Solana transaction could not be read.');
+        }
+      } else if (!SYSTEM_READ.includes(index) && ix.accounts.includes(wallet)) {
+        result.rows.push({
+          label: label('System instruction'),
+          value: `#${index}`,
+        });
+        raise(
+          'danger',
+          'This transaction includes a System Program instruction for your wallet that the wallet cannot show. Only continue if you trust this site.',
+        );
       }
       return;
     }
@@ -216,6 +280,38 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix) => {
           'warn',
           'Changes an authority you hold on a token mint or account.',
         );
+      } else if (op === TOKEN_CLOSE_ACCOUNT && ix.accounts[2] === wallet) {
+        // CloseAccount: account, destination, owner. The account's SOL (all
+        // of it for wrapped SOL) goes to the destination.
+        const [account, destination] = shown(ix.accounts[0], ix.accounts[1]);
+        result.rows.push({
+          label: label('Closes token account'),
+          value: `${account}, its SOL goes to ${destination}`,
+        });
+        if (ix.accounts[1] !== wallet) {
+          raise(
+            'danger',
+            'Closes one of your token accounts and sends the SOL it holds to another address.',
+          );
+        }
+      } else if (
+        (op === TOKEN_BURN || op === TOKEN_BURN_CHECKED) &&
+        ix.accounts[2] === wallet
+      ) {
+        // Burn / BurnChecked: account, mint, owner (+ decimals in the data).
+        const amount = readU64(ix.data, 1);
+        const [account, mint] = shown(ix.accounts[0], ix.accounts[1]);
+        result.rows.push({
+          label: label('Burns tokens'),
+          value:
+            op === TOKEN_BURN_CHECKED
+              ? `${formatUnits(
+                  amount,
+                  ix.data[9] ?? 0,
+                )} of ${mint} from token account ${account}`
+              : `${amount} (smallest unit) from token account ${account}`,
+        });
+        raise('warn', 'Destroys tokens from one of your token accounts.');
       }
       return;
     }

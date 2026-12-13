@@ -176,3 +176,35 @@ describe('walletsSlice.hydrateWalletSecrets', () => {
     });
   });
 });
+
+// A hidden wallet has to be revealed with its secret code before it can be
+// deleted.
+describe('walletsSlice.deleteWallet', () => {
+  const {deleteWallet} = walletsSlice.actions;
+  const stateWith = hideSettings => ({
+    ...walletsSlice.getInitialState(),
+    currentWalletClientId: 'a',
+    allWallets: [
+      {clientId: 'a', walletName: 'Main', coins: []},
+      {clientId: 'b', walletName: 'Savings', coins: [], hideSettings},
+    ],
+  });
+  const idsAfterDelete = hideSettings =>
+    walletsSlice
+      .reducer(stateWith(hideSettings), deleteWallet('b'))
+      .allWallets.map(wallet => wallet.clientId);
+
+  it('refuses a hidden wallet', () => {
+    expect(() => idsAfterDelete({isHidden: true})).toThrow(
+      'cannot delete a hidden wallet',
+    );
+  });
+
+  it('deletes a hidden wallet once it has been revealed', () => {
+    expect(idsAfterDelete({isHidden: false})).toEqual(['a']);
+  });
+
+  it('deletes a wallet that was never hidden', () => {
+    expect(idsAfterDelete(undefined)).toEqual(['a']);
+  });
+});

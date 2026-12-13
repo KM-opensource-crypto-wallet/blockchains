@@ -16,6 +16,8 @@ import {
 import {
   AuthorityType,
   createApproveInstruction,
+  createBurnCheckedInstruction,
+  createCloseAccountInstruction,
   createSetAuthorityInstruction,
   createTransferCheckedInstruction,
   createTransferInstruction,
@@ -64,6 +66,132 @@ describe('reviewSolanaRequest', () => {
     expect(r.blocked).toBe(false);
     expect(row(r, 'Fee payer')).toBe(WALLET);
     expect(row(r, 'Sends')).toBe(`1.5 SOL to ${other.toBase58()}`);
+  });
+
+  it('shows SOL that funds a new account, with no warning', () => {
+    const newAccount = Keypair.fromSeed(
+      Uint8Array.from({length: 32}, () => 11),
+    ).publicKey;
+    const r = review([
+      SystemProgram.createAccount({
+        fromPubkey: wallet.publicKey,
+        newAccountPubkey: newAccount,
+        lamports: 1000000000,
+        space: 0,
+        programId: SystemProgram.programId,
+      }),
+    ]);
+    expect(r.level).toBe('none');
+    expect(row(r, 'Sends')).toBe(
+      `1 SOL to new account ${newAccount.toBase58()}`,
+    );
+  });
+
+  it('shows SOL that funds a new account derived from a seed', async () => {
+    const newAccount = await PublicKey.createWithSeed(
+      wallet.publicKey,
+      'stake:0',
+      other,
+    );
+    const r = review([
+      SystemProgram.createAccountWithSeed({
+        fromPubkey: wallet.publicKey,
+        newAccountPubkey: newAccount,
+        basePubkey: wallet.publicKey,
+        seed: 'stake:0',
+        lamports: 2500000,
+        space: 200,
+        programId: other,
+      }),
+    ]);
+    expect(r.level).toBe('none');
+    expect(row(r, 'Sends')).toBe(
+      `0.0025 SOL to new account ${newAccount.toBase58()}`,
+    );
+  });
+
+  it('does not show an amount when the instruction is too short to hold one', () => {
+    // Index only (CreateAccount, then Transfer), with no lamports after it.
+    for (const index of [0, 2]) {
+      const r = review([
+        new TransactionInstruction({
+          programId: SystemProgram.programId,
+          keys: [
+            {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+            {pubkey: other, isSigner: false, isWritable: true},
+          ],
+          data: Buffer.from([index, 0, 0, 0]),
+        }),
+      ]);
+      expect(r.level).toBe('danger');
+      expect(row(r, 'Sends')).toMatch(/an amount the wallet cannot read/);
+    }
+  });
+
+  it('marks other System instructions for the wallet as danger', () => {
+    const r = review([
+      SystemProgram.nonceWithdraw({
+        noncePubkey: tokenAccount,
+        authorizedPubkey: wallet.publicKey,
+        toPubkey: other,
+        lamports: 1000000000,
+      }),
+    ]);
+    expect(r.level).toBe('danger');
+    expect(r.blocked).toBe(false);
+    expect(row(r, 'System instruction')).toBe('#5');
+  });
+
+  it('leaves SOL sent to the wallet and nonce advances without a warning', () => {
+    const r = review([
+      SystemProgram.nonceAdvance({
+        noncePubkey: tokenAccount,
+        authorizedPubkey: wallet.publicKey,
+      }),
+      SystemProgram.transfer({
+        fromPubkey: other,
+        toPubkey: wallet.publicKey,
+        lamports: 5,
+      }),
+    ]);
+    expect(r.level).toBe('none');
+  });
+
+  it('marks closing a token account to another address as danger', () => {
+    const toOther = review([
+      createCloseAccountInstruction(tokenAccount, other, wallet.publicKey),
+    ]);
+    expect(toOther.level).toBe('danger');
+    expect(row(toOther, 'Closes token account')).toBe(
+      `${tokenAccount.toBase58()}, its SOL goes to ${other.toBase58()}`,
+    );
+    const toWallet = review([
+      createCloseAccountInstruction(
+        tokenAccount,
+        wallet.publicKey,
+        wallet.publicKey,
+      ),
+    ]);
+    expect(toWallet.level).toBe('none');
+    expect(row(toWallet, 'Closes token account')).toBe(
+      `${tokenAccount.toBase58()}, its SOL goes to ${WALLET}`,
+    );
+  });
+
+  it('warns when tokens are burned from the wallet', () => {
+    const r = review([
+      createBurnCheckedInstruction(
+        tokenAccount,
+        other,
+        wallet.publicKey,
+        2500000n,
+        6,
+      ),
+    ]);
+    expect(r.level).toBe('warn');
+    expect(row(r, 'Burns tokens')).toBe(
+      `2.5 of ${other.toBase58()} from token account ${tokenAccount.toBase58()}`,
+    );
   });
 
   it('blocks assigning the wallet account to another program', () => {

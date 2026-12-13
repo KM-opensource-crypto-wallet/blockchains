@@ -3091,8 +3091,13 @@ export const walletsSlice = createSlice({
       if (clientId === state.currentWalletClientId) {
         throw new Error('cannot deleted because it is selected wallet');
       }
-      if (!findWalletByClientId(state, clientId)) {
+      const wallet = findWalletByClientId(state, clientId);
+      if (!wallet) {
         throw new Error('wallet not available');
+      }
+      // A hidden wallet must be revealed with its secret code first.
+      if (wallet.hideSettings?.isHidden) {
+        throw new Error('cannot delete a hidden wallet');
       }
       state.allWallets = allWallets.filter(item => item?.clientId !== clientId);
     },

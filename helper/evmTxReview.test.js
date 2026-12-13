@@ -393,6 +393,60 @@ describe('reviewEvmWalletConnectTx', () => {
     expect(review.risk.level).toBe('danger');
   });
 
+  const feeRows = review =>
+    review.risk.rows.filter(r =>
+      ['Gas limit', 'Network fee'].includes(r.label),
+    );
+
+  it('shows the gas limit and that the wallet sets the fee, without a warning', () => {
+    const review = reviewEvmWalletConnectTx(baseParams({gas: '0x5208'}), {
+      chainId: CHAIN,
+    });
+    expect(review.risk.kind).toBe('nativeTransfer');
+    expect(review.risk.level).toBe('none');
+    expect(review.risk.reasons).toEqual([]);
+    expect(feeRows(review)).toEqual([
+      {label: 'Gas limit', value: '21000'},
+      {label: 'Network fee', value: 'Set by the wallet when signing'},
+    ]);
+  });
+
+  it('warns about a gas limit far above what transactions need', () => {
+    const review = reviewEvmWalletConnectTx(baseParams({gas: '0x1312d00'}), {
+      chainId: CHAIN,
+    });
+    expect(review.risk.level).toBe('warn');
+    expect(review.risk.reasons.join(' ')).toMatch(/up to 20000000 gas/);
+    expect(feeRows(review)).toEqual([
+      {label: 'Gas limit', value: '20000000'},
+      {label: 'Network fee', value: 'Set by the wallet when signing'},
+    ]);
+  });
+
+  it('shows only the gas limit when the site sets the fee', () => {
+    const review = reviewEvmWalletConnectTx(
+      baseParams({gas: '0x5208', maxFeePerGas: '0x3b9aca00'}),
+      {chainId: CHAIN},
+    );
+    expect(review.risk.level).toBe('none');
+    expect(feeRows(review)).toEqual([{label: 'Gas limit', value: '21000'}]);
+  });
+
+  it('adds the fee rows to a dangerous call without changing its level', () => {
+    const data = erc20.encodeFunctionData('approve', [
+      SPENDER,
+      ethers.MaxUint256,
+    ]);
+    const review = reviewEvmWalletConnectTx(baseParams({data}), {
+      chainId: CHAIN,
+    });
+    expect(review.risk.level).toBe('danger');
+    expect(feeRows(review)[0]).toEqual({
+      label: 'Gas limit',
+      value: 'Set by the wallet when signing',
+    });
+  });
+
   it('returns a malformed danger risk instead of throwing', () => {
     const review = reviewEvmWalletConnectTx(
       {to: TO, data: 'zzz'},

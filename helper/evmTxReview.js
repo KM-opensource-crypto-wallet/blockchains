@@ -371,6 +371,48 @@ const reviewCall = tx => {
   return {decoded, risk: classifyEvmTxRisk({tx, decoded})};
 };
 
+export const FEE_SET_WHEN_SIGNING = 'Set by the wallet when signing';
+// Most transactions need far less gas than this; a contract can use up the
+// whole limit, and the sender pays for it.
+const HIGH_GAS_LIMIT = 2000000n;
+
+const toBigIntOrNull = value => {
+  try {
+    return value == null ? null : BigInt(value);
+  } catch (e) {
+    return null;
+  }
+};
+
+// Single transactions only (batch calls carry no gas fields): the gas limit,
+// that the signer fills the fee in when the site sets no gas price (most
+// sites leave it to the wallet, so that alone is no warning), and a warning
+// for an unusually high gas limit.
+const withFeeReview = (risk, tx) => {
+  const gasLimit = toBigIntOrNull(tx.gasLimit);
+  const rows = [
+    {
+      label: 'Gas limit',
+      value: gasLimit === null ? FEE_SET_WHEN_SIGNING : gasLimit.toString(),
+    },
+  ];
+  if (tx.gasPrice == null && tx.maxFeePerGas == null) {
+    rows.push({label: 'Network fee', value: FEE_SET_WHEN_SIGNING});
+  }
+  const reviewed = {...risk, rows: [...risk.rows, ...rows]};
+  if (gasLimit === null || gasLimit <= HIGH_GAS_LIMIT) {
+    return reviewed;
+  }
+  return {
+    ...reviewed,
+    level: LEVEL_RANK[risk.level] > LEVEL_RANK.warn ? risk.level : 'warn',
+    reasons: [
+      ...risk.reasons,
+      `This transaction allows up to ${gasLimit} gas, far more than most transactions need. A contract can use all of it, and you pay for the gas used.`,
+    ],
+  };
+};
+
 /**
  * Everything the approval modal needs. Never throws: a malformed request comes
  * back as {tx:null, error, risk:{level:'danger', kind:'malformed'}} so the UI
@@ -379,10 +421,12 @@ const reviewCall = tx => {
 export const reviewEvmWalletConnectTx = (params0, {chainId} = {}) => {
   try {
     const tx = buildEvmWalletConnectTx(params0, {chainId});
+    const {decoded, risk} = reviewCall(tx);
     return {
       tx,
       digest: getEvmWalletConnectTxDigest(tx),
-      ...reviewCall(tx),
+      decoded,
+      risk: withFeeReview(risk, tx),
       error: null,
     };
   } catch (e) {
