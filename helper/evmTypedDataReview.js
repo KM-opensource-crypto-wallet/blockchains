@@ -80,6 +80,28 @@ const parseTypedData = signTypeData => {
   }
 };
 
+const hasOwn = (object, key) =>
+  Object.prototype.hasOwnProperty.call(object, key);
+
+// Only fields the primary type declares are signed; anything else in the
+// message is dropped so the review never shows a value the signature does not
+// cover (it then reads as missing, i.e. "could not be read").
+const signedFields = (data, primaryType) => {
+  const message =
+    data.message && typeof data.message === 'object' ? data.message : {};
+  const declared = Array.isArray(data.types?.[primaryType])
+    ? data.types[primaryType]
+    : [];
+  const fields = {};
+  declared.forEach(field => {
+    const name = field?.name;
+    if (typeof name === 'string' && hasOwn(message, name)) {
+      fields[name] = message[name];
+    }
+  });
+  return fields;
+};
+
 const sameAddress = (a, b) =>
   typeof a === 'string' &&
   typeof b === 'string' &&
@@ -121,9 +143,8 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
     return result;
   }
   const domain = data.domain || {};
-  const message =
-    data.message && typeof data.message === 'object' ? data.message : {};
   const primaryType = data.primaryType;
+  const message = signedFields(data, primaryType);
 
   const sessionChain = toBigInt(String(chainId || '').split(':')[1]);
   const domainChain = toBigInt(domain.chainId);
@@ -158,24 +179,23 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
   if (primaryType === 'Permit') {
     result.kind = 'permit';
     const spender = message.spender;
-    // Only fields the schema declares are signed, so DAI's `allowed` counts
-    // only when the Permit type declares it.
-    const declared = Array.isArray(data.types?.[primaryType])
-      ? data.types[primaryType]
-      : [];
-    const isDai = declared.some(field => field?.name === 'allowed');
+    // `message` holds declared fields only, so DAI's `allowed` counts only
+    // when the Permit type declares it.
+    const isDai = hasOwn(message, 'allowed');
     if (isDai && !message.allowed) {
       result.kind = 'revoke';
       result.rows.push({label: 'Spender', value: String(spender)});
       return result;
     }
-    const unlimited = isDai || isUnlimited(message.value);
+    // EIP-2612 names the amount `value`; some tokens name it `amount`.
+    const amount = hasOwn(message, 'value') ? message.value : message.amount;
+    const unlimited = isDai || isUnlimited(amount);
     result.rows.push(
       {label: 'Spender', value: String(spender)},
       {label: 'Token', value: String(tokenLabel)},
       {
         label: 'Amount',
-        value: isDai ? 'Unlimited' : describeAmount(message.value),
+        value: isDai ? 'Unlimited' : describeAmount(amount),
       },
       {
         label: 'Signature valid until',

@@ -309,12 +309,25 @@ export const fetchBitcoinBalances = async payload => {
   }
 };
 
+const withoutPrivateKey = item => {
+  if (!item || typeof item !== 'object') {
+    return item;
+  }
+  const {privateKey, ...rest} = item;
+  return rest;
+};
+
 export const fetchBitcoinUTXO = async payload => {
   try {
+    // The backend only needs the addresses, and callers already hold the keys
+    // for the UTXOs it returns, so none are sent.
     const resp = await DokApi.post('/get-blockchair-api', {
       is_sandbox: IS_SANDBOX,
       type: 'get_bitcoin_utxos',
       ...payload,
+      derive_addresses: Array.isArray(payload?.derive_addresses)
+        ? payload.derive_addresses.map(withoutPrivateKey)
+        : payload?.derive_addresses,
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
@@ -325,12 +338,38 @@ export const fetchBitcoinUTXO = async payload => {
 
 export const fetchBitcoinTransactionDetails = async payload => {
   try {
+    // Keys stay on the device: strip them from the request and put them back
+    // on the response by outpoint (txid:vout), which the backend echoes.
+    // A defined but empty key is kept as such: buildUTXO tells "no key field"
+    // apart from "empty key".
+    const privateKeyByOutpoint = {};
+    const transactionData = Array.isArray(payload?.transaction_data)
+      ? payload.transaction_data.map(item => {
+          if (item?.privateKey !== undefined) {
+            privateKeyByOutpoint[`${item.txid}:${item.vout}`] = item.privateKey;
+          }
+          return withoutPrivateKey(item);
+        })
+      : payload?.transaction_data;
     const resp = await DokApi.post('/get-blockchair-api', {
       is_sandbox: IS_SANDBOX,
       type: 'get_transaction_details',
       ...payload,
+      transaction_data: transactionData,
     });
-    return {status: resp?.status, data: resp?.data?.data};
+    const data = resp?.data?.data;
+    return {
+      status: resp?.status,
+      data: Array.isArray(data)
+        ? data.map(item => {
+            const privateKey =
+              privateKeyByOutpoint[`${item?.txid}:${item?.vout}`];
+            return privateKey !== undefined
+              ? {...withoutPrivateKey(item), privateKey}
+              : withoutPrivateKey(item);
+          })
+        : data,
+    };
   } catch (e) {
     console.error('Error in fetchBitcoinTransactionDetails', JSON.stringify(e));
     throw e;

@@ -371,6 +371,42 @@ const reviewCall = tx => {
   return {decoded, risk: classifyEvmTxRisk({tx, decoded})};
 };
 
+export const FEE_SET_WHEN_SIGNING = 'Set by the wallet when signing';
+const FEE_SET_WHEN_SIGNING_WARNING =
+  'This site did not set a network fee. The wallet sets it when signing, at the current network price, and you pay for the gas used, up to the gas limit.';
+
+const quantityString = value => {
+  try {
+    return BigInt(value).toString();
+  } catch (e) {
+    return String(value);
+  }
+};
+
+// Single transactions only (batch calls carry no gas fields): the gas limit,
+// and when the site sets no gas price, that the signer fills the fee in.
+const withFeeReview = (risk, tx) => {
+  const rows = [
+    {
+      label: 'Gas limit',
+      value:
+        tx.gasLimit == null
+          ? FEE_SET_WHEN_SIGNING
+          : quantityString(tx.gasLimit),
+    },
+  ];
+  if (tx.gasPrice != null || tx.maxFeePerGas != null) {
+    return {...risk, rows: [...risk.rows, ...rows]};
+  }
+  rows.push({label: 'Network fee', value: FEE_SET_WHEN_SIGNING});
+  return {
+    ...risk,
+    level: LEVEL_RANK[risk.level] > LEVEL_RANK.warn ? risk.level : 'warn',
+    reasons: [...risk.reasons, FEE_SET_WHEN_SIGNING_WARNING],
+    rows: [...risk.rows, ...rows],
+  };
+};
+
 /**
  * Everything the approval modal needs. Never throws: a malformed request comes
  * back as {tx:null, error, risk:{level:'danger', kind:'malformed'}} so the UI
@@ -379,10 +415,12 @@ const reviewCall = tx => {
 export const reviewEvmWalletConnectTx = (params0, {chainId} = {}) => {
   try {
     const tx = buildEvmWalletConnectTx(params0, {chainId});
+    const {decoded, risk} = reviewCall(tx);
     return {
       tx,
       digest: getEvmWalletConnectTxDigest(tx),
-      ...reviewCall(tx),
+      decoded,
+      risk: withFeeReview(risk, tx),
       error: null,
     };
   } catch (e) {

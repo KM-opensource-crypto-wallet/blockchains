@@ -121,6 +121,77 @@ describe('reviewEvmTypedData', () => {
     expect(row(review, 'Amount')).toBe('Unlimited');
   });
 
+  // A permit whose type names the amount `amount`, with a `value` field the
+  // type does not declare: only the declared amount is signed.
+  const amountPermit = (amount, extra = {}) =>
+    JSON.stringify({
+      types: {
+        EIP712Domain: [],
+        Permit: [
+          {name: 'owner', type: 'address'},
+          {name: 'spender', type: 'address'},
+          {name: 'amount', type: 'uint256'},
+          {name: 'nonce', type: 'uint256'},
+          {name: 'deadline', type: 'uint256'},
+        ],
+      },
+      primaryType: 'Permit',
+      domain: {chainId: 1, verifyingContract: TOKEN},
+      message: {
+        owner: OWNER,
+        spender: SPENDER,
+        amount,
+        nonce: 0,
+        deadline: DEADLINE,
+        ...extra,
+      },
+    });
+
+  it('ignores a value field the Permit schema does not declare', () => {
+    const review = reviewEvmTypedData(
+      amountPermit(MAX_UINT256, {value: '1000'}),
+      {chainId: 'eip155:1'},
+    );
+    expect(review.level).toBe('danger');
+    expect(row(review, 'Amount')).toBe('Unlimited');
+  });
+
+  it('reads the amount of a permit whose type names it amount', () => {
+    const review = reviewEvmTypedData(amountPermit('250'), {
+      chainId: 'eip155:1',
+    });
+    expect(review.level).toBe('warn');
+    expect(row(review, 'Amount')).toBe('250');
+  });
+
+  it('treats a permit amount the type does not declare as unreadable', () => {
+    const review = reviewEvmTypedData(
+      JSON.stringify({
+        types: {
+          EIP712Domain: [],
+          Permit: [
+            {name: 'owner', type: 'address'},
+            {name: 'spender', type: 'address'},
+            {name: 'nonce', type: 'uint256'},
+            {name: 'deadline', type: 'uint256'},
+          ],
+        },
+        primaryType: 'Permit',
+        domain: {chainId: 1, verifyingContract: TOKEN},
+        message: {
+          owner: OWNER,
+          spender: SPENDER,
+          value: '1000',
+          nonce: 0,
+          deadline: DEADLINE,
+        },
+      }),
+      {chainId: 'eip155:1'},
+    );
+    expect(review.level).toBe('danger');
+    expect(row(review, 'Amount')).toMatch(/could not be read/);
+  });
+
   it('marks a bounded EIP-2612 permit as a warning only', () => {
     const review = reviewEvmTypedData(
       typed(

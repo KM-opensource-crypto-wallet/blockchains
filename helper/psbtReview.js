@@ -1,7 +1,7 @@
 /*
  * Review of a bip122 signPsbt request (pure, never throws): the outputs the
- * PSBT pays, which inputs this wallet signs, and whether any of those inputs
- * asks for a signature type that does not cover the outputs.
+ * PSBT pays, the network fee, which inputs this wallet signs, and whether any
+ * of those inputs asks for a signature type that does not cover the outputs.
  */
 import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
@@ -12,6 +12,10 @@ const SIGHASH_BASE_MASK = 0x1f;
 // DEFAULT (taproot), ALL, ALL|ANYONECANPAY, SINGLE, SINGLE|ANYONECANPAY. The
 // last two cover the output at the input's own index (marketplace listings).
 const SAFE_SIGHASH_TYPES = [0x00, 0x01, 0x81, 0x03, 0x83];
+// DEFAULT and ALL commit to every input and output, so the fee is fixed.
+const ALL_SIGHASH_TYPES = [0x00, 0x01];
+// A fee above this share of the inputs' total is flagged as danger.
+const HIGH_FEE_PERCENT = 10n;
 
 const networkFor = chainId =>
   !chainId || String(chainId).split(':')[1] === MAINNET_GENESIS
@@ -92,6 +96,72 @@ const inputScript = (psbt, index) => {
   return null;
 };
 
+// Value in sats of the output an input spends, or null when the PSBT leaves
+// it out.
+const inputValue = (psbt, index) => {
+  try {
+    const input = psbt.data.inputs[index];
+    if (input?.witnessUtxo) {
+      return BigInt(input.witnessUtxo.value);
+    }
+    if (input?.nonWitnessUtxo) {
+      const vout = psbt.txInputs[index].index;
+      const out = bitcoin.Transaction.fromBuffer(input.nonWitnessUtxo).outs[
+        vout
+      ];
+      return out ? BigInt(out.value) : null;
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+};
+
+// The fee row, and a reason when the fee cannot be worked out or is high.
+// With SINGLE or ANYONECANPAY signatures, inputs or outputs can still be
+// added after signing, so the fee is not fixed yet.
+const reviewFee = (psbt, indexes) => {
+  const label = 'Network fee';
+  const fixed = indexes.every(index =>
+    ALL_SIGHASH_TYPES.includes(
+      psbt.data.inputs[index]?.sighashType ?? bitcoin.Transaction.SIGHASH_ALL,
+    ),
+  );
+  if (!fixed) {
+    return {row: {label, value: 'Set by whoever completes the transaction'}};
+  }
+  const values = psbt.txInputs.map((_, index) => inputValue(psbt, index));
+  const missing = values.findIndex(value => value === null);
+  if (missing !== -1) {
+    return {
+      row: {label, value: 'Unknown'},
+      reason: `The wallet cannot work out the network fee: the PSBT leaves out the amount of input #${missing}.`,
+    };
+  }
+  const totalIn = values.reduce((sum, value) => sum + value, 0n);
+  const totalOut = psbt.txOutputs.reduce(
+    (sum, output) => sum + BigInt(output.value),
+    0n,
+  );
+  const fee = totalIn - totalOut;
+  if (fee < 0n) {
+    return {
+      row: {label, value: 'Unknown'},
+      reason: 'This PSBT pays out more than its inputs hold.',
+    };
+  }
+  const row = {label, value: `${formatBtc(fee)} BTC`};
+  if (fee * 100n > totalIn * HIGH_FEE_PERCENT) {
+    return {
+      row,
+      reason: `The network fee is ${formatBtc(
+        fee,
+      )} BTC, more than ${HIGH_FEE_PERCENT}% of the amount being spent.`,
+    };
+  }
+  return {row};
+};
+
 export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
   const data = firstOf(signTypeData);
   const network = networkFor(chainId);
@@ -134,7 +204,8 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
       value: `${address}: ${formatBtc(output.value)} BTC${note}`,
     };
   });
-  rows.push({
+  const fee = reviewFee(psbt, indexes);
+  rows.push(fee.row, {
     label: 'Inputs you sign',
     value: `${indexes.length} (${indexes.map(i => `#${i}`).join(', ')})`,
   });
@@ -159,6 +230,9 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
       ],
       rows,
     };
+  }
+  if (fee.reason) {
+    return {level: 'danger', blocked: false, reasons: [fee.reason], rows};
   }
   return {level: 'none', blocked: false, reasons: [], rows};
 };

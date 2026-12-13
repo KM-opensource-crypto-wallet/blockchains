@@ -393,6 +393,48 @@ describe('reviewEvmWalletConnectTx', () => {
     expect(review.risk.level).toBe('danger');
   });
 
+  const feeRows = review =>
+    review.risk.rows.filter(r =>
+      ['Gas limit', 'Network fee'].includes(r.label),
+    );
+
+  it('shows the gas limit and warns when the site sets no network fee', () => {
+    const review = reviewEvmWalletConnectTx(baseParams({gas: '0x1312d00'}), {
+      chainId: CHAIN,
+    });
+    expect(review.risk.kind).toBe('nativeTransfer');
+    expect(review.risk.level).toBe('warn');
+    expect(review.risk.reasons.join(' ')).toMatch(/did not set a network fee/);
+    expect(feeRows(review)).toEqual([
+      {label: 'Gas limit', value: '20000000'},
+      {label: 'Network fee', value: 'Set by the wallet when signing'},
+    ]);
+  });
+
+  it('shows the gas limit without a warning when the site sets the fee', () => {
+    const review = reviewEvmWalletConnectTx(
+      baseParams({gas: '0x5208', maxFeePerGas: '0x3b9aca00'}),
+      {chainId: CHAIN},
+    );
+    expect(review.risk.level).toBe('none');
+    expect(feeRows(review)).toEqual([{label: 'Gas limit', value: '21000'}]);
+  });
+
+  it('keeps a danger level when the site also sets no fee', () => {
+    const data = erc20.encodeFunctionData('approve', [
+      SPENDER,
+      ethers.MaxUint256,
+    ]);
+    const review = reviewEvmWalletConnectTx(baseParams({data}), {
+      chainId: CHAIN,
+    });
+    expect(review.risk.level).toBe('danger');
+    expect(feeRows(review)[0]).toEqual({
+      label: 'Gas limit',
+      value: 'Set by the wallet when signing',
+    });
+  });
+
   it('returns a malformed danger risk instead of throwing', () => {
     const review = reviewEvmWalletConnectTx(
       {to: TO, data: 'zzz'},
