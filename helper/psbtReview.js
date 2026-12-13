@@ -6,6 +6,7 @@
  */
 import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
+import {ensureEccInit} from 'dok-wallet-blockchain-networks/service/bitcoinEcc';
 
 const MAINNET_GENESIS = '000000000019d6689c085ae165831e93';
 const SIGHASH_SINGLE = 0x03;
@@ -143,8 +144,11 @@ const spentOutput = (input, txInput) => {
 //   outputs those signatures fix (`fixedOutputs`).
 // An amount counts as verified when the previous transaction proves it, or
 // when a signature from this request commits to it: a segwit signature to its
-// own input's amount, a taproot ALL/DEFAULT signature to every input's.
-const reviewFee = (psbt, indexes, fixedOutputs) => {
+// own input's amount, a taproot ALL/DEFAULT signature to every input's. How
+// the wallet signs follows from its own address, not from the script the site
+// states, so only an input stated with the wallet's own script (`ownsScript`)
+// counts as signed that way; a legacy wallet never commits to an amount.
+const reviewFee = (psbt, indexes, fixedOutputs, ownsScript) => {
   const label = 'Network fee';
   const spent = psbt.txInputs.map((txInput, index) =>
     spentOutput(psbt.data.inputs[index], txInput),
@@ -161,14 +165,20 @@ const reviewFee = (psbt, indexes, fixedOutputs) => {
       reason: `The wallet cannot work out the network fee: the PSBT leaves out the amount of input #${missing}.`,
     };
   }
+  const commitsToAmount = index =>
+    signed.has(index) &&
+    !!spent[index] &&
+    ownsScript(spent[index].script) &&
+    !isLegacyScript(spent[index].script);
   const taprootProvesAll = indexes.some(
-    index => commitsAll(index) && isTaprootScript(spent[index]?.script),
+    index =>
+      commitsAll(index) &&
+      commitsToAmount(index) &&
+      isTaprootScript(spent[index].script),
   );
   const unverified = counted.find(
     index =>
-      !spent[index].proven &&
-      !taprootProvesAll &&
-      !(signed.has(index) && !isLegacyScript(spent[index].script)),
+      !spent[index].proven && !taprootProvesAll && !commitsToAmount(index),
   );
   const total = counted.reduce((sum, index) => sum + spent[index].value, 0n);
   const paid = psbt.txOutputs.reduce(
@@ -226,18 +236,19 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
       rows: [],
     };
   }
+  try {
+    // Taproot addresses cannot be encoded before this.
+    ensureEccInit();
+  } catch (e) {
+    // The comparisons below then fail closed for taproot scripts.
+  }
+  const ownsScript = script =>
+    !!script && !!walletAddress && addressOf(script, network) === walletAddress;
   const indexes = data?.signInputs?.length
     ? data.signInputs.map(input => input.index)
     : psbt.txInputs
         .map((_, index) => index)
-        .filter(index => {
-          const script = inputScript(psbt, index);
-          return (
-            !!script &&
-            !!walletAddress &&
-            addressOf(script, network) === walletAddress
-          );
-        });
+        .filter(index => ownsScript(inputScript(psbt, index)));
   const unsafe = getUnsafePsbtInput(psbt, indexes);
   const fixed = unsafe
     ? new Set(psbt.txOutputs.map((_, i) => i))
@@ -254,7 +265,7 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
       value: `${address}: ${formatBtc(output.value)} BTC${note}`,
     };
   });
-  const fee = reviewFee(psbt, indexes, fixed);
+  const fee = reviewFee(psbt, indexes, fixed, ownsScript);
   rows.push(fee.row, {
     label: 'Inputs you sign',
     value: `${indexes.length} (${indexes.map(i => `#${i}`).join(', ')})`,

@@ -111,7 +111,7 @@ describe('reviewPsbt', () => {
 
   // Two inputs with stated amounts (witnessUtxo only); the wallet is asked
   // to sign the first, and 1,000,000 sats are paid out.
-  const twoInputReview = (scripts, values, sighashType) => {
+  const twoInputReview = (scripts, values, {sighashType, address} = {}) => {
     const psbt = new bitcoin.Psbt({network});
     scripts.forEach((script, i) =>
       psbt.addInput({
@@ -124,18 +124,16 @@ describe('reviewPsbt', () => {
     psbt.addOutput({address: p2wpkh(otherKey).address, value: 1000000});
     return reviewPsbt(
       {psbt: psbt.toBase64(), signInputs: [{index: 0}]},
-      {chainId: TESTNET, walletAddress},
+      {chainId: TESTNET, walletAddress: address ?? walletAddress},
     );
   };
+  bitcoin.initEccLib(ecc);
   const segwit = p2wpkh(walletKey).output;
-  const legacy = bitcoin.payments.p2pkh({
-    pubkey: walletKey.publicKey,
+  const legacy = bitcoin.payments.p2pkh({pubkey: walletKey.publicKey, network});
+  const taproot = bitcoin.payments.p2tr({
+    internalPubkey: walletKey.publicKey.subarray(1, 33),
     network,
-  }).output;
-  const taproot = Buffer.concat([
-    Buffer.from([0x51, 0x20]),
-    Buffer.alloc(32, 3),
-  ]);
+  });
 
   it('does not trust the stated amount of an input it is not asked to sign', () => {
     // The site can understate input #1 here and ask for it in a second
@@ -146,14 +144,22 @@ describe('reviewPsbt', () => {
     expect(review.reasons.join(' ')).toMatch(/amount of input #1/);
   });
 
-  it('does not trust a stated amount for a legacy input, signed or not', () => {
-    const review = twoInputReview([legacy], [1010000]);
-    expect(review.level).toBe('danger');
-    expect(review.reasons.join(' ')).toMatch(/amount of input #0/);
+  it('does not trust a stated amount for a legacy wallet, whatever script is stated', () => {
+    // A legacy signature commits to no amount, so neither the wallet's own
+    // script nor a segwit script stated in its place backs the amount.
+    for (const script of [legacy.output, p2wpkh(otherKey).output]) {
+      const review = twoInputReview([script], [1010000], {
+        address: legacy.address,
+      });
+      expect(review.level).toBe('danger');
+      expect(review.reasons.join(' ')).toMatch(/amount of input #0/);
+    }
   });
 
-  it('trusts every stated amount once a taproot input is signed with ALL', () => {
-    const review = twoInputReview([taproot, segwit], [1000000, 10000]);
+  it('trusts every stated amount once a taproot wallet signs with ALL', () => {
+    const review = twoInputReview([taproot.output, segwit], [1000000, 10000], {
+      address: taproot.address,
+    });
     expect(review.level).toBe('none');
     expect(feeRow(review).value).toBe('0.0001 BTC');
   });
@@ -161,7 +167,7 @@ describe('reviewPsbt', () => {
   it('flags a SINGLE signature that leaves much of its input open', () => {
     // Output 1 is fixed, but 500,000 sats of the signed input are not paid
     // to any output the signature fixes.
-    const review = twoInputReview([segwit], [1500000], 0x03);
+    const review = twoInputReview([segwit], [1500000], {sighashType: 0x03});
     expect(review.level).toBe('danger');
     expect(feeRow(review).value).toBe(
       'Set by whoever completes the transaction',
