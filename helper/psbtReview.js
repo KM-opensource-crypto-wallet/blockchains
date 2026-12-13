@@ -118,11 +118,12 @@ const inputValue = (psbt, index) => {
 };
 
 // The fee row, and a reason when the fee cannot be worked out or is high.
-// With SINGLE or ANYONECANPAY signatures, inputs or outputs can still be
-// added after signing, so the fee is not fixed yet.
+// One ALL/DEFAULT signature commits to every input and output, so the fee is
+// fixed; with only SINGLE or ANYONECANPAY signatures, inputs or outputs can
+// still be added after signing.
 const reviewFee = (psbt, indexes) => {
   const label = 'Network fee';
-  const fixed = indexes.every(index =>
+  const fixed = indexes.some(index =>
     ALL_SIGHASH_TYPES.includes(
       psbt.data.inputs[index]?.sighashType ?? bitcoin.Transaction.SIGHASH_ALL,
     ),

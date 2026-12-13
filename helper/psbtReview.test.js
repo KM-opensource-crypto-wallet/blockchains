@@ -188,7 +188,7 @@ describe('reviewPsbt', () => {
     psbt.addInput({
       hash: 'bb'.repeat(32),
       index: 0,
-      witnessUtxo: {script: p2wpkh(walletKey).output, value: 100000},
+      witnessUtxo: {script: p2wpkh(walletKey).output, value: 900000},
     });
     const review = reviewPsbt(
       {psbt: psbt.toBase64(), signInputs: [{index: 0}, {index: 1}]},
@@ -196,6 +196,26 @@ describe('reviewPsbt', () => {
     );
     expect(review.level).toBe('none');
     expect(review.rows[0].value).toMatch(/\(this wallet\)$/);
+    // The ALL signature fixes every input and output, so the fee too.
+    expect(review.rows[2]).toEqual({label: 'Network fee', value: '0.0005 BTC'});
+  });
+
+  it('checks the fee when one input uses ALL and another SINGLE|ANYONECANPAY', () => {
+    const psbt = buildPsbt({
+      sighashType: 0x83,
+      outputs: [{address: p2wpkh(otherKey).address, value: 150000}],
+    });
+    psbt.addInput({
+      hash: 'bb'.repeat(32),
+      index: 0,
+      witnessUtxo: {script: p2wpkh(walletKey).output, value: 800000},
+    });
+    const review = reviewPsbt(
+      {psbt: psbt.toBase64(), signInputs: [{index: 0}, {index: 1}]},
+      {chainId: TESTNET, walletAddress},
+    );
+    expect(review.level).toBe('danger');
+    expect(review.reasons.join(' ')).toMatch(/more than 10%/);
   });
 
   it('flags a PSBT it cannot read as danger without blocking', () => {
