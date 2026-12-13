@@ -21,6 +21,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The license exception for the WalletConnect / Reown SDK names exactly the packages it covers ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
 
 ### Fixed
+- The Bitcoin UTXO and transaction-details requests to the backend no longer include private keys; the keys are put back on the device by outpoint, as the balances request already did ([#125](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/125)).
+- WalletConnect reviews show more of what a signature does: typed data reads only declared fields (Permit amounts from `value` or `amount`); Solana shows SOL that funds new accounts, closed token accounts and burns, and flags other System instructions for the wallet; PSBTs show the network fee and flag a missing input amount or a fee above 10% of the inputs; EVM transactions show the gas limit and warn when the site sets no network fee ([#125](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/125)).
+- `deleteWallet` refuses a hidden wallet until it is revealed ([#125](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/125)).
 - A balance refresh that started before a catalog sync no longer brings back the old coin name, icon or order ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
 - WalletConnect review: permit amounts sent as numbers are decoded, and the Aptos request origin is verified ([#122](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/122)).
 
