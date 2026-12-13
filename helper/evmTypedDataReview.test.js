@@ -428,6 +428,79 @@ describe('reviewEvmTypedData', () => {
     expect(reviewEvmTypedData(undefined).level).toBe('none');
   });
 
+  // Payloads with real nested types: only what each struct declares is read.
+  const PERMIT_DETAILS = ['token', 'amount', 'expiration', 'nonce'];
+  const reviewPermit2 = (primaryType, detailsType, detailFields, details) =>
+    reviewEvmTypedData(
+      JSON.stringify({
+        types: {
+          EIP712Domain: [],
+          [primaryType]: [
+            {name: 'details', type: detailsType},
+            {name: 'spender', type: 'address'},
+            {name: 'sigDeadline', type: 'uint256'},
+          ],
+          PermitDetails: detailFields.map(name => ({name, type: 'uint160'})),
+        },
+        primaryType,
+        domain: {chainId: 1, name: 'Permit2', verifyingContract: PERMIT2},
+        message: {details, spender: SPENDER, sigDeadline: DEADLINE},
+      }),
+      {chainId: 'eip155:1'},
+    );
+  const detail = amount => ({
+    token: TOKEN,
+    amount,
+    expiration: DEADLINE,
+    nonce: 0,
+  });
+
+  it('reads nested Permit2 fields their struct type declares', () => {
+    const single = reviewPermit2(
+      'PermitSingle',
+      'PermitDetails',
+      PERMIT_DETAILS,
+      detail('5'),
+    );
+    expect(single.level).toBe('warn');
+    expect(row(single, 'Amount')).toBe('5');
+    const batch = reviewPermit2(
+      'PermitBatch',
+      'PermitDetails[]',
+      PERMIT_DETAILS,
+      [detail('5'), detail('7')],
+    );
+    expect(batch.level).toBe('warn');
+    expect(row(batch, 'Token 2')).toBe(`${TOKEN}: 7`);
+  });
+
+  it('ignores a nested amount its struct type does not declare', () => {
+    const declared = PERMIT_DETAILS.filter(name => name !== 'amount');
+    const single = reviewPermit2(
+      'PermitSingle',
+      'PermitDetails',
+      declared,
+      detail('5'),
+    );
+    expect(single.level).toBe('danger');
+    expect(row(single, 'Amount')).toMatch(/could not be read/);
+    const batch = reviewPermit2('PermitBatch', 'PermitDetails[]', declared, [
+      detail('5'),
+    ]);
+    expect(batch.level).toBe('danger');
+    expect(row(batch, 'Token 1')).toMatch(/could not be read/);
+  });
+
+  it('treats a declared field named __proto__ as a plain field', () => {
+    // Raw JSON: an object literal would set the prototype instead.
+    const review = reviewEvmTypedData(
+      `{"types":{"EIP712Domain":[],"Permit":[{"name":"spender","type":"address"},{"name":"__proto__","type":"Meta"}],"Meta":[{"name":"nonce","type":"uint256"}]},"primaryType":"Permit","domain":{"chainId":1,"verifyingContract":"${TOKEN}"},"message":{"spender":"${SPENDER}","__proto__":{"nonce":0,"amount":"1","value":"1"}}}`,
+      {chainId: 'eip155:1'},
+    );
+    expect(review.level).toBe('danger');
+    expect(row(review, 'Amount')).toMatch(/could not be read/);
+  });
+
   it('never throws when a permit message is not an object', () => {
     for (const message of ['x', 7, true]) {
       expect(() =>

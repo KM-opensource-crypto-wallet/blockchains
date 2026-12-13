@@ -1,7 +1,8 @@
 /*
  * Review of a bip122 signPsbt request (pure, never throws): the outputs the
- * PSBT pays, the network fee, which inputs this wallet signs, and whether any
- * of those inputs asks for a signature type that does not cover the outputs.
+ * PSBT pays, the network fee (or what the signed inputs leave open), which
+ * inputs this wallet signs, and whether any of those inputs asks for a
+ * signature type that does not cover the outputs.
  */
 import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
@@ -98,20 +99,34 @@ const inputScript = (psbt, index) => {
   return null;
 };
 
-// Value in sats of the output an input spends, or null when the PSBT leaves
-// it out.
-const inputValue = (psbt, index) => {
+const sighashOf = (psbt, index) =>
+  psbt.data.inputs[index]?.sighashType ?? bitcoin.Transaction.SIGHASH_ALL;
+
+// P2PKH: a legacy signature does not commit to the amount it spends.
+const isLegacyScript = script =>
+  script?.length === 25 && script[0] === 0x76 && script[1] === 0xa9;
+// P2TR: an ALL/DEFAULT signature commits to the amount of every input.
+const isTaprootScript = script =>
+  script?.length === 34 && script[0] === 0x51 && script[1] === 0x20;
+
+// What an input spends: {value (sats), script, proven}, or null when the PSBT
+// leaves it out. `proven`: the full previous transaction is attached and
+// hashes to the input's outpoint. A bare witnessUtxo is only the site's word.
+const spentOutput = (input, txInput) => {
   try {
-    const input = psbt.data.inputs[index];
-    if (input?.witnessUtxo) {
-      return BigInt(input.witnessUtxo.value);
-    }
     if (input?.nonWitnessUtxo) {
-      const vout = psbt.txInputs[index].index;
-      const out = bitcoin.Transaction.fromBuffer(input.nonWitnessUtxo).outs[
-        vout
-      ];
-      return out ? BigInt(out.value) : null;
+      const prev = bitcoin.Transaction.fromBuffer(input.nonWitnessUtxo);
+      const out = prev.outs[txInput.index];
+      return out && prev.getHash().equals(txInput.hash)
+        ? {value: BigInt(out.value), script: out.script, proven: true}
+        : null;
+    }
+    if (input?.witnessUtxo) {
+      return {
+        value: BigInt(input.witnessUtxo.value),
+        script: input.witnessUtxo.script,
+        proven: false,
+      };
     }
   } catch (e) {
     return null;
@@ -119,50 +134,82 @@ const inputValue = (psbt, index) => {
   return null;
 };
 
-// The fee row, and a reason when the fee cannot be worked out or is high.
-// One ALL/DEFAULT signature commits to every input and output, so the fee is
-// fixed; with only SINGLE or ANYONECANPAY signatures, inputs or outputs can
-// still be added after signing.
-const reviewFee = (psbt, indexes) => {
+// The fee row, and a reason when what leaves the wallet cannot be worked out,
+// cannot be verified, or is high.
+// - One ALL/DEFAULT signature commits to every input and output, so the fee
+//   is fixed: every input minus every output.
+// - With only SINGLE or ANYONECANPAY signatures the transaction can still
+//   change. What the wallet gives up is then the inputs it signs minus the
+//   outputs those signatures fix (`fixedOutputs`).
+// An amount counts as verified when the previous transaction proves it, or
+// when a signature from this request commits to it: a segwit signature to its
+// own input's amount, a taproot ALL/DEFAULT signature to every input's.
+const reviewFee = (psbt, indexes, fixedOutputs) => {
   const label = 'Network fee';
-  const fixed = indexes.some(index =>
-    ALL_SIGHASH_TYPES.includes(
-      psbt.data.inputs[index]?.sighashType ?? bitcoin.Transaction.SIGHASH_ALL,
-    ),
+  const spent = psbt.txInputs.map((txInput, index) =>
+    spentOutput(psbt.data.inputs[index], txInput),
   );
-  if (!fixed) {
-    return {row: {label, value: 'Set by whoever completes the transaction'}};
-  }
-  const values = psbt.txInputs.map((_, index) => inputValue(psbt, index));
-  const missing = values.findIndex(value => value === null);
-  if (missing !== -1) {
+  const commitsAll = index =>
+    ALL_SIGHASH_TYPES.includes(sighashOf(psbt, index));
+  const feeFixed = indexes.some(commitsAll);
+  const signed = new Set(indexes);
+  const counted = feeFixed ? spent.map((_, index) => index) : [...signed];
+  const missing = counted.find(index => !spent[index]);
+  if (missing !== undefined) {
     return {
       row: {label, value: 'Unknown'},
       reason: `The wallet cannot work out the network fee: the PSBT leaves out the amount of input #${missing}.`,
     };
   }
-  const totalIn = values.reduce((sum, value) => sum + value, 0n);
-  const totalOut = psbt.txOutputs.reduce(
-    (sum, output) => sum + BigInt(output.value),
+  const taprootProvesAll = indexes.some(
+    index => commitsAll(index) && isTaprootScript(spent[index]?.script),
+  );
+  const unverified = counted.find(
+    index =>
+      !spent[index].proven &&
+      !taprootProvesAll &&
+      !(signed.has(index) && !isLegacyScript(spent[index].script)),
+  );
+  const total = counted.reduce((sum, index) => sum + spent[index].value, 0n);
+  const paid = psbt.txOutputs.reduce(
+    (sum, output, index) =>
+      feeFixed || fixedOutputs.has(index) ? sum + BigInt(output.value) : sum,
     0n,
   );
-  const fee = totalIn - totalOut;
-  if (fee < 0n) {
+  const left = total - paid;
+  if (feeFixed && left < 0n) {
     return {
       row: {label, value: 'Unknown'},
       reason: 'This PSBT pays out more than its inputs hold.',
     };
   }
-  const row = {label, value: `${formatBtc(fee)} BTC`};
-  if (fee > HIGH_FEE_MIN_SATS && fee * 100n > totalIn * HIGH_FEE_PERCENT) {
+  const row = {
+    label,
+    value: feeFixed
+      ? `${formatBtc(left)} BTC${
+          unverified === undefined ? '' : ' (not verified)'
+        }`
+      : 'Set by whoever completes the transaction',
+  };
+  if (unverified !== undefined) {
     return {
       row,
-      reason: `The network fee is ${formatBtc(
-        fee,
-      )} BTC, more than ${HIGH_FEE_PERCENT}% of the amount being spent.`,
+      reason: `The wallet cannot verify the amount of input #${unverified}: the site states it without the previous transaction, so more can leave your wallet than shown.`,
     };
   }
-  return {row};
+  if (left <= HIGH_FEE_MIN_SATS || left * 100n <= total * HIGH_FEE_PERCENT) {
+    return {row};
+  }
+  return {
+    row,
+    reason: feeFixed
+      ? `The network fee is ${formatBtc(
+          left,
+        )} BTC, more than ${HIGH_FEE_PERCENT}% of the amount being spent.`
+      : `Your signature leaves ${formatBtc(
+          left,
+        )} BTC of the inputs you sign without a fixed output, more than ${HIGH_FEE_PERCENT}% of them. Whoever completes the transaction can take it.`,
+  };
 };
 
 export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
@@ -207,7 +254,7 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
       value: `${address}: ${formatBtc(output.value)} BTC${note}`,
     };
   });
-  const fee = reviewFee(psbt, indexes);
+  const fee = reviewFee(psbt, indexes, fixed);
   rows.push(fee.row, {
     label: 'Inputs you sign',
     value: `${indexes.length} (${indexes.map(i => `#${i}`).join(', ')})`,
@@ -230,6 +277,7 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
       blocked: false,
       reasons: [
         `Your signature fixes only ${fixedList}. The other outputs can be changed after you sign.`,
+        ...(fee.reason ? [fee.reason] : []),
       ],
       rows,
     };

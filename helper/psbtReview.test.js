@@ -109,6 +109,85 @@ describe('reviewPsbt', () => {
     expect(review.reasons.join(' ')).toMatch(/amount of input #1/);
   });
 
+  // Two inputs with stated amounts (witnessUtxo only); the wallet is asked
+  // to sign the first, and 1,000,000 sats are paid out.
+  const twoInputReview = (scripts, values, sighashType) => {
+    const psbt = new bitcoin.Psbt({network});
+    scripts.forEach((script, i) =>
+      psbt.addInput({
+        hash: `${i + 1}`.repeat(64),
+        index: 0,
+        witnessUtxo: {script, value: values[i]},
+        ...(sighashType !== undefined && i === 0 ? {sighashType} : {}),
+      }),
+    );
+    psbt.addOutput({address: p2wpkh(otherKey).address, value: 1000000});
+    return reviewPsbt(
+      {psbt: psbt.toBase64(), signInputs: [{index: 0}]},
+      {chainId: TESTNET, walletAddress},
+    );
+  };
+  const segwit = p2wpkh(walletKey).output;
+  const legacy = bitcoin.payments.p2pkh({
+    pubkey: walletKey.publicKey,
+    network,
+  }).output;
+  const taproot = Buffer.concat([
+    Buffer.from([0x51, 0x20]),
+    Buffer.alloc(32, 3),
+  ]);
+
+  it('does not trust the stated amount of an input it is not asked to sign', () => {
+    // The site can understate input #1 here and ask for it in a second
+    // request, so the fee shown is not one the wallet can stand behind.
+    const review = twoInputReview([segwit, segwit], [1000000, 10000]);
+    expect(review.level).toBe('danger');
+    expect(feeRow(review).value).toBe('0.0001 BTC (not verified)');
+    expect(review.reasons.join(' ')).toMatch(/amount of input #1/);
+  });
+
+  it('does not trust a stated amount for a legacy input, signed or not', () => {
+    const review = twoInputReview([legacy], [1010000]);
+    expect(review.level).toBe('danger');
+    expect(review.reasons.join(' ')).toMatch(/amount of input #0/);
+  });
+
+  it('trusts every stated amount once a taproot input is signed with ALL', () => {
+    const review = twoInputReview([taproot, segwit], [1000000, 10000]);
+    expect(review.level).toBe('none');
+    expect(feeRow(review).value).toBe('0.0001 BTC');
+  });
+
+  it('flags a SINGLE signature that leaves much of its input open', () => {
+    // Output 1 is fixed, but 500,000 sats of the signed input are not paid
+    // to any output the signature fixes.
+    const review = twoInputReview([segwit], [1500000], 0x03);
+    expect(review.level).toBe('danger');
+    expect(feeRow(review).value).toBe(
+      'Set by whoever completes the transaction',
+    );
+    expect(review.reasons.join(' ')).toMatch(/leaves 0\.005 BTC/);
+  });
+
+  it('treats a previous transaction that does not match the input as missing', () => {
+    const prev = new bitcoin.Transaction();
+    prev.addInput(Buffer.alloc(32, 0xee), 0);
+    prev.addOutput(segwit, 300000);
+    const psbt = new bitcoin.Psbt({network});
+    psbt.addInput({
+      hash: 'ab'.repeat(32),
+      index: 0,
+      nonWitnessUtxo: prev.toBuffer(),
+    });
+    psbt.addOutput({address: p2wpkh(otherKey).address, value: 290000});
+    const review = reviewPsbt(
+      {psbt: psbt.toBase64(), signInputs: [{index: 0}]},
+      {chainId: TESTNET, walletAddress},
+    );
+    expect(review.level).toBe('danger');
+    expect(feeRow(review).value).toBe('Unknown');
+  });
+
   it('reads the input amount from a full previous transaction', () => {
     const prev = new bitcoin.Transaction();
     prev.addInput(Buffer.alloc(32, 0xee), 0);
