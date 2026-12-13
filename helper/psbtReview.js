@@ -110,9 +110,13 @@ const isLegacyScript = script =>
 const isTaprootScript = script =>
   script?.length === 34 && script[0] === 0x51 && script[1] === 0x20;
 
-// What an input spends: {value (sats), script, proven}, or null when the PSBT
-// leaves it out. `proven`: the full previous transaction is attached and
-// hashes to the input's outpoint. A bare witnessUtxo is only the site's word.
+// An attached previous transaction that is not the one its input spends.
+const WRONG_PREVIOUS_TX = {wrongPreviousTx: true};
+
+// What an input spends: {value (sats), script, proven}; null when the PSBT
+// leaves it out; WRONG_PREVIOUS_TX when the attached transaction does not
+// match. `proven`: the full previous transaction is attached and hashes to
+// the input's outpoint. A bare witnessUtxo is only the site's word.
 const spentOutput = (input, txInput) => {
   try {
     if (input?.nonWitnessUtxo) {
@@ -120,7 +124,7 @@ const spentOutput = (input, txInput) => {
       const out = prev.outs[txInput.index];
       return out && prev.getHash().equals(txInput.hash)
         ? {value: BigInt(out.value), script: out.script, proven: true}
-        : null;
+        : WRONG_PREVIOUS_TX;
     }
     if (input?.witnessUtxo) {
       return {
@@ -158,11 +162,16 @@ const reviewFee = (psbt, indexes, fixedOutputs, ownsScript) => {
   const feeFixed = indexes.some(commitsAll);
   const signed = new Set(indexes);
   const counted = feeFixed ? spent.map((_, index) => index) : [...signed];
-  const missing = counted.find(index => !spent[index]);
+  const missing = counted.find(
+    index => !spent[index] || spent[index] === WRONG_PREVIOUS_TX,
+  );
   if (missing !== undefined) {
     return {
       row: {label, value: 'Unknown'},
-      reason: `The wallet cannot work out the network fee: the PSBT leaves out the amount of input #${missing}.`,
+      reason:
+        spent[missing] === WRONG_PREVIOUS_TX
+          ? `The wallet cannot work out the network fee: the previous transaction attached to input #${missing} is not the one that input spends.`
+          : `The wallet cannot work out the network fee: the PSBT leaves out the amount of input #${missing}.`,
     };
   }
   const commitsToAmount = index =>

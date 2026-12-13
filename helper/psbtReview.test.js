@@ -192,6 +192,9 @@ describe('reviewPsbt', () => {
     );
     expect(review.level).toBe('danger');
     expect(feeRow(review).value).toBe('Unknown');
+    expect(review.reasons.join(' ')).toMatch(
+      /attached to input #0 is not the one that input spends/,
+    );
   });
 
   it('reads the input amount from a full previous transaction', () => {
