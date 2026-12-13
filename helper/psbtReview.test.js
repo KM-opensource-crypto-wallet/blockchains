@@ -60,14 +60,14 @@ describe('reviewPsbt', () => {
 
   // Two requests that pay the same output, one with a normal fee and one
   // that leaves a large part of the input to the miners.
-  const payWithInput = inputValue => {
+  const payWithInput = (inputValue, outputValue = 1000000) => {
     const psbt = new bitcoin.Psbt({network});
     psbt.addInput({
       hash: 'cc'.repeat(32),
       index: 0,
       witnessUtxo: {script: p2wpkh(walletKey).output, value: inputValue},
     });
-    psbt.addOutput({address: p2wpkh(otherKey).address, value: 1000000});
+    psbt.addOutput({address: p2wpkh(otherKey).address, value: outputValue});
     return reviewPsbt(
       {psbt: psbt.toBase64(), signInputs: [{index: 0}]},
       {chainId: TESTNET, walletAddress},
@@ -87,6 +87,12 @@ describe('reviewPsbt', () => {
     expect(review.blocked).toBe(false);
     expect(feeRow(review).value).toBe('0.005 BTC');
     expect(review.reasons.join(' ')).toMatch(/0\.005 BTC, more than 10%/);
+  });
+
+  it('does not flag a small fee that is a large share of a small payment', () => {
+    const review = payWithInput(20000, 17000);
+    expect(review.level).toBe('none');
+    expect(feeRow(review).value).toBe('0.00003 BTC');
   });
 
   it('flags a PSBT that leaves out an input amount as danger', () => {

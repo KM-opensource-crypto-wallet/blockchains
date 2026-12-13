@@ -14,8 +14,10 @@ const SIGHASH_BASE_MASK = 0x1f;
 const SAFE_SIGHASH_TYPES = [0x00, 0x01, 0x81, 0x03, 0x83];
 // DEFAULT and ALL commit to every input and output, so the fee is fixed.
 const ALL_SIGHASH_TYPES = [0x00, 0x01];
-// A fee above this share of the inputs' total is flagged as danger.
+// A fee above this share of the inputs' total is flagged as danger, unless it
+// is small in absolute terms: a normal fee is a large share of a small payment.
 const HIGH_FEE_PERCENT = 10n;
+const HIGH_FEE_MIN_SATS = 10000n;
 
 const networkFor = chainId =>
   !chainId || String(chainId).split(':')[1] === MAINNET_GENESIS
@@ -152,7 +154,7 @@ const reviewFee = (psbt, indexes) => {
     };
   }
   const row = {label, value: `${formatBtc(fee)} BTC`};
-  if (fee * 100n > totalIn * HIGH_FEE_PERCENT) {
+  if (fee > HIGH_FEE_MIN_SATS && fee * 100n > totalIn * HIGH_FEE_PERCENT) {
     return {
       row,
       reason: `The network fee is ${formatBtc(
