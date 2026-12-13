@@ -110,6 +110,24 @@ describe('reviewSolanaRequest', () => {
     );
   });
 
+  it('does not show an amount when the instruction is too short to hold one', () => {
+    // Index only (CreateAccount, then Transfer), with no lamports after it.
+    for (const index of [0, 2]) {
+      const r = review([
+        new TransactionInstruction({
+          programId: SystemProgram.programId,
+          keys: [
+            {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+            {pubkey: other, isSigner: false, isWritable: true},
+          ],
+          data: Buffer.from([index, 0, 0, 0]),
+        }),
+      ]);
+      expect(r.level).toBe('danger');
+      expect(row(r, 'Sends')).toMatch(/an amount the wallet cannot read/);
+    }
+  });
+
   it('marks other System instructions for the wallet as danger', () => {
     const r = review([
       SystemProgram.nonceWithdraw({

@@ -74,15 +74,18 @@ const readU64 = (data, offset) => {
 // System instructions start with a u32 (little-endian) index.
 const readU32 = (data, offset) => Number(readU64(data, offset) % 0x100000000n);
 
+// The lamports at `offset`, or null when the data is too short to hold them
+// (readU64 alone would read the missing bytes as zero).
+const readLamports = (data, offset) =>
+  offset + 8 <= data.length ? readU64(data, offset) : null;
+
 // CreateAccountWithSeed: index, base pubkey, seed (u64 length + bytes),
-// lamports, space, owner. Null when the data is too short to hold lamports.
+// lamports, space, owner.
 const createWithSeedLamports = data => {
   const seedLength = readU64(data, 36);
-  if (seedLength > BigInt(data.length)) {
-    return null;
-  }
-  const offset = 44 + Number(seedLength);
-  return offset + 8 <= data.length ? readU64(data, offset) : null;
+  return seedLength > BigInt(data.length)
+    ? null
+    : readLamports(data, 44 + Number(seedLength));
 };
 
 const formatUnits = (amount, decimals) => {
@@ -185,29 +188,28 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix) => {
     if (ix.program === SYSTEM_PROGRAM) {
       const index = readU32(ix.data, 0);
       const fromWallet = ix.accounts[0] === wallet;
-      if (index === SYSTEM_TRANSFER && fromWallet) {
-        const [destination] = shown(ix.accounts[1]);
-        result.rows.push({
-          label: label('Sends'),
-          value: `${formatSol(readU64(ix.data, 4))} to ${destination}`,
-        });
-      } else if (
-        (index === SYSTEM_CREATE_ACCOUNT ||
-          index === SYSTEM_CREATE_ACCOUNT_WITH_SEED) &&
-        fromWallet
+      if (
+        fromWallet &&
+        [
+          SYSTEM_TRANSFER,
+          SYSTEM_CREATE_ACCOUNT,
+          SYSTEM_CREATE_ACCOUNT_WITH_SEED,
+        ].includes(index)
       ) {
-        // The new account is funded from the wallet.
+        // A transfer, or a new account funded from the wallet.
         const lamports =
-          index === SYSTEM_CREATE_ACCOUNT
-            ? readU64(ix.data, 4)
-            : createWithSeedLamports(ix.data);
-        const [account] = shown(ix.accounts[1]);
+          index === SYSTEM_CREATE_ACCOUNT_WITH_SEED
+            ? createWithSeedLamports(ix.data)
+            : readLamports(ix.data, 4);
+        const [address] = shown(ix.accounts[1]);
+        const target =
+          index === SYSTEM_TRANSFER ? address : `new account ${address}`;
         result.rows.push({
           label: label('Sends'),
           value:
             lamports === null
-              ? `an amount the wallet cannot read to new account ${account}`
-              : `${formatSol(lamports)} to new account ${account}`,
+              ? `an amount the wallet cannot read to ${target}`
+              : `${formatSol(lamports)} to ${target}`,
         });
         if (lamports === null) {
           raise('danger', 'This Solana transaction could not be read.');
