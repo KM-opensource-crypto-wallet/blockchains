@@ -66,7 +66,8 @@ jest.mock('@walletconnect/utils', () => ({
 jest.mock(
   'dok-wallet-blockchain-networks/redux/walletConnect/walletConnectSlice',
   () => ({
-    resetWalletConnect: jest.fn(() => ({type: 'reset'})),
+    closeWalletConnectRequestForTopic: jest.fn(p => ({type: 'closeTopic', p})),
+    setWalletConnectConnection: jest.fn(p => ({type: 'connection', p})),
     setWalletConnectRequestData: jest.fn(p => ({type: 'requestData', p})),
     setWalletConnectRequestModal: jest.fn(p => ({type: 'requestModal', p})),
     setWalletConnectTransactionData: jest.fn(p => ({type: 'txData', p})),
@@ -139,7 +140,11 @@ describe('subscribeWalletConnectEvent', () => {
     store.getState.mockImplementation(() => ({
       walletConnect: {
         transactionModalVisible: true,
-        transactionRequestData: {id, method: 'eth_sendTransaction'},
+        transactionRequestData: {
+          id,
+          topic: 'topic-1',
+          method: 'eth_sendTransaction',
+        },
       },
     }));
     await currentKit.emit('session_request', sessionRequest(id));

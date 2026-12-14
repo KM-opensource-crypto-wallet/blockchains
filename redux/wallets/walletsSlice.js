@@ -3180,14 +3180,24 @@ export const walletsSlice = createSlice({
       );
       currentWallet.selectedNft = {...payload, coin: foundCoin};
     },
+    // The session can belong to any wallet, not only the one that is open
+    // (a dApp disconnects, or a session expires, while another wallet is
+    // selected), so every wallet that holds it drops it.
     removeWalletConnectSession(state, {payload}) {
-      const currentWallet = getCurrentWallet(state);
-      const tempSession = {...currentWallet.session};
-      delete tempSession[payload];
-      const tempWalletData = {...currentWallet.walletData};
-      delete tempWalletData[payload];
-      currentWallet.session = tempSession;
-      currentWallet.walletData = tempWalletData;
+      const holds = (map, key) =>
+        !!map && Object.prototype.hasOwnProperty.call(map, key);
+      (state.allWallets || []).forEach(wallet => {
+        if (holds(wallet?.session, payload)) {
+          const tempSession = {...wallet.session};
+          delete tempSession[payload];
+          wallet.session = tempSession;
+        }
+        if (holds(wallet?.walletData, payload)) {
+          const tempWalletData = {...wallet.walletData};
+          delete tempWalletData[payload];
+          wallet.walletData = tempWalletData;
+        }
+      });
     },
     removeAllWalletConnectSession(state) {
       const currentWallet = getCurrentWallet(state);

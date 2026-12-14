@@ -140,3 +140,52 @@ describe('addEVMAndTronDeriveAddresses', () => {
     expect(switchOf(store, 'w1')).toBe(true);
   });
 });
+
+// A dApp session can belong to any wallet; removing it must find it there.
+describe('removeWalletConnectSession', () => {
+  const {removeWalletConnectSession} = walletsSlice.actions;
+  const state = {
+    ...walletsSlice.getInitialState(),
+    currentWalletClientId: 'w2',
+    allWallets: [
+      {
+        clientId: 'w1',
+        walletName: 'One',
+        session: {'pair-a': {topic: 'topic-a'}, 'pair-b': {topic: 'topic-b'}},
+        walletData: {'pair-a': [{key: 'eip155:1'}], 'pair-b': []},
+      },
+      {
+        clientId: 'w2',
+        walletName: 'Two',
+        session: {'pair-c': {topic: 'topic-c'}},
+        walletData: {'pair-c': []},
+      },
+      {clientId: 'w3', walletName: 'No sessions'},
+    ],
+  };
+
+  it('removes the session from a wallet that is not the open one', () => {
+    const next = walletsSlice.reducer(
+      state,
+      removeWalletConnectSession('pair-a'),
+    );
+    expect(next.allWallets[0].session).toEqual({'pair-b': {topic: 'topic-b'}});
+    expect(next.allWallets[0].walletData).toEqual({'pair-b': []});
+    expect(next.allWallets[1]).toEqual(state.allWallets[1]);
+    expect(next.allWallets[2]).toEqual(state.allWallets[2]);
+  });
+
+  it('removes it from the open wallet as before, and ignores unknown ids', () => {
+    const next = walletsSlice.reducer(
+      state,
+      removeWalletConnectSession('pair-c'),
+    );
+    expect(next.allWallets[1].session).toEqual({});
+    expect(next.allWallets[1].walletData).toEqual({});
+    for (const id of ['nope', 'toString', undefined]) {
+      expect(
+        walletsSlice.reducer(state, removeWalletConnectSession(id)).allWallets,
+      ).toEqual(state.allWallets);
+    }
+  });
+});

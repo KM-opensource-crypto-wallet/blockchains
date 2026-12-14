@@ -2,7 +2,8 @@ import {store} from 'redux/store';
 import {Core} from '@walletconnect/core';
 import {WalletKit} from '@reown/walletkit';
 import {
-  resetWalletConnect,
+  closeWalletConnectRequestForTopic,
+  setWalletConnectConnection,
   setWalletConnectRequestData,
   setWalletConnectRequestModal,
   setWalletConnectTransactionData,
@@ -46,6 +47,7 @@ export const WALLETCONNECT_EVENT = {
   SESSION_PROPOSAL: 'session_proposal',
   SESSION_REQUEST: 'session_request',
   SESSION_DELETE: 'session_delete',
+  SESSION_EXPIRE: 'session_expire',
 };
 let walletConnect;
 
@@ -70,6 +72,73 @@ export const createWalletConnection = async options => {
   subscribeWalletConnectEvent();
 };
 
+// Every stored session as {sessionId, topic}, from all wallets.
+const storedSessionsOf = sessionMap =>
+  Object.entries(sessionMap || {}).map(([sessionId, session]) => ({
+    sessionId,
+    topic: session?.topic,
+  }));
+
+const allStoredSessions = () => {
+  const allWallets = store.getState()?.wallets?.allWallets;
+  return (Array.isArray(allWallets) ? allWallets : []).flatMap(wallet =>
+    storedSessionsOf(wallet?.session),
+  );
+};
+
+/**
+ * Brings the stored session list in step with WalletKit's live sessions.
+ * A stored session that is no longer live is dropped from whichever wallet
+ * holds it, and its request is closed if it is the one on screen; nothing else
+ * on screen is touched. With `disconnectUnknown`, a live session the app has
+ * no record of is disconnected: only at start and right after an approval,
+ * never from an event, so a session that is being approved is not cut off.
+ * `sessions` defaults to what the store holds.
+ */
+export const reconcileWalletConnectSessions = ({
+  sessions,
+  disconnectUnknown = false,
+} = {}) => {
+  if (!walletConnect) {
+    return;
+  }
+  const active = walletConnect.getActiveSessions() || {};
+  const stored = sessions ? storedSessionsOf(sessions) : allStoredSessions();
+  stored.forEach(({sessionId, topic}) => {
+    if (active[topic]) {
+      return;
+    }
+    store.dispatch(closeWalletConnectRequestForTopic(topic));
+    sessionId && store.dispatch(removeWalletConnectSession(sessionId));
+  });
+  if (!stored.some(({topic}) => active[topic])) {
+    store.dispatch(setWalletConnectConnection(false));
+  }
+  if (!disconnectUnknown) {
+    return;
+  }
+  const known = new Set(stored.map(({topic}) => topic));
+  Object.keys(active).forEach(topic => {
+    if (known.has(topic)) {
+      return;
+    }
+    Promise.resolve(
+      walletConnect.disconnectSession({
+        topic,
+        reason: getSdkError('USER_DISCONNECTED'),
+      }),
+    ).catch(e => {
+      console.error('Error disconnecting session:', e);
+    });
+    walletConnect.core?.pairing
+      ?.disconnect({topic: topic})
+      .then(r => {})
+      .catch(e => {
+        console.error('Error disconnecting session:', e);
+      });
+  });
+};
+
 export const subscribeWalletConnect = async appSessions => {
   if (walletConnectSubscribe) {
     return;
@@ -84,34 +153,12 @@ export const subscribeWalletConnect = async appSessions => {
   // Latched only after the call above succeeded, so a failed attempt does not
   // leave the page without session listeners until reload.
   walletConnectSubscribe = true;
-  const allTopics = Object.values(appSessions).map(item => item.topic);
-  const activeTopics = Object.values(sessions).map(item => item.topic);
-  allTopics.forEach(topic => {
-    const activeSession = sessions[topic];
-    if (activeSession) {
-      subscribeWalletConnectEvent();
-    } else {
-      const foundSession = Object.values(appSessions).find(
-        subItem => subItem.topic === topic,
-      );
-      const sessionId = foundSession?.pairingTopic;
-      store.dispatch(resetWalletConnect());
-      sessionId && store.dispatch(removeWalletConnectSession(sessionId));
-    }
-  });
-  activeTopics.forEach(topic => {
-    if (!allTopics.includes(topic)) {
-      walletConnect.disconnectSession({
-        topic,
-        reason: getSdkError('USER_DISCONNECTED'),
-      });
-      walletConnect.core.pairing
-        .disconnect({topic: topic})
-        .then(r => {})
-        .catch(e => {
-          console.error('Error disconnecting session:', e);
-        });
-    }
+  if (storedSessionsOf(appSessions).some(({topic}) => sessions[topic])) {
+    subscribeWalletConnectEvent();
+  }
+  reconcileWalletConnectSessions({
+    sessions: appSessions,
+    disconnectUnknown: true,
   });
 };
 
@@ -264,8 +311,37 @@ export const subscribeWalletConnectEvent = () => {
       WALLETCONNECT_EVENT.SESSION_DELETE,
       subscribedHandlers.onSessionDelete,
     );
+    subscribedHandlers.signEvents?.off?.(
+      WALLETCONNECT_EVENT.SESSION_EXPIRE,
+      subscribedHandlers.onSessionExpire,
+    );
   }
   requestIds = {};
+  // The id of the connection prompt the user is looking at, or null. A
+  // prompt whose proposal WalletKit no longer holds (answered or expired) is
+  // not on screen any more, whatever the flag says.
+  const promptOnScreen = () => {
+    const {requestedModalVisible, requestData} =
+      store.getState()?.walletConnect || {};
+    if (!requestedModalVisible || requestData?.id == null) {
+      return null;
+    }
+    let pending;
+    try {
+      pending = walletConnect.getPendingSessionProposals?.();
+    } catch (e) {
+      pending = undefined;
+    }
+    if (pending && typeof pending === 'object') {
+      const stillPending = Object.values(pending).some(
+        item => String(item?.id) === String(requestData.id),
+      );
+      if (!stillPending) {
+        return null;
+      }
+    }
+    return requestData.id;
+  };
   const onSessionProposal = proposal => {
     const {id, params, verifyContext} = proposal;
     const verify = getWalletConnectVerifyStatus(verifyContext);
@@ -283,6 +359,25 @@ export const subscribeWalletConnectEvent = () => {
       verify: verify.status,
       verifyOrigin: verify.origin,
     });
+    // One connection prompt at a time: the prompt reads the pending proposal
+    // from the store, so a later proposal must never replace the one the
+    // user is looking at. It is declined instead; the site can ask again.
+    const onScreen = promptOnScreen();
+    if (onScreen !== null && onScreen !== id) {
+      logWalletConnectEvent('warn', 'session_proposal.busy_rejected', {
+        peerName: proposer?.metadata?.name,
+        peerUrl: proposer?.metadata?.url,
+      });
+      Promise.resolve(
+        walletConnect.rejectSession({
+          id,
+          reason: getSdkError('USER_REJECTED'),
+        }),
+      ).catch(e => {
+        console.error('Error rejecting session proposal:', e);
+      });
+      return;
+    }
     store.dispatch(setWalletConnectRequestModal(true));
     store.dispatch(
       setWalletConnectRequestData({
@@ -302,10 +397,13 @@ export const subscribeWalletConnectEvent = () => {
     const {request} = params || {};
     const verify = getWalletConnectVerifyStatus(verifyContext);
     try {
-      if (requestIds[id]) {
+      // The id is chosen by the dApp, so it only identifies a request within
+      // its own session.
+      const requestKey = `${topic}:${id}`;
+      if (requestIds[requestKey]) {
         return;
       }
-      requestIds[id] = true;
+      requestIds[requestKey] = true;
       const requestSessionData =
         walletConnect.engine.signClient.session.get(topic);
       // What the dApp states about itself, in a shape screens can render.
@@ -476,7 +574,8 @@ export const subscribeWalletConnectEvent = () => {
           response: {id, jsonrpc: '2.0', error: sendCallsError},
         });
       } else if (
-        store.getState()?.walletConnect?.transactionRequestData?.id === id
+        store.getState()?.walletConnect?.transactionRequestData?.id === id &&
+        store.getState()?.walletConnect?.transactionRequestData?.topic === topic
       ) {
         // Redelivery of the request already on screen (relay reconnect);
         // the modal is showing it, nothing to do.
@@ -559,29 +658,27 @@ export const subscribeWalletConnectEvent = () => {
     }
   };
 
-  const onSessionDelete = proposal => {
+  // A session ended (the dApp disconnected, or it expired): drop it from
+  // whichever wallet holds it and close its request if that is on screen.
+  // Prompts and requests of other dApps stay as they are.
+  const onSessionEnded = (event, name) => {
     try {
-      const {topic} = proposal;
-      logWalletConnectEvent('info', 'session_delete', {topic});
+      const {topic} = event || {};
+      logWalletConnectEvent('info', name, {topic});
       issuedBatches.delete(topic);
-      const state = store.getState();
-      const allWallets = state?.wallets?.allWallets || [];
-      allWallets.forEach(currentWallet => {
-        const allSessions = currentWallet?.session || {};
-        const allSessionKeys = Object.keys(allSessions);
-        for (let i = 0; i < allSessionKeys.length; i++) {
-          const sessionId = allSessionKeys[i];
-          const currentSession = allSessions[sessionId];
-          if (currentSession.topic === topic) {
-            store.dispatch(resetWalletConnect());
-            sessionId && store.dispatch(removeWalletConnectSession(sessionId));
-          }
+      store.dispatch(closeWalletConnectRequestForTopic(topic));
+      allStoredSessions().forEach(stored => {
+        if (stored.topic === topic && stored.sessionId) {
+          store.dispatch(removeWalletConnectSession(stored.sessionId));
         }
       });
+      reconcileWalletConnectSessions();
     } catch (e) {
       console.error('error in delete wallet connect session', e);
     }
   };
+  const onSessionDelete = event => onSessionEnded(event, 'session_delete');
+  const onSessionExpire = event => onSessionEnded(event, 'session_expire');
 
   walletConnect.on(WALLETCONNECT_EVENT.SESSION_PROPOSAL, onSessionProposal);
 
@@ -589,6 +686,16 @@ export const subscribeWalletConnectEvent = () => {
 
   walletConnect.on(WALLETCONNECT_EVENT.SESSION_DELETE, onSessionDelete);
 
+  // Expiry is reported by the sign client underneath WalletKit.
+  const signEvents = walletConnect.engine?.signClient?.events;
+  signEvents?.on?.(WALLETCONNECT_EVENT.SESSION_EXPIRE, onSessionExpire);
+
   subscribedClient = walletConnect;
-  subscribedHandlers = {onSessionProposal, onSessionRequest, onSessionDelete};
+  subscribedHandlers = {
+    onSessionProposal,
+    onSessionRequest,
+    onSessionDelete,
+    onSessionExpire,
+    signEvents,
+  };
 };
