@@ -2317,6 +2317,16 @@ export const sendFunds = createAsyncThunk(
         });
         return;
       }
+      // A refusal the chain code wrote for the user (for example an XRP
+      // destination tag that is not a number): nothing was signed or sent.
+      if (e?.userTitle) {
+        showToast({
+          type: 'errorToast',
+          title: e.userTitle,
+          message: e.message,
+        });
+        return;
+      }
       showToast({
         type: 'errorToast',
         title: 'Something Went wrong',

@@ -1,0 +1,233 @@
+/**
+ * RippleChain.send: a memo that is not a destination tag is refused, a
+ * payment is signed once and the same signed transaction is submitted again
+ * on a retry, and a transaction the ledger included but failed is not a
+ * success.
+ *
+ *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/RippleChain.send.test.js
+ */
+import {RippleChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/RippleChain';
+
+const mockClient = {
+  connect: jest.fn(async () => {}),
+  isConnected: jest.fn(() => true),
+  autofill: jest.fn(),
+  submitAndWait: jest.fn(),
+  request: jest.fn(),
+  getLedgerIndex: jest.fn(),
+  on: jest.fn(),
+};
+let mockSequence = 100;
+jest.mock('xrpl', () => ({
+  Client: jest.fn(() => mockClient),
+  hashes: {
+    hashSignedTx: jest.fn(tx => `HASH-${tx.Sequence}`),
+  },
+}));
+jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
+  getRPCUrl: jest.fn(() => 'wss://xrpl.test'),
+}));
+jest.mock('dok-wallet-blockchain-networks/helper', () => ({
+  convertToSmallAmount: jest.fn((value, decimals) =>
+    Math.round(Number(value) * 10 ** decimals),
+  ),
+  getExplorerTxUrl: jest.fn(),
+  validateNumber: jest.fn(),
+}));
+
+const privateKey = '00' + '11'.repeat(32);
+const publicKey =
+  '034F355BDCB7CC0AF728EF3CCEB9615D90684BB5B2CA5F859AB0F0B704075871AA';
+const FROM = 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe';
+const TO = 'rUn84CUYbNjRoTQ6mSW7BVJPSVJNLb1QLo';
+// Each test sends its own amount: unfinished sends are remembered by what
+// they send.
+let nextAmount = 1;
+const payment = (extra = {}) => ({
+  to: TO,
+  from: FROM,
+  amount: String(nextAmount++),
+  privateKey,
+  publicKey,
+  gasFee: '0.000012',
+  ...extra,
+});
+const validated = (code = 'tesSUCCESS', hash = 'H') => ({
+  result: {hash, validated: true, meta: {TransactionResult: code}},
+});
+const notFound = () =>
+  Object.assign(new Error('Transaction not found.'), {
+    data: {error: 'txnNotFound'},
+  });
+
+describe('RippleChain.send', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockClient.autofill.mockImplementation(async tx => ({
+      ...tx,
+      Sequence: mockSequence++,
+      LastLedgerSequence: 520,
+    }));
+    mockClient.submitAndWait.mockResolvedValue(validated());
+    mockClient.getLedgerIndex.mockResolvedValue(500);
+    mockClient.request.mockRejectedValue(notFound());
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  describe('destination tag', () => {
+    it('refuses a memo that is not a tag, before anything is signed', async () => {
+      for (const memo of ['1e3', '-1', '1.5', 'invoice', '4294967296']) {
+        await expect(RippleChain().send(payment({memo}))).rejects.toMatchObject(
+          {
+            userTitle: 'Invalid destination tag',
+            message: expect.stringMatching(/whole number from 0/),
+          },
+        );
+      }
+      expect(mockClient.autofill).not.toHaveBeenCalled();
+      expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+    });
+
+    it('sends the tag, 0 included, and no tag for an empty memo', async () => {
+      await RippleChain().send(payment({memo: '0'}));
+      await RippleChain().send(payment({memo: ' 77 '}));
+      await RippleChain().send(payment({memo: ''}));
+      await RippleChain().send(payment());
+      const tags = mockClient.autofill.mock.calls.map(
+        call => call[0].DestinationTag,
+      );
+      expect(tags).toEqual([0, 77, undefined, undefined]);
+    });
+  });
+
+  describe('retry after an attempt that got no answer', () => {
+    it('submits the same signed transaction again, and signs nothing new', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('socket closed'),
+      );
+      await expect(RippleChain().send(args)).resolves.toBeUndefined();
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(2);
+      const [first, second] = mockClient.submitAndWait.mock.calls.map(
+        call => call[0],
+      );
+      expect(second).toBe(first);
+      expect(first.TxnSignature).toEqual(expect.any(String));
+    });
+
+    it('reports the first attempt when it has landed, without submitting again', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain().send(args);
+      const landed = validated('tesSUCCESS', 'LANDED');
+      mockClient.request.mockResolvedValueOnce(landed);
+      await expect(RippleChain().send(args)).resolves.toBe(landed);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+    });
+
+    it('signs a new transaction only once the first can no longer land', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain().send(args);
+      mockClient.getLedgerIndex.mockResolvedValue(521); // past LastLedgerSequence
+      await RippleChain().send(args);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+      const [first, second] = mockClient.submitAndWait.mock.calls.map(
+        call => call[0],
+      );
+      expect(second.Sequence).not.toBe(first.Sequence);
+    });
+
+    it('signs nothing while the ledger cannot be asked about the first attempt', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain().send(args);
+      mockClient.request.mockRejectedValueOnce(new Error('websocket down'));
+      await expect(RippleChain().send(args)).resolves.toBeUndefined();
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
+    });
+
+    it('signs a fresh transaction for the same payment after a clear success', async () => {
+      const args = payment();
+      await RippleChain().send(args);
+      await RippleChain().send(args);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+      expect(mockClient.request).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the ledger’s verdict', () => {
+    it('waitForConfirmation reports a transaction that was included but failed', async () => {
+      const chain = RippleChain();
+      await expect(
+        chain.waitForConfirmation({transaction: validated('tesSUCCESS')}),
+      ).resolves.toBe(true);
+      await expect(
+        chain.waitForConfirmation({
+          transaction: validated('tecUNFUNDED_PAYMENT', 'FAILED'),
+        }),
+      ).resolves.toEqual({status: 'failed', hash: 'FAILED'});
+      // No result code to read: as before.
+      await expect(chain.waitForConfirmation({})).resolves.toBe(true);
+      await expect(chain.waitForConfirmation()).resolves.toBe(true);
+    });
+
+    it('sendRawTransaction (dApp submit) rejects when the ledger failed it', async () => {
+      mockClient.submitAndWait.mockResolvedValueOnce(
+        validated('tecNO_DST_INSUF_XRP'),
+      );
+      await expect(
+        RippleChain().sendRawTransaction({
+          payload: {
+            signTypeData: {
+              transaction: {
+                tx_json: {
+                  TransactionType: 'Payment',
+                  Destination: TO,
+                  Amount: '1',
+                },
+              },
+            },
+          },
+          privateKey,
+        }),
+      ).rejects.toThrow(/tecNO_DST_INSUF_XRP/);
+    });
+
+    it('history marks an included but failed transaction as failed', async () => {
+      mockClient.request.mockResolvedValueOnce({
+        result: {
+          transactions: [
+            {
+              hash: 'A',
+              validated: true,
+              meta: {TransactionResult: 'tesSUCCESS'},
+              tx_json: {DeliverMax: '5'},
+            },
+            {
+              hash: 'B',
+              validated: true,
+              meta: {TransactionResult: 'tecPATH_DRY'},
+              tx_json: {DeliverMax: '5'},
+            },
+            {hash: 'C', validated: true, tx_json: {DeliverMax: '5'}},
+          ],
+        },
+      });
+      const history = await RippleChain().getTransactions({address: FROM});
+      expect(history.map(item => item.status)).toEqual([
+        'SUCCESS',
+        'FAIL',
+        'SUCCESS',
+      ]);
+    });
+  });
+});

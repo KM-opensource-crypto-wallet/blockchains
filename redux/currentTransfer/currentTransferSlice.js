@@ -225,6 +225,9 @@ export const calculateEstimateFee = createAsyncThunk(
         setEstimateFees({
           transactionFee: fee,
           estimatedFee,
+          // The most the network may charge, when the chain reports a cap
+          // above the estimate (Tron token sends: the fee limit).
+          maxNetworkFee: respData?.maxFee ?? null,
           baseFeePerGas,
           fiatEstimateFee: feeAmountBN.multipliedBy(currencyRateBN).toString(),
           gasFee,
@@ -487,6 +490,7 @@ export const currentTransferSlice = createSlice({
       state.transferData.estimatedFee =
         payload?.estimatedFee ?? payload?.transactionFee;
       state.transferData.baseFeePerGas = payload?.baseFeePerGas ?? null;
+      state.transferData.maxNetworkFee = payload?.maxNetworkFee ?? null;
       state.transferData.isLoading = false;
       state.transferData.fiatEstimateFee = payload?.fiatEstimateFee;
       state.transferData.estimateGas = payload?.estimateGas;

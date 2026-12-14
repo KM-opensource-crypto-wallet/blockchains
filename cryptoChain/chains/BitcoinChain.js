@@ -248,10 +248,19 @@ const getKeyPairAndAddress = (privateKey, chain_name) => {
 // holds this many addresses (bitcoinHdAddress caps chains at 500).
 const MAX_UTXO_SORT_INDEX = 1000000;
 
+// A Bitcoin address never contains ':'. The address library also reads
+// prefixed Bitcoin Cash addresses ("bitcoincash:q…") and would build a
+// Bitcoin output for the same key hash from one, so they are refused here.
+export const isPlainBitcoinAddress = address =>
+  typeof address === 'string' && address.length > 0 && !address.includes(':');
+
 export const BitcoinChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
+        if (!isPlainBitcoinAddress(address)) {
+          return false;
+        }
         ensureEccInit();
         bitcoin.address.toOutputScript(address, config.BITCOIN_NETWORK_STRING);
         return true;
@@ -1026,6 +1035,9 @@ const buildUTXO = async ({
     });
 
     const change = sum.minus(amountWithFees);
+    if (!isPlainBitcoinAddress(toAddress)) {
+      throw new Error('The recipient is not a Bitcoin address');
+    }
     // Add outputs
     tx.addOutput({
       address: toAddress,

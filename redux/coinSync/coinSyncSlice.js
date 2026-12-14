@@ -1,4 +1,5 @@
 import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
+import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {
   selectAllWallets,
   selectCurrentWalletClientId,
@@ -249,7 +250,8 @@ export const syncAllCoins = createAsyncThunk(
         break;
       }
 
-      const coin = coinsToCheck[i];
+      // A catalogue entry never brings its own address or keys.
+      const coin = stripCoinKeyMaterial(coinsToCheck[i]);
 
       // Update current scanning coin and progress
       thunkAPI.dispatch(setCurrentSyncingCoin(coin));

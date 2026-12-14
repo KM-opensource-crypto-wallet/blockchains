@@ -1,4 +1,9 @@
-import {TronChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain';
+import {
+  getTronFeeLimit,
+  TRON_MAX_FEE_LIMIT_SUN,
+  TRON_MIN_FEE_LIMIT_SUN,
+  TronChain,
+} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain';
 import {TronWeb} from 'tronweb';
 import {TronScan} from 'dok-wallet-blockchain-networks/service/tronScan';
 
@@ -429,6 +434,67 @@ describe('TronChain', () => {
           decimal: 6,
         }),
       ).rejects.toThrow(error);
+    });
+
+    // The fee limit is what the call may burn at most. It follows a
+    // simulation of the same call instead of a fixed 1,000 TRX.
+    const feeLimitOfSend = async () => {
+      await instance.sendToken({
+        contractAddress: 'contractAddress',
+        to: 'to',
+        from: 'from',
+        amount: '1.0',
+        privateKey: 'privateKey',
+        decimal: 6,
+      });
+      return tronWeb.transactionBuilder.triggerSmartContract.mock.calls[0][2]
+        .feeLimit;
+    };
+
+    it('sets the fee limit from a simulation of the transfer', async () => {
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockResolvedValue({energy_used: 131000});
+      tronWeb.trx.getChainParameters = jest.fn().mockResolvedValue([
+        {key: 'getEnergyFee', value: 420},
+        {key: 'getTransactionFee', value: 1000},
+        {key: 'getMemoFee', value: 1000000},
+      ]);
+      // 131,000 energy x 420 sun = 55.02 TRX; three times that.
+      await expect(feeLimitOfSend()).resolves.toBe(165060000);
+      expect(
+        tronWeb.transactionBuilder.triggerConstantContract.mock.calls[0][1],
+      ).toBe('transfer(address,uint256)');
+    });
+
+    it('keeps the old limit when the transfer cannot be simulated', async () => {
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockRejectedValue(new Error('node busy'));
+      await expect(feeLimitOfSend()).resolves.toBe(1000000000);
+    });
+  });
+
+  describe('getTronFeeLimit', () => {
+    it('is three times the simulated energy cost', () => {
+      expect(getTronFeeLimit(131000, 420)).toBe(165060000);
+    });
+
+    it('never goes below 30 TRX or above 1,000 TRX', () => {
+      expect(getTronFeeLimit(65000, 100)).toBe(TRON_MIN_FEE_LIMIT_SUN);
+      expect(getTronFeeLimit(50000000, 420)).toBe(TRON_MAX_FEE_LIMIT_SUN);
+    });
+
+    it('is the old 1,000 TRX limit when there is nothing to go by', () => {
+      for (const [used, fee] of [
+        [undefined, 420],
+        [131000, undefined],
+        [0, 420],
+        [-5, 420],
+        ['x', 420],
+      ]) {
+        expect(getTronFeeLimit(used, fee)).toBe(TRON_MAX_FEE_LIMIT_SUN);
+      }
     });
   });
 

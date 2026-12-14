@@ -61,6 +61,25 @@ const encodeSignedTronTxHex = (rawDataHex, signatureHex) =>
   protoVarintHex(signatureHex.length / 2) +
   signatureHex;
 
+// The most a token call may burn in fees (its fee limit): three times what
+// the node's simulation says the call's energy costs, never below 30 TRX (a
+// call that turns out dearer than simulated still goes through) and never
+// above the 1,000 TRX that used to be the fixed limit. Without a usable
+// simulation the old limit applies, so a send is never blocked by this.
+export const TRON_MAX_FEE_LIMIT_SUN = 1000000000;
+export const TRON_MIN_FEE_LIMIT_SUN = 30000000;
+const TRON_FEE_LIMIT_MARGIN = 3;
+export const getTronFeeLimit = (energyUsed, energyFee) => {
+  const cost = Number(energyUsed) * Number(energyFee);
+  if (!Number.isFinite(cost) || cost <= 0) {
+    return TRON_MAX_FEE_LIMIT_SUN;
+  }
+  return Math.min(
+    TRON_MAX_FEE_LIMIT_SUN,
+    Math.max(TRON_MIN_FEE_LIMIT_SUN, Math.ceil(cost * TRON_FEE_LIMIT_MARGIN)),
+  );
+};
+
 export const TronChain = () => {
   // Only `fullHost` is read: TronWeb derives solidityNode and eventServer
   // from it, so one instance can never straddle two providers. The backend's
@@ -471,6 +490,32 @@ export const TronChain = () => {
     };
   };
 
+  // The fee limit for one token call, from a simulation of that same call.
+  // One call after the other, so a failure of either is caught here and
+  // leaves no pending promise behind.
+  const simulateFeeLimit = async (
+    tronWeb,
+    contract,
+    selector,
+    params,
+    from,
+  ) => {
+    try {
+      const simulated =
+        await tronWeb.transactionBuilder.triggerConstantContract(
+          contract,
+          selector,
+          {},
+          params,
+          from,
+        );
+      const {energyFee} = await getChainData(tronWeb);
+      return getTronFeeLimit(simulated?.energy_used, energyFee);
+    } catch (e) {
+      return TRON_MAX_FEE_LIMIT_SUN;
+    }
+  };
+
   return {
     getIconName: async () => {
       return 'TRX';
@@ -675,6 +720,10 @@ export const TronChain = () => {
           totalFee += energyRequireTrx;
           return {
             fee: tronWeb.fromSun(totalFee?.toString()),
+            // The most the send may burn (its fee limit), shown as "Max Fee".
+            maxFee: tronWeb.fromSun(
+              getTronFeeLimit(energyUsed, energyFee).toString(),
+            ),
             gasFee: null,
             estimateGas: null,
           };
@@ -1317,25 +1366,33 @@ export const TronChain = () => {
       const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
       // Build via read-retry; nothing broadcast yet, so replays are harmless.
       const nexTxn = await retryFunc(async tronWeb => {
+        const params = [
+          {
+            type: 'address',
+            value: to,
+          },
+          {
+            type: 'uint256',
+            value: convertToSmallAmount(amount, decimal || 6),
+          },
+        ];
+        const fromHex = tronWeb.address.toHex(from);
         const options = {
-          feeLimit: 1000000000,
+          feeLimit: await simulateFeeLimit(
+            tronWeb,
+            contractAddress,
+            'transfer(address,uint256)',
+            params,
+            fromHex,
+          ),
           callValue: 0,
         };
         const tx = await tronWeb.transactionBuilder.triggerSmartContract(
           contractAddress,
           'transfer(address,uint256)',
           options,
-          [
-            {
-              type: 'address',
-              value: to,
-            },
-            {
-              type: 'uint256',
-              value: convertToSmallAmount(amount, decimal || 6),
-            },
-          ],
-          tronWeb.address.toHex(from),
+          params,
+          fromHex,
         );
         return await addUpdateData(tronWeb, tx.transaction, memo);
       });
@@ -1398,18 +1455,28 @@ export const TronChain = () => {
         return {confirmTransaction: null, alreadyApproved: true};
       }
       // Build via read-retry; nothing broadcast yet, so replays are harmless.
-      const tx = await retryFunc(async tronWeb =>
-        tronWeb.transactionBuilder.triggerSmartContract(
-          tronWeb.address.toHex(contractAddress),
+      const tx = await retryFunc(async tronWeb => {
+        const contractHex = tronWeb.address.toHex(contractAddress);
+        const params = [
+          {type: 'address', value: tronWeb.address.toHex(spenderAddress)},
+          {type: 'uint256', value: required.toString()},
+        ];
+        const fromHex = tronWeb.address.toHex(from);
+        const feeLimit = await simulateFeeLimit(
+          tronWeb,
+          contractHex,
           'approve(address,uint256)',
-          {feeLimit: 1000000000, callValue: 0},
-          [
-            {type: 'address', value: tronWeb.address.toHex(spenderAddress)},
-            {type: 'uint256', value: required.toString()},
-          ],
-          tronWeb.address.toHex(from),
-        ),
-      );
+          params,
+          fromHex,
+        );
+        return tronWeb.transactionBuilder.triggerSmartContract(
+          contractHex,
+          'approve(address,uint256)',
+          {feeLimit, callValue: 0},
+          params,
+          fromHex,
+        );
+      });
       // Sign ONCE (offline) — txID fixed; only the broadcast retries.
       const signer = new TronWeb(buildTronProviders()[0]);
       const signedTx = await signer.trx.sign(tx.transaction, updatePrivateKey);
@@ -1831,8 +1898,9 @@ export const TronChain = () => {
               // full node as the balance, on web and mobile alike. The
               // solidity node (trx.getTransactionInfo) only answers ~19
               // blocks later.
-              const response =
-                await tronWeb.trx.getUnconfirmedTransactionInfo(transactionID);
+              const response = await tronWeb.trx.getUnconfirmedTransactionInfo(
+                transactionID,
+              );
               const result = response?.receipt?.result;
               if (result && result !== 'SUCCESS') {
                 // In a block, but the contract call failed (REVERT,

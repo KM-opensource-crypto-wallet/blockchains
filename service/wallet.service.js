@@ -1,4 +1,5 @@
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {getTransferDataEstimateFee} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {
@@ -299,7 +300,10 @@ export const createCoins = async (
     priceObj = await getPrice(allSymbols, localCurrency);
   }
 
-  for (const coin of allActiveCurrency) {
+  for (const coinDef of allActiveCurrency) {
+    // A coin definition never brings its own address or keys: they are
+    // derived for this wallet.
+    const coin = stripCoinKeyMaterial(coinDef);
     const validatedChainName = validateSupportedChain(coin?.chain_name);
     if (!validatedChainName) {
       continue;
@@ -316,7 +320,10 @@ export const createCoins = async (
   return coins;
 };
 
-export const createCoin = async (wallet, coin, state) => {
+export const createCoin = async (wallet, coinDef, state) => {
+  // A coin definition never brings its own address or keys: they are
+  // derived for this wallet.
+  const coin = stripCoinKeyMaterial(coinDef);
   const symbol = coin?.symbol;
   const localCurrency = state.settings.localCurrency || 'USD';
   const priceObj = await getPrice(symbol, localCurrency);

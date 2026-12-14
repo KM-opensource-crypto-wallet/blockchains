@@ -116,6 +116,20 @@ const getOrCreateApi = url => {
   return promise;
 };
 
+// A recipient is an SS58 address of a 32-byte account. decodeAddress also
+// passes any hex string through as raw bytes of any length, which is not an
+// address a person can check, so hex is refused.
+export const isPolkadotAccountAddress = address => {
+  try {
+    if (typeof address !== 'string' || /^0x/i.test(address)) {
+      return false;
+    }
+    return decodeAddress(address).length === 32;
+  } catch {
+    return false;
+  }
+};
+
 export const PolkadotChain = () => {
   // Runs cb against each endpoint in turn. Business errors are rethrown at
   // once; anything else evicts that endpoint's api and moves to the next.
@@ -143,14 +157,7 @@ export const PolkadotChain = () => {
   };
 
   return {
-    isValidAddress: ({address}) => {
-      try {
-        const decodedAddress = decodeAddress(address);
-        return !!decodedAddress;
-      } catch {
-        return false;
-      }
-    },
+    isValidAddress: ({address}) => isPolkadotAccountAddress(address),
     isValidPrivateKey: async ({privateKey}) => {
       try {
         const keyring = new Keyring({ss58Format: 0});
