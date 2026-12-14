@@ -6,6 +6,7 @@
  */
 import {
   getTronTakeoverReason,
+  readTronCallData,
   reviewTronTransaction,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 
@@ -109,5 +110,56 @@ describe('reviewTronTransaction', () => {
     );
     expect(reviewTronTransaction(undefined).level).toBe('danger');
     expect(getTronTakeoverReason(undefined)).toBeNull();
+  });
+});
+
+// Call data is read only as plain hex in whole bytes; anything a lenient
+// reader could turn into other bytes is shown raw and needs an acknowledgement.
+describe('reviewTronTransaction call data that is not plain hex', () => {
+  const TO = word('22'.repeat(20));
+  const AMOUNT = word('de0b6b3a7640000'); // 1e18
+  const transfer = 'a9059cbb' + TO + AMOUNT;
+  const approve = '095ea7b3' + TO + 'f'.repeat(64);
+
+  it('reads plain hex with or without a lower-case 0x prefix', () => {
+    for (const data of [transfer, `0x${transfer}`, transfer.toUpperCase()]) {
+      const review = reviewTronTransaction(trigger(data));
+      expect(row(review, 'Amount')).toBe('1000000000000000000');
+      expect(review.level).toBe('none');
+    }
+    expect(readTronCallData(`0x${transfer}`)).toBe(transfer);
+    expect(readTronCallData(undefined)).toBe('');
+  });
+
+  it('never shows an amount of 0 for a digit it cannot read', () => {
+    // One amount digit replaced by a letter that is not hex.
+    const data = `0x${'095ea7b3'}${TO}${'f'.repeat(63)}g`;
+    const review = reviewTronTransaction(trigger(data));
+    expect(row(review, 'Amount')).toBeUndefined();
+    expect(row(review, 'Call data (raw)')).toBe(data.slice(0, 200));
+    expect(review.level).toBe('danger');
+    expect(review.blocked).toBe(false);
+  });
+
+  it('does not read odd-length, upper-case-prefixed or non-text call data', () => {
+    for (const data of [approve.slice(0, -1), `0X${approve}`, [approve], 7]) {
+      const review = reviewTronTransaction(trigger(data));
+      expect(review.level).toBe('danger');
+      expect(row(review, 'Spender')).toBeUndefined();
+      expect(row(review, 'Amount')).toBeUndefined();
+    }
+    expect(readTronCallData(approve.slice(0, -1))).toBeNull();
+    expect(readTronCallData(`0X${approve}`)).toBeNull();
+  });
+
+  it('marks a transfer or approve too short to hold its arguments as danger', () => {
+    for (const data of ['a9059cbb' + TO, '095ea7b3' + TO + 'ff', '095ea7b3']) {
+      const review = reviewTronTransaction(trigger(data));
+      expect(review.level).toBe('danger');
+      expect(row(review, 'Amount')).toBeUndefined();
+      expect(review.reasons[0]).toMatch(
+        /could not read the address or the amount/,
+      );
+    }
   });
 });

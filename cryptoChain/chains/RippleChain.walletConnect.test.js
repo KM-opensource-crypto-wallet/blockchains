@@ -65,4 +65,76 @@ describe('RippleChain WalletConnect signing', () => {
     });
     expect(signed.TxnSignature).toEqual(expect.any(String));
   });
+
+  // The ledger format also takes a type as its code; it is checked, and
+  // signed, as its name.
+  it.each(['signRawTransaction', 'sendRawTransaction'])(
+    '%s refuses SetRegularKey and SignerListSet given as their codes',
+    async method => {
+      await expect(
+        RippleChain()[method]({
+          payload: payload({TransactionType: 5, RegularKey: OTHER}),
+          privateKey,
+        }),
+      ).rejects.toThrow(/sign for your XRP account/);
+      await expect(
+        RippleChain()[method]({
+          payload: payload({
+            TransactionType: 12,
+            SignerQuorum: 1,
+            SignerEntries: [{SignerEntry: {Account: OTHER, SignerWeight: 1}}],
+          }),
+          privateKey,
+        }),
+      ).rejects.toThrow(/sign for your XRP account/);
+      expect(mockClient.autofill).not.toHaveBeenCalled();
+      expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a type that is neither a name nor a known code', async () => {
+    for (const TransactionType of [9999, ['Payment'], {name: 'Payment'}]) {
+      await expect(
+        RippleChain().signRawTransaction({
+          payload: payload({TransactionType, Destination: OTHER, Amount: '1'}),
+          privateKey,
+        }),
+      ).rejects.toThrow(/does not name/);
+    }
+    expect(mockClient.autofill).not.toHaveBeenCalled();
+  });
+
+  it('signs a payment given as its code under the name Payment', async () => {
+    const signed = await RippleChain().signRawTransaction({
+      payload: payload({TransactionType: 0, Destination: OTHER, Amount: '1'}),
+      privateKey,
+    });
+    expect(signed.TransactionType).toBe('Payment');
+    expect(signed.TxnSignature).toEqual(expect.any(String));
+    expect(mockClient.autofill.mock.calls[0][0].TransactionType).toBe(
+      'Payment',
+    );
+  });
+
+  // Guards the copy of the type table in helper/xrplTxReview.js: every code
+  // the installed codecs know must map to the same name there.
+  it('keeps the type-code table in step with the installed codecs', () => {
+    const {
+      XRPL_TRANSACTION_TYPE_NAMES,
+    } = require('dok-wallet-blockchain-networks/helper/xrplTxReview');
+    const tables = [
+      require('ripple-binary-codec/dist/enums/definitions.json'),
+      require('xrpl/node_modules/ripple-binary-codec/dist/enums/definitions.json'),
+    ];
+    for (const {TRANSACTION_TYPES} of tables) {
+      for (const [name, code] of Object.entries(TRANSACTION_TYPES)) {
+        if (code >= 0) {
+          expect([code, XRPL_TRANSACTION_TYPE_NAMES[code]]).toEqual([
+            code,
+            name,
+          ]);
+        }
+      }
+    }
+  });
 });

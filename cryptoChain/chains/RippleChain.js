@@ -12,13 +12,16 @@ import {
 import {
   extractXrplTxJson as extractTxJson,
   getXrplTakeoverReason,
+  getXrplUnreadableTypeReason,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
-// WalletConnect: a transaction that lets another key sign for the account is
-// never signed. Returns the tx JSON to sign.
+// WalletConnect: a transaction that lets another key sign for the account, or
+// whose type cannot be read, is never signed. Returns the tx JSON to sign
+// (its type as a name, exactly as the review screen read it).
 const takeoverCheckedTxJson = data => {
   const txJson = extractTxJson(data);
-  const reason = getXrplTakeoverReason(txJson);
+  const reason =
+    getXrplUnreadableTypeReason(txJson) || getXrplTakeoverReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }

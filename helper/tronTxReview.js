@@ -49,16 +49,36 @@ const toTronAddress = value => {
   }
 };
 
-const wordAt = (data, index) =>
-  data.slice(8 + index * 64, 8 + (index + 1) * 64);
-const addressWord = (data, index) =>
-  toTronAddress(`41${wordAt(data, index).slice(24)}`);
-const uintWord = (data, index) => {
-  try {
-    return BigInt(`0x${wordAt(data, index) || '0'}`);
-  } catch (e) {
-    return 0n;
+// Call data is read only when it is plain hex in whole bytes: that is the one
+// form every reader (this review, TronWeb, the node) turns into the same
+// bytes. Returns the lower-case hex without a prefix, or null.
+const PLAIN_HEX = /^[0-9a-fA-F]*$/;
+export const readTronCallData = value => {
+  if (value === undefined || value === null || value === '') {
+    return '';
   }
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const hex = value.startsWith('0x') ? value.slice(2) : value;
+  return PLAIN_HEX.test(hex) && hex.length % 2 === 0 ? hex.toLowerCase() : null;
+};
+
+const WORD_LENGTH = 64;
+const wordAt = (data, index) =>
+  data.slice(8 + index * WORD_LENGTH, 8 + (index + 1) * WORD_LENGTH);
+// A 32-byte argument, or null when the call data is too short to hold it.
+const fullWordAt = (data, index) => {
+  const word = wordAt(data, index);
+  return word.length === WORD_LENGTH ? word : null;
+};
+const addressWord = (data, index) => {
+  const word = fullWordAt(data, index);
+  return word ? toTronAddress(`41${word.slice(24)}`) : null;
+};
+const uintWord = (data, index) => {
+  const word = fullWordAt(data, index);
+  return word ? BigInt(`0x${word}`) : null;
 };
 
 const formatTrx = sun => {
@@ -122,14 +142,23 @@ export const reviewTronTransaction = tx => {
         );
         return;
       }
-      const data = String(value.data || '')
-        .replace(/^0x/i, '')
-        .toLowerCase();
-      const selector = data.slice(0, 8);
       result.rows.push({
         label: 'Contract',
         value: toTronAddress(value.contract_address),
       });
+      const data = readTronCallData(value.data);
+      if (data === null) {
+        result.rows.push({
+          label: 'Call data (raw)',
+          value: String(value.data).slice(0, 200),
+        });
+        raise(
+          'danger',
+          'The call data of this transaction is not plain hex, so the wallet cannot tell what it does. Only continue if you trust this site.',
+        );
+        return;
+      }
+      const selector = data.slice(0, 8);
       if (BigInt(value.call_value || 0) > 0n) {
         result.rows.push({
           label: 'Also sends',
@@ -144,14 +173,27 @@ export const reviewTronTransaction = tx => {
         });
         raise('warn', 'This call also sends TRC-10 tokens to the contract.');
       }
-      if (selector === 'a9059cbb') {
-        result.rows.push(
-          {label: 'To', value: addressWord(data, 0)},
-          {label: 'Amount', value: uintWord(data, 1).toString()},
+      const isTransfer = selector === 'a9059cbb';
+      const isApprove = selector === '095ea7b3';
+      const party = addressWord(data, 0);
+      const amount = uintWord(data, 1);
+      if ((isTransfer || isApprove) && (party === null || amount === null)) {
+        // Too short to hold the address and the amount: never shown as 0.
+        result.rows.push({
+          label: isTransfer ? 'Transfer' : 'Approval',
+          value: 'Address or amount could not be read',
+        });
+        raise(
+          'danger',
+          'The wallet could not read the address or the amount of this token call. Only continue if you trust this site.',
         );
-      } else if (selector === '095ea7b3') {
-        const spender = addressWord(data, 0);
-        const amount = uintWord(data, 1);
+      } else if (isTransfer) {
+        result.rows.push(
+          {label: 'To', value: party},
+          {label: 'Amount', value: amount.toString()},
+        );
+      } else if (isApprove) {
+        const spender = party;
         result.rows.push(
           {label: 'Spender', value: spender},
           {

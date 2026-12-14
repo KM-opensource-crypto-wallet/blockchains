@@ -5,8 +5,10 @@
  * can sell items from the wallet, so they are summarised and graded like the
  * approvals in evmTxReview: unlimited → danger, bounded → warn (an amount that
  * cannot be read counts as unlimited). A domain chain other than the session
- * chain is danger too. Other typed data keeps level 'none', so the screen
- * behaves as before for it.
+ * chain is danger too. Typed data of a kind the wallet does not know is warn,
+ * with its type and contract shown. A param that cannot be read is blocked:
+ * parseEvmTypedDataParam is the one reading shared with EVMChain.signTypedData,
+ * so the screen and the signature always come from the same data.
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -20,6 +22,13 @@ const PERMIT2_BATCH_TRANSFER_TYPES = [
   'PermitBatchTransferFrom',
   'PermitBatchWitnessTransferFrom',
 ];
+// ERC-3009: a signature that moves `value` from the signer to `to` once.
+const TRANSFER_AUTHORIZATION_TYPES = [
+  'TransferWithAuthorization',
+  'ReceiveWithAuthorization',
+];
+const V1_ROW_LIMIT = 20;
+const V1_VALUE_LIMIT = 200;
 
 // A JSON number is converted directly: String(1e60) is "1e+60", which BigInt
 // rejects, but the signer encodes the number as 10^60.
@@ -66,19 +75,48 @@ const describeTime = seconds => {
   return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 };
 
-const parseTypedData = signTypeData => {
-  try {
-    const data =
-      typeof signTypeData === 'string'
-        ? JSON.parse(signTypeData)
-        : signTypeData;
-    return data && typeof data === 'object' && !Array.isArray(data)
-      ? data
-      : null;
-  } catch (e) {
+const isPlainObject = value =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * The one reading of an eth_signTypedData(_v3/_v4) param, used by the review,
+ * the request screen and EVMChain.signTypedData. Accepts a JSON string or a
+ * plain object. Returns {data, version} or null when it cannot be read:
+ *   V4 – an object with types, primaryType or domain (EIP-712);
+ *   V1 – a JSON string holding the legacy list of {type, name, value}.
+ * Anything else (a list passed as the param itself, a number, an object
+ * without EIP-712 fields) is not typed data and is never signed.
+ */
+export const parseEvmTypedDataParam = raw => {
+  let data = raw;
+  if (typeof raw === 'string') {
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {
+      return null;
+    }
+  } else if (!isPlainObject(raw)) {
     return null;
   }
+  if (isPlainObject(data)) {
+    return data.types || data.primaryType || data.domain
+      ? {data, version: 'V4'}
+      : null;
+  }
+  const isLegacyList =
+    Array.isArray(data) &&
+    data.length > 0 &&
+    data.every(
+      item =>
+        isPlainObject(item) &&
+        typeof item.type === 'string' &&
+        typeof item.name === 'string',
+    );
+  return isLegacyList ? {data, version: 'V1'} : null;
 };
+
+const clip = text =>
+  text.length > V1_VALUE_LIMIT ? `${text.slice(0, V1_VALUE_LIMIT)}…` : text;
 
 const hasOwn = (object, key) =>
   Object.prototype.hasOwnProperty.call(object, key);
@@ -163,8 +201,33 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
       result.reasons.push(reason);
     }
   };
-  const data = parseTypedData(signTypeData);
-  if (!data) {
+  const parsed = parseEvmTypedDataParam(signTypeData);
+  if (!parsed) {
+    return {
+      ...result,
+      level: 'danger',
+      kind: 'unreadable',
+      blocked: true,
+      reasons: ['This request could not be read, so it cannot be signed.'],
+    };
+  }
+  const {data} = parsed;
+  if (parsed.version === 'V1') {
+    result.kind = 'typedDataV1';
+    data.slice(0, V1_ROW_LIMIT).forEach(item =>
+      result.rows.push({
+        label: clip(item.name),
+        value: clip(
+          typeof item.value === 'string'
+            ? item.value
+            : JSON.stringify(item.value) ?? String(item.value),
+        ),
+      }),
+    );
+    raise(
+      'warn',
+      'This site uses an older signing format. Check every value before you approve.',
+    );
     return result;
   }
   const domain = data.domain || {};
@@ -332,6 +395,38 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
     raise(
       'danger',
       'This signature creates a marketplace order that can sell items from your wallet. Check what you give and what is paid to you.',
+    );
+  } else if (TRANSFER_AUTHORIZATION_TYPES.includes(primaryType)) {
+    result.kind = 'permitTransfer';
+    const receiver = message.to;
+    result.rows.push(
+      {label: 'To', value: String(receiver)},
+      {label: 'Token', value: String(tokenLabel)},
+      {label: 'Amount', value: describeAmount(message.value)},
+      {
+        label: 'Signature valid until',
+        value: describeTime(message.validBefore),
+      },
+    );
+    if (isUnlimited(message.value)) {
+      raise(
+        'danger',
+        `Moves all of this token from your wallet to ${receiver}, without another approval.`,
+      );
+    } else {
+      raise(
+        'warn',
+        `Moves this amount of the token from your wallet to ${receiver} once, without another approval.`,
+      );
+    }
+  } else {
+    result.rows.push({label: 'Type', value: String(primaryType)});
+    if (domain.verifyingContract || domain.name) {
+      result.rows.push({label: 'For', value: String(tokenLabel)});
+    }
+    raise(
+      'warn',
+      'The wallet does not recognise this kind of signature. Sign it only if you trust this site.',
     );
   }
   return result;

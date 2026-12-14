@@ -240,4 +240,77 @@ describe('EVMChain WalletConnect signers', () => {
       expect(res).toBe(HASH);
     });
   });
+
+  // The signer reads the typed-data param through the review's parser, so it
+  // signs only what the review screen could read.
+  describe('signTypedData (eth_signTypedData)', () => {
+    const KEY = '0x' + '11'.repeat(32);
+    const typed = {
+      types: {EIP712Domain: [], Mail: [{name: 'contents', type: 'string'}]},
+      primaryType: 'Mail',
+      domain: {chainId: 1},
+      message: {contents: 'Hello'},
+    };
+    const {signTypedData: metamaskSign} = require('@metamask/eth-sig-util');
+
+    beforeEach(() => {
+      metamaskSign.mockReset();
+      metamaskSign.mockReturnValue('0xsigned');
+    });
+
+    it('signs JSON text and the same object identically, as V4', async () => {
+      const chain = loadChain();
+      await chain.signTypedData({
+        privateKey: KEY,
+        signTypeData: JSON.stringify(typed),
+      });
+      await chain.signTypedData({privateKey: KEY, signTypeData: typed});
+      expect(metamaskSign).toHaveBeenCalledTimes(2);
+      const [first, second] = metamaskSign.mock.calls.map(call => call[0]);
+      expect(first.version).toBe('V4');
+      expect(first.data).toEqual(typed);
+      expect(second.data).toEqual(first.data);
+      expect(second.version).toBe(first.version);
+    });
+
+    it('signs the older list format as V1', async () => {
+      const legacy = [{type: 'string', name: 'Message', value: 'Hi'}];
+      await loadChain().signTypedData({
+        privateKey: KEY,
+        signTypeData: JSON.stringify(legacy),
+      });
+      expect(metamaskSign.mock.calls[0][0]).toMatchObject({
+        data: legacy,
+        version: 'V1',
+      });
+    });
+
+    it('refuses a param wrapped in a list, or one it cannot read', async () => {
+      const chain = loadChain();
+      for (const signTypeData of [
+        [JSON.stringify(typed)],
+        [typed],
+        '{not json',
+        '{}',
+        7,
+        undefined,
+      ]) {
+        await expect(
+          chain.signTypedData({privateKey: KEY, signTypeData}),
+        ).rejects.toMatch(/could not be read/);
+      }
+      expect(metamaskSign).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('personalSign (personal_sign / eth_sign)', () => {
+    it('refuses a message that is not text', async () => {
+      const chain = loadChain();
+      for (const signTypeData of [[1, 2, 3], {0: 1, length: 1}, 7, null]) {
+        await expect(
+          chain.personalSign({privateKey: '0xkey', signTypeData}),
+        ).rejects.toMatch(/must be text/);
+      }
+    });
+  });
 });

@@ -15,6 +15,7 @@ import gasOracleAbi from 'dok-wallet-blockchain-networks/abis/opbnb_gas_oracle.j
 import BigNumber from 'bignumber.js';
 import erc1155Abi from 'dok-wallet-blockchain-networks/abis/erc1155.json';
 import {EvmServices} from 'dok-wallet-blockchain-networks/service/evmServices';
+import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
   getFreeRPCUrl,
   getPremiumRPCUrl,
@@ -1956,6 +1957,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       retryFunc(async evmProvider => {
         try {
           const message = signTypeData;
+          // Only text is signed: a hex string as raw bytes, any other string
+          // as UTF-8 (the same reading as evmSignReview on the screen).
+          if (typeof message !== 'string') {
+            throw new Error('The message to sign must be text');
+          }
           const walletSigner = new ethers.Wallet(privateKey).connect(
             evmProvider,
           );
@@ -1981,18 +1987,16 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         if (buffer.length !== 32) {
           throw new Error('Invalid private key length for sign typed data');
         }
-        const parseData = JSON.parse(signTypeData);
-        let version = 'v1';
-        if (
-          typeof parseData === 'object' &&
-          (parseData.types || parseData.primaryType || parseData.domain)
-        ) {
-          version = 'v4';
+        // The same reading as the review screen (evmTypedDataReview), so
+        // what is signed is what was shown.
+        const parsed = parseEvmTypedDataParam(signTypeData);
+        if (!parsed) {
+          throw new Error('Typed data could not be read');
         }
         return metamaskSignTypedData({
           privateKey: buffer,
-          data: parseData,
-          version: version.toUpperCase(),
+          data: parsed.data,
+          version: parsed.version,
         });
       } catch (e) {
         const {reason} = await errorDecoder.decode(e);

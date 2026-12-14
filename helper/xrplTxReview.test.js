@@ -8,7 +8,9 @@
 import {
   extractXrplTxJson,
   getXrplTakeoverReason,
+  getXrplUnreadableTypeReason,
   reviewXrplRequest,
+  XRPL_TRANSACTION_TYPE_NAMES,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
 const ACCOUNT = 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe';
@@ -184,5 +186,89 @@ describe('reviewXrplRequest', () => {
 
   it('flags a request without a transaction type as danger', () => {
     expect(reviewXrplRequest({}).level).toBe('danger');
+  });
+});
+
+// The ledger format takes a transaction type as its code as well as its name;
+// both are signed as the same bytes, so a code is checked as its name.
+describe('a transaction type given as its code', () => {
+  it('turns a known code into its name and leaves the request object alone', () => {
+    const original = {tx_json: {TransactionType: 0, Amount: '1'}};
+    expect(extractXrplTxJson(original)).toEqual({
+      TransactionType: 'Payment',
+      Amount: '1',
+    });
+    expect(original.tx_json.TransactionType).toBe(0);
+    expect(extractXrplTxJson({TransactionType: '12'}).TransactionType).toBe(
+      'SignerListSet',
+    );
+    const named = {TransactionType: 'Payment'};
+    expect(extractXrplTxJson(named)).toBe(named);
+  });
+
+  it('blocks SetRegularKey and SignerListSet sent by code', () => {
+    const regularKey = reviewXrplRequest(
+      request({TransactionType: 5, RegularKey: OTHER}),
+    );
+    expect(regularKey.blocked).toBe(true);
+    expect(regularKey.reasons[0]).toMatch(/SetRegularKey/);
+    const signers = reviewXrplRequest(
+      request({
+        TransactionType: 12,
+        SignerQuorum: 1,
+        SignerEntries: [{SignerEntry: {Account: OTHER, SignerWeight: 1}}],
+      }),
+    );
+    expect(signers.blocked).toBe(true);
+    expect(
+      getXrplTakeoverReason(
+        extractXrplTxJson({TransactionType: 5, RegularKey: OTHER}),
+      ),
+    ).toMatch(/SetRegularKey/);
+  });
+
+  it('reviews a payment sent by code like one sent by name', () => {
+    const byCode = reviewXrplRequest(
+      request({TransactionType: 0, Amount: '1500000', Destination: OTHER}),
+    );
+    const byName = reviewXrplRequest(
+      request({
+        TransactionType: 'Payment',
+        Amount: '1500000',
+        Destination: OTHER,
+      }),
+    );
+    expect(byCode).toEqual(byName);
+    expect(byCode.level).toBe('none');
+  });
+
+  it('blocks a type that is neither a name nor a known code', () => {
+    for (const TransactionType of [
+      9999,
+      -1,
+      5.5,
+      ['Payment'],
+      {name: 'Payment'},
+      true,
+    ]) {
+      const review = reviewXrplRequest(request({TransactionType}));
+      expect(review.blocked).toBe(true);
+      expect(review.level).toBe('danger');
+      expect(
+        getXrplUnreadableTypeReason(extractXrplTxJson({TransactionType})),
+      ).toMatch(/does not name/);
+    }
+    expect(
+      getXrplUnreadableTypeReason({TransactionType: 'Payment'}),
+    ).toBeNull();
+    expect(getXrplUnreadableTypeReason({})).toBeNull();
+  });
+
+  it('does not read codes through inherited object keys', () => {
+    expect(
+      extractXrplTxJson({TransactionType: 'constructor'}).TransactionType,
+    ).toBe('constructor');
+    expect(XRPL_TRANSACTION_TYPE_NAMES[5]).toBe('SetRegularKey');
+    expect(XRPL_TRANSACTION_TYPE_NAMES[12]).toBe('SignerListSet');
   });
 });

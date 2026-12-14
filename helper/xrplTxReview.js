@@ -33,13 +33,111 @@ const KNOWN_TYPES = [
 const NFT_OFFER_TYPES = ['NFTokenCreateOffer', 'NFTokenAcceptOffer'];
 const TF_SELL_NFTOKEN = 1;
 
-// The tx JSON a WalletConnect request carries; RippleChain signs this object.
-export const extractXrplTxJson = data => {
+// XRPL transaction type codes (ripple-binary-codec definitions). The ledger
+// format accepts a type as its code as well as its name, and both encode to
+// the same bytes, so a code is turned into its name before anything is checked.
+export const XRPL_TRANSACTION_TYPE_NAMES = Object.freeze({
+  0: 'Payment',
+  1: 'EscrowCreate',
+  2: 'EscrowFinish',
+  3: 'AccountSet',
+  4: 'EscrowCancel',
+  5: 'SetRegularKey',
+  6: 'NickNameSet',
+  7: 'OfferCreate',
+  8: 'OfferCancel',
+  9: 'Contract',
+  10: 'TicketCreate',
+  11: 'TicketCancel',
+  12: 'SignerListSet',
+  13: 'PaymentChannelCreate',
+  14: 'PaymentChannelFund',
+  15: 'PaymentChannelClaim',
+  16: 'CheckCreate',
+  17: 'CheckCash',
+  18: 'CheckCancel',
+  19: 'DepositPreauth',
+  20: 'TrustSet',
+  21: 'AccountDelete',
+  22: 'SetHook',
+  25: 'NFTokenMint',
+  26: 'NFTokenBurn',
+  27: 'NFTokenCreateOffer',
+  28: 'NFTokenCancelOffer',
+  29: 'NFTokenAcceptOffer',
+  30: 'Clawback',
+  31: 'AMMClawback',
+  35: 'AMMCreate',
+  36: 'AMMDeposit',
+  37: 'AMMWithdraw',
+  38: 'AMMVote',
+  39: 'AMMBid',
+  40: 'AMMDelete',
+  41: 'XChainCreateClaimID',
+  42: 'XChainCommit',
+  43: 'XChainClaim',
+  44: 'XChainAccountCreateCommit',
+  45: 'XChainAddClaimAttestation',
+  46: 'XChainAddAccountCreateAttestation',
+  47: 'XChainModifyBridge',
+  48: 'XChainCreateBridge',
+  49: 'DIDSet',
+  50: 'DIDDelete',
+  51: 'OracleSet',
+  52: 'OracleDelete',
+  53: 'LedgerStateFix',
+  54: 'MPTokenIssuanceCreate',
+  55: 'MPTokenIssuanceDestroy',
+  56: 'MPTokenIssuanceSet',
+  57: 'MPTokenAuthorize',
+  58: 'CredentialCreate',
+  59: 'CredentialAccept',
+  60: 'CredentialDelete',
+  61: 'NFTokenModify',
+  62: 'PermissionedDomainSet',
+  63: 'PermissionedDomainDelete',
+  64: 'DelegateSet',
+  65: 'VaultCreate',
+  66: 'VaultSet',
+  67: 'VaultDelete',
+  68: 'VaultDeposit',
+  69: 'VaultWithdraw',
+  70: 'VaultClawback',
+  71: 'Batch',
+  74: 'LoanBrokerSet',
+  75: 'LoanBrokerDelete',
+  76: 'LoanBrokerCoverDeposit',
+  77: 'LoanBrokerCoverWithdraw',
+  78: 'LoanBrokerCoverClawback',
+  80: 'LoanSet',
+  81: 'LoanDelete',
+  82: 'LoanManage',
+  84: 'LoanPay',
+  100: 'EnableAmendment',
+  101: 'SetFee',
+  102: 'UNLModify',
+});
+
+const hasOwn = (object, key) =>
+  Object.prototype.hasOwnProperty.call(object, key);
+
+// The type as its name: a name stays as given, a known code becomes its name,
+// anything else is returned unchanged (and is then not a readable type).
+const toXrplTypeName = type => {
+  const isCode =
+    (typeof type === 'number' && Number.isInteger(type)) ||
+    (typeof type === 'string' && /^\d+$/.test(type));
+  return isCode && hasOwn(XRPL_TRANSACTION_TYPE_NAMES, String(Number(type)))
+    ? XRPL_TRANSACTION_TYPE_NAMES[String(Number(type))]
+    : type;
+};
+
+const pickXrplTxJson = data => {
   if (!data) {
     return {};
   }
   if (Array.isArray(data)) {
-    return extractXrplTxJson(data[0]);
+    return pickXrplTxJson(data[0]);
   }
   if (data.tx_json) {
     return data.tx_json;
@@ -48,6 +146,26 @@ export const extractXrplTxJson = data => {
     return data.transaction;
   }
   return data;
+};
+
+// The tx JSON a WalletConnect request carries, with its type as a name;
+// RippleChain signs this object.
+export const extractXrplTxJson = data => {
+  const tx = pickXrplTxJson(data);
+  if (!tx || typeof tx !== 'object' || !hasOwn(tx, 'TransactionType')) {
+    return tx;
+  }
+  const name = toXrplTypeName(tx.TransactionType);
+  return name === tx.TransactionType ? tx : {...tx, TransactionType: name};
+};
+
+// A type that is present but is not a name (an unknown code, a list, an
+// object) cannot be checked, so it is never signed.
+export const getXrplUnreadableTypeReason = tx => {
+  const type = tx?.TransactionType;
+  return type === undefined || type === null || typeof type === 'string'
+    ? null
+    : 'This request does not name its XRP Ledger transaction type.';
 };
 
 export const getXrplTakeoverReason = tx => {
@@ -89,6 +207,12 @@ export const reviewXrplRequest = signTypeData => {
   try {
     const tx = extractXrplTxJson(signTypeData?.transaction);
     const type = tx?.TransactionType;
+    const unreadableType = getXrplUnreadableTypeReason(tx);
+    if (unreadableType) {
+      result.blocked = true;
+      raise('danger', `${unreadableType} It cannot be signed.`);
+      return result;
+    }
     if (!type) {
       raise('danger', 'This XRP Ledger transaction could not be read.');
       return result;

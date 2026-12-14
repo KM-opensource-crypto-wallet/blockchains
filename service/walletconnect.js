@@ -34,6 +34,10 @@ import {
   isRiskyVerifyStatus,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {logWalletConnectEvent} from 'utils/logger';
+import {
+  getWalletConnectParamsError,
+  WALLET_CONNECT_INVALID_PARAMS_CODE,
+} from 'dok-wallet-blockchain-networks/helper/walletConnectParams';
 
 let walletConnectSubscribe = false;
 
@@ -354,6 +358,43 @@ export const subscribeWalletConnectEvent = () => {
               code: -32601,
               message: `Method ${request?.method} not supported`,
               data: {method: request?.method, chainId: params?.chainId},
+            },
+          },
+        });
+        return;
+      }
+
+      // Params the signer could not read the way the screen shows them are
+      // answered before any UI opens (JSON-RPC -32602, "Invalid params").
+      const paramsError = getWalletConnectParamsError(
+        request?.method,
+        request?.params,
+      );
+      if (paramsError) {
+        logWalletConnectEvent('warn', 'session_request.invalid_params', {
+          method: request?.method,
+          chainId: params?.chainId,
+          topic,
+          requestId: id,
+          peerName: peerMeta?.name,
+          peerUrl: peerMeta?.url,
+        });
+        showToast({
+          type: 'errorToast',
+          title: 'Request not valid',
+          message: `${
+            peerMeta?.name || 'The dApp'
+          } sent a request this wallet could not read.`,
+        });
+        await walletConnect.respondSessionRequest({
+          topic,
+          response: {
+            id,
+            jsonrpc: '2.0',
+            error: {
+              code: WALLET_CONNECT_INVALID_PARAMS_CODE,
+              message: paramsError,
+              data: {method: request?.method},
             },
           },
         });
