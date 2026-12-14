@@ -17,9 +17,9 @@ import {
   isWalletKeyOpen,
   loadSealedWallets,
   openWallet,
+  prepareHiddenWalletsForUnlock,
   resetHiddenWalletVault,
   sealWallet,
-  withoutSealedHiddenWallets,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import {VAULT_ERROR_CODES} from 'dok-wallet-blockchain-networks/security/errors';
 
@@ -195,16 +195,80 @@ describe('hidden wallet keys', () => {
     // A new session: nothing is open; sign-in puts back the visible wallets.
     resetHiddenWalletVault();
     loadSealedWallets(stored);
-    const restored = withoutSealedHiddenWallets(
+    const {payload: restored, relock} = await prepareHiddenWalletsForUnlock(
       stored,
       store.getState().wallets.allWallets,
     );
+    expect(relock).toEqual([]);
     expect(restored.wallets.b.privateKey).toBeUndefined();
     await expect(openWallet('b', '0000')).rejects.toMatchObject({
       code: VAULT_ERROR_CODES.INVALID_PASSWORD,
     });
     const opened = await openWallet('b', '4321');
     expect(opened.privateKey).toBe(HEX(7));
+  });
+
+  it('a wallet left revealed across a restart keeps its sealing', async () => {
+    await hide();
+    const opened = await openWallet('b', '4321');
+    store.dispatch(
+      wallets.actions.setWallets([
+        shown,
+        {
+          ...secret,
+          ...opened,
+          coins: secret.coins,
+          hideSettings: store.getState().wallets.allWallets[1].hideSettings,
+        },
+      ]),
+    );
+    store.dispatch(
+      wallets.actions.setWalletRevealed({clientId: 'b', isHidden: false}),
+    );
+    await flushAll(sync);
+    const beforeRestart = await vault.readSecrets();
+    expect(beforeRestart.openKeys.b).toBeDefined();
+
+    // Restart: memory empty; sign-in reopens the key from the vault.
+    resetHiddenWalletVault();
+    loadSealedWallets(beforeRestart);
+    const {relock} = await prepareHiddenWalletsForUnlock(
+      beforeRestart,
+      store.getState().wallets.allWallets,
+    );
+    expect(relock).toEqual([]);
+    expect(isWalletKeyOpen('b')).toBe(true);
+    sync.markSynced(beforeRestart);
+
+    // A new key while revealed, then hidden again without the code.
+    store.dispatch(
+      wallets.actions.setCoinKey({
+        clientId: 'b',
+        coin: {
+          chain_name: 'tron',
+          symbol: 'TRX',
+          address: 'T1',
+          privateKey: HEX(9),
+        },
+      }),
+    );
+    await flushAll(sync);
+    store.dispatch(
+      wallets.actions.setWalletRevealed({clientId: 'b', isHidden: true}),
+    );
+    await flushAll(sync);
+
+    const stored = await vault.readSecrets();
+    expect(stored.openKeys).toBeUndefined();
+    expect(JSON.stringify(stored.wallets)).not.toContain(HEX(9));
+    expect(
+      store.getState().wallets.allWallets[1].coins[0].privateKey,
+    ).toBeUndefined();
+    resetHiddenWalletVault();
+    loadSealedWallets(stored);
+    const again = await openWallet('b', '4321');
+    expect(again.coins.tron_TRX.privateKey).toBe(HEX(9));
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('hiding again needs no code and keeps the newest keys', async () => {

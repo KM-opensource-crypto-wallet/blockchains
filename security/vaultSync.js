@@ -17,10 +17,13 @@
 // Both apps add `middleware` to their store and call `flush()` when going to
 // background / on pagehide, next to `persistor.flush()`.
 import {
+  adoptSealedWallets,
   applyHiddenWalletsToPayload,
   closeWallet,
+  entryHasKeys,
   forgetWallet,
   isWalletKeyOpen,
+  isWalletSealed,
   resealWallet,
   resetHiddenWalletVault,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
@@ -246,6 +249,8 @@ export const createVaultSync = ({
           payload.wallets[id] = entry;
         }
       }
+      // Sealed copies another tab wrote are kept as well.
+      adoptSealedWallets(stored);
     }
     // Hidden wallets: re-seal the revealed ones, keep only the sealed copy
     // of the hidden ones (security/hiddenWalletVault).
@@ -333,16 +338,27 @@ export const createVaultSync = ({
     predicate: action => HIDING_ACTIONS.includes(action?.type),
     effect: async (action, api) => {
       const wallets = api.getState().wallets?.allWallets || [];
-      const closing = wallets.filter(
-        wallet =>
-          wallet?.hideSettings?.isHidden && isWalletKeyOpen(wallet.clientId),
-      );
+      const closing = wallets.filter(wallet => {
+        if (!wallet?.hideSettings?.isHidden) {
+          return false;
+        }
+        if (isWalletKeyOpen(wallet.clientId)) {
+          return true;
+        }
+        // Sealed, with keys in memory but no open wallet key (another tab
+        // revealed it): its keys leave memory too; its sealed copy stays.
+        return (
+          isWalletSealed(wallet.clientId) &&
+          entryHasKeys(extractVaultPayload([wallet]).wallets[wallet.clientId])
+        );
+      });
       if (!closing.length) {
         return;
       }
       const ids = closing.map(wallet => wallet.clientId);
       try {
         for (const wallet of closing) {
+          // Without an open key this is a no-op.
           await resealWallet(
             wallet.clientId,
             extractVaultPayload([wallet]).wallets[wallet.clientId],
@@ -440,7 +456,7 @@ export const createVaultSync = ({
       // The plain part only: when memory differs from it (a hidden wallet's
       // plain keys left from a write made while it was shown), the next
       // write runs and drops them; otherwise it is skipped as before.
-      const {sealed: _sealed, ...plain} = payload || {};
+      const {sealed: _sealed, openKeys: _openKeys, ...plain} = payload || {};
       lastPlain = JSON.stringify(plain);
       carried = {...(carryForward || {})};
     },

@@ -13,11 +13,16 @@
  *  - a wallet hidden before this existed keeps its plain entry until it is
  *    revealed with its code once (only the user knows the code).
  *
- * Every step keeps either the plain entry or a sealed entry as fresh as it:
- * a sealed entry is only trusted while it was re-sealed in the same write as
- * any plain entry next to it; a write that holds plain keys it could not
- * re-seal (no wallet key open) drops the sealed copy instead of letting it
- * go stale. Pure module state; never written anywhere but the vault payload.
+ * While a wallet is revealed its plain keys are in the vault anyway, so its
+ * open wallet key is written next to them (`openKeys[clientId]`, inside the
+ * vault payload, which the main password protects): after a restart the key
+ * is checked against the sealed copy and reopened, and sealing keeps going.
+ * The key is written only with the plain keys, so once hidden neither is.
+ *
+ * Fail closed: a sealed copy is never dropped because memory holds plain
+ * keys it cannot re-seal, and at unlock a sealed wallet whose key cannot be
+ * reopened is hidden again (its code reveals it). Pure module state; never
+ * written anywhere but the vault payload.
  */
 import {
   decryptHiddenWalletEntry,
@@ -26,7 +31,11 @@ import {
   unwrapDek,
   wrapDek,
 } from 'dok-wallet-blockchain-networks/security/vaultCore';
-import {zeroBytes} from 'dok-wallet-blockchain-networks/security/bytes';
+import {
+  base64Decode,
+  base64Encode,
+  zeroBytes,
+} from 'dok-wallet-blockchain-networks/security/bytes';
 
 let sealed = {};
 const openKeys = new Map();
@@ -147,53 +156,116 @@ export const forgetWallet = clientId => {
 };
 
 /**
+ * Web, several tabs: sealed copies another tab wrote that this tab does not
+ * have yet are kept in this tab's writes too.
+ */
+export const adoptSealedWallets = stored => {
+  if (!isPlainObject(stored?.sealed)) {
+    return;
+  }
+  for (const [clientId, entry] of Object.entries(stored.sealed)) {
+    if (!sealed[clientId] && entry?.wrap && entry?.blob) {
+      sealed[clientId] = entry;
+    }
+  }
+};
+
+/**
  * Before each vault write: re-seal revealed wallets from their latest plain
- * entry, keep only the sealed copy of hidden ones, and add the sealed map.
- * A plain entry with keys that cannot be re-sealed (no open key) means the
- * sealed copy may be older: it is dropped and the plain entry is kept.
- * `payload` is not changed; the result is a new payload.
+ * entry and add the sealed map, plus the open key of each wallet whose plain
+ * keys are written (see the top of this file). A plain entry with keys and
+ * no open key keeps its sealed copy: memory drops such keys when the wallet
+ * hides, and unlock hides such a wallet again. `payload` is not changed; the
+ * result is a new payload.
  */
 export const applyHiddenWalletsToPayload = async payload => {
   const wallets = {...(payload?.wallets || {})};
+  const written = {};
   for (const clientId of Object.keys(sealed)) {
     const plain = wallets[clientId];
-    if (!entryHasKeys(plain)) {
+    if (!entryHasKeys(plain) || !openKeys.has(clientId)) {
       continue;
     }
-    if (openKeys.has(clientId)) {
-      await resealWallet(clientId, plain);
-    } else {
-      delete sealed[clientId];
-    }
+    await resealWallet(clientId, plain);
+    written[clientId] = base64Encode(openKeys.get(clientId));
   }
   const out = {...payload, wallets};
+  delete out.sealed;
+  delete out.openKeys;
   if (Object.keys(sealed).length) {
     out.sealed = {...sealed};
-  } else {
-    delete out.sealed;
+  }
+  if (Object.keys(written).length) {
+    out.openKeys = written;
   }
   return out;
 };
 
+// The stored open key of a revealed wallet, if it really opens its sealed
+// copy (AES-GCM fails on any other key).
+const reopenKey = async (clientId, stored) => {
+  if (typeof stored !== 'string' || !sealed[clientId]) {
+    return false;
+  }
+  let walletKey;
+  try {
+    walletKey = base64Decode(stored);
+    await decryptHiddenWalletEntry(walletKey, sealed[clientId].blob);
+  } catch (error) {
+    if (walletKey) {
+      zeroBytes(walletKey);
+    }
+    return false;
+  }
+  closeKey(clientId);
+  openKeys.set(clientId, walletKey);
+  return true;
+};
+
 /**
- * At unlock: the payload to put back into memory. A hidden wallet with a
- * sealed entry gets nothing (its keys stay sealed), also when the vault
- * still has its plain entry from a write made while it was revealed: that
- * write re-sealed the same keys.
+ * At unlock, after loadSealedWallets: what goes back into memory.
+ *  - a revealed wallet whose stored open key opens its sealed copy: its
+ *    keys, and its key is open again;
+ *  - a wallet whose hiding was removed: its plain keys; the sealed copy goes;
+ *  - any other sealed wallet: only its code's check values. `relock` lists
+ *    the ones shown as revealed: the caller hides them again.
+ * `payload` is not changed.
  */
-export const withoutSealedHiddenWallets = (payload, allWallets) => {
-  const hidden = new Set(
+export const prepareHiddenWalletsForUnlock = async (payload, allWallets) => {
+  const byId = new Map(
     (Array.isArray(allWallets) ? allWallets : [])
-      .filter(wallet => wallet?.hideSettings?.isHidden)
-      .map(wallet => wallet.clientId),
+      .filter(wallet => wallet?.clientId)
+      .map(wallet => [wallet.clientId, wallet]),
   );
   const wallets = {...(payload?.wallets || {})};
-  for (const clientId of Object.keys(payload?.sealed || {})) {
-    if (hidden.has(clientId) && wallets[clientId]) {
+  const relock = [];
+  for (const clientId of Object.keys(sealed)) {
+    const wallet = byId.get(clientId);
+    const plain = wallets[clientId];
+    if (wallet && !wallet.hideSettings && entryHasKeys(plain)) {
+      forgetWallet(clientId);
+      continue;
+    }
+    const revealed = Boolean(
+      wallet?.hideSettings && !wallet.hideSettings.isHidden,
+    );
+    if (
+      revealed &&
+      entryHasKeys(plain) &&
+      (await reopenKey(clientId, payload?.openKeys?.[clientId]))
+    ) {
+      continue;
+    }
+    if (plain) {
       // The code's check values stay: they are what reveals the wallet.
-      const {hideSettings} = wallets[clientId];
+      const {hideSettings} = plain;
       wallets[clientId] = hideSettings ? {hideSettings} : {};
     }
+    if (revealed) {
+      relock.push(clientId);
+    }
   }
-  return {...payload, wallets};
+  const out = {...payload, wallets};
+  delete out.openKeys;
+  return {payload: out, relock};
 };

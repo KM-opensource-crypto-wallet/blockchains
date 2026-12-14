@@ -27,8 +27,9 @@ import {
   openWallet,
   resetHiddenWalletVault,
   rewrapWallet,
+  adoptSealedWallets,
+  prepareHiddenWalletsForUnlock,
   sealWallet,
-  withoutSealedHiddenWallets,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 
 const ENTRY = {phrase: 'abandon '.repeat(11) + 'about', coins: {}};
@@ -77,13 +78,26 @@ describe('hiddenWalletVault', () => {
     await expect(openWallet('w', '1234')).resolves.toEqual(NEWER);
   });
 
-  it('drops a sealed copy that could go stale (plain keys, no open key)', async () => {
+  it('never drops a sealed copy for plain keys it cannot re-seal', async () => {
     await sealWallet('w', ENTRY, '1234');
     closeWallet('w');
     const out = await applyHiddenWalletsToPayload({v: 1, wallets: {w: NEWER}});
-    expect(out.sealed).toBeUndefined();
-    expect(out.wallets.w).toEqual(NEWER);
-    expect(isWalletSealed('w')).toBe(false);
+    expect(Object.keys(out.sealed)).toEqual(['w']);
+    expect(out.openKeys).toBeUndefined();
+    expect(isWalletSealed('w')).toBe(true);
+  });
+
+  it('writes the open key only next to the plain keys of a revealed wallet', async () => {
+    await sealWallet('w', ENTRY, '1234');
+    const revealed = await applyHiddenWalletsToPayload({
+      v: 1,
+      wallets: {w: NEWER},
+    });
+    expect(typeof revealed.openKeys.w).toBe('string');
+    // Hidden again: memory has no keys for it, so the key is not written.
+    const hidden = await applyHiddenWalletsToPayload({v: 1, wallets: {w: {}}});
+    expect(hidden.openKeys).toBeUndefined();
+    expect(Object.keys(hidden.sealed)).toEqual(['w']);
   });
 
   it('a new code opens it, the old one no longer does', async () => {
@@ -96,24 +110,89 @@ describe('hiddenWalletVault', () => {
     await expect(openWallet('w', '9999')).resolves.toEqual(ENTRY);
   });
 
-  it('at unlock, a hidden sealed wallet gets nothing back, a revealed one does', () => {
-    const payload = {
+  it('after a restart, a revealed wallet gets its keys and its key back', async () => {
+    await sealWallet('w', ENTRY, '1234');
+    const stored = await applyHiddenWalletsToPayload({
+      v: 1,
+      wallets: {w: {...ENTRY, hideSettings: {secretCodeHash: 'h'}}},
+    });
+    resetHiddenWalletVault();
+    loadSealedWallets(stored);
+    const {payload, relock} = await prepareHiddenWalletsForUnlock(stored, [
+      {clientId: 'w', hideSettings: {isHidden: false}},
+    ]);
+    expect(relock).toEqual([]);
+    expect(payload.wallets.w.phrase).toBe(ENTRY.phrase);
+    expect(payload.openKeys).toBeUndefined();
+    expect(isWalletKeyOpen('w')).toBe(true);
+    // Re-sealing with the reopened key: the code still opens the result.
+    const next = await applyHiddenWalletsToPayload({v: 1, wallets: {w: NEWER}});
+    resetHiddenWalletVault();
+    loadSealedWallets(next);
+    await expect(openWallet('w', '1234')).resolves.toEqual(NEWER);
+  });
+
+  it('at unlock, hidden wallets and revealed ones without a working key stay sealed', async () => {
+    await sealWallet('hidden', ENTRY, '1234');
+    await sealWallet('noKey', ENTRY, '1234');
+    await sealWallet('badKey', ENTRY, '1234');
+    await sealWallet('unhidden', ENTRY, '1234');
+    const stored = await applyHiddenWalletsToPayload({
       v: 1,
       wallets: {
         hidden: {...ENTRY, hideSettings: {secretCodeHash: 'h'}},
-        shown: ENTRY,
+        noKey: {...ENTRY, hideSettings: {secretCodeHash: 'h'}},
+        badKey: {...ENTRY, hideSettings: {secretCodeHash: 'h'}},
+        unhidden: ENTRY,
         plain: ENTRY,
       },
-      sealed: {hidden: {wrap: {}, blob: {}}, shown: {wrap: {}, blob: {}}},
-    };
-    const out = withoutSealedHiddenWallets(payload, [
+    });
+    delete stored.openKeys.noKey;
+    stored.openKeys.badKey = stored.openKeys.hidden.replace(/^./, c =>
+      c === 'A' ? 'B' : 'A',
+    );
+    resetHiddenWalletVault();
+    loadSealedWallets(stored);
+    const {payload, relock} = await prepareHiddenWalletsForUnlock(stored, [
       {clientId: 'hidden', hideSettings: {isHidden: true}},
-      {clientId: 'shown', hideSettings: {isHidden: false}},
+      {clientId: 'noKey', hideSettings: {isHidden: false}},
+      {clientId: 'badKey', hideSettings: {isHidden: false}},
+      {clientId: 'unhidden'},
       {clientId: 'plain', hideSettings: {isHidden: true}},
     ]);
-    expect(out.wallets.hidden).toEqual({hideSettings: {secretCodeHash: 'h'}});
-    expect(out.wallets.shown).toEqual(ENTRY);
-    expect(out.wallets.plain).toEqual(ENTRY);
+    expect(payload.wallets.hidden).toEqual({
+      hideSettings: {secretCodeHash: 'h'},
+    });
+    expect(payload.wallets.noKey).toEqual({
+      hideSettings: {secretCodeHash: 'h'},
+    });
+    expect(payload.wallets.badKey).toEqual({
+      hideSettings: {secretCodeHash: 'h'},
+    });
+    expect(relock.sort()).toEqual(['badKey', 'noKey']);
+    expect(isWalletKeyOpen('hidden')).toBe(false);
+    expect(isWalletKeyOpen('badKey')).toBe(false);
+    // Hiding removed: plain keys kept, sealed copy gone.
+    expect(payload.wallets.unhidden).toEqual(ENTRY);
+    expect(isWalletSealed('unhidden')).toBe(false);
+    // Never sealed: untouched.
+    expect(payload.wallets.plain).toEqual(ENTRY);
+    // Still openable with the code.
+    await expect(openWallet('noKey', '1234')).resolves.toEqual({
+      ...ENTRY,
+      hideSettings: {secretCodeHash: 'h'},
+    });
+  });
+
+  it('keeps sealed copies another tab wrote', async () => {
+    await sealWallet('mine', ENTRY, '1234');
+    adoptSealedWallets({
+      sealed: {other: {wrap: {x: 1}, blob: {y: 1}}, bad: {}},
+    });
+    expect(isWalletSealed('other')).toBe(true);
+    expect(isWalletSealed('bad')).toBe(false);
+    const out = await applyHiddenWalletsToPayload({v: 1, wallets: {}});
+    expect(Object.keys(out.sealed).sort()).toEqual(['mine', 'other']);
   });
 
   it('forgets a wallet that is no longer hidden, and nothing is open after a reset', async () => {
