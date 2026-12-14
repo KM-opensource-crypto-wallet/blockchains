@@ -7,6 +7,7 @@
  *   npx jest dok-wallet-blockchain-networks/service/walletconnect.sessions.test.js
  */
 import {
+  disconnectAllWalletConnectSessions,
   initWalletConnect,
   reconcileWalletConnectSessions,
   subscribeWalletConnectEvent,
@@ -303,5 +304,34 @@ describe('WalletConnect sessions and prompts', () => {
       expect(kit.disconnectSession.mock.calls[0][0].topic).toBe('topic-old');
       expect(removeWalletConnectSession).not.toHaveBeenCalled();
     });
+  });
+});
+
+// A wipe tells every connected site the wallet is gone.
+describe('disconnectAllWalletConnectSessions', () => {
+  beforeEach(async () => {
+    kit = makeWalletKit();
+    kit.core.pairing.getPairings = jest.fn(() => [{topic: 'p1'}]);
+    WalletKit.init.mockResolvedValue(kit);
+    await initWalletConnect({id: 'project'});
+  });
+
+  it('disconnects every session and pairing', async () => {
+    kit.activeSessions = {t1: {}, t2: {}};
+    await expect(disconnectAllWalletConnectSessions()).resolves.toBe(2);
+    expect(kit.disconnectSession.mock.calls.map(([arg]) => arg.topic)).toEqual([
+      't1',
+      't2',
+    ]);
+    expect(kit.core.pairing.disconnect).toHaveBeenCalledWith({topic: 'p1'});
+  });
+
+  it('never waits longer than the limit and never rejects', async () => {
+    kit.activeSessions = {t1: {}};
+    kit.disconnectSession.mockImplementation(() => new Promise(() => {}));
+    kit.core.pairing.disconnect.mockRejectedValue(new Error('offline'));
+    await expect(
+      disconnectAllWalletConnectSessions({timeoutMs: 10}),
+    ).resolves.toBe(1);
   });
 });

@@ -139,6 +139,47 @@ export const reconcileWalletConnectSessions = ({
   });
 };
 
+/**
+ * Disconnects every dApp session and pairing this device holds, for a wipe:
+ * the sites are told the wallet is gone. Best effort, waits at most
+ * `timeoutMs`; never rejects. Resolves the number of sessions found.
+ */
+export const disconnectAllWalletConnectSessions = async ({
+  timeoutMs = 5000,
+} = {}) => {
+  if (!walletConnect) {
+    return 0;
+  }
+  let topics = [];
+  let pairings = [];
+  try {
+    topics = Object.keys(walletConnect.getActiveSessions() || {});
+    pairings = walletConnect.core?.pairing?.getPairings?.() || [];
+  } catch (e) {
+    return 0;
+  }
+  const work = Promise.allSettled([
+    ...topics.map(topic =>
+      walletConnect.disconnectSession({
+        topic,
+        reason: getSdkError('USER_DISCONNECTED'),
+      }),
+    ),
+    ...pairings.map(pairing =>
+      walletConnect.core.pairing.disconnect({topic: pairing?.topic}),
+    ),
+  ]);
+  let timer;
+  await Promise.race([
+    work,
+    new Promise(resolve => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+  clearTimeout(timer);
+  return topics.length;
+};
+
 export const subscribeWalletConnect = async appSessions => {
   if (walletConnectSubscribe) {
     return;
