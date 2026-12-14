@@ -57,6 +57,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
+import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 import {getLocallySignedEvmTransaction} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
@@ -475,9 +476,34 @@ export const createWalletsBatch = createAsyncThunk(
       return thunkAPI.rejectWithValue(message);
     }
 
+    // Wallets from a backup without a backup password: every address and
+    // key is worked out again from the wallet's own phrase or private key
+    // (helper/restoreRebuild). Backups with a password are taken as they
+    // are: nobody can change them without that password.
+    const prepared = [];
+    const failedWallets = [];
+    let skippedCoins = 0;
+    for (const entry of walletsDataArray) {
+      const {fromLegacyBackup, ...walletData} = entry || {};
+      if (!fromLegacyBackup) {
+        prepared.push(walletData);
+        continue;
+      }
+      const result = await rebuildWalletFromSecret(
+        walletData,
+        (phrase, coin, data) => getCoin(phrase, coin, null, data),
+      );
+      if (!result.wallet) {
+        failedWallets.push({clientId: walletData.clientId});
+        continue;
+      }
+      skippedCoins += result.skippedCoins;
+      prepared.push(result.wallet);
+    }
+
     const reservedNames = new Set([...allWalletsName]);
 
-    const newWallets = walletsDataArray.map(walletData => {
+    const newWallets = prepared.map(walletData => {
       let newWalletName = walletData.walletName;
 
       if (!newWalletName || reservedNames.has(newWalletName)) {
@@ -499,7 +525,8 @@ export const createWalletsBatch = createAsyncThunk(
 
     return {
       newWallets,
-      failedWallets: [],
+      failedWallets,
+      skippedCoins,
     };
   },
 );

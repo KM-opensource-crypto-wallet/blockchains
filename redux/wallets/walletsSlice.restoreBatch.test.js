@@ -1,0 +1,99 @@
+/**
+ * Restoring wallets from a Drive backup: wallets from a backup without a
+ * backup password get their addresses and keys worked out again from their
+ * own phrase; wallets from a password-protected backup are taken as they are.
+ *
+ *   npx jest dok-wallet-blockchain-networks/redux/wallets/walletsSlice.restoreBatch.test.js
+ */
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
+jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
+  getChain: jest.fn(),
+  getCoin: jest.fn(async (phrase, coin) => ({
+    address: `${coin.chain_name}-from-phrase`,
+    privateKey: `pk-${coin.chain_name}-from-phrase`,
+  })),
+  getHashString: jest.fn(),
+}));
+jest.mock('myWallet/wallet.service', () => ({
+  addCustomDeriveAddressToWallet: jest.fn(),
+  addDeriveAddresses: jest.fn(),
+  generateMnemonics: jest.fn(),
+}));
+jest.mock('dok-wallet-blockchain-networks/service/dokApi', () => ({
+  fetchCoinByChainAPI: jest.fn(),
+  fetchCurrenciesAPI: jest.fn(),
+  registerUserAPI: jest.fn(() => Promise.resolve()),
+  reportExchangeTransactionHash: jest.fn(),
+}));
+jest.mock('dok-wallet-blockchain-networks/service/coinMarketCap', () => ({
+  getPrice: jest.fn(() => Promise.resolve({})),
+}));
+jest.mock('utils/scheduledPaymentNotifications', () => ({
+  SCHEDULED_PAYMENT_NOTIFICATION_TYPE: 'scheduledPayment',
+  MAX_PENDING_TRIGGER_NOTIFICATIONS: 50,
+  requestLocalNotificationPermission: jest.fn(),
+  collectPaymentsForReminders: jest.fn(() => []),
+  getReminderSlotUsage: jest.fn(() => ({})),
+  getPaymentIdsWithDisplayedReminders: jest.fn(async () => []),
+  cancelDisplayedRemindersForPayment: jest.fn(),
+  reconcileScheduledPaymentNotifications: jest.fn(),
+  createScheduledPaymentNotification: jest.fn(),
+}));
+
+import {createWalletsBatch} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+
+const OTHER = '0x9999999999999999999999999999999999999999';
+const state = {wallets: {allWallets: [], maxWallet: 100}};
+
+const run = async wallets => {
+  const dispatch = jest.fn();
+  const action = await createWalletsBatch(wallets)(
+    dispatch,
+    () => state,
+    undefined,
+  );
+  return action.payload;
+};
+
+const backupWallet = (clientId, extra = {}) => ({
+  clientId,
+  walletName: `Wallet ${clientId}`,
+  phrase: 'test phrase',
+  coins: [
+    {_id: 'eth', chain_name: 'ethereum', address: OTHER, privateKey: 'pk-x'},
+  ],
+  ...extra,
+});
+
+describe('createWalletsBatch', () => {
+  beforeEach(() => getCoin.mockClear());
+
+  it('rebuilds wallets from a backup without a password', async () => {
+    const {newWallets, failedWallets} = await run([
+      backupWallet('w1', {fromLegacyBackup: true}),
+    ]);
+    expect(failedWallets).toEqual([]);
+    expect(newWallets[0].coins[0]).toMatchObject({
+      address: 'ethereum-from-phrase',
+      privateKey: 'pk-ethereum-from-phrase',
+    });
+    expect(JSON.stringify(newWallets)).not.toContain(OTHER);
+    expect(newWallets[0].fromLegacyBackup).toBeUndefined();
+  });
+
+  it('takes wallets from a password-protected backup as they are', async () => {
+    const {newWallets} = await run([backupWallet('w2')]);
+    expect(newWallets[0].coins[0].address).toBe(OTHER);
+    expect(getCoin).not.toHaveBeenCalled();
+  });
+
+  it('reports a wallet without a phrase or key from such a backup as failed', async () => {
+    const {newWallets, failedWallets} = await run([
+      backupWallet('w3', {fromLegacyBackup: true, phrase: undefined}),
+      backupWallet('w4', {fromLegacyBackup: true}),
+    ]);
+    expect(failedWallets).toEqual([{clientId: 'w3'}]);
+    expect(newWallets.map(wallet => wallet.clientId)).toEqual(['w4']);
+  });
+});
