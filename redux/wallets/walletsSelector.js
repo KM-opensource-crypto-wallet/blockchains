@@ -29,6 +29,14 @@ export const selectVisibleWallets = createSelector(
     (allWallets || []).filter(wallet => !isWalletHiddenAndLocked(wallet)),
 );
 
+// Names of the wallets the user can see. Name checks and default names use
+// these only, so a hidden wallet's name never shows up in a message and a
+// hidden wallet is never counted.
+export const selectVisibleWalletNames = createSelector(
+  [selectVisibleWallets],
+  wallets => wallets.map(wallet => wallet?.walletName).filter(Boolean),
+);
+
 // Extra EVM/Tron/Solana addresses are derived from the recovery phrase, so a
 // wallet imported with a private key has none to offer.
 export const canDeriveAddresses = wallet =>

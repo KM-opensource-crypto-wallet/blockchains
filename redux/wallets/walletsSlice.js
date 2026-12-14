@@ -44,7 +44,6 @@ import {
   getSelectedNftData,
   isWalletHiddenAndLocked,
   selectAllCoinSymbol,
-  selectAllWalletName,
   selectAllWallets,
   selectCoinsForCurrentWallet,
   selectCurrentCoin,
@@ -54,6 +53,7 @@ import {
   selectUserCoins,
   selectVisibleWallets,
   isBatchDelegationExposed,
+  selectVisibleWalletNames,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
@@ -307,7 +307,7 @@ export const createWallet = createAsyncThunk(
   async (walletData, thunkAPI) => {
     //const {walletName, phrase} = walletData;
     const currentState = thunkAPI.getState();
-    const allWalletsName = selectAllWalletName(currentState);
+    const visibleWalletNames = selectVisibleWalletNames(currentState);
     const allWallets = selectAllWallets(currentState);
     const currentWallet = selectCurrentWallet(currentState);
     const isMaxWalletLimitReached = getIsMaxWalletLimitReached(currentState);
@@ -418,16 +418,18 @@ export const createWallet = createAsyncThunk(
       if (allWallets.length === 0 && !newStoreWallet.walletName) {
         newStoreWallet.walletName = 'Main Wallet';
       } else if (
-        allWalletsName.includes(newStoreWallet.walletName) ||
+        visibleWalletNames.includes(newStoreWallet.walletName) ||
         !newStoreWallet.walletName
       ) {
+        // Counted and compared with the visible wallets only, so a default
+        // name never gives away how many wallets are hidden.
         let newWalletName;
         if (allWallets.length) {
-          let newWalletIndex = allWallets.length + 1;
+          let newWalletIndex = visibleWalletNames.length + 1;
           do {
             newWalletName = `Wallet ${newWalletIndex}`;
             newWalletIndex += 1;
-          } while (allWalletsName.includes(newWalletName) === true);
+          } while (visibleWalletNames.includes(newWalletName) === true);
         }
         newStoreWallet.walletName = newWalletName;
       }
@@ -512,7 +514,7 @@ export const createWalletsBatch = createAsyncThunk(
       return thunkAPI.rejectWithValue('Invalid or empty wallets data array');
     }
     const currentState = thunkAPI.getState();
-    const allWalletsName = selectAllWalletName(currentState);
+    const visibleWalletNames = selectVisibleWalletNames(currentState);
     const isMaxWalletLimitReached = getIsMaxWalletLimitReached(currentState);
 
     if (isMaxWalletLimitReached) {
@@ -546,7 +548,9 @@ export const createWalletsBatch = createAsyncThunk(
       prepared.push(result.wallet);
     }
 
-    const reservedNames = new Set([...allWalletsName]);
+    // Visible names only: a restored wallet's name never shows that a hidden
+    // wallet has it.
+    const reservedNames = new Set([...visibleWalletNames]);
 
     const newWallets = prepared.map(walletData => {
       let newWalletName = walletData.walletName;
@@ -3180,6 +3184,12 @@ export const walletsSlice = createSlice({
         console.warn('updateWalletName: rejected empty wallet name');
         return;
       }
+      // A wallet that hid itself again is changed only after it is revealed
+      // with its code (as deleteWallet).
+      if (updateWallet.hideSettings?.isHidden) {
+        console.warn('updateWalletName: refused for a hidden wallet');
+        return;
+      }
       updateWallet.walletName = updateWalletName;
     },
     setCurrentWalletClientId: (state, action) => {
@@ -3702,6 +3712,12 @@ export const walletsSlice = createSlice({
       if (!secretCodeSalt || !secretCodeHash) {
         throw new Error('setWalletHideSettings: missing secret code hash/salt');
       }
+      // A wallet that hid itself again keeps its settings until it is
+      // revealed with its code.
+      if (currentWallet.hideSettings?.isHidden) {
+        console.warn('setWalletHideSettings: refused for a hidden wallet');
+        return;
+      }
       currentWallet.hideSettings = {
         isHidden: true,
         secretCodeSalt,
@@ -3715,6 +3731,12 @@ export const walletsSlice = createSlice({
     },
     clearWalletHideSettings: (state, {payload}) => {
       const currentWallet = getWalletByClientId(state, payload?.clientId);
+      // A wallet that hid itself again is un-hidden only after it is
+      // revealed with its code.
+      if (currentWallet?.hideSettings?.isHidden) {
+        console.warn('clearWalletHideSettings: refused for a hidden wallet');
+        return;
+      }
       if (currentWallet) {
         currentWallet.hideSettings = undefined;
       }

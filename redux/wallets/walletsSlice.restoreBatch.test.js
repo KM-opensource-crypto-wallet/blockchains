@@ -41,9 +41,12 @@ jest.mock('utils/scheduledPaymentNotifications', () => ({
 }));
 
 import {
+  clearWalletHideSettings,
   createWallet,
   createWalletsBatch,
   deleteWallet,
+  setWalletHideSettings,
+  updateWalletName,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 
@@ -140,5 +143,57 @@ describe('deleted wallet ids', () => {
     // A wallet the user creates is still selected, as before.
     const created = walletsReducer(state, fulfilled(false, 'new'));
     expect(created.currentWalletClientId).toBe('new');
+  });
+});
+
+// A wallet that hid itself again is changed only after it is revealed with
+// its code, and hidden wallets never show through names.
+describe('hidden wallets', () => {
+  const start = walletsReducer(undefined, {type: '@@init'});
+  const hidden = {
+    clientId: 'h',
+    walletName: 'Secret',
+    hideSettings: {
+      isHidden: true,
+      secretCodeSalt: 's',
+      secretCodeHash: 'x',
+      relockOption: 'RELAUNCH',
+    },
+  };
+  const state = {
+    ...start,
+    allWallets: [{clientId: 'a', walletName: 'Main Wallet'}, hidden],
+    currentWalletClientId: 'a',
+  };
+
+  beforeEach(() => jest.spyOn(console, 'warn').mockImplementation(() => {}));
+  afterEach(() => console.warn.mockRestore());
+
+  it('refuses rename, new hide settings and un-hiding while hidden', () => {
+    let next = walletsReducer(
+      state,
+      updateWalletName({clientId: 'h', walletName: 'Renamed'}),
+    );
+    next = walletsReducer(
+      next,
+      setWalletHideSettings({
+        clientId: 'h',
+        secretCodeSalt: 'new',
+        secretCodeHash: 'new',
+      }),
+    );
+    next = walletsReducer(next, clearWalletHideSettings({clientId: 'h'}));
+    expect(next.allWallets[1]).toEqual(hidden);
+  });
+
+  it('a restored wallet may take a hidden wallet name, and is not renamed for it', async () => {
+    const action = await createWalletsBatch([
+      {clientId: 'r', walletName: 'Secret', phrase: 'p', coins: []},
+      {clientId: 's', walletName: 'Main Wallet', phrase: 'q', coins: []},
+    ])(jest.fn(), () => ({wallets: state}), undefined);
+    expect(action.payload.newWallets.map(w => w.walletName)).toEqual([
+      'Secret',
+      'Backup Main Wallet',
+    ]);
   });
 });
