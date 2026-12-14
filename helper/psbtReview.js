@@ -11,6 +11,8 @@ import {ensureEccInit} from 'dok-wallet-blockchain-networks/service/bitcoinEcc';
 const MAINNET_GENESIS = '000000000019d6689c085ae165831e93';
 const SIGHASH_SINGLE = 0x03;
 const SIGHASH_BASE_MASK = 0x1f;
+// Base types that commit to every output: DEFAULT (taproot) and ALL.
+const ALL_OUTPUT_BASE_TYPES = [0x00, 0x01];
 // DEFAULT (taproot), ALL, ALL|ANYONECANPAY, SINGLE, SINGLE|ANYONECANPAY. The
 // last two cover the output at the input's own index (marketplace listings).
 const SAFE_SIGHASH_TYPES = [0x00, 0x01, 0x81, 0x03, 0x83];
@@ -210,24 +212,60 @@ const reviewFee = (psbt, indexes, fixedOutputs, ownsScript) => {
         }`
       : 'Set by whoever completes the transaction',
   };
+  // With an open fee, an ALL-type signature (ALL|ANYONECANPAY) still fixes
+  // every output, so what the signed inputs leave can only become fee. With
+  // only SINGLE signatures more outputs can be added, and whoever completes
+  // the transaction can pay that amount to themselves.
+  const outputsFixed =
+    feeFixed ||
+    indexes.some(index =>
+      ALL_OUTPUT_BASE_TYPES.includes(
+        sighashOf(psbt, index) & SIGHASH_BASE_MASK,
+      ),
+    );
+  const extraRow =
+    !feeFixed && left > 0n
+      ? {
+          label: outputsFixed
+            ? 'Your inputs add to the fee'
+            : 'Not assigned to an output',
+          value: `${formatBtc(left)} BTC${
+            unverified === undefined ? '' : ' (not verified)'
+          }`,
+        }
+      : null;
   if (unverified !== undefined) {
     return {
       row,
+      extraRow,
       reason: `The wallet cannot verify the amount of input #${unverified}: the site states it without the previous transaction, so more can leave your wallet than shown.`,
     };
   }
-  if (left <= HIGH_FEE_MIN_SATS || left * 100n <= total * HIGH_FEE_PERCENT) {
-    return {row};
+  if (left <= HIGH_FEE_MIN_SATS) {
+    return {row, extraRow};
+  }
+  if (!outputsFixed) {
+    return {
+      row,
+      extraRow,
+      reason: `Your signature leaves ${formatBtc(
+        left,
+      )} BTC of the inputs you sign without a fixed output. Whoever completes the transaction can take it.`,
+    };
+  }
+  if (left * 100n <= total * HIGH_FEE_PERCENT) {
+    return {row, extraRow};
   }
   return {
     row,
+    extraRow,
     reason: feeFixed
       ? `The network fee is ${formatBtc(
           left,
         )} BTC, more than ${HIGH_FEE_PERCENT}% of the amount being spent.`
-      : `Your signature leaves ${formatBtc(
+      : `The inputs you sign hold ${formatBtc(
           left,
-        )} BTC of the inputs you sign without a fixed output, more than ${HIGH_FEE_PERCENT}% of them. Whoever completes the transaction can take it.`,
+        )} BTC more than the outputs, more than ${HIGH_FEE_PERCENT}% of them. That amount goes to the network fee.`,
   };
 };
 
@@ -275,7 +313,7 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
     };
   });
   const fee = reviewFee(psbt, indexes, fixed, ownsScript);
-  rows.push(fee.row, {
+  rows.push(fee.row, ...(fee.extraRow ? [fee.extraRow] : []), {
     label: 'Inputs you sign',
     value: `${indexes.length} (${indexes.map(i => `#${i}`).join(', ')})`,
   });

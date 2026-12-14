@@ -11,6 +11,9 @@ import {getBytes, sha256} from 'ethers';
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const UNLIMITED = 2n ** 128n;
 const TAKEOVER_TYPES = ['AccountPermissionUpdateContract'];
+// The most a contract call may burn in fees. The wallet's own token sends use
+// up to 1,000 TRX; a higher limit is unusual.
+const HIGH_FEE_LIMIT_SUN = 1000000000n;
 // Staking and resource management: they never move funds to another owner.
 const RESOURCE_TYPES = [
   'FreezeBalanceContract',
@@ -109,6 +112,31 @@ export const reviewTronTransaction = tx => {
   if (takeover) {
     result.blocked = true;
     raise('danger', `${takeover} It cannot be signed.`);
+  }
+  // fee_limit caps what a contract call may burn; other types have none.
+  const feeLimit = tx?.raw_data?.fee_limit;
+  if (feeLimit !== undefined && feeLimit !== null) {
+    try {
+      const limit = BigInt(feeLimit);
+      result.rows.push({
+        label: 'Fee limit',
+        value: `up to ${formatTrx(limit)}`,
+      });
+      if (limit > HIGH_FEE_LIMIT_SUN) {
+        raise(
+          'warn',
+          `This transaction may use up to ${formatTrx(
+            limit,
+          )} in network fees. That is higher than usual.`,
+        );
+      }
+    } catch (e) {
+      result.rows.push({label: 'Fee limit', value: 'Unknown'});
+      raise(
+        'danger',
+        'The wallet could not read the fee limit of this transaction.',
+      );
+    }
   }
   try {
     contracts.forEach(contract => {

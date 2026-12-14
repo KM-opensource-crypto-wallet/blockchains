@@ -272,3 +272,45 @@ describe('a transaction type given as its code', () => {
     expect(XRPL_TRANSACTION_TYPE_NAMES[12]).toBe('SignerListSet');
   });
 });
+
+// The fee is burned exactly as the request states it, so it is always shown.
+describe('reviewXrplRequest network fee', () => {
+  const payment = fee =>
+    request({
+      TransactionType: 'Payment',
+      Destination: OTHER,
+      Amount: '1000000',
+      ...(fee === undefined ? {} : {Fee: fee}),
+    });
+
+  it('shows a normal fee without a warning', () => {
+    const r = reviewXrplRequest(payment('12'));
+    expect(row(r, 'Network fee')).toBe('0.000012 XRP');
+    expect(r.level).toBe('none');
+  });
+
+  it('says when the wallet sets the fee', () => {
+    const r = reviewXrplRequest(payment(undefined));
+    expect(row(r, 'Network fee')).toBe('Set by the wallet when signing');
+    expect(r.level).toBe('none');
+  });
+
+  it('warns about a high fee and needs an acknowledgement for a very high one', () => {
+    const high = reviewXrplRequest(payment('200000'));
+    expect(row(high, 'Network fee')).toBe('0.2 XRP');
+    expect(high.level).toBe('warn');
+    const drain = reviewXrplRequest(payment('950000000'));
+    expect(row(drain, 'Network fee')).toBe('950 XRP');
+    expect(drain.level).toBe('danger');
+    expect(drain.blocked).toBe(false);
+    expect(drain.reasons.join(' ')).toMatch(/network fee of 950 XRP/);
+  });
+
+  it('flags a fee it cannot read', () => {
+    for (const fee of [12, '1e9', '-5', {value: '1'}]) {
+      const r = reviewXrplRequest(payment(fee));
+      expect(row(r, 'Network fee')).toBe('Unknown');
+      expect(r.level).toBe('danger');
+    }
+  });
+});

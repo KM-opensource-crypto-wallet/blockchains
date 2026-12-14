@@ -8,7 +8,9 @@ import {Buffer} from 'buffer';
 import {
   Account,
   Asset,
+  Claimant,
   Keypair,
+  Memo,
   Networks,
   Operation,
   TransactionBuilder,
@@ -21,14 +23,16 @@ import {
 const wallet = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 7));
 const other = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 8)).publicKey();
 
-const build = (...operations) => {
+const buildWith = ({fee = '100', memo} = {}, ...operations) => {
   const builder = new TransactionBuilder(new Account(wallet.publicKey(), '1'), {
-    fee: '100',
+    fee,
     networkPassphrase: Networks.TESTNET,
+    ...(memo ? {memo} : {}),
   });
   operations.forEach(op => builder.addOperation(op));
   return builder.setTimeout(0).build();
 };
+const build = (...operations) => buildWith({}, ...operations);
 const xdrOf = (...operations) => build(...operations).toXDR();
 const row = (r, label) => r.rows.find(x => x.label === label)?.value;
 
@@ -111,5 +115,140 @@ describe('reviewStellarTransaction', () => {
 
   it('flags unreadable XDR as danger', () => {
     expect(reviewStellarTransaction('not-xdr').level).toBe('danger');
+  });
+});
+
+describe('reviewStellarTransaction amounts and fee', () => {
+  const USDC = new Asset('USDC', other);
+  const payment = Operation.payment({
+    destination: other,
+    asset: Asset.native(),
+    amount: '1',
+  });
+
+  it('shows the amount and the claimants of a claimable balance', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.createClaimableBalance({
+          asset: Asset.native(),
+          amount: '250.5',
+          claimants: [new Claimant(other)],
+        }),
+      ),
+    );
+    expect(row(r, 'Sends (to be claimed)')).toBe(
+      `250.5000000 XLM, claimable by ${other}`,
+    );
+    expect(r.level).toBe('none');
+  });
+
+  it('shows what offers sell and buy', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.manageSellOffer({
+          selling: Asset.native(),
+          buying: USDC,
+          amount: '10',
+          price: '0.5',
+        }),
+      ),
+    );
+    expect(row(r, 'Offer')).toBe('sells 10.0000000 XLM for USDC at 0.5 each');
+    const buy = reviewStellarTransaction(
+      xdrOf(
+        Operation.manageBuyOffer({
+          selling: Asset.native(),
+          buying: USDC,
+          buyAmount: '4',
+          price: '2',
+        }),
+      ),
+    );
+    expect(row(buy, 'Offer')).toBe('buys 4.0000000 USDC with XLM at 2 each');
+    const removed = reviewStellarTransaction(
+      xdrOf(
+        Operation.manageSellOffer({
+          selling: Asset.native(),
+          buying: USDC,
+          amount: '0',
+          price: '1',
+          offerId: '77',
+        }),
+      ),
+    );
+    expect(row(removed, 'Offer')).toBe('removes offer 77');
+  });
+
+  it('shows a trust line limit and pool deposits', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.changeTrust({asset: USDC, limit: '1000'}),
+        Operation.liquidityPoolDeposit({
+          liquidityPoolId: 'ab'.repeat(32),
+          maxAmountA: '5',
+          maxAmountB: '7',
+          minPrice: '1',
+          maxPrice: '2',
+        }),
+      ),
+    );
+    expect(row(r, 'Trust line')).toBe('USDC, limit 1000.0000000');
+    expect(row(r, 'Deposits into pool')).toBe(
+      'up to 5.0000000 and 7.0000000 (pool abababab…abababab)',
+    );
+    expect(r.level).toBe('none');
+  });
+
+  it('warns when the account sponsors another account’s reserves', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(Operation.beginSponsoringFutureReserves({sponsoredId: other})),
+    );
+    expect(r.level).toBe('warn');
+    expect(row(r, 'Pays reserves for')).toBe(other);
+  });
+
+  it('always shows the most the network fee can be', () => {
+    const r = reviewStellarTransaction(xdrOf(payment));
+    expect(row(r, 'Network fee (max)')).toBe('0.00001 XLM');
+    expect(r.level).toBe('none');
+  });
+
+  it('warns about a high fee and needs an acknowledgement for a very high one', () => {
+    const high = reviewStellarTransaction(
+      buildWith({fee: '50000000'}, payment).toXDR(),
+    );
+    expect(row(high, 'Network fee (max)')).toBe('5 XLM');
+    expect(high.level).toBe('warn');
+    // A plain transaction's fee field holds at most about 429 XLM.
+    const drain = reviewStellarTransaction(
+      buildWith({fee: '4000000000'}, payment).toXDR(),
+    );
+    expect(row(drain, 'Network fee (max)')).toBe('400 XLM');
+    expect(drain.level).toBe('danger');
+    expect(drain.blocked).toBe(false);
+  });
+
+  it('shows the outer fee of a fee bump', () => {
+    const inner = buildWith({}, payment);
+    inner.sign(wallet);
+    // buildFeeBumpTransaction takes the fee per operation (plus one for the
+    // bump itself); a fee bump can offer far more than a plain transaction.
+    const bump = TransactionBuilder.buildFeeBumpTransaction(
+      wallet,
+      '25000000000',
+      inner,
+      Networks.TESTNET,
+    );
+    const r = reviewStellarTransaction(bump.toXDR());
+    expect(row(r, 'Network fee (max)')).toBe('5000 XLM');
+    expect(r.level).toBe('danger');
+    expect(row(r, 'Sends')).toMatch(/^1\.0000000 XLM to /);
+  });
+
+  it('shows a memo', () => {
+    const r = reviewStellarTransaction(
+      buildWith({memo: Memo.text('invoice 42')}, payment).toXDR(),
+    );
+    expect(row(r, 'Memo')).toBe('invoice 42 (text)');
   });
 });

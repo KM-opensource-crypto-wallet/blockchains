@@ -163,3 +163,33 @@ describe('reviewTronTransaction call data that is not plain hex', () => {
     }
   });
 });
+
+describe('reviewTronTransaction fee limit', () => {
+  const transfer = 'a9059cbb' + word('22'.repeat(20)) + word('64');
+  const withLimit = feeLimit => {
+    const request = trigger(transfer);
+    request.raw_data.fee_limit = feeLimit;
+    return reviewTronTransaction(request);
+  };
+
+  it('shows the most a contract call may burn in fees', () => {
+    const review = withLimit(150000000);
+    expect(row(review, 'Fee limit')).toBe('up to 150 TRX');
+    expect(review.level).toBe('none');
+  });
+
+  it('warns when the limit is above what the wallet itself uses', () => {
+    const review = withLimit(15000000000);
+    expect(row(review, 'Fee limit')).toBe('up to 15000 TRX');
+    expect(review.level).toBe('warn');
+  });
+
+  it('shows no row when the transaction sets no limit, and flags one it cannot read', () => {
+    expect(
+      row(reviewTronTransaction(trigger(transfer)), 'Fee limit'),
+    ).toBeUndefined();
+    const unreadable = withLimit('lots');
+    expect(row(unreadable, 'Fee limit')).toBe('Unknown');
+    expect(unreadable.level).toBe('danger');
+  });
+});

@@ -384,10 +384,16 @@ const toBigIntOrNull = value => {
   }
 };
 
+const GWEI = 1000000000n;
+const formatGwei = wei => {
+  const fraction = (wei % GWEI).toString().padStart(9, '0').replace(/0+$/, '');
+  return `${wei / GWEI}${fraction ? `.${fraction}` : ''} gwei`;
+};
+
 // Single transactions only (batch calls carry no gas fields): the gas limit,
-// that the signer fills the fee in when the site sets no gas price (most
-// sites leave it to the wallet, so that alone is no warning), and a warning
-// for an unusually high gas limit.
+// the gas price when the site sets one, that the signer fills the fee in when
+// the site sets no gas price (most sites leave it to the wallet, so that
+// alone is no warning), and a warning for an unusually high gas limit.
 const withFeeReview = (risk, tx) => {
   const gasLimit = toBigIntOrNull(tx.gasLimit);
   const rows = [
@@ -396,8 +402,24 @@ const withFeeReview = (risk, tx) => {
       value: gasLimit === null ? FEE_SET_WHEN_SIGNING : gasLimit.toString(),
     },
   ];
+  const sitePrice = toBigIntOrNull(tx.gasPrice ?? tx.maxFeePerGas);
   if (tx.gasPrice == null && tx.maxFeePerGas == null) {
     rows.push({label: 'Network fee', value: FEE_SET_WHEN_SIGNING});
+  } else if (sitePrice !== null) {
+    rows.push({
+      label:
+        tx.gasPrice == null
+          ? 'Max gas price (set by the site)'
+          : 'Gas price (set by the site)',
+      value: formatGwei(sitePrice),
+    });
+    const tip = toBigIntOrNull(tx.maxPriorityFeePerGas);
+    if (tx.gasPrice == null && tip !== null) {
+      rows.push({
+        label: 'Priority fee (set by the site)',
+        value: formatGwei(tip),
+      });
+    }
   }
   const reviewed = {...risk, rows: [...risk.rows, ...rows]};
   if (gasLimit === null || gasLimit <= HIGH_GAS_LIMIT) {
@@ -410,6 +432,134 @@ const withFeeReview = (risk, tx) => {
       ...risk.reasons,
       `This transaction allows up to ${gasLimit} gas, far more than most transactions need. A contract can use all of it, and you pay for the gas used.`,
     ],
+  };
+};
+
+// How far above the network's current price a site-set price may be before
+// it is flagged (sites often add a buffer; several times the price is not one).
+const SITE_PRICE_WARN_FACTOR = 3n;
+const SITE_PRICE_DANGER_FACTOR = 10n;
+
+/** True when the site set the gas price, so the fee is not the wallet's. */
+export const isEvmFeeSetBySite = tx =>
+  tx != null && (tx.gasPrice != null || tx.maxFeePerGas != null);
+
+/**
+ * The fee of a transaction whose gas price the site set, checked against what
+ * the node reports (pure, never throws). `estimate` is
+ * {gasLimit, gasPrice, maxFeePerGas, maxPriorityFeePerGas} from
+ * EVMChain.estimateWalletConnectTx, with null for what could not be read, or
+ * null when the node could not be asked at all.
+ * Returns {maxFeeWei, estimated, level, reasons}:
+ *   maxFeeWei – gas limit (the site's, else the node's estimate) x the site's
+ *               price, or null when no gas limit is known;
+ *   estimated – the gas limit came from the node, not from the site;
+ *   level     – warn / danger when the price the transaction is likely to pay
+ *               is several times the network's current price, or when no fee
+ *               can be worked out at all.
+ * For EIP-1559 fields the likely price is min(max fee, base fee + tip): a high
+ * max fee alone costs nothing extra, a high tip does.
+ */
+export const reviewEvmFeeEstimate = (tx, estimate) => {
+  const result = {
+    maxFeeWei: null,
+    estimated: false,
+    level: 'none',
+    reasons: [],
+  };
+  try {
+    if (!isEvmFeeSetBySite(tx)) {
+      return result;
+    }
+    const sitePrice = toBigIntOrNull(tx.gasPrice ?? tx.maxFeePerGas);
+    if (sitePrice === null) {
+      return result;
+    }
+    const siteLimit = toBigIntOrNull(tx.gasLimit);
+    const gasLimit = siteLimit ?? toBigIntOrNull(estimate?.gasLimit);
+    if (gasLimit !== null) {
+      result.maxFeeWei = gasLimit * sitePrice;
+      result.estimated = siteLimit === null;
+    }
+    const networkMaxFee = toBigIntOrNull(estimate?.maxFeePerGas);
+    const networkTip = toBigIntOrNull(estimate?.maxPriorityFeePerGas);
+    const networkPrice = toBigIntOrNull(estimate?.gasPrice) ?? networkMaxFee;
+    // ethers reports maxFeePerGas as 2 x base fee + tip.
+    const baseFee =
+      networkMaxFee !== null &&
+      networkTip !== null &&
+      networkMaxFee > networkTip
+        ? (networkMaxFee - networkTip) / 2n
+        : null;
+    let likelyPrice = sitePrice;
+    if (tx.gasPrice == null) {
+      const tip = toBigIntOrNull(tx.maxPriorityFeePerGas);
+      if (tip === null) {
+        // The wallet fills the tip in from the network: nothing to compare.
+        likelyPrice = null;
+      } else if (baseFee !== null && baseFee + tip < sitePrice) {
+        likelyPrice = baseFee + tip;
+      }
+    }
+    if (networkPrice === null || networkPrice <= 0n) {
+      if (gasLimit === null) {
+        result.level = 'warn';
+        result.reasons.push(
+          'This site set the gas price, and the wallet could not work out the network fee. Check the gas price before you approve.',
+        );
+      }
+      return result;
+    }
+    if (likelyPrice !== null) {
+      const times = likelyPrice / networkPrice;
+      if (likelyPrice > networkPrice * SITE_PRICE_DANGER_FACTOR) {
+        result.level = 'danger';
+        result.reasons.push(
+          `This site set a gas price about ${times} times the network's current price (${formatGwei(
+            likelyPrice,
+          )} against ${formatGwei(
+            networkPrice,
+          )}). You pay that price for all the gas the transaction uses.`,
+        );
+      } else if (likelyPrice > networkPrice * SITE_PRICE_WARN_FACTOR) {
+        result.level = 'warn';
+        result.reasons.push(
+          `This site set a gas price about ${times} times the network's current price (${formatGwei(
+            likelyPrice,
+          )} against ${formatGwei(networkPrice)}).`,
+        );
+      }
+    }
+    return result;
+  } catch (e) {
+    return result;
+  }
+};
+
+/**
+ * `review` (from reviewEvmWalletConnectTx) with the fee check folded into its
+ * risk, so the screen shows one banner and one acknowledgement. The canonical
+ * tx and its digest are untouched.
+ */
+export const withEvmFeeEstimate = (review, estimate) => {
+  if (!review?.tx || !review.risk) {
+    return review;
+  }
+  const fee = reviewEvmFeeEstimate(review.tx, estimate);
+  if (fee.level === 'none') {
+    return {...review, fee};
+  }
+  return {
+    ...review,
+    fee,
+    risk: {
+      ...review.risk,
+      level:
+        LEVEL_RANK[fee.level] > LEVEL_RANK[review.risk.level]
+          ? fee.level
+          : review.risk.level,
+      reasons: [...review.risk.reasons, ...fee.reasons],
+    },
   };
 };
 

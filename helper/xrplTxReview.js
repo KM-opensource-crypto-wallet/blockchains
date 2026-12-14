@@ -180,6 +180,22 @@ export const getXrplTakeoverReason = tx => {
     : null;
 };
 
+// The fee is burned in full exactly as the request states it. A normal fee
+// is a few drops; a few special transactions cost a fraction of an XRP.
+const HIGH_FEE_DROPS = 10000n; // 0.01 XRP
+const VERY_HIGH_FEE_DROPS = 1000000n; // 1 XRP
+
+// The stated fee in drops; undefined when the request leaves it to the
+// wallet, null when it is not a whole number.
+const feeDropsOf = tx => {
+  if (tx?.Fee === undefined || tx.Fee === null) {
+    return undefined;
+  }
+  return typeof tx.Fee === 'string' && /^\d+$/.test(tx.Fee)
+    ? BigInt(tx.Fee)
+    : null;
+};
+
 const describeAmount = amount => {
   if (typeof amount === 'string') {
     const drops = BigInt(amount);
@@ -218,6 +234,36 @@ export const reviewXrplRequest = signTypeData => {
       return result;
     }
     result.rows.push({label: 'Type', value: String(type)});
+    const fee = feeDropsOf(tx);
+    if (fee === undefined) {
+      result.rows.push({
+        label: 'Network fee',
+        value: 'Set by the wallet when signing',
+      });
+    } else if (fee === null) {
+      result.rows.push({label: 'Network fee', value: 'Unknown'});
+      raise(
+        'danger',
+        'The wallet could not read the network fee of this transaction.',
+      );
+    } else {
+      result.rows.push({label: 'Network fee', value: describeAmount(tx.Fee)});
+      if (fee > VERY_HIGH_FEE_DROPS) {
+        raise(
+          'danger',
+          `This transaction pays a network fee of ${describeAmount(
+            tx.Fee,
+          )}. That is far more than a normal fee, and it is not refunded.`,
+        );
+      } else if (fee > HIGH_FEE_DROPS) {
+        raise(
+          'warn',
+          `This transaction pays a network fee of ${describeAmount(
+            tx.Fee,
+          )}. That is higher than usual.`,
+        );
+      }
+    }
     const takeover = getXrplTakeoverReason(tx);
     if (takeover) {
       result.blocked = true;

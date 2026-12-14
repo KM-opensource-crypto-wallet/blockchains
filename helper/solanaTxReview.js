@@ -7,7 +7,10 @@
  * accounts) is shown; System instructions for the wallet that it cannot read
  * are danger. Token delegations are graded like EVM approvals; instructions
  * for programs the wallet cannot read are danger. The fee payer always comes
- * from the transaction itself.
+ * from the transaction itself, and when the wallet pays, the most the network
+ * fee can be (base fee plus the priority fee the transaction sets) is shown.
+ * Token instructions for the wallet that the review cannot read are danger; a
+ * transaction on a durable nonce is flagged because it never expires.
  */
 import {PublicKey, VersionedTransaction} from '@solana/web3.js';
 import {Buffer} from 'buffer';
@@ -18,12 +21,31 @@ const TOKEN_PROGRAMS = [
   'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
   'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
 ];
+const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111';
+const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 const READ_ONLY_PROGRAMS = [
-  'ComputeBudget111111111111111111111111111111',
-  'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
   'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr',
   'Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo',
 ];
+// ComputeBudget instructions (first data byte).
+const BUDGET_REQUEST_UNITS_DEPRECATED = 0;
+const BUDGET_SET_UNIT_LIMIT = 2;
+const BUDGET_SET_UNIT_PRICE = 3;
+// Network rules the fee follows: 5,000 lamports per signature; without a
+// SetComputeUnitLimit each instruction may use up to 200,000 units, and a
+// transaction never more than 1,400,000.
+const LAMPORTS_PER_SIGNATURE = 5000n;
+const DEFAULT_UNITS_PER_INSTRUCTION = 200000n;
+const MAX_UNITS_PER_TRANSACTION = 1400000n;
+const MICRO_LAMPORTS = 1000000n;
+// A fee the wallet's own sends never come near (0.01 SOL), and one that is
+// only explained by a mistake or by a site spending the balance (0.1 SOL).
+const HIGH_FEE_LAMPORTS = 10000000n;
+const VERY_HIGH_FEE_LAMPORTS = 100000000n;
+// Rent of a token account (165 bytes), paid by whoever creates it.
+const TOKEN_ACCOUNT_RENT_LAMPORTS = 2039280n;
+const ATA_CREATE = 0;
+const ATA_CREATE_IDEMPOTENT = 1;
 const SYSTEM_CREATE_ACCOUNT = 0;
 const SYSTEM_ASSIGN = 1;
 const SYSTEM_TRANSFER = 2;
@@ -40,11 +62,40 @@ const SYSTEM_READ = [
 const TOKEN_TRANSFER = 3;
 const TOKEN_APPROVE = 4;
 const TOKEN_SET_AUTHORITY = 6;
+const TOKEN_MINT_TO = 7;
 const TOKEN_BURN = 8;
 const TOKEN_CLOSE_ACCOUNT = 9;
+const TOKEN_FREEZE_ACCOUNT = 10;
+const TOKEN_THAW_ACCOUNT = 11;
 const TOKEN_TRANSFER_CHECKED = 12;
 const TOKEN_APPROVE_CHECKED = 13;
+const TOKEN_MINT_TO_CHECKED = 14;
 const TOKEN_BURN_CHECKED = 15;
+// Token-2022 TransferFeeExtension, sub-instruction TransferCheckedWithFee.
+const TOKEN_TRANSFER_FEE_EXTENSION = 26;
+const TRANSFER_CHECKED_WITH_FEE = 1;
+// Instructions that cannot move or hand over what the wallet holds: account
+// setup (InitializeAccount 1/16/18, InitializeImmutableOwner 22, Reallocate
+// 29), Revoke 5, SyncNative 17, read-only helpers (21, 23, 24) and the
+// owner's own switches for required memos (30) and the CPI guard (34).
+const TOKEN_HARMLESS = [1, 5, 16, 17, 18, 21, 22, 23, 24, 29, 30, 34];
+// Instructions the review reads itself (each only when the wallet is the
+// owner or authority it needs); for any other party they change nothing the
+// wallet holds.
+const TOKEN_READ = [
+  TOKEN_TRANSFER,
+  TOKEN_APPROVE,
+  TOKEN_SET_AUTHORITY,
+  TOKEN_MINT_TO,
+  TOKEN_BURN,
+  TOKEN_CLOSE_ACCOUNT,
+  TOKEN_FREEZE_ACCOUNT,
+  TOKEN_THAW_ACCOUNT,
+  TOKEN_TRANSFER_CHECKED,
+  TOKEN_APPROVE_CHECKED,
+  TOKEN_MINT_TO_CHECKED,
+  TOKEN_BURN_CHECKED,
+];
 // spl-token AuthorityType: AccountOwner = 2, CloseAccount = 3.
 const TOKEN_ACCOUNT_AUTHORITIES = [2, 3];
 const CLOSE_ACCOUNT_AUTHORITY = 3;
@@ -116,6 +167,41 @@ const instructionsOf = tx => {
   }));
 };
 
+// The most this transaction can cost its fee payer: the base fee for every
+// signature plus the priority fee its ComputeBudget instructions set (unit
+// limit x unit price). Without a unit limit the network's default applies.
+const maxNetworkFee = (tx, instructions) => {
+  let unitLimit = null;
+  let unitPrice = 0n;
+  let extra = 0n;
+  let others = 0n;
+  instructions.forEach(ix => {
+    if (ix.program !== COMPUTE_BUDGET_PROGRAM) {
+      others += 1n;
+      return;
+    }
+    const op = ix.data[0];
+    if (op === BUDGET_SET_UNIT_LIMIT && ix.data.length >= 5) {
+      const units = BigInt(readU32(ix.data, 1));
+      unitLimit = unitLimit === null || units > unitLimit ? units : unitLimit;
+    } else if (op === BUDGET_SET_UNIT_PRICE && ix.data.length >= 9) {
+      const price = readU64(ix.data, 1);
+      unitPrice = price > unitPrice ? price : unitPrice;
+    } else if (op === BUDGET_REQUEST_UNITS_DEPRECATED && ix.data.length >= 9) {
+      // Older form: units and a fixed additional fee in lamports.
+      extra += BigInt(readU32(ix.data, 5));
+    }
+  });
+  const defaultUnits = others * DEFAULT_UNITS_PER_INSTRUCTION;
+  let units = unitLimit === null ? defaultUnits : unitLimit;
+  if (units > MAX_UNITS_PER_TRANSACTION) {
+    units = MAX_UNITS_PER_TRANSACTION;
+  }
+  const priority = (units * unitPrice + MICRO_LAMPORTS - 1n) / MICRO_LAMPORTS;
+  const signatures = BigInt(tx.message.header?.numRequiredSignatures ?? 1);
+  return signatures * LAMPORTS_PER_SIGNATURE + priority + extra;
+};
+
 const takeoverOf = (ix, wallet) => {
   if (
     ix.program === SYSTEM_PROGRAM &&
@@ -160,17 +246,57 @@ export const getSolanaTakeoverReason = (base64Tx, walletAddress) => {
   return null;
 };
 
-const reviewOne = (base64Tx, wallet, result, raise, prefix) => {
+const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
   const tx = decode(base64Tx);
   if (!tx) {
     raise('danger', 'This Solana transaction could not be read.');
     return;
   }
   const label = name => `${prefix}${name}`;
-  result.rows.push({
-    label: label('Fee payer'),
-    value: tx.message.staticAccountKeys[0]?.toBase58() ?? '—',
-  });
+  const feePayer = tx.message.staticAccountKeys[0]?.toBase58() ?? '—';
+  result.rows.push({label: label('Fee payer'), value: feePayer});
+  const instructions = instructionsOf(tx);
+  if (feePayer === wallet) {
+    const fee = maxNetworkFee(tx, instructions);
+    result.rows.push({
+      label: label('Network fee (max)'),
+      value: formatSol(fee),
+    });
+    if (fee > VERY_HIGH_FEE_LAMPORTS) {
+      raise(
+        'danger',
+        `This transaction sets a network fee of up to ${formatSol(
+          fee,
+        )}, paid from your wallet. That is far more than a normal fee.`,
+      );
+    } else if (fee > HIGH_FEE_LAMPORTS) {
+      raise(
+        'warn',
+        `This transaction sets a network fee of up to ${formatSol(
+          fee,
+        )}, paid from your wallet. That is higher than usual.`,
+      );
+    }
+  }
+  // A transaction that starts by advancing a nonce account uses that nonce
+  // instead of a recent blockhash, so it stays valid until it is sent.
+  const first = instructions[0];
+  if (
+    first?.program === SYSTEM_PROGRAM &&
+    first.data.length >= 4 &&
+    readU32(first.data, 0) === SYSTEM_ADVANCE_NONCE
+  ) {
+    result.rows.push({
+      label: label('Expires'),
+      value: 'Never (durable nonce)',
+    });
+    raise(
+      signOnly ? 'danger' : 'warn',
+      signOnly
+        ? 'This transaction never expires, and the site keeps your signature: it can send the transaction at any later time.'
+        : 'This transaction uses a durable nonce, so it does not expire if it is not sent now.',
+    );
+  }
   const unknownPrograms = [];
   const shown = (...addresses) => {
     if (addresses.some(address => address == null)) {
@@ -178,7 +304,7 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix) => {
     }
     return addresses.map(address => address ?? LOOKUP_TABLE_ADDRESS);
   };
-  instructionsOf(tx).forEach(ix => {
+  instructions.forEach(ix => {
     const takeover = takeoverOf(ix, wallet);
     if (takeover) {
       result.blocked = true;
@@ -312,6 +438,108 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix) => {
               : `${amount} (smallest unit) from token account ${account}`,
         });
         raise('warn', 'Destroys tokens from one of your token accounts.');
+      } else if (
+        op === TOKEN_TRANSFER_FEE_EXTENSION &&
+        ix.data[1] === TRANSFER_CHECKED_WITH_FEE
+      ) {
+        // TransferCheckedWithFee: source, mint, destination, owner; data is
+        // amount (u64), decimals (u8), fee (u64) after the two index bytes.
+        if (ix.accounts[3] === wallet) {
+          const complete = ix.data.length >= 19;
+          const decimals = ix.data[10] ?? 0;
+          const [destination, mint] = shown(ix.accounts[2], ix.accounts[1]);
+          result.rows.push({
+            label: label('Sends tokens'),
+            value: complete
+              ? `${formatUnits(
+                  readU64(ix.data, 2),
+                  decimals,
+                )} of ${mint} to token account ${destination}`
+              : `an amount the wallet cannot read of ${mint} to token account ${destination}`,
+          });
+          if (complete) {
+            result.rows.push({
+              label: label('Token transfer fee'),
+              value: `${formatUnits(
+                readU64(ix.data, 11),
+                decimals,
+              )} of ${mint}`,
+            });
+          } else {
+            raise('danger', 'This Solana transaction could not be read.');
+          }
+        }
+      } else if (
+        (op === TOKEN_MINT_TO || op === TOKEN_MINT_TO_CHECKED) &&
+        ix.accounts[2] === wallet
+      ) {
+        // MintTo / MintToChecked: mint, destination account, mint authority.
+        const [mint, account] = shown(ix.accounts[0], ix.accounts[1]);
+        result.rows.push({
+          label: label('Mints tokens'),
+          value: `${readU64(
+            ix.data,
+            1,
+          )} (smallest unit) of ${mint} to token account ${account}`,
+        });
+        raise('warn', 'Creates new tokens of a mint you control.');
+      } else if (
+        (op === TOKEN_FREEZE_ACCOUNT || op === TOKEN_THAW_ACCOUNT) &&
+        ix.accounts[2] === wallet
+      ) {
+        // FreezeAccount / ThawAccount: account, mint, freeze authority.
+        const [account] = shown(ix.accounts[0]);
+        result.rows.push({
+          label: label(
+            op === TOKEN_FREEZE_ACCOUNT
+              ? 'Freezes token account'
+              : 'Unfreezes token account',
+          ),
+          value: account,
+        });
+        raise('warn', 'Uses the freeze authority you hold on a token mint.');
+      } else if (
+        !TOKEN_HARMLESS.includes(op) &&
+        !TOKEN_READ.includes(op) &&
+        ix.accounts.includes(wallet)
+      ) {
+        // Any other token instruction that names the wallet (a confidential
+        // transfer, a withdrawal of withheld fees, a newer extension).
+        result.rows.push({
+          label: label('Token instruction'),
+          value: `#${op}${
+            op === TOKEN_TRANSFER_FEE_EXTENSION || ix.data.length > 1
+              ? ` (${ix.data[1] ?? 0})`
+              : ''
+          }`,
+        });
+        raise(
+          'danger',
+          'This transaction includes a token instruction for your wallet that the wallet cannot show. Only continue if you trust this site.',
+        );
+      }
+      return;
+    }
+    if (ix.program === COMPUTE_BUDGET_PROGRAM) {
+      // Read above for the network fee.
+      return;
+    }
+    if (ix.program === ASSOCIATED_TOKEN_PROGRAM) {
+      // Create / CreateIdempotent: payer, new token account, its owner, mint.
+      const op = ix.data.length ? ix.data[0] : ATA_CREATE;
+      if (
+        ix.accounts[0] === wallet &&
+        (op === ATA_CREATE || op === ATA_CREATE_IDEMPOTENT)
+      ) {
+        const [owner] = shown(ix.accounts[2]);
+        result.rows.push({
+          label: label('Creates token account'),
+          value: `for ${
+            owner === wallet ? 'this wallet' : owner
+          }; your wallet pays its rent, about ${formatSol(
+            TOKEN_ACCOUNT_RENT_LAMPORTS,
+          )}`,
+        });
       }
       return;
     }
@@ -364,6 +592,8 @@ export const reviewSolanaRequest = (signTypeData, walletAddress, method) => {
         value: `${transactions.length}`,
       });
     }
+    // The sign-only methods hand the signed transaction back to the site.
+    const signOnly = method !== 'solana_signAndSendTransaction';
     transactions.forEach((tx, i) =>
       reviewOne(
         tx,
@@ -371,6 +601,7 @@ export const reviewSolanaRequest = (signTypeData, walletAddress, method) => {
         result,
         raise,
         transactions.length > 1 ? `#${i + 1} ` : '',
+        signOnly,
       ),
     );
   } catch (e) {

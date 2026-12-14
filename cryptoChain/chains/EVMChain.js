@@ -1953,6 +1953,36 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         throw e;
       }
     },
+    // Read-only figures for the WalletConnect review screen: the network's
+    // current fee data, and the gas the node estimates for the canonical tx
+    // when the site gave no limit. Each value is a decimal string, or null
+    // when the node could not provide it; null when no node answered at all.
+    // Nothing here is signed.
+    estimateWalletConnectTx: async ({tx}) =>
+      retryFunc(async evmProvider => {
+        const request = toEthersTransactionRequest(tx);
+        // A node that cannot give fee data is skipped for the next one.
+        const feeData = await evmProvider.getFeeData();
+        // An estimate that reverts is an answer, not a node failure.
+        const gasLimit =
+          request.gasLimit == null
+            ? await evmProvider
+                .estimateGas({
+                  from: request.from,
+                  to: request.to,
+                  data: request.data,
+                  value: request.value,
+                })
+                .catch(() => null)
+            : null;
+        const text = value => (value == null ? null : value.toString());
+        return {
+          gasLimit: text(gasLimit),
+          gasPrice: text(feeData?.gasPrice),
+          maxFeePerGas: text(feeData?.maxFeePerGas),
+          maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+        };
+      }, null),
     personalSign: async ({signTypeData, privateKey}) =>
       retryFunc(async evmProvider => {
         try {

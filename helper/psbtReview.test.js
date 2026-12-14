@@ -173,6 +173,44 @@ describe('reviewPsbt', () => {
       'Set by whoever completes the transaction',
     );
     expect(review.reasons.join(' ')).toMatch(/leaves 0\.005 BTC/);
+    expect(
+      review.rows.find(r => r.label === 'Not assigned to an output').value,
+    ).toBe('0.005 BTC');
+  });
+
+  // With only SINGLE signatures more outputs can still be added, so even a
+  // small share of the input left open can be taken, not just spent as fee.
+  it('flags a SINGLE signature that leaves a small share of its input open', () => {
+    // 60,000 of 1,060,000 sats (under 10%) have no fixed output.
+    const review = twoInputReview([segwit], [1060000], {sighashType: 0x83});
+    expect(review.level).toBe('danger');
+    expect(review.reasons.join(' ')).toMatch(
+      /leaves 0\.0006 BTC of the inputs you sign without a fixed output/,
+    );
+    expect(
+      review.rows.find(r => r.label === 'Not assigned to an output').value,
+    ).toBe('0.0006 BTC');
+  });
+
+  it('leaves a SINGLE signature that keeps only dust open without a warning', () => {
+    const review = twoInputReview([segwit], [1005000], {sighashType: 0x83});
+    expect(review.level).toBe('none');
+    expect(
+      review.rows.find(r => r.label === 'Not assigned to an output').value,
+    ).toBe('0.00005 BTC');
+  });
+
+  // ALL|ANYONECANPAY fixes every output, so what its inputs leave can only
+  // become fee: the 10% rule of a fixed fee applies.
+  it('treats what an ALL|ANYONECANPAY signature leaves as fee', () => {
+    const small = twoInputReview([segwit], [1060000], {sighashType: 0x81});
+    expect(small.level).toBe('none');
+    expect(
+      small.rows.find(r => r.label === 'Your inputs add to the fee').value,
+    ).toBe('0.0006 BTC');
+    const large = twoInputReview([segwit], [1500000], {sighashType: 0x81});
+    expect(large.level).toBe('danger');
+    expect(large.reasons.join(' ')).toMatch(/goes to the network fee/);
   });
 
   it('treats a previous transaction that does not match the input as missing', () => {

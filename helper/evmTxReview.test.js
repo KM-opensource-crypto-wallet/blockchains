@@ -5,6 +5,9 @@ import {
   EvmWalletConnectTxError,
   getEvmTxMaxFeeWei,
   getEvmWalletConnectTxDigest,
+  isEvmFeeSetBySite,
+  reviewEvmFeeEstimate,
+  withEvmFeeEstimate,
   parseEip155ChainId,
   buildWalletSendCallsBatch,
   getWalletSendCallsDigest,
@@ -423,13 +426,43 @@ describe('reviewEvmWalletConnectTx', () => {
     ]);
   });
 
-  it('shows only the gas limit when the site sets the fee', () => {
+  it('shows the gas limit and the price the site set', () => {
     const review = reviewEvmWalletConnectTx(
       baseParams({gas: '0x5208', maxFeePerGas: '0x3b9aca00'}),
       {chainId: CHAIN},
     );
     expect(review.risk.level).toBe('none');
     expect(feeRows(review)).toEqual([{label: 'Gas limit', value: '21000'}]);
+    expect(review.risk.rows).toContainEqual({
+      label: 'Max gas price (set by the site)',
+      value: '1 gwei',
+    });
+  });
+
+  it('shows a site-set gas price and tip even when the site gives no gas limit', () => {
+    const legacy = reviewEvmWalletConnectTx(
+      baseParams({gasPrice: '0x2540be400'}),
+      {chainId: CHAIN},
+    );
+    expect(legacy.risk.rows).toContainEqual({
+      label: 'Gas price (set by the site)',
+      value: '10 gwei',
+    });
+    const typed = reviewEvmWalletConnectTx(
+      baseParams({
+        maxFeePerGas: '0x9502f900',
+        maxPriorityFeePerGas: '0x59682f00',
+      }),
+      {chainId: CHAIN},
+    );
+    expect(typed.risk.rows).toContainEqual({
+      label: 'Max gas price (set by the site)',
+      value: '2.5 gwei',
+    });
+    expect(typed.risk.rows).toContainEqual({
+      label: 'Priority fee (set by the site)',
+      value: '1.5 gwei',
+    });
   });
 
   it('adds the fee rows to a dangerous call without changing its level', () => {
@@ -458,6 +491,146 @@ describe('reviewEvmWalletConnectTx', () => {
     expect(review.risk.level).toBe('danger');
     expect(review.risk.kind).toBe('malformed');
     expect(review.risk.reasons).toEqual([review.error.message]);
+  });
+});
+
+// A site-set gas price is compared with what the network charges, and the
+// fee is worked out even when the site leaves the gas limit out.
+describe('reviewEvmFeeEstimate', () => {
+  const GWEI = 1000000000n;
+  const txOf = overrides =>
+    buildEvmWalletConnectTx(baseParams(overrides), {chainId: CHAIN});
+  const hex = value => `0x${value.toString(16)}`;
+  const network = {
+    gasLimit: '21000',
+    gasPrice: (30n * GWEI).toString(),
+    maxFeePerGas: (62n * GWEI).toString(), // 2 x 30 base + 2 tip
+    maxPriorityFeePerGas: (2n * GWEI).toString(),
+  };
+
+  it('says nothing when the site leaves the price to the wallet', () => {
+    const tx = txOf({gas: '0x5208'});
+    expect(isEvmFeeSetBySite(tx)).toBe(false);
+    expect(reviewEvmFeeEstimate(tx, network)).toEqual({
+      maxFeeWei: null,
+      estimated: false,
+      level: 'none',
+      reasons: [],
+    });
+  });
+
+  it('works the fee out from the node estimate when the site gives no gas limit', () => {
+    const tx = txOf({gasPrice: hex(40n * GWEI)});
+    expect(isEvmFeeSetBySite(tx)).toBe(true);
+    const fee = reviewEvmFeeEstimate(tx, network);
+    expect(fee.maxFeeWei).toBe(21000n * 40n * GWEI);
+    expect(fee.estimated).toBe(true);
+    expect(fee.level).toBe('none');
+  });
+
+  it('needs an acknowledgement for a price many times the network price', () => {
+    // 5,000,000 gwei x 21,000 gas = 105 of the native coin.
+    const tx = txOf({gasPrice: hex(5000000n * GWEI)});
+    const fee = reviewEvmFeeEstimate(tx, network);
+    expect(fee.level).toBe('danger');
+    expect(fee.maxFeeWei).toBe(21000n * 5000000n * GWEI);
+    expect(fee.reasons[0]).toMatch(/about 166666 times the network/);
+    // The same price with a gas limit from the site is flagged as well.
+    const withLimit = reviewEvmFeeEstimate(
+      txOf({gas: '0x5208', gasPrice: hex(5000000n * GWEI)}),
+      network,
+    );
+    expect(withLimit.level).toBe('danger');
+    expect(withLimit.estimated).toBe(false);
+  });
+
+  it('only warns for a price a few times the network price', () => {
+    const fee = reviewEvmFeeEstimate(
+      txOf({gasPrice: hex(150n * GWEI)}),
+      network,
+    );
+    expect(fee.level).toBe('warn');
+    expect(fee.reasons[0]).toMatch(/about 5 times/);
+    expect(
+      reviewEvmFeeEstimate(txOf({gasPrice: hex(60n * GWEI)}), network).level,
+    ).toBe('none');
+  });
+
+  it('judges EIP-1559 fees by base fee plus tip, not by the cap alone', () => {
+    // A high cap with a normal tip costs nothing extra.
+    const highCap = reviewEvmFeeEstimate(
+      txOf({
+        maxFeePerGas: hex(5000n * GWEI),
+        maxPriorityFeePerGas: hex(2n * GWEI),
+      }),
+      network,
+    );
+    expect(highCap.level).toBe('none');
+    // A high tip is paid in full, up to the cap.
+    const highTip = reviewEvmFeeEstimate(
+      txOf({
+        maxFeePerGas: hex(5000n * GWEI),
+        maxPriorityFeePerGas: hex(5000n * GWEI),
+      }),
+      network,
+    );
+    expect(highTip.level).toBe('danger');
+    // Only a cap: the wallet fills the tip in, so there is nothing to flag.
+    const capOnly = reviewEvmFeeEstimate(
+      txOf({maxFeePerGas: hex(5000n * GWEI)}),
+      network,
+    );
+    expect(capOnly.level).toBe('none');
+    expect(capOnly.maxFeeWei).toBe(21000n * 5000n * GWEI);
+  });
+
+  it('warns when the site set a price and no fee can be worked out', () => {
+    const tx = txOf({gasPrice: hex(40n * GWEI)});
+    for (const estimate of [null, undefined, {}, {gasLimit: null}]) {
+      const fee = reviewEvmFeeEstimate(tx, estimate);
+      expect(fee.maxFeeWei).toBeNull();
+      expect(fee.level).toBe('warn');
+      expect(fee.reasons[0]).toMatch(/could not work out the network fee/);
+    }
+    // With the site's own gas limit the fee is known, so there is no warning.
+    const known = reviewEvmFeeEstimate(
+      txOf({gas: '0x5208', gasPrice: hex(40n * GWEI)}),
+      null,
+    );
+    expect(known.level).toBe('none');
+    expect(known.maxFeeWei).toBe(21000n * 40n * GWEI);
+  });
+
+  it('never throws on values it cannot read', () => {
+    expect(() =>
+      reviewEvmFeeEstimate({gasPrice: 'x'}, {gasPrice: 'y', gasLimit: {}}),
+    ).not.toThrow();
+    expect(reviewEvmFeeEstimate(null, network).level).toBe('none');
+  });
+
+  it('folds the fee check into the review without touching the tx or digest', () => {
+    const review = reviewEvmWalletConnectTx(
+      baseParams({gasPrice: hex(5000000n * GWEI)}),
+      {chainId: CHAIN},
+    );
+    const checked = withEvmFeeEstimate(review, network);
+    expect(checked.tx).toBe(review.tx);
+    expect(checked.digest).toBe(review.digest);
+    expect(checked.risk.level).toBe('danger');
+    expect(checked.risk.reasons.join(' ')).toMatch(/times the network/);
+    expect(checked.fee.maxFeeWei).toBe(21000n * 5000000n * GWEI);
+    // A danger from the call itself is kept when the fee is fine.
+    const approve = reviewEvmWalletConnectTx(
+      baseParams({
+        data: erc20.encodeFunctionData('approve', [SPENDER, ethers.MaxUint256]),
+        gasPrice: hex(40n * GWEI),
+      }),
+      {chainId: CHAIN},
+    );
+    expect(withEvmFeeEstimate(approve, network).risk.level).toBe('danger');
+    // A malformed request is returned as it is.
+    const malformed = reviewEvmWalletConnectTx({to: TO, data: 'zzz'}, {});
+    expect(withEvmFeeEstimate(malformed, network)).toBe(malformed);
   });
 });
 
