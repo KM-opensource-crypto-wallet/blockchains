@@ -1,9 +1,8 @@
 import {
-  ATTEMPT_WINDOW_MS,
   authSlice,
   changePasswordSuccess,
+  countFailedAttempts,
   handleAttempts,
-  isRecentAttempt,
   logInSuccess,
   logOutSuccess,
   signUpSuccess,
@@ -99,8 +98,11 @@ describe('authSlice hasAccount', () => {
   });
 });
 
+// Wrong passwords are counted in a row since the last successful sign-in.
+// The device clock plays no part: moving it forward or back changes nothing.
 describe('failed login attempts', () => {
   const NOW = 1_800_000_000_000;
+  const DAY = 24 * 60 * 60 * 1000;
   beforeEach(() => {
     jest.spyOn(Date, 'now').mockReturnValue(NOW);
   });
@@ -108,33 +110,57 @@ describe('failed login attempts', () => {
     jest.restoreAllMocks();
   });
 
-  it('counts a failure only inside the window and never one from the future', () => {
-    expect(isRecentAttempt(NOW, NOW)).toBe(true);
-    expect(isRecentAttempt(NOW - ATTEMPT_WINDOW_MS + 1, NOW)).toBe(true);
-    expect(isRecentAttempt(NOW - ATTEMPT_WINDOW_MS, NOW)).toBe(false);
-    expect(isRecentAttempt(NOW + 1, NOW)).toBe(false);
-  });
-
-  it('recordFailureAttempts drops future-stamped failures', () => {
-    const state = {...initial, attempts: [NOW + 60000, NOW - 1000]};
-    const next = reduce(state, authSlice.actions.recordFailureAttempts());
-    expect(next.attempts).toEqual([NOW - 1000, NOW]);
-  });
-
-  it('future-stamped failures never trigger the wipe', async () => {
-    const auth = {
-      ...initial,
-      maxAttempt: 3,
-      attempts: [NOW + 60000, NOW + 120000],
-    };
+  const runAttempt = async auth => {
     const dispatch = jest.fn(action =>
       typeof action === 'function' ? Promise.resolve() : action,
     );
     await handleAttempts()(dispatch, () => ({auth}), undefined);
-    const types = dispatch.mock.calls
-      .map(([action]) => action?.type)
-      .filter(Boolean);
-    expect(types).not.toContain('wallets/resetWallet');
-    expect(types).toContain('auth/recordFailureAttempts');
+    return dispatch.mock.calls.map(([action]) => action?.type).filter(Boolean);
+  };
+
+  it('counts every failure, whatever time it carries', () => {
+    expect(countFailedAttempts([])).toBe(0);
+    expect(countFailedAttempts([NOW - 30 * DAY, NOW - 1000, NOW + DAY])).toBe(
+      3,
+    );
+    expect(countFailedAttempts(undefined)).toBe(0);
+  });
+
+  it('recordFailureAttempts adds one entry and drops none by age', () => {
+    const state = {...initial, attempts: [NOW - 30 * DAY, NOW + DAY]};
+    const next = reduce(state, authSlice.actions.recordFailureAttempts());
+    expect(next.attempts).toEqual([NOW - 30 * DAY, NOW + DAY, NOW]);
+  });
+
+  it('wipes on the fifth wrong password in a row', async () => {
+    let auth = {...initial};
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const types = await runAttempt(auth);
+      expect(types).not.toContain('wallets/resetWallet');
+      expect(types).toContain('auth/recordFailureAttempts');
+      auth = reduce(auth, authSlice.actions.recordFailureAttempts());
+    }
+    expect(await runAttempt(auth)).toContain('wallets/resetWallet');
+  });
+
+  it('warns before the last attempt', async () => {
+    const auth = {...initial, attempts: [NOW, NOW, NOW]};
+    expect(await runAttempt(auth)).toContain('auth/setLastAttempt');
+  });
+
+  it('moving the clock does not give more guesses', async () => {
+    // Four failures long ago, or stamped in the future: still four failures.
+    for (const stamp of [NOW - 30 * DAY, NOW + 30 * DAY]) {
+      const auth = {...initial, attempts: [stamp, stamp, stamp, stamp]};
+      expect(await runAttempt(auth)).toContain('wallets/resetWallet');
+    }
+  });
+
+  it('a successful sign-in starts the count again', async () => {
+    const failed = {...initial, attempts: [NOW, NOW, NOW, NOW]};
+    const signedIn = reduce(failed, logInSuccess());
+    expect(signedIn.attempts).toEqual([]);
+    expect(signedIn.lastAttempt).toBe(false);
+    expect(await runAttempt(signedIn)).not.toContain('wallets/resetWallet');
   });
 });

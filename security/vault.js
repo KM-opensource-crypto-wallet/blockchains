@@ -332,6 +332,31 @@ export const disableBiometric = async () => {
  * re-enrolment.
  */
 export const unlockWithBiometric = async prompt => {
+  const unwrapped = await readBiometricDek(prompt);
+  const payload = await readPayload(unwrapped);
+  setDek(unwrapped);
+  return payload;
+};
+
+/**
+ * Proves the user passed the vault's own biometric check, for actions that
+ * show or copy a secret: the DEK copy kept behind biometrics is read (the OS
+ * shows its prompt) and must open the stored secrets. A plain "the sensor
+ * said yes" result proves nothing about this vault; this does. Never changes
+ * the lock state. Fails with the same errors as unlockWithBiometric.
+ */
+export const verifyBiometric = async prompt => {
+  const unwrapped = await readBiometricDek(prompt);
+  try {
+    await readPayload(unwrapped);
+    return true;
+  } finally {
+    zeroBytes(unwrapped);
+  }
+};
+
+// The raw DEK from the biometric-bound item (the OS prompts for the read).
+const readBiometricDek = async prompt => {
   await assertBiometricAvailable();
   let raw;
   try {
@@ -379,10 +404,7 @@ export const unlockWithBiometric = async prompt => {
       'Biometric unlock is not set up',
     );
   }
-  const unwrapped = base64Decode(raw);
-  const payload = await readPayload(unwrapped);
-  setDek(unwrapped);
-  return payload;
+  return base64Decode(raw);
 };
 
 /** Persist the secrets payload. Requires an unlocked vault. */
