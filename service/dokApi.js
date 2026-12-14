@@ -249,7 +249,13 @@ export const getBuyCryptoUrl = async payload => {
       is_sandbox: IS_SANDBOX,
       ...payload,
     });
-    return {status: resp?.status, data: resp?.data?.data};
+    return {
+      status: resp?.status,
+      data: resp?.data?.data,
+      // The delivery address the backend gave the provider, when it says so
+      // (for links that carry no address). Checked before the link opens.
+      deliveryAddress: resp?.data?.delivery_address,
+    };
   } catch (e) {
     console.error('Error in get Buy Crypto Url', JSON.stringify(e));
     throw e;

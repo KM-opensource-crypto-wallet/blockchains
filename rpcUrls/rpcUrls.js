@@ -1,5 +1,6 @@
 import {fetchRpcUrls} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {isValidObject} from 'dok-wallet-blockchain-networks/helper';
+import {filterBackendRpcUrls} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
 import {
   CHAIN_CONFIG,
   IS_SANDBOX,
@@ -58,8 +59,12 @@ export const fetchRPCUrl = async () => {
 
     const resp = await fetchRpcUrls();
     const data = isValidObject(resp?.data) ? resp?.data : {};
-    const freeUrl = isValidObject(data?.free_url) ? data?.free_url : {};
-    const url = isValidObject(data?.url) ? data?.url : {};
+    // The backend list replaces built-in nodes at runtime. Only https / wss
+    // addresses are taken over; for anything else the built-in one stays.
+    const freeUrl = filterBackendRpcUrls(
+      isValidObject(data?.free_url) ? data?.free_url : {},
+    );
+    const url = filterBackendRpcUrls(isValidObject(data?.url) ? data?.url : {});
     rpcUrls = {
       url: {
         ...rpcUrls.url,

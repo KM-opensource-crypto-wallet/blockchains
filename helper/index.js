@@ -91,7 +91,7 @@ export function parseCryptoQrCodeString(qrCodeString) {
     const queryParams = addressPart[1].split('&');
     queryParams.forEach(queryParam => {
       const [key, value] = queryParam.split('=');
-      parameters[key] = value;
+      parameters[key] = decodeQrValue(value);
     });
   }
 
@@ -99,7 +99,36 @@ export function parseCryptoQrCodeString(qrCodeString) {
     scheme,
     address,
     parameters,
+    // The memo / destination tag the code asks for, so a scan does not drop
+    // it (a payment to an exchange without its tag is not credited).
+    memo: readQrMemo(parameters),
   };
+}
+
+const QR_MEMO_PARAMETERS = ['memo', 'dt', 'tag'];
+
+function decodeQrValue(value) {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  try {
+    return decodeURIComponent(value);
+  } catch (e) {
+    return value;
+  }
+}
+
+function readQrMemo(parameters) {
+  for (const [key, value] of Object.entries(parameters)) {
+    if (
+      QR_MEMO_PARAMETERS.includes(key?.toLowerCase?.()) &&
+      typeof value === 'string' &&
+      value.trim()
+    ) {
+      return value.trim();
+    }
+  }
+  return undefined;
 }
 
 export function validateSupportedChain(chain_name) {

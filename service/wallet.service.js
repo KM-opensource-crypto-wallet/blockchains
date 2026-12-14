@@ -8,7 +8,10 @@ import {
   selectCurrentCoin,
   selectCurrentWallet,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
-import {selectAllActiveCurrencies} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
+import {
+  selectAllActiveCurrencies,
+  selectListedCoins,
+} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 import {
   calculatePrice,
@@ -30,6 +33,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/coinKeyPair';
 import BigNumber from 'bignumber.js';
 import {APP_VERSION} from 'utils/common';
+import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
 
 export const getCoinSnapshot = async (
   state,
@@ -75,7 +79,13 @@ export const getCoinSnapshot = async (
     let bandwidthBalance = 0;
     let parseStakingBalance = 0;
     let stakingInfo = [];
-    const currentPrice = priceObj[coinDef.symbol] || 0;
+    // A token that reuses the ticker of a listed coin of its network is not
+    // that coin: it gets no price from the ticker and is marked unverified.
+    const isUnverifiedTicker = isTickerTakenByListedCoin(
+      coinDef,
+      selectListedCoins(state),
+    );
+    const currentPrice = isUnverifiedTicker ? 0 : priceObj[coinDef.symbol] || 0;
     if (coinDef?.chain_name === 'tron' && coinDef?.type === 'coin') {
       const stakingBalanceInfo = (await nativeCoin.getStakingBalance?.()) || {};
       stakingBalance = stakingBalanceInfo?.stakingBalance || 0;
@@ -188,6 +198,7 @@ export const getCoinSnapshot = async (
       ),
       totalBalance: parseBalance(totalBalanceString, coinDef?.decimal),
       currencyRate: currentPrice,
+      isUnverifiedTicker,
       transactions: finalTransactions,
       staking: finalStaking,
       stakingInfo,

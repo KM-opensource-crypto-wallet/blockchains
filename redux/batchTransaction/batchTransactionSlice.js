@@ -153,7 +153,8 @@ export const initializeFilters = createAsyncThunk(
         const leftBalance = availableBalance.minus(amount);
         tempBalances[key] = leftBalance.toString();
         const coinSymbol = tempItem.coinInfo?.symbol || '';
-        if (priceObj[coinSymbol]) {
+        // No fiat value from the ticker for a token marked as unverified.
+        if (priceObj[coinSymbol] && !tempItem.coinInfo?.isUnverifiedTicker) {
           const priceBN = new BigNumber(priceObj[coinSymbol] || '0');
           const amountBN = new BigNumber(tempItem?.transferData.amount || 0);
           const fiatAmount = priceBN.multipliedBy(amountBN).toFixed(2);

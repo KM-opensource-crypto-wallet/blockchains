@@ -17,6 +17,11 @@ import erc1155Abi from 'dok-wallet-blockchain-networks/abis/erc1155.json';
 import {EvmServices} from 'dok-wallet-blockchain-networks/service/evmServices';
 import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
+  isPendingPaymentRecord,
+  isSamePendingPayment,
+  rememberLocallySignedEvmTransaction,
+} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
+import {
   getFreeRPCUrl,
   getPremiumRPCUrl,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
@@ -714,12 +719,38 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const finalPendingTransactionData = [];
         for (let i = 0; i < transactionResp.length; i++) {
           const item = transactionResp[i];
-          const transactionData = transactionDataArray[i];
+          // The node answers were sorted by nonce above, so the stored entry
+          // of a transaction is found by its hash, not by its position.
+          const storedByHash = transactionDataArray.find(
+            stored =>
+              typeof stored?.hash === 'string' &&
+              stored.hash.toLowerCase() === item?.hash?.toLowerCase?.(),
+          );
+          const transactionData = storedByHash ?? transactionDataArray[i];
           if (item) {
             const txHash = item.hash;
-            const decodeTx = parseTransaction(item.data);
-            const amount = decodeTx?.value || item?.value?.toString();
-            const toAddress = decodeTx?.toAddress || item?.to;
+            // The app's own record of what it signed, when it has one, is
+            // what is shown and what "Speed up" re-signs; the node's copy is
+            // only used for a transaction saved without one.
+            const saved = isPendingPaymentRecord(storedByHash?.sent)
+              ? storedByHash.sent
+              : null;
+            const fromNode = {
+              nonce: item?.nonce,
+              data: item?.data,
+              value: item?.value?.toString(),
+              from: item?.from,
+              to: item?.to,
+            };
+            if (saved && !isSamePendingPayment(saved, fromNode)) {
+              console.warn(
+                'Pending transaction: the node copy differs from the saved one',
+              );
+            }
+            const source = saved ?? fromNode;
+            const decodeTx = parseTransaction(source.data);
+            const amount = decodeTx?.value || source.value?.toString();
+            const toAddress = decodeTx?.toAddress || source.to;
 
             const tempItem = {
               amount: amount,
@@ -727,15 +758,16 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               url: getExplorerTxUrl(chain_name, txHash),
               status: i === 0 ? 'PENDING' : 'QUEUE',
               date: transactionData.date, //new Date(transaction.raw_data.timestamp),
-              from: item?.from,
+              from: source.from,
               to: toAddress,
               extraPendingTransactionData: {
                 txHash: txHash,
-                nonce: item?.nonce,
-                data: item?.data,
-                value: item?.value?.toString(),
-                from: item?.from,
-                to: item?.to,
+                nonce: source.nonce,
+                data: source.data,
+                value: source.value?.toString(),
+                from: source.from,
+                to: source.to,
+                isLocallyVerified: !!saved,
               },
             };
             finalPendingTransactionData.push(tempItem);
@@ -834,6 +866,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     );
     const signedRaw = await wallet.signTransaction(populated);
     const canonicalHash = Transaction.from(signedRaw).hash;
+    // Kept so the send flow can store, with the pending transaction, what
+    // was signed (read from the signed bytes, never from a node).
+    try {
+      rememberLocallySignedEvmTransaction(Transaction.from(signedRaw));
+    } catch (e) {
+      // A transaction that cannot be read back simply has no local record.
+    }
 
     const broadcastToAll = async rpcUrls => {
       const allResp = await Promise.allSettled(
@@ -1752,14 +1791,36 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return {data: null};
       }
     },
-    getTransactionForUpdate: async ({from, txHash, decimals}) => {
+    // `saved`: the app's own record of this payment (helper/pendingPayment),
+    // when it has one. It then replaces the node's copy for everything that
+    // is shown and re-signed; the node is only asked whether the transaction
+    // is still pending.
+    getTransactionForUpdate: async ({from, txHash, decimals, saved}) => {
       const foundTransactions = await safeGetTransactionStatus(txHash);
       if (foundTransactions) {
         throw new Error('Transaction is already succeed');
       }
-      const tr = await safeGetTransactionData(txHash);
-      if (!tr) {
+      const nodeCopy = await safeGetTransactionData(txHash);
+      if (!nodeCopy) {
         throw new Error('Transaction not found');
+      }
+      const savedRecord = isPendingPaymentRecord(saved) ? saved : null;
+      const tr = savedRecord
+        ? {
+            hash: nodeCopy.hash,
+            nonce: savedRecord.nonce,
+            data: savedRecord.data,
+            value: savedRecord.value,
+            from: savedRecord.from,
+            to: savedRecord.to,
+          }
+        : nodeCopy;
+      // Only the wallet's own pending payment can be sped up or cancelled.
+      if (
+        typeof from === 'string' &&
+        tr?.from?.toLowerCase?.() !== from.toLowerCase()
+      ) {
+        throw new Error('This transaction was not sent from this wallet');
       }
 
       const pendingNonce = await EVMChain(
@@ -1812,6 +1873,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           value: tr?.value?.toString(),
           from: tr?.from,
           to: tr?.to,
+          isLocallyVerified: !!savedRecord,
         },
       };
     },

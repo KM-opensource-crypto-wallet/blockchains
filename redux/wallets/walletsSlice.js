@@ -55,6 +55,9 @@ import {
   selectVisibleWallets,
   isBatchDelegationExposed,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
+import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
+import {getLocallySignedEvmTransaction} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
   calculatePrice,
@@ -542,7 +545,15 @@ export const addToken = createAsyncThunk(
     const symbol = tokenData.symbol;
     const localCurrency = currentState.settings.localCurrency || 'USD';
     const priceObj = await getPrice(symbol, localCurrency);
-    const currentPrice = priceObj[tokenData.symbol] || 0;
+    // A token that reuses the ticker of a listed coin of its network is not
+    // that coin: it gets no price from the ticker and is marked unverified.
+    const isUnverifiedTicker = isTickerTakenByListedCoin(
+      tokenData,
+      selectListedCoins(currentState),
+    );
+    const currentPrice = isUnverifiedTicker
+      ? 0
+      : priceObj[tokenData.symbol] || 0;
 
     let balance = 0;
     let energyBalance = 0;
@@ -604,6 +615,7 @@ export const addToken = createAsyncThunk(
       phrase: nativeCoin.phrase,
       totalCourse: calculatePrice(balance, tokenData?.decimal, currentPrice),
       currencyRate: currentPrice,
+      isUnverifiedTicker,
       totalAmount: parseBalance(balance, tokenData?.decimal),
       appVersion: APP_VERSION,
       transactions: [],
@@ -2040,10 +2052,17 @@ export const sendFunds = createAsyncThunk(
             symbol: currentCoin?.symbol,
             address: currentCoin?.address,
           });
+          // `sent`: what this app signed, read from the signed bytes. A
+          // later "Speed up" re-signs this, not what a node reports.
+          const sent = getLocallySignedEvmTransaction(tx_hash);
           thunkAPI.dispatch(
             addPendingTransactions({
               key,
-              value: {hash: tx_hash, date: new Date().toISOString()},
+              value: {
+                hash: tx_hash,
+                date: new Date().toISOString(),
+                ...(sent ? {sent} : {}),
+              },
             }),
           );
         }
@@ -2411,10 +2430,15 @@ export const sendPendingTransactions = createAsyncThunk(
             address: currentCoin?.address,
           });
           if (!isFromUpdateScreen) {
+            const sent = getLocallySignedEvmTransaction(tx_hash);
             thunkAPI.dispatch(
               addPendingTransactions({
                 key,
-                value: {hash: tx_hash, date: new Date().toISOString()},
+                value: {
+                  hash: tx_hash,
+                  date: new Date().toISOString(),
+                  ...(sent ? {sent} : {}),
+                },
               }),
             );
           }

@@ -28,6 +28,16 @@ export const selectAllActiveTokens = createSelector(
 );
 
 export const selectAllCoins = state => state?.currency?.allCoins;
+
+// Every coin-list entry the app knows (the active list, the browsable list
+// and the built-in defaults). Never includes tokens the user added by hand.
+export const selectListedCoins = state => [
+  ...(Array.isArray(state?.currency?.currencies)
+    ? state.currency.currencies
+    : []),
+  ...(Array.isArray(state?.currency?.allCoins) ? state.currency.allCoins : []),
+  ...DEFAULT_COINS,
+];
 export const selectSearchAllCoins = state => state?.currency?.searchAllCoins;
 export const isAskedBackedUpModal = state =>
   state?.currency?.isAskedBackedUpModal;
