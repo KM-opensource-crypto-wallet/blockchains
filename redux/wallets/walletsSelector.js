@@ -487,6 +487,10 @@ export const selectLivePrivateKey = (
     ...allWallets.filter(w => w?.clientId !== preferred),
   ];
   for (const wallet of ordered) {
+    // A hidden wallet signs nothing, dApp requests included.
+    if (wallet?.hideSettings?.isHidden) {
+      continue;
+    }
     for (const coin of wallet?.coins || []) {
       if (coin?.chain_name?.toLowerCase?.() !== chain) {
         continue;

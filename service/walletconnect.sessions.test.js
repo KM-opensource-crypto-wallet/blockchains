@@ -142,6 +142,29 @@ describe('WalletConnect sessions and prompts', () => {
   });
 
   describe('request ids', () => {
+    it('refuses a request for a hidden wallet before any screen opens', async () => {
+      store.getState.mockImplementation(() => ({
+        wallets: {
+          allWallets: [
+            {
+              walletName: 'Savings',
+              walletData: {'pairing-of-topic-h': {}},
+              hideSettings: {isHidden: true},
+            },
+          ],
+        },
+      }));
+      await kit.emit('session_request', sessionRequest(9901, 'topic-h'));
+      expect(kit.respondSessionRequest).toHaveBeenCalledWith({
+        topic: 'topic-h',
+        response: expect.objectContaining({
+          id: 9901,
+          error: expect.objectContaining({code: 4001}),
+        }),
+      });
+      expect(setWalletConnectTransactionData).not.toHaveBeenCalled();
+    });
+
     it('only count within their own session', async () => {
       const id = nextId++;
       await kit.emit('session_request', sessionRequest(id, 'topic-a'));

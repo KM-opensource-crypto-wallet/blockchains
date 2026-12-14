@@ -5,8 +5,10 @@ import {
 } from 'dok-wallet-blockchain-networks/cryptoChain';
 import {createAsyncThunk, createSlice, current} from '@reduxjs/toolkit';
 import {
+  extractVaultPayload,
   hydrateWalletSecrets as hydrateAllWalletsSecrets,
   stripAllWalletsSecrets,
+  stripWalletSecrets,
   toChainExistingEntry,
 } from './walletSecrets';
 import {captureError, logger} from 'services/logger';
@@ -62,6 +64,13 @@ import {
   rememberDeletedWalletId,
   restoreItemOfVaultEntry,
 } from 'dok-wallet-blockchain-networks/security/vaultOnlyWallets';
+import {
+  entryHasKeys,
+  forgetWallet,
+  isWalletSealed,
+  openWallet,
+  sealWallet,
+} from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import {getLocallySignedEvmTransaction} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
@@ -137,7 +146,7 @@ import {
 import {APP_VERSION} from 'utils/common';
 import {showToast} from 'utils/toast';
 import {MainNavigation} from 'utils/navigation';
-import {verifySecretCode} from 'utils/hideWallet';
+import {normalizeSecretCode, verifySecretCode} from 'utils/hideWallet';
 import {v4} from 'uuid';
 import {
   setIsAddingGroup,
@@ -504,6 +513,77 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
     }
     logger.info('vault.wallets_recovered', {rebuilt, failed});
     return {rebuilt, failed};
+  },
+);
+
+/**
+ * Hides a wallet with a new code: its current keys are sealed under a new
+ * wallet key wrapped with the code, then the hide settings are saved. The
+ * vault sync then keeps only the sealed copy and takes the keys out of
+ * memory (security/vaultSync). `settings`: setWalletHideSettings' payload.
+ */
+export const hideWalletWithCode = createAsyncThunk(
+  'wallets/hideWalletWithCode',
+  async ({clientId, code, settings}, {dispatch, getState}) => {
+    const wallet = selectAllWallets(getState())?.find(
+      item => item?.clientId === clientId,
+    );
+    const entry = extractVaultPayload(wallet ? [wallet] : []).wallets[clientId];
+    if (entry && entryHasKeys(entry)) {
+      // The same form of the code the check values are made from.
+      await sealWallet(clientId, entry, normalizeSecretCode(code));
+    }
+    dispatch(setWalletHideSettings({clientId, ...settings}));
+  },
+);
+
+/**
+ * Reveals a hidden wallet with its code. A sealed wallet's keys are opened
+ * and put back into memory; a wallet hidden before sealing existed is sealed
+ * now, so hiding it again takes its keys out of memory.
+ */
+export const revealHiddenWallet = createAsyncThunk(
+  'wallets/revealHiddenWallet',
+  async ({clientId, code: typedCode}, {dispatch, getState}) => {
+    // The same form of the code the check values are made from.
+    const code = normalizeSecretCode(typedCode);
+    const listed = selectAllWallets(getState())?.find(
+      item => item?.clientId === clientId,
+    );
+    if (isWalletSealed(clientId) && listed?.isHiddenPlaceholder) {
+      // Restored from the vault without its wallet data: rebuilt from its
+      // own phrase or key, under its id, as a visible wallet.
+      const entry = await openWallet(clientId, code);
+      const item = restoreItemOfVaultEntry(entry);
+      if (!item) {
+        throw new Error('The hidden wallet has no phrase or key to restore');
+      }
+      dispatch(removeHiddenWalletPlaceholder({clientId}));
+      await dispatch(
+        createWallet({
+          ...item,
+          walletName: 'Restored wallet',
+          restoreClientId: clientId,
+        }),
+      ).unwrap();
+      forgetWallet(clientId);
+      return;
+    }
+    if (isWalletSealed(clientId)) {
+      const entry = await openWallet(clientId, code);
+      dispatch(hydrateWalletSecrets({v: 1, wallets: {[clientId]: entry}}));
+    } else {
+      const wallet = selectAllWallets(getState())?.find(
+        item => item?.clientId === clientId,
+      );
+      const entry = extractVaultPayload(wallet ? [wallet] : []).wallets[
+        clientId
+      ];
+      if (entry && entryHasKeys(entry)) {
+        await sealWallet(clientId, entry, code);
+      }
+    }
+    dispatch(setWalletRevealed({clientId, isHidden: false}));
   },
 );
 
@@ -3729,6 +3809,53 @@ export const walletsSlice = createSlice({
       };
       reassignCurrentWalletIfHiddenState(state);
     },
+    // Hidden wallets restored from the vault without their keys (sealed with
+    // their code): a hidden entry with the code's check values, nothing
+    // else. Revealing one with its code rebuilds it (revealHiddenWallet).
+    addHiddenWalletPlaceholders: (state, {payload}) => {
+      for (const {clientId, hideSettings} of payload?.wallets || []) {
+        if (!clientId || findWalletByClientId(state, clientId)) {
+          continue;
+        }
+        if (!hideSettings?.secretCodeHash || !hideSettings?.secretCodeSalt) {
+          continue;
+        }
+        state.allWallets.push({
+          clientId,
+          walletName: 'Hidden wallet',
+          coins: [],
+          isHiddenPlaceholder: true,
+          hideSettings: {
+            ...hideSettings,
+            isHidden: true,
+            relockOption: RELOCK_OPTIONS.RELAUNCH,
+          },
+        });
+      }
+    },
+    removeHiddenWalletPlaceholder: (state, {payload}) => {
+      state.allWallets = state.allWallets.filter(
+        wallet =>
+          !(
+            wallet?.clientId === payload?.clientId &&
+            wallet?.isHiddenPlaceholder
+          ),
+      );
+    },
+    // A hidden wallet's keys leave memory (its sealed copy is in the vault).
+    // Its code's check values stay: they are what reveals it.
+    clearWalletKeys: (state, {payload}) => {
+      const ids = new Set(payload?.clientIds || []);
+      state.allWallets = current(state).allWallets.map(wallet => {
+        if (!ids.has(wallet?.clientId)) {
+          return wallet;
+        }
+        const stripped = stripWalletSecrets(wallet);
+        return wallet?.hideSettings
+          ? {...stripped, hideSettings: wallet.hideSettings}
+          : stripped;
+      });
+    },
     clearWalletHideSettings: (state, {payload}) => {
       const currentWallet = getWalletByClientId(state, payload?.clientId);
       // A wallet that hid itself again is un-hidden only after it is
@@ -4438,6 +4565,9 @@ export const {
   togglePrivacyMode,
   setWalletHideSettings,
   clearWalletHideSettings,
+  clearWalletKeys,
+  addHiddenWalletPlaceholders,
+  removeHiddenWalletPlaceholder,
   setWalletRevealed,
   rehideWalletsOnBackground,
   reassignCurrentWalletIfHidden,

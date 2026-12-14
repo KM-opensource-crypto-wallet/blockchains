@@ -180,6 +180,20 @@ export const disconnectAllWalletConnectSessions = async ({
   return topics.length;
 };
 
+// The wallet a session belongs to (its per-session data holds the session
+// id, the pairing topic), or undefined.
+const findSessionWallet = (state, pairingTopic) => {
+  const sessionId = pairingTopic ? `${pairingTopic}` : null;
+  if (!sessionId) {
+    return undefined;
+  }
+  return (state?.wallets?.allWallets || []).find(
+    wallet =>
+      wallet?.walletData &&
+      Object.prototype.hasOwnProperty.call(wallet.walletData, sessionId),
+  );
+};
+
 export const subscribeWalletConnect = async appSessions => {
   if (walletConnectSubscribe) {
     return;
@@ -502,6 +516,30 @@ export const subscribeWalletConnectEvent = () => {
               message: `Method ${request?.method} not supported`,
               data: {method: request?.method, chainId: params?.chainId},
             },
+          },
+        });
+        return;
+      }
+
+      // A session of a hidden wallet is paused: its keys are sealed with its
+      // code, so the request is refused before any screen opens (which would
+      // also show the hidden wallet's name).
+      const sessionWallet = findSessionWallet(
+        store.getState(),
+        requestSessionData?.pairingTopic,
+      );
+      if (sessionWallet?.hideSettings?.isHidden) {
+        logWalletConnectEvent('info', 'session_request.wallet_hidden', {
+          method: request?.method,
+          topic,
+          requestId: id,
+        });
+        await walletConnect.respondSessionRequest({
+          topic,
+          response: {
+            id,
+            jsonrpc: '2.0',
+            error: {code: 4001, message: 'User rejected the request'},
           },
         });
         return;
