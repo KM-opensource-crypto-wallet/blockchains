@@ -40,7 +40,14 @@ jest.mock('utils/scheduledPaymentNotifications', () => ({
   createScheduledPaymentNotification: jest.fn(),
 }));
 
-import {createWalletsBatch} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {
+  createWallet,
+  createWalletsBatch,
+  deleteWallet,
+  walletsSlice,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+
+const walletsReducer = walletsSlice.reducer;
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 
 const OTHER = '0x9999999999999999999999999999999999999999';
@@ -95,5 +102,43 @@ describe('createWalletsBatch', () => {
     ]);
     expect(failedWallets).toEqual([{clientId: 'w3'}]);
     expect(newWallets.map(wallet => wallet.clientId)).toEqual(['w4']);
+  });
+});
+
+// A deleted wallet leaves its id behind, so a copy of its keys still in the
+// vault is never turned back into a wallet (security/vaultOnlyWallets).
+describe('deleted wallet ids', () => {
+  const start = walletsReducer(undefined, {type: '@@init'});
+
+  it('remembers the id of a deleted wallet', () => {
+    const state = {
+      ...start,
+      allWallets: [{clientId: 'a'}, {clientId: 'b'}],
+      currentWalletClientId: 'a',
+    };
+    const next = walletsReducer(state, deleteWallet('b'));
+    expect(next.allWallets.map(w => w.clientId)).toEqual(['a']);
+    expect(next.deletedWalletIds).toEqual(['b']);
+  });
+
+  it('a wallet rebuilt in the background keeps its id and the current wallet', () => {
+    const state = {
+      ...start,
+      allWallets: [{clientId: 'a'}],
+      currentWalletClientId: 'a',
+    };
+    const fulfilled = (keepCurrentWallet, clientId) => ({
+      type: createWallet.fulfilled.type,
+      payload: {
+        newStoreWallet: {clientId, walletName: 'Recovered wallet', coins: []},
+        keepCurrentWallet,
+      },
+    });
+    const kept = walletsReducer(state, fulfilled(true, 'lost'));
+    expect(kept.allWallets.map(w => w.clientId)).toEqual(['a', 'lost']);
+    expect(kept.currentWalletClientId).toBe('a');
+    // A wallet the user creates is still selected, as before.
+    const created = walletsReducer(state, fulfilled(false, 'new'));
+    expect(created.currentWalletClientId).toBe('new');
   });
 });

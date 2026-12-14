@@ -32,6 +32,9 @@ export const VAULT_SYNC_DEBOUNCE_MS = 500;
 export const VAULT_SYNC_MAX_RETRY_MS = 30000;
 
 export const IMMEDIATE_VAULT_WRITE_ACTIONS = Object.freeze([
+  // A delete reaches the vault at once, so a restart right after it cannot
+  // leave the deleted wallet's keys behind.
+  'wallets/deleteWallet',
   'wallets/createWallet/fulfilled',
   'wallets/createWalletsBatch/fulfilled',
   'wallets/addToken/fulfilled',
@@ -81,12 +84,22 @@ export const droppedKeyedWallets = (previous, next) => {
   return keyedWalletIds(previous).filter(id => !stillKeyed.has(id));
 };
 
+/**
+ * `keepUnknownWallets`: read the vault before every write and keep wallets
+ * this store has never seen (written by another tab of the same browser
+ * profile) instead of dropping their keys. For stores that can run more than
+ * once against one vault (the web wallet in several tabs).
+ */
 export const createVaultSync = ({
   debounceMs = VAULT_SYNC_DEBOUNCE_MS,
   onError = captureError,
+  keepUnknownWallets = false,
 } = {}) => {
   const listener = createListenerMiddleware();
   let lastWritten = null;
+  // Wallets the vault holds but the wallet list does not (vaultOnlyWallets):
+  // added to every write until the list has them again.
+  let carried = {};
   let timer = null;
   // The newest snapshot waiting for the debounce / retry timer, or null.
   let pending = null;
@@ -131,6 +144,15 @@ export const createVaultSync = ({
 
   const writeNow = snapshot => async () => {
     const payload = extractVaultPayload(snapshot.wallets);
+    for (const [id, entry] of Object.entries(carried)) {
+      if (payload.wallets[id]) {
+        // The list has it again: the list's copy is the one kept from now
+        // on, so a later delete of that wallet really removes its keys.
+        delete carried[id];
+      } else {
+        payload.wallets[id] = entry;
+      }
+    }
     const serialized = JSON.stringify(payload);
     if (serialized === lastWritten) {
       return;
@@ -170,6 +192,29 @@ export const createVaultSync = ({
         return;
       }
     }
+    if (keepUnknownWallets) {
+      // Another tab may have written since: wallets it added (in the vault,
+      // never in this store) are kept, now and in every later write.
+      let stored = previous;
+      if (lastWritten) {
+        try {
+          stored = await vault.readSecrets();
+        } catch (error) {
+          onError(error, {
+            tags: {area: 'vault', op: 'read_current'},
+            extra: {retryInMs: retryDelayMs},
+          });
+          keepDirty(snapshot);
+          return;
+        }
+      }
+      for (const [id, entry] of Object.entries(stored?.wallets || {})) {
+        if (!payload.wallets[id] && !previous?.wallets?.[id]) {
+          carried[id] = entry;
+          payload.wallets[id] = entry;
+        }
+      }
+    }
     const dropped = previous ? droppedKeyedWallets(previous, payload) : [];
     if (dropped.length && !dropsKeysByDesign(snapshot.action)) {
       onError(new Error('Vault write would drop wallet keys'), {
@@ -184,7 +229,7 @@ export const createVaultSync = ({
     }
     try {
       await vault.saveSecrets(payload);
-      lastWritten = serialized;
+      lastWritten = JSON.stringify(payload);
       retryDelayMs = debounceMs;
     } catch (error) {
       onError(error, {
@@ -241,6 +286,7 @@ export const createVaultSync = ({
       cancelTimer();
       pending = null;
       lastWritten = null;
+      carried = {};
       // The empty payload goes through the same path as any other write so a
       // failure is reported, kept dirty and retried (timer / flush) instead of
       // leaving the old wallets' keys in the blob. Locked → nothing to do,
@@ -255,6 +301,7 @@ export const createVaultSync = ({
       cancelTimer();
       pending = null;
       lastWritten = null;
+      carried = {};
       revision += 1; // an in-flight write that fails now has nothing to retry
       await enqueue(async () => {
         try {
@@ -285,15 +332,21 @@ export const createVaultSync = ({
       await chain;
       return pending === null;
     },
-    /** After unlock+hydrate: the vault already holds this payload. */
-    markSynced: payload => {
+    /**
+     * After unlock+hydrate: the vault already holds this payload.
+     * `carryForward`: vault entries missing from the wallet list
+     * ({clientId: entry}), kept in every write until the list has them.
+     */
+    markSynced: (payload, {carryForward} = {}) => {
       lastWritten = JSON.stringify(payload);
+      carried = {...(carryForward || {})};
     },
     /** Force the next write regardless of the last one (tests, migration). */
     reset: () => {
       cancelTimer();
       pending = null;
       lastWritten = null;
+      carried = {};
       revision += 1;
     },
   };

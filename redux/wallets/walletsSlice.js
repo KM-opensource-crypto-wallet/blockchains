@@ -58,6 +58,10 @@ import {
 import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
 import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
+import {
+  rememberDeletedWalletId,
+  restoreItemOfVaultEntry,
+} from 'dok-wallet-blockchain-networks/security/vaultOnlyWallets';
 import {getLocallySignedEvmTransaction} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
@@ -320,7 +324,8 @@ export const createWallet = createAsyncThunk(
 
     const newStoreWallet = {
       walletName: walletData.walletName ?? currentWallet.walletName,
-      clientId: v4(),
+      // restoreClientId: a wallet rebuilt from its vault entry keeps its id.
+      clientId: walletData.restoreClientId || v4(),
     };
     let isFromImportWallet = !!walletData.phrase || !!walletData?.privateKey;
     let isImportWalletWithPrivateKey = !!walletData?.privateKey;
@@ -451,12 +456,52 @@ export const createWallet = createAsyncThunk(
     return {
       newStoreWallet: newStoreWallet,
       replace: walletData.replace,
+      keepCurrentWallet: Boolean(walletData.keepCurrentWallet),
       isFromImportWallet,
       isImportWalletWithPrivateKey,
       address,
       privateKey,
       chain_name,
     };
+  },
+);
+
+/**
+ * Rebuilds wallets the vault holds but the wallet list lost (a failed save),
+ * from their own phrase or private key, under their original id and without
+ * switching the current wallet. `entries`: {clientId: vault entry}, from
+ * security/vaultOnlyWallets. Resolves {rebuilt, failed}; never rejects.
+ */
+export const recoverVaultOnlyWallets = createAsyncThunk(
+  'wallets/recoverVaultOnlyWallets',
+  async ({entries} = {}, thunkAPI) => {
+    let rebuilt = 0;
+    let failed = 0;
+    for (const [clientId, entry] of Object.entries(entries || {})) {
+      const item = restoreItemOfVaultEntry(entry);
+      if (!item) {
+        failed += 1;
+        continue;
+      }
+      try {
+        await thunkAPI
+          .dispatch(
+            createWallet({
+              ...item,
+              walletName: 'Recovered wallet',
+              restoreClientId: clientId,
+              keepCurrentWallet: true,
+            }),
+          )
+          .unwrap();
+        rebuilt += 1;
+      } catch (error) {
+        failed += 1;
+        captureError(error, {tags: {area: 'vault', op: 'recover_wallet'}});
+      }
+    }
+    logger.info('vault.wallets_recovered', {rebuilt, failed});
+    return {rebuilt, failed};
   },
 );
 
@@ -2558,6 +2603,10 @@ const initialState = {
   // gone; checkBatchDelegation never checks it again.
   batchDelegationCleared: {},
   pendingTransactions: {},
+  // Ids of wallets the user deleted (the newest 50): a wallet whose keys are
+  // still in the vault after a delete is never rebuilt from it
+  // (security/vaultOnlyWallets).
+  deletedWalletIds: [],
   masterClientId: null,
   failedTransaction: null,
   // In-flight "refresh all wallets" progress (Wallets screen). UI state, not
@@ -3170,6 +3219,10 @@ export const walletsSlice = createSlice({
         throw new Error('cannot delete a hidden wallet');
       }
       state.allWallets = allWallets.filter(item => item?.clientId !== clientId);
+      state.deletedWalletIds = rememberDeletedWalletId(
+        state.deletedWalletIds,
+        clientId,
+      );
     },
     deleteCoin: (state, action) => {
       const coinId = action?.payload;
@@ -4164,7 +4217,11 @@ export const walletsSlice = createSlice({
       } else {
         const allWallets = state.allWallets;
         state.allWallets = [...allWallets, newStoreWallet];
-        state.currentWalletClientId = newStoreWallet.clientId;
+        // A wallet rebuilt in the background does not take the user away
+        // from the wallet they are looking at.
+        if (!payload.keepCurrentWallet) {
+          state.currentWalletClientId = newStoreWallet.clientId;
+        }
       }
     });
     builder.addCase(
