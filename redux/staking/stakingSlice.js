@@ -385,7 +385,7 @@ export const stakingSlice = createSlice({
       };
     });
     builder.addCase(fetchValidatorByChain.rejected, (state, {payload}) => {
-      console.error('errrerr', payload);
+      console.error('fetchValidatorByChain rejected');
       state.error = payload;
       state.loading = false;
     });

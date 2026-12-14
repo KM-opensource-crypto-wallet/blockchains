@@ -235,10 +235,7 @@ export const messageSlice = createSlice({
         state.messageData[topic] = messages;
         state.isAllMessageLoaded = messages.length < 20;
       } else {
-        console.warn(
-          'some payload is missing setMessagesToConversation',
-          payload,
-        );
+        console.warn('some payload is missing setMessagesToConversation');
       }
     },
     addMessagesToConversation(state, {payload}) {
@@ -265,10 +262,7 @@ export const messageSlice = createSlice({
           state.conversationData[address] = tempConversationData;
         }
       } else {
-        console.warn(
-          'some payload is missing addMessagesToConversation',
-          payload,
-        );
+        console.warn('some payload is missing addMessagesToConversation');
       }
     },
     addConversation(state, {payload}) {
@@ -281,7 +275,7 @@ export const messageSlice = createSlice({
         tempConversationData[topic] = conversationData;
         state.conversationData[address] = tempConversationData;
       } else {
-        console.warn('some payload is missing addConversations', payload);
+        console.warn('some payload is missing addConversations');
       }
     },
     updateConversation(state, {payload}) {
@@ -297,7 +291,7 @@ export const messageSlice = createSlice({
         };
         state.conversationData[address] = tempConversationData;
       } else {
-        console.warn('some payload is missing addConversations', payload);
+        console.warn('some payload is missing addConversations');
       }
     },
     addConversationsName(state, {payload}) {
@@ -318,7 +312,7 @@ export const messageSlice = createSlice({
           [selectedConversation.topic]: updatedCon,
         };
       } else {
-        console.warn('some payload is missing addConversationsName', payload);
+        console.warn('some payload is missing addConversationsName');
       }
     },
   },

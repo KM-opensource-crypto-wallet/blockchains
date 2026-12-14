@@ -2693,7 +2693,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         // Bare hash: either already confirmed internally (e.g. AAVE staking)
         // or just broadcast and only known via "already known" (see
         // createSendTransaction) — so the receipt has to be polled for.
-        console.log('wait for transaction by hash', transaction);
+        console.log('wait for transaction by hash');
         while (remaining() > 0) {
           try {
             const receipt = await lookupReceipt(transaction);
@@ -2713,7 +2713,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       }
 
       if (Array.isArray(transaction)) {
-        console.log('wait multiples transaction', transaction);
+        console.log('wait multiples transaction');
         // Handle transactions that were already in the mempool
         const candidates = transaction.filter(isValidEVMTransactionHash);
         while (remaining() > 0) {
@@ -3338,7 +3338,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             retries: 15,
           });
 
-          console.log('Approved first confirmed', trx1);
+          console.log('Approved first confirmed');
         }
 
         const approveHash = await createSendTransaction(
@@ -3359,7 +3359,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           retries: 15,
         });
 
-        console.log('Approved second confirmed', trx2);
+        console.log('Approved second confirmed');
         return {
           confirmTransaction: trx2,
           transaction1: trx1,

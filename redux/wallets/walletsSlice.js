@@ -3032,10 +3032,7 @@ export const walletsSlice = createSlice({
         previousAllWallets.length !== newWallets.length ||
         newWallets.some(wallet => !wallet || !wallet.walletName)
       ) {
-        console.warn(
-          'rearrangeWallet: rejected malformed wallet order',
-          newWallets,
-        );
+        console.warn('rearrangeWallet: rejected malformed wallet order');
         return;
       }
       state.allWallets = newWallets;
@@ -3344,7 +3341,7 @@ export const walletsSlice = createSlice({
         item => item?.address !== payload?.address,
       );
       if (updateDeriveAddress.length === deriveAddresses.length) {
-        console.warn('derive address for delete not found :', payload?.address);
+        console.warn('derive address for delete not found');
         return;
       }
       // Delete the derive address from every coin on the same chain so siblings
@@ -4284,7 +4281,7 @@ export const walletsSlice = createSlice({
           }
         });
       } else {
-        console.warn('some payload missing addCustomDeriveAddress', payload);
+        console.warn('some payload missing addCustomDeriveAddress');
       }
     });
   },
