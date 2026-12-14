@@ -101,17 +101,122 @@ export const findSavedPendingPayment = (pendingTransactions, hash) => {
 export const SPEED_UP_CHECK_NOTICE =
   'The app has no copy of its own for this payment, so the receiver and amount come from the network. Check them before you speed it up.';
 export const SPEED_UP_CHECK_LABEL = 'I checked the receiver and the amount';
+export const SPEED_UP_BLOCKED_NOTICE =
+  'The app has no copy of its own for this transaction and it is not a plain transfer, so it cannot be sped up safely from here. You can cancel it and send it again.';
 
 /**
- * Whether the user must confirm the details before a Speed up: true when
- * they do not come from the app's own record. A Cancel re-sends nothing of
- * the payment (it is an empty transaction to the wallet itself), so it never
- * needs the check.
+ * Whether the details of a pending payment come from the network instead of
+ * the app's own record. A Cancel re-sends nothing of the payment (it is an
+ * empty transaction to the wallet itself), so it never needs a check.
  */
 export const needsSpeedUpCheck = (transaction, isCancelTransaction) =>
   !isCancelTransaction &&
   !!transaction &&
   transaction?.extraPendingTransactionData?.isLocallyVerified !== true;
+
+const ERC20_TRANSFER_SELECTOR = '0xa9059cbb';
+// selector + two 32-byte words, as hex after "0x"
+const ERC20_TRANSFER_LENGTH = 2 + 8 + 64 + 64;
+
+/**
+ * What a payment does, read only from the fields that get signed
+ * ({to, value, data}):
+ *  - {kind: 'coin', receiver}             no data: the value goes to `to`
+ *  - {kind: 'token', receiver, contract}  exactly transfer(address,uint256)
+ *                                         with no value attached
+ *  - {kind: 'contract', contract}         anything else
+ */
+export const describePendingPayment = payment => {
+  const to = typeof payment?.to === 'string' ? payment.to : '';
+  const data = lower(payment?.data) || '0x';
+  if (data === '0x') {
+    return {
+      kind: 'coin',
+      receiver: to,
+      amountRaw: (toBigIntOrNull(payment?.value ?? 0) ?? 0n).toString(),
+    };
+  }
+  const isPlainTokenTransfer =
+    data.startsWith(ERC20_TRANSFER_SELECTOR) &&
+    data.length === ERC20_TRANSFER_LENGTH &&
+    /^[0-9a-f]+$/.test(data.slice(2)) &&
+    // the address word is left-padded with zeros
+    /^0{24}$/.test(data.slice(10, 34)) &&
+    toBigIntOrNull(payment?.value ?? 0) === 0n;
+  if (isPlainTokenTransfer) {
+    return {
+      kind: 'token',
+      receiver: `0x${data.slice(34, 74)}`,
+      contract: to,
+      amountRaw: BigInt(`0x${data.slice(74)}`).toString(),
+    };
+  }
+  return {kind: 'contract', contract: to};
+};
+
+/**
+ * What the Speed up screens must do for this transaction:
+ *  - null: nothing, the details are the app's own record (or it is a Cancel)
+ *  - {blocked: true, message}: no Speed up; it is not a plain transfer and
+ *    its details come from the network, so no screen could show truthfully
+ *    what would be signed
+ *  - {blocked: false, message, label, receiver, contract, amount}: show the
+ *    receiver and amount (taken from the fields that get signed) and ask
+ *    for the tick
+ *
+ * `coin` is the wallet's own coin the screen is open for. Its decimals are
+ * used for the amount only when the payment is that coin; a token the wallet
+ * does not know is shown in its smallest unit instead of trusting decimals
+ * reported by the network.
+ */
+export const getSpeedUpCheck = (transaction, isCancelTransaction, coin) => {
+  if (!needsSpeedUpCheck(transaction, isCancelTransaction)) {
+    return null;
+  }
+  const payment = describePendingPayment(
+    transaction?.extraPendingTransactionData,
+  );
+  if (payment.kind === 'contract' || !payment.receiver) {
+    return {blocked: true, message: SPEED_UP_BLOCKED_NOTICE};
+  }
+  return {
+    blocked: false,
+    message: SPEED_UP_CHECK_NOTICE,
+    label: SPEED_UP_CHECK_LABEL,
+    receiver: payment.receiver,
+    contract: payment.contract,
+    amount: describeAmount(payment, coin),
+  };
+};
+
+// EVM chains count their own coin in 18 decimals.
+const EVM_COIN_DECIMALS = 18;
+
+const formatUnits = (raw, decimals) => {
+  const digits = raw.padStart(decimals + 1, '0');
+  const whole = digits.slice(0, digits.length - decimals);
+  const fraction = decimals
+    ? digits.slice(digits.length - decimals).replace(/0+$/, '')
+    : '';
+  return fraction ? `${whole}.${fraction}` : whole;
+};
+
+const describeAmount = (payment, coin) => {
+  if (payment.kind === 'coin') {
+    const symbol = coin?.chain_symbol ? ` ${coin.chain_symbol}` : '';
+    return `${formatUnits(payment.amountRaw, EVM_COIN_DECIMALS)}${symbol}`;
+  }
+  const decimals = Number(coin?.decimal);
+  const isThisCoin =
+    typeof coin?.contractAddress === 'string' &&
+    lower(coin.contractAddress) === lower(payment.contract) &&
+    Number.isInteger(decimals) &&
+    decimals >= 0 &&
+    decimals <= 36;
+  return isThisCoin
+    ? `${formatUnits(payment.amountRaw, decimals)} ${coin?.symbol ?? ''}`.trim()
+    : `${payment.amountRaw} (in the smallest unit of the token)`;
+};
 
 // What this app itself signed, by transaction hash, for the running session:
 // the chain code records it at signing time, and the send flow stores it with

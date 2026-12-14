@@ -4,8 +4,10 @@
  *   npx jest dok-wallet-blockchain-networks/helper/pendingPayment.test.js
  */
 import {
+  describePendingPayment,
   findSavedPendingPayment,
   getLocallySignedEvmTransaction,
+  getSpeedUpCheck,
   isPendingPaymentRecord,
   isSamePendingPayment,
   needsSpeedUpCheck,
@@ -198,5 +200,145 @@ describe('locally signed transactions', () => {
     }
     expect(getLocallySignedEvmTransaction('0xlimit0')).toBeNull();
     expect(getLocallySignedEvmTransaction('0xlimit59')).not.toBeNull();
+  });
+});
+
+// What is shown before a Speed up is read from the fields that get signed.
+describe('describePendingPayment', () => {
+  const TOKEN = '0xdac17f958d2ee523a2206206994597c13d831ec7';
+  const word = hex => hex.padStart(64, '0');
+  const transferData = (to, amountHex) =>
+    `0xa9059cbb${word(to.slice(2))}${word(amountHex)}`;
+
+  it('reads a coin payment: the value goes to `to`', () => {
+    expect(
+      describePendingPayment({
+        to: TO,
+        value: '1500000000000000000',
+        data: '0x',
+      }),
+    ).toEqual({kind: 'coin', receiver: TO, amountRaw: '1500000000000000000'});
+    expect(describePendingPayment({to: TO, value: '7'}).kind).toBe('coin');
+  });
+
+  it('reads an exact token transfer: receiver and amount come from the data', () => {
+    expect(
+      describePendingPayment({
+        to: TOKEN,
+        value: '0',
+        data: transferData(TO, 'f4240'),
+      }),
+    ).toEqual({
+      kind: 'token',
+      receiver: TO,
+      contract: TOKEN,
+      amountRaw: '1000000',
+    });
+  });
+
+  it.each([
+    ['an approval', `0x095ea7b3${word(TO.slice(2))}${word('ff')}`, '0'],
+    [
+      'transferFrom',
+      `0x23b872dd${word(FROM.slice(2))}${word(TO.slice(2))}${word('1')}`,
+      '0',
+    ],
+    ['a transfer with extra bytes', transferData(TO, '1') + '00', '0'],
+    ['a transfer cut short', transferData(TO, '1').slice(0, -2), '0'],
+    [
+      'a transfer with a dirty address word',
+      `0xa9059cbb${'1'.repeat(64)}${word('1')}`,
+      '0',
+    ],
+    ['a transfer that also sends value', transferData(TO, '1'), '5'],
+    ['data that is not hex', '0xa9059cbbzz', '0'],
+    ['any other call', '0xdeadbeef', '0'],
+  ])('treats %s as a contract call', (name, data, value) => {
+    expect(describePendingPayment({to: TOKEN, value, data})).toEqual({
+      kind: 'contract',
+      contract: TOKEN,
+    });
+  });
+});
+
+describe('getSpeedUpCheck', () => {
+  const TOKEN = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
+  const word = hex => hex.padStart(64, '0');
+  const tx = (extra, shown = {}) => ({
+    // What the list shows; it may come from a looser decode of the data.
+    to: OTHER_SHOWN,
+    ...shown,
+    extraPendingTransactionData: {from: FROM, nonce: 1, ...extra},
+  });
+  const OTHER_SHOWN = '0x3333333333333333333333333333333333333333';
+  const usdt = {
+    symbol: 'USDT',
+    chain_symbol: 'ETH',
+    decimal: 6,
+    contractAddress: TOKEN,
+  };
+
+  it("asks for nothing when the details are the app's own record or it is a Cancel", () => {
+    const own = tx({to: TO, value: '1', data: '0x', isLocallyVerified: true});
+    expect(getSpeedUpCheck(own, false)).toBeNull();
+    expect(getSpeedUpCheck(tx({to: TO, data: '0xdeadbeef'}), true)).toBeNull();
+    expect(getSpeedUpCheck(null, false)).toBeNull();
+  });
+
+  it('shows the receiver and amount that get signed, not the ones the list shows', () => {
+    const check = getSpeedUpCheck(
+      tx({to: TO, value: '1500000000000000000', data: '0x'}),
+      false,
+      {symbol: 'ETH', chain_symbol: 'ETH', decimal: 18},
+    );
+    expect(check).toMatchObject({
+      blocked: false,
+      receiver: TO,
+      amount: '1.5 ETH',
+    });
+    expect(check.contract).toBeUndefined();
+    expect(typeof check.message).toBe('string');
+    expect(typeof check.label).toBe('string');
+  });
+
+  it("shows a token transfer with the wallet's own decimals for that token", () => {
+    const data = `0xa9059cbb${word(TO.slice(2))}${word('f4240')}`;
+    expect(
+      getSpeedUpCheck(tx({to: TOKEN, value: '0', data}), false, usdt),
+    ).toMatchObject({
+      blocked: false,
+      receiver: TO,
+      contract: TOKEN,
+      amount: '1 USDT',
+    });
+  });
+
+  it('shows the smallest unit for a token the screen is not open for', () => {
+    const data = `0xa9059cbb${word(TO.slice(2))}${word('f4240')}`;
+    const check = getSpeedUpCheck(
+      tx({to: '0x4444444444444444444444444444444444444444', value: '0', data}),
+      false,
+      usdt,
+    );
+    expect(check.amount).toBe('1000000 (in the smallest unit of the token)');
+    expect(
+      getSpeedUpCheck(tx({to: TOKEN, value: '0', data}), false).amount,
+    ).toBe('1000000 (in the smallest unit of the token)');
+  });
+
+  it('refuses a Speed up for anything that is not a plain transfer', () => {
+    const approval = `0x095ea7b3${word(TO.slice(2))}${word('ff')}`;
+    const check = getSpeedUpCheck(
+      tx({to: TOKEN, value: '0', data: approval}),
+      false,
+      usdt,
+    );
+    expect(check.blocked).toBe(true);
+    expect(typeof check.message).toBe('string');
+    expect(check.receiver).toBeUndefined();
+    expect(
+      getSpeedUpCheck(tx({to: undefined, value: '1', data: '0x'}), false)
+        .blocked,
+    ).toBe(true);
   });
 });
