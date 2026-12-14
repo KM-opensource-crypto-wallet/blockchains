@@ -1,4 +1,5 @@
 import BigNumber from 'bignumber.js';
+import {getPolkadotTxPayload} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
 import {
   convertToSmallAmount,
   getExplorerTxUrl,
@@ -173,6 +174,45 @@ export const PolkadotChain = () => {
         privateKey: privateKey,
       };
     },
+    // Read-only decode of the call inside a polkadot_signTransaction payload
+    // for the review screen, with this connection's metadata. Resolves
+    // {otherNetwork: true} when the payload names another network (its call
+    // cannot be read with this metadata), and null when no node answered or
+    // the call could not be decoded. Nothing here is signed.
+    describeWalletConnectCall: async ({signTypeData}) => {
+      try {
+        return await retryFunc(async api => {
+          const transactionPayload = getPolkadotTxPayload(signTypeData);
+          const genesisHash = transactionPayload?.genesisHash;
+          if (
+            typeof genesisHash === 'string' &&
+            genesisHash.toLowerCase() !== api.genesisHash.toHex().toLowerCase()
+          ) {
+            return {otherNetwork: true};
+          }
+          // A call that does not decode is an answer (null), not a node
+          // failure: it must not drop the cached connection.
+          try {
+            const call = api.registry.createType(
+              'Call',
+              transactionPayload?.method,
+            );
+            return {
+              section: call.section,
+              method: call.method,
+              args: call.args.map(value => value.toString()),
+              argNames: call.meta.args.map(meta => meta.name.toString()),
+              decimals: api.registry.chainDecimals?.[0],
+              symbol: api.registry.chainTokens?.[0],
+            };
+          } catch (e) {
+            return null;
+          }
+        }, null);
+      } catch (e) {
+        return null;
+      }
+    },
     // WalletConnect polkadot_signTransaction: signs only, the dApp broadcasts.
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
@@ -182,8 +222,7 @@ export const PolkadotChain = () => {
             // eslint-disable-next-line no-undef
             Buffer.from(privateKey, 'hex'),
           );
-          const transactionPayload =
-            signTypeData?.transactionPayload ?? signTypeData;
+          const transactionPayload = getPolkadotTxPayload(signTypeData);
           // The registry is shared by every call on this cached api, so
           // restore its signed extensions after signing with the dApp's.
           const previousSignedExtensions = api.registry.signedExtensions;

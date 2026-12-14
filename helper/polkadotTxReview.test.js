@@ -1,0 +1,117 @@
+/**
+ * Polkadot WalletConnect polkadot_signTransaction review: unreadable until
+ * the call has been decoded with the chain's metadata; then balance transfers
+ * are summarised and every other call still needs an acknowledgement.
+ *
+ *   npx jest dok-wallet-blockchain-networks/helper/polkadotTxReview.test.js
+ */
+import {
+  getPolkadotTxPayload,
+  reviewPolkadotTransaction,
+} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
+
+const DEST = '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5';
+const request = (overrides = {}) => ({
+  address: '13UVJyLnbVp9RBZYFwFGyDvVd1y27Tt8tkntv6Q7JVPhFsTB',
+  transactionPayload: {
+    method:
+      '0x0a0300d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d0700e8764817',
+    genesisHash: '0x' + '91'.repeat(32),
+    tip: '0x00',
+    ...overrides,
+  },
+});
+const row = (r, label) => r.rows.find(x => x.label === label)?.value;
+const transfer = (method = 'transferKeepAlive') => ({
+  section: 'balances',
+  method,
+  args: [DEST, '15000000000'],
+  argNames: ['dest', 'value'],
+  decimals: 10,
+  symbol: 'DOT',
+});
+
+describe('reviewPolkadotTransaction', () => {
+  it('reads the payload from the request or as given', () => {
+    const data = request();
+    const payload = data.transactionPayload;
+    expect(getPolkadotTxPayload(data)).toBe(payload);
+    expect(getPolkadotTxPayload(payload)).toBe(payload);
+  });
+
+  it('is danger with the raw call until it has been decoded', () => {
+    for (const decoded of [undefined, null, {}]) {
+      const r = reviewPolkadotTransaction(request(), decoded);
+      expect(r.level).toBe('danger');
+      expect(r.blocked).toBe(false);
+      expect(row(r, 'Call data')).toMatch(/^0x0a0300/);
+    }
+  });
+
+  it('shows a decoded balance transfer without a warning', () => {
+    for (const method of [
+      'transfer',
+      'transferKeepAlive',
+      'transferAllowDeath',
+    ]) {
+      const r = reviewPolkadotTransaction(request(), transfer(method));
+      expect(row(r, 'Call')).toBe(`balances.${method}`);
+      expect(row(r, 'Sends')).toBe(`1.5 DOT to ${DEST}`);
+      expect(r.level).toBe('none');
+    }
+  });
+
+  it('shows the smallest unit when the chain gives no decimals', () => {
+    const r = reviewPolkadotTransaction(request(), {
+      ...transfer(),
+      decimals: undefined,
+      symbol: undefined,
+    });
+    expect(row(r, 'Sends')).toBe(`15000000000 (smallest unit) to ${DEST}`);
+  });
+
+  it('marks sending the whole balance as danger', () => {
+    const r = reviewPolkadotTransaction(request(), {
+      ...transfer('transferAll'),
+      args: [DEST, 'false'],
+      argNames: ['dest', 'keepAlive'],
+    });
+    expect(row(r, 'Sends')).toBe(`your whole balance to ${DEST}`);
+    expect(r.level).toBe('danger');
+  });
+
+  it('marks any other call as danger and shows its arguments by name', () => {
+    const r = reviewPolkadotTransaction(request(), {
+      section: 'proxy',
+      method: 'addProxy',
+      args: [DEST, 'Any', '0'],
+      argNames: ['delegate', 'proxyType', 'delay'],
+      decimals: 10,
+      symbol: 'DOT',
+    });
+    expect(row(r, 'Call')).toBe('proxy.addProxy');
+    expect(row(r, 'delegate')).toBe(DEST);
+    expect(row(r, 'proxyType')).toBe('Any');
+    expect(r.level).toBe('danger');
+  });
+
+  it('says when the payload is for another network', () => {
+    const r = reviewPolkadotTransaction(request(), {otherNetwork: true});
+    expect(r.level).toBe('danger');
+    expect(r.reasons[0]).toMatch(/another network/);
+  });
+
+  it('shows a tip', () => {
+    const r = reviewPolkadotTransaction(
+      request({tip: '0x2540be400'}),
+      transfer(),
+    );
+    expect(row(r, 'Tip')).toBe('1 DOT');
+  });
+
+  it('marks a request it cannot read as danger', () => {
+    for (const data of [undefined, {}, {transactionPayload: {method: 7}}]) {
+      expect(reviewPolkadotTransaction(data, transfer()).level).toBe('danger');
+    }
+  });
+});

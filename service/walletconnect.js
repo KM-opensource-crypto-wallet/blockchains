@@ -38,6 +38,7 @@ import {
   getWalletConnectParamsError,
   WALLET_CONNECT_INVALID_PARAMS_CODE,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectParams';
+import {normalizeWalletConnectPeer} from 'dok-wallet-blockchain-networks/helper/walletConnectPeer';
 
 let walletConnectSubscribe = false;
 
@@ -269,7 +270,7 @@ export const subscribeWalletConnectEvent = () => {
     const {id, params, verifyContext} = proposal;
     const verify = getWalletConnectVerifyStatus(verifyContext);
 
-    const {proposer, pairingTopic} = params;
+    const {proposer, pairingTopic} = params || {};
     const sessionId = pairingTopic + '';
     const requiredNamespaces = params?.requiredNamespaces;
     const optionalNamespaces = params?.optionalNamespaces;
@@ -285,7 +286,7 @@ export const subscribeWalletConnectEvent = () => {
     store.dispatch(setWalletConnectRequestModal(true));
     store.dispatch(
       setWalletConnectRequestData({
-        ...proposer.metadata,
+        ...normalizeWalletConnectPeer(proposer?.metadata),
         id,
         requiredNamespaces,
         optionalNamespaces,
@@ -307,7 +308,10 @@ export const subscribeWalletConnectEvent = () => {
       requestIds[id] = true;
       const requestSessionData =
         walletConnect.engine.signClient.session.get(topic);
-      const peerMeta = requestSessionData?.peer?.metadata;
+      // What the dApp states about itself, in a shape screens can render.
+      const peerMeta = normalizeWalletConnectPeer(
+        requestSessionData?.peer?.metadata,
+      );
       logWalletConnectEvent('info', 'session_request.received', {
         method: request?.method,
         chainId: params?.chainId,

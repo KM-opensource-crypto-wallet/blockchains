@@ -5,6 +5,10 @@ import {
   parseBalance,
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
+import {
+  getAptosRefusalReason,
+  getAptosTxPayload,
+} from 'dok-wallet-blockchain-networks/helper/aptosTxReview';
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {Buffer} from 'buffer';
@@ -73,6 +77,14 @@ export const AptosChain = () => {
         maxGasAmount: estimateGas,
       },
     });
+  };
+  // WalletConnect: a function id the review screen could not read, or one
+  // that hands the account to another key, is never signed.
+  const assertSignable = payload => {
+    const reason = getAptosRefusalReason(payload);
+    if (reason) {
+      throw new Error(`${reason} It was not signed.`);
+    }
   };
   const buildTransactionFromPayload = async ({sender, payload}) => {
     return aptosProvider().transaction.build.simple({
@@ -188,10 +200,15 @@ export const AptosChain = () => {
     },
     signRawTransaction: async ({payload, privateKey}) => {
       try {
+        const txPayload = getAptosTxPayload(
+          'aptos_signTransaction',
+          payload?.transactionData,
+        );
+        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
         const transaction = await buildTransactionFromPayload({
           sender: account.accountAddress,
-          payload: payload?.transactionData,
+          payload: txPayload,
         });
         const senderAuthenticator =
           account.signTransactionWithAuthenticator(transaction);
@@ -211,7 +228,11 @@ export const AptosChain = () => {
     },
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
-        const txPayload = signTypeData?.transaction ?? signTypeData;
+        const txPayload = getAptosTxPayload(
+          'aptos_signAndSubmitTransaction',
+          signTypeData,
+        );
+        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
         const transaction = await buildTransactionFromPayload({
           sender: account.accountAddress,

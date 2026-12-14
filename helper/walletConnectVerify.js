@@ -30,6 +30,17 @@ export const getWalletConnectVerifyStatus = verifyContext => {
 export const isRiskyVerifyStatus = status =>
   status === 'scam' || status === 'mismatch';
 
+// The origin the Verify API reports a request came from: the confirmed one,
+// or the real origin of a request sent from another domain than the site
+// registered. '' when the API could not tell (the site's own metadata URL is
+// then only a claim).
+export const getWalletConnectRequestOrigin = verifyContext => {
+  const {status, origin} = getWalletConnectVerifyStatus(verifyContext);
+  return (status === 'verified' || status === 'mismatch') && origin
+    ? origin
+    : '';
+};
+
 // "https://app.example.com/path" -> "app.example.com"; returns the input when
 // it is not a URL.
 export const verifyHost = value => {

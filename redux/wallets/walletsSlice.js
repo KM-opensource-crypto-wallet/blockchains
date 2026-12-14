@@ -103,7 +103,10 @@ import {
   EVM_MESSAGE_SIGN_METHODS,
   reviewEvmSignMessage,
 } from 'dok-wallet-blockchain-networks/helper/evmSignReview';
-import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
+import {
+  getWalletConnectRequestOrigin,
+  getWalletConnectVerifyStatus,
+} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {clearWalletConnectTransactionData} from 'dok-wallet-blockchain-networks/redux/walletConnect/walletConnectSlice';
 import {
   fetchEVMNftApi,
@@ -1531,6 +1534,14 @@ export const walletConnect = createAsyncThunk(
             : null;
         const verifiedOrigin =
           verify?.status === 'verified' ? verify.origin : undefined;
+        // Also set for a request sent from another domain than the site
+        // registered: a signature bound to a site (ton_signData) then names
+        // where the request really came from.
+        const requestOrigin =
+          pendingRequest?.id === id
+            ? getWalletConnectRequestOrigin(pendingRequest.verifyContext) ||
+              undefined
+            : undefined;
         tx = await executor[wcMethod]({
           payload: canonicalTx
             ? {...payload, transactionData: canonicalTx}
@@ -1539,6 +1550,7 @@ export const walletConnect = createAsyncThunk(
           chainId,
           domain,
           verifiedOrigin,
+          requestOrigin,
           signTypeData: signTypeData,
           privateKey: privateKey,
         });

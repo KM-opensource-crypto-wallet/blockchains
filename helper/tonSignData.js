@@ -117,3 +117,11 @@ export const createTextBinaryHash = ({
 
   return sha256_sync(message);
 };
+
+// The domain a ton_signData signature carries, taken from a site URL or
+// origin. The signer and the review screen both use this, so the domain shown
+// is the domain signed.
+export const getTonDomainFromUrl = url =>
+  (typeof url === 'string' ? url : '')
+    .replace(/^[a-zA-Z]+:\/\//, '')
+    .split(/[/?#]/)[0];

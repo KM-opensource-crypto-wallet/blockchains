@@ -144,4 +144,38 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
     ).rejects.toThrow(/messages are required/);
     expect(opened.send).not.toHaveBeenCalled();
   });
+
+  // Spec: with `from` set, the wallet must not send from another address.
+  it('refuses a request whose "from" is another address, or not an address', async () => {
+    const other = WalletContractV4.create({
+      publicKey: keyPairFromSeed(Buffer.alloc(32, 10)).publicKey,
+      workchain: 0,
+    });
+    await expect(
+      TonChain().sendRawTransaction({
+        signTypeData: [request({from: other.address.toRawString()})],
+        privateKey,
+      }),
+    ).rejects.toThrow(/connected TON address is/);
+    await expect(
+      TonChain().sendRawTransaction({
+        signTypeData: [request({from: 'nope'})],
+        privateKey,
+      }),
+    ).rejects.toThrow(/invalid address/);
+    expect(opened.getSeqno).not.toHaveBeenCalled();
+    expect(opened.send).not.toHaveBeenCalled();
+  });
+
+  it('sends when "from" is the wallet (friendly form) or is left out', async () => {
+    await TonChain().sendRawTransaction({
+      signTypeData: [request({from: wallet.address.toString()})],
+      privateKey,
+    });
+    await TonChain().sendRawTransaction({
+      signTypeData: [request({from: undefined})],
+      privateKey,
+    });
+    expect(opened.send).toHaveBeenCalledTimes(2);
+  });
 });

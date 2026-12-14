@@ -23,6 +23,7 @@ import {keyPairFromSeed, sign} from '@ton/crypto';
 import {
   createCellHash,
   createTextBinaryHash,
+  getTonDomainFromUrl,
 } from 'dok-wallet-blockchain-networks/helper/tonSignData';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {
@@ -45,10 +46,6 @@ const getNormalizedExtMessageHash = (walletAddress, transferBody) => {
     .endCell()
     .hash()
     .toString('hex');
-};
-
-const getDomainFromUrl = url => {
-  return (url || '').replace(/^[a-zA-Z]+:\/\//, '').split(/[/?#]/)[0];
 };
 
 // TON Connect sendTransaction `valid_until` is a unix timestamp in seconds
@@ -150,6 +147,23 @@ export const TonChain = () => {
           publicKey: keyPair.publicKey,
           workchain: 0,
         });
+        // Spec: when `from` is set the wallet MUST NOT send from another
+        // address (same rule as ton_signData below).
+        if (request.from) {
+          let fromAddress;
+          try {
+            fromAddress = Address.parse(request.from);
+          } catch (e) {
+            throw new Error(`Cannot send from invalid address ${request.from}`);
+          }
+          if (!fromAddress.equals(wallet.address)) {
+            throw new Error(
+              `Cannot send from ${
+                request.from
+              }: connected TON address is ${wallet.address.toString()}`,
+            );
+          }
+        }
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
         const messages = request.messages.map(msg => {
@@ -180,7 +194,10 @@ export const TonChain = () => {
         throw e;
       }
     },
-    signMessage: async ({signTypeData, privateKey, domain}) => {
+    // `requestOrigin` is the origin WalletConnect Verify reports for this
+    // request; the signature is bound to it when there is one, and only
+    // otherwise to the URL the site states about itself (`domain`).
+    signMessage: async ({signTypeData, privateKey, domain, requestOrigin}) => {
       try {
         const data = Array.isArray(signTypeData)
           ? signTypeData[0]
@@ -192,7 +209,7 @@ export const TonChain = () => {
           workchain: 0,
         });
         const timestamp = Math.floor(Date.now() / 1000);
-        const parsedDomain = getDomainFromUrl(domain);
+        const parsedDomain = getTonDomainFromUrl(requestOrigin || domain);
         // Spec: when `from` is set the wallet MUST NOT sign from another
         // address. Accept raw ("0:...") or friendly forms of our own address.
         if (data?.from) {

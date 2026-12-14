@@ -339,3 +339,45 @@ describe('onSessionRequest: params that cannot be read', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 });
+
+// A dApp chooses its own metadata; a session without icons, or with fields
+// of another type, must still reach the request screen in a shape it can show.
+describe('onSessionRequest: dApp metadata', () => {
+  beforeAll(async () => {
+    await initWalletConnect({id: 'project', metadata: {}});
+    subscribeWalletConnectEvent();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    console.error.mockRestore();
+    mockWalletKit.engine.signClient.session.get.mockImplementation(() => ({
+      pairingTopic: 'pairing-1',
+      peer: {metadata: {name: 'AppKit', url: 'https://lab.reown.com'}},
+    }));
+  });
+
+  it.each([
+    ['no icons field', {name: 'AppKit', url: 'https://lab.reown.com'}],
+    ['icons that are not a list', {name: 'X', url: 'https://x.test', icons: 7}],
+    ['no metadata at all', undefined],
+  ])('opens the review with a list of icons for %s', async (_l, metadata) => {
+    mockWalletKit.engine.signClient.session.get.mockImplementation(() => ({
+      pairingTopic: 'pairing-1',
+      peer: {metadata},
+    }));
+    await handlers.session_request(
+      sessionRequest('personal_sign', ['Hello', '0xabc'], 'eip155:11155111'),
+    );
+
+    expect(setWalletConnectTransactionData).toHaveBeenCalledTimes(1);
+    const {peerMeta} = setWalletConnectTransactionData.mock.calls[0][0];
+    expect(peerMeta.icons).toEqual([]);
+    expect(typeof peerMeta.name).toBe('string');
+    expect(typeof peerMeta.url).toBe('string');
+  });
+});
