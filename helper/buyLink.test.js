@@ -174,6 +174,66 @@ describe('getBuyLinkProblem', () => {
       );
     });
 
+    // Read the way a browser reads them: an inner link with a malformed
+    // escape elsewhere in it, without `//` or with backslashes, or encoded
+    // many times over.
+    it.each([
+      [
+        'a malformed escape after it',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          `https://global.transak.com/?walletAddress=${OTHER}&x=`,
+        )}%ZZ`,
+      ],
+      [
+        'one slash',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          `https:/global.transak.com/?walletAddress=${OTHER}`,
+        )}`,
+      ],
+      [
+        'no slash',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          `https:global.transak.com/?walletAddress=${OTHER}`,
+        )}`,
+      ],
+      [
+        'backslashes',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          `https:\\\\global.transak.com/?walletAddress=${OTHER}`,
+        )}`,
+      ],
+      [
+        'no scheme',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          `//global.transak.com/?walletAddress=${OTHER}`,
+        )}`,
+      ],
+      [
+        'encoded six times',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          enc(enc(enc(enc(enc(transakWidget(MINE)))))),
+        )}`,
+      ],
+    ])('refuses an inner link with %s', (_, url) => {
+      expect(getBuyLinkProblem(url, MINE)).toBe(
+        BUY_LINK_PROBLEMS.ADDRESS_MISMATCH,
+      );
+    });
+
+    it('still opens such inner links when they deliver to the user', () => {
+      for (const inner of [
+        `https:/global.transak.com/?walletAddress=${MINE}`,
+        `https:\\\\global.transak.com/?walletAddress=${MINE}`,
+      ]) {
+        expect(
+          getBuyLinkProblem(
+            `https://dokwallet.com/buy-tk?url=${enc(inner)}`,
+            MINE,
+          ),
+        ).toBeNull();
+      }
+    });
+
     it('reads links up to three levels deep and refuses deeper ones', () => {
       const inner = `https://buy.example.com/?walletAddress=${MINE}`;
       expect(getBuyLinkProblem(wrap(inner, 3), MINE)).toBeNull();

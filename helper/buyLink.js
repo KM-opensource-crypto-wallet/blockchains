@@ -50,7 +50,8 @@ const NOT_DELIVERY =
   /contract|token|asset|mint|sign|hash|ids?$|form|type|version|memo|tag|mail|fee|partner|referr|affiliate/;
 
 // Links inside the link are read this many levels deep; a link nested
-// deeper cannot be checked, so it is refused.
+// deeper cannot be checked, so it is refused. (Any value with a query or a
+// fragment counts as a link here.)
 const MAX_LINK_DEPTH = 3;
 
 export const BUY_LINK_PROBLEMS = {
@@ -65,13 +66,25 @@ export const BUY_LINK_MESSAGES = {
     'The provider link does not deliver to your wallet address, so it was not opened. Please try another provider.',
 };
 
-const decode = text => {
+// Decoded the way a browser's URLSearchParams decodes: each run of %XX
+// escapes on its own, so one malformed escape (`%ZZ`, a stray `%`) does not
+// leave the rest of the value encoded; a run that is not valid UTF-8 gives
+// its ASCII characters (the delimiters) and U+FFFD for the other bytes.
+const decodeRun = run => {
   try {
-    return decodeURIComponent(text.replace(/\+/g, ' '));
+    return decodeURIComponent(run);
   } catch (e) {
-    return text;
+    return run
+      .match(/%[0-9a-f]{2}/gi)
+      .map(escape => {
+        const byte = parseInt(escape.slice(1), 16);
+        return byte < 0x80 ? String.fromCharCode(byte) : '\uFFFD';
+      })
+      .join('');
   }
 };
+const decode = text =>
+  text.replace(/\+/g, ' ').replace(/(?:%[0-9a-f]{2})+/gi, decodeRun);
 
 const normalizeName = name =>
   decode(name)
@@ -141,20 +154,27 @@ const readParams = url => {
   return params;
 };
 
+// A value still encoded after this many more decodes cannot be checked.
+const MAX_DECODES = 4;
+const UNREADABLE = Symbol('unreadable');
+
 /**
- * The link a parameter value is, or null. A link encoded once more is
- * decoded again, so encoding it twice does not hide it.
+ * The link inside a parameter value, to check its parameters too: any value
+ * with a query or a fragment, whatever its scheme looks like (a browser also
+ * opens `https:/host`, `https:\\host`, `//host`). A value whose query is
+ * still encoded (an encoded `?`, `#` or `%`) is decoded again first, so
+ * encoding a link more than once does not hide it; UNREADABLE when it is
+ * still encoded after MAX_DECODES more decodes. Null for a plain value.
  */
 const readLink = value => {
   let text = value.trim();
-  while (/^https?%3a/i.test(text)) {
-    const decoded = decode(text);
-    if (decoded === text) {
-      break;
+  for (let round = 0; !/[?#]/.test(text) && /%(?:25|3f|23)/i.test(text); ) {
+    if (round++ >= MAX_DECODES) {
+      return UNREADABLE;
     }
-    text = decoded;
+    text = decode(text);
   }
-  return /^https?:\/\//i.test(text) ? text : null;
+  return /[?#]/.test(text) ? text : null;
 };
 
 /** Every string in parsed JSON, object keys included. */
@@ -230,9 +250,10 @@ const deliversToUser = (url, walletAddress, depth) =>
   readParams(url).every(([name, value]) => {
     const link = readLink(value);
     if (
-      link &&
-      (depth >= MAX_LINK_DEPTH ||
-        !deliversToUser(link, walletAddress, depth + 1))
+      link === UNREADABLE ||
+      (link &&
+        (depth >= MAX_LINK_DEPTH ||
+          !deliversToUser(link, walletAddress, depth + 1)))
     ) {
       return false;
     }
