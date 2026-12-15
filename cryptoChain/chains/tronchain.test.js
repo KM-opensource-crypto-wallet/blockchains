@@ -677,3 +677,102 @@ describe('TronChain', () => {
     });
   });
 });
+
+describe('simulateWalletConnectTransaction', () => {
+  const OWNER = 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo';
+  const USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const ANSWER = {result: {result: true}, logs: [], energy_used: 1};
+  const trigger = {
+    visible: true,
+    raw_data: {
+      contract: [
+        {
+          type: 'TriggerSmartContract',
+          parameter: {
+            value: {
+              owner_address: OWNER,
+              contract_address: USDT,
+              data: 'a9059cbb00',
+              call_value: 5,
+            },
+          },
+        },
+      ],
+    },
+  };
+  // fakeTronWeb spreads `overrides` last, so fullNode is patched afterwards.
+  const tronAnswering = request => {
+    const tron = fakeTronWeb();
+    tron.fullNode.request = request;
+    return tron;
+  };
+  const ofType = type => ({
+    visible: true,
+    raw_data: {contract: [{type, parameter: {value: {owner_address: OWNER}}}]},
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getPremiumRPCUrl.mockReturnValue('');
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('runs a contract call with triggerconstantcontract', async () => {
+    const tron = tronAnswering(jest.fn().mockResolvedValue(ANSWER));
+    useTronWeb(tron);
+    await expect(
+      TronChain().simulateWalletConnectTransaction({transaction: trigger}),
+    ).resolves.toEqual(ANSWER);
+    expect(tron.fullNode.request).toHaveBeenCalledWith(
+      'wallet/triggerconstantcontract',
+      {
+        owner_address: OWNER,
+        contract_address: USDT,
+        data: 'a9059cbb00',
+        call_value: 5,
+        visible: true,
+      },
+      'post',
+    );
+  });
+
+  it('needs no node for a TRX or TRC-10 send', async () => {
+    const tron = fakeTronWeb();
+    useTronWeb(tron);
+    const chain = TronChain();
+    await expect(
+      chain.simulateWalletConnectTransaction({transaction: ofType('TransferContract')}),
+    ).resolves.toEqual({});
+    await expect(
+      chain.simulateWalletConnectTransaction({transaction: ofType('TransferAssetContract')}),
+    ).resolves.toEqual({});
+    expect(tron.fullNode.request).not.toHaveBeenCalled();
+  });
+
+  it('answers null for other transaction types', async () => {
+    useTronWeb(fakeTronWeb());
+    await expect(
+      TronChain().simulateWalletConnectTransaction({
+        transaction: ofType('FreezeBalanceV2Contract'),
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it('treats an answer without a result as a node failure and moves on', async () => {
+    getPremiumRPCUrl.mockReturnValue('http://premium.test');
+    const bad = tronAnswering(jest.fn().mockResolvedValue({Error: 'busy'}));
+    const good = tronAnswering(jest.fn().mockResolvedValue(ANSWER));
+    TronWeb.mockImplementationOnce(() => bad).mockImplementationOnce(() => good);
+    await expect(
+      TronChain().simulateWalletConnectTransaction({transaction: trigger}),
+    ).resolves.toEqual(ANSWER);
+  });
+
+  it('throws when every node fails', async () => {
+    useTronWeb(tronAnswering(jest.fn().mockRejectedValue(new Error('down'))));
+    await expect(
+      TronChain().simulateWalletConnectTransaction({transaction: trigger}),
+    ).rejects.toThrow('down');
+  });
+});

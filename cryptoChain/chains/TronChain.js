@@ -545,6 +545,45 @@ export const TronChain = () => {
         address: defaultTronWeb().address.fromHex(address),
       };
     },
+    // Read-only preview of a WalletConnect transaction (display only). A
+    // contract call runs through triggerconstantcontract, which answers its
+    // logs, the TRX contracts send back (internal_transactions) and the
+    // energy; a TRX or TRC-10 send needs no node ({}); other types answer
+    // null. An answer without a result counts as a node failure; throws when
+    // every node failed.
+    simulateWalletConnectTransaction: async ({transaction}) => {
+      const contracts = transaction?.raw_data?.contract;
+      const contract = Array.isArray(contracts) && contracts.length === 1 ? contracts[0] : null;
+      if (
+        contract?.type === 'TransferContract' ||
+        contract?.type === 'TransferAssetContract'
+      ) {
+        return {};
+      }
+      if (contract?.type !== 'TriggerSmartContract') {
+        return null;
+      }
+      const value = contract.parameter?.value || {};
+      return retryFunc(async tronWeb => {
+        const answer = await tronWeb.fullNode.request(
+          'wallet/triggerconstantcontract',
+          {
+            owner_address: value.owner_address,
+            contract_address: value.contract_address,
+            data: value.data,
+            call_value: value.call_value || 0,
+            visible: transaction.visible === true,
+          },
+          'post',
+        );
+        if (!answer?.result) {
+          throw new Error(
+            answer?.Error || 'triggerconstantcontract answer without a result',
+          );
+        }
+        return answer;
+      });
+    },
     getContract: async ({contractAddress}) =>
       retryFunc(async tronWeb => {
         try {

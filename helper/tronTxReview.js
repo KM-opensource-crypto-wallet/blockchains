@@ -39,7 +39,7 @@ export const getTronTakeoverReason = tx => {
 };
 
 // 41-prefixed hex → base58check "T…" address; anything else as given.
-const toTronAddress = value => {
+export const toTronAddress = value => {
   if (typeof value !== 'string' || !/^41[0-9a-fA-F]{40}$/.test(value)) {
     return String(value);
   }

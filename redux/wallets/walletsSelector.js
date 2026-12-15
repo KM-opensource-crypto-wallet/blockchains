@@ -345,20 +345,26 @@ export const selectWalletConnectData = createSelector(
   },
 );
 
-// The name of the wallet a WalletConnect session belongs to (the one whose
-// per-session data holds `sessionId`), or null. A request is signed with that
-// wallet's key, whichever wallet is open on screen.
-export const selectWalletConnectSignerName = sessionId => state => {
-  if (!sessionId) {
-    return null;
-  }
-  const owner = (state?.wallets?.allWallets || []).find(
-    wallet =>
-      wallet?.walletData &&
-      Object.prototype.hasOwnProperty.call(wallet.walletData, sessionId),
-  );
-  return owner?.walletName ?? null;
-};
+// The wallet a WalletConnect session belongs to (the one whose per-session
+// data holds `sessionId`). A request is signed with that wallet's key,
+// whichever wallet is open on screen.
+const findWalletConnectOwner = (state, sessionId) =>
+  sessionId
+    ? (state?.wallets?.allWallets || []).find(
+        wallet =>
+          wallet?.walletData &&
+          Object.prototype.hasOwnProperty.call(wallet.walletData, sessionId),
+      )
+    : undefined;
+
+// That wallet's name, or null.
+export const selectWalletConnectSignerName = sessionId => state =>
+  findWalletConnectOwner(state, sessionId)?.walletName ?? null;
+
+// That wallet's coins (same array, so a screen re-renders only when they
+// change), or one shared empty list.
+export const selectWalletConnectSignerCoins = sessionId => state =>
+  findWalletConnectOwner(state, sessionId)?.coins || EMPTY_ARRAY;
 
 export const selectIsBackedUp = state => {
   const currentWallet = selectCurrentWallet(state);

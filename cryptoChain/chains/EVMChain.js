@@ -291,6 +291,19 @@ const DEFAULT_WAIT_MS = 60000;
 // Poll step when a caller passes a non-positive interval.
 const DEFAULT_WAIT_INTERVAL_MS = 5000;
 
+// RPC URLs (per chain) that answered eth_simulateV1 with "method not
+// available": skipped for the rest of the session.
+const SIMULATE_UNSUPPORTED_URLS = new Set();
+const SIMULATE_UNSUPPORTED_MESSAGE =
+  /not (available|supported|found)|does not exist|method .*not/i;
+
+const isSimulateUnsupported = e => {
+  const rpcError = e?.error ?? e?.info?.error;
+  const code = rpcError?.code ?? e?.code;
+  const message = String(rpcError?.message ?? e?.message ?? '');
+  return code === -32601 || SIMULATE_UNSUPPORTED_MESSAGE.test(message);
+};
+
 export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   const premiumRpcUrl = customRpcUrl ? '' : getPremiumRPCUrl(chain_name);
   const freeRpcUrls = customRpcUrl ? [] : getFreeRPCUrl(chain_name);
@@ -2020,6 +2033,61 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     // when the site gave no limit. Each value is a decimal string, or null
     // when the node could not provide it; null when no node answered at all.
     // Nothing here is signed.
+    // Read-only preview of a WalletConnect request (eth_simulateV1 with
+    // traced coin transfers, no nonce or fee checks). Display only. Answers
+    // null when no node of the chain has the method, throws when nodes
+    // failed for other reasons (rate limit, timeout, an answer without calls),
+    // never shows a toast.
+    simulateWalletConnectCalls: async ({from, calls}) => {
+      const params = [
+        {
+          blockStateCalls: [
+            {
+              calls: calls.map(call => ({
+                from,
+                to: call.to,
+                data: call.data,
+                value: call.value,
+              })),
+            },
+          ],
+          traceTransfers: true,
+          validation: false,
+        },
+        'latest',
+      ];
+      let lastError = null;
+      for (const url of allRpcUrls) {
+        const key = `${chain_name}|${url}`;
+        if (SIMULATE_UNSUPPORTED_URLS.has(key)) {
+          continue;
+        }
+        try {
+          const answer = await createRpcProvider(url).send(
+            'eth_simulateV1',
+            params,
+          );
+          if (
+            Array.isArray(answer) &&
+            answer.length &&
+            answer.every(block => Array.isArray(block?.calls))
+          ) {
+            return answer;
+          }
+          lastError = new Error('eth_simulateV1 answer without calls');
+        } catch (e) {
+          if (isSimulateUnsupported(e)) {
+            SIMULATE_UNSUPPORTED_URLS.add(key);
+          } else {
+            lastError = e;
+          }
+        }
+      }
+      if (lastError) {
+        throw lastError;
+      }
+      return null;
+    },
     estimateWalletConnectTx: async ({tx}) =>
       retryFunc(async evmProvider => {
         const request = toEthersTransactionRequest(tx);

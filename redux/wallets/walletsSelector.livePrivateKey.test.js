@@ -1,5 +1,6 @@
 import {
   selectLivePrivateKey,
+  selectWalletConnectSignerCoins,
   selectWalletConnectSignerName,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 
@@ -147,5 +148,40 @@ describe('selectWalletConnectSignerName', () => {
     expect(selectWalletConnectSignerName('')(sessions)).toBeNull();
     expect(selectWalletConnectSignerName('toString')(sessions)).toBeNull();
     expect(selectWalletConnectSignerName('pairing-1')({})).toBeNull();
+  });
+});
+
+// The request screen reads token names, decimals and balances from the
+// coins of the wallet that signs, not the wallet open on screen.
+describe('selectWalletConnectSignerCoins', () => {
+  const savingsCoins = [{chain_name: 'ethereum', symbol: 'USDT'}];
+  const sessions = {
+    wallets: {
+      currentWalletClientId: 'w2',
+      allWallets: [
+        {
+          clientId: 'w1',
+          coins: savingsCoins,
+          walletData: {'pairing-1': [{key: 'eip155:1'}]},
+        },
+        {clientId: 'w2', coins: [{symbol: 'ETH'}], walletData: {}},
+        {clientId: 'w3', walletData: {'pairing-3': []}},
+      ],
+    },
+  };
+
+  it('returns the coins of the wallet that holds the session, unchanged', () => {
+    expect(selectWalletConnectSignerCoins('pairing-1')(sessions)).toBe(
+      savingsCoins,
+    );
+  });
+
+  it('returns the same empty list when there is nothing to show', () => {
+    const empty = selectWalletConnectSignerCoins('other')(sessions);
+    expect(empty).toEqual([]);
+    expect(selectWalletConnectSignerCoins('pairing-3')(sessions)).toBe(empty);
+    expect(selectWalletConnectSignerCoins('')(sessions)).toBe(empty);
+    expect(selectWalletConnectSignerCoins('toString')(sessions)).toBe(empty);
+    expect(selectWalletConnectSignerCoins('pairing-1')({})).toBe(empty);
   });
 });

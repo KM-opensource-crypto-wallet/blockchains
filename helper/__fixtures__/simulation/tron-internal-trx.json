@@ -1,0 +1,68 @@
+{
+  "request": {
+    "owner_address": "TVNLtx5mRE9VoKybXCAW17oS3qpoN6yPW5",
+    "contract_address": "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR",
+    "data": "2e1a7d4d00000000000000000000000000000000000000000000000000000000000f4240",
+    "call_value": 0,
+    "visible": true
+  },
+  "answer": {
+    "transaction": {
+      "raw_data": {
+        "ref_block_bytes": "3072",
+        "ref_block_hash": "021b1c1fbcf1d14e",
+        "expiration": 1797312519000,
+        "contract": [
+          {
+            "parameter": {
+              "value": {
+                "owner_address": "TVNLtx5mRE9VoKybXCAW17oS3qpoN6yPW5",
+                "contract_address": "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR",
+                "data": "2e1a7d4d00000000000000000000000000000000000000000000000000000000000f4240"
+              },
+              "type_url": "type.googleapis.com/protocol.TriggerSmartContract"
+            },
+            "type": "TriggerSmartContract"
+          }
+        ],
+        "timestamp": 1797312461109
+      },
+      "ret": [
+        {}
+      ],
+      "raw_data_hex": "0a0230722208021b1c1fbcf1d14e40d8b6b2c1a7345a8e01081f1289010a31747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e54726967676572536d617274436f6e747261637412540a1541d4ca8c12bcef4f72a3c3c7e19175c3bd353764fd121541891cdb91d149f23b1a45d9c5ca78a88d0cb44c1822242e1a7d4d00000000000000000000000000000000000000000000000000000000000f424070b5f2aec1a734",
+      "txID": "38697c711d23bcbdb36dbc78b51d9d5f08d6b3fe4bc02725dfcfa376de9ff83d",
+      "visible": true
+    },
+    "constant_result": [
+      ""
+    ],
+    "result": {
+      "result": true
+    },
+    "energy_used": 18949,
+    "logs": [
+      {
+        "address": "DVz9MDHhhhUv2XskVieSNVc4U4fN1Rbss",
+        "topics": [
+          "7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65",
+          "000000000000000000000000d4ca8c12bcef4f72a3c3c7e19175c3bd353764fd"
+        ],
+        "data": "00000000000000000000000000000000000000000000000000000000000f4240"
+      }
+    ],
+    "internal_transactions": [
+      {
+        "hash": "ffea886ec1800e514768f6757f9d2b8deb26f9beaec266a0bd532bebaecd2e04",
+        "caller_address": "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR",
+        "transferTo_address": "TVNLtx5mRE9VoKybXCAW17oS3qpoN6yPW5",
+        "callValueInfo": [
+          {
+            "callValue": 1000000
+          }
+        ],
+        "note": "63616c6c"
+      }
+    ]
+  }
+}

@@ -1,0 +1,770 @@
+/*
+ * What the WalletConnect request screen shows, built once from what the
+ * screen already computes, so mobile and web render the same thing (pure,
+ * never throws for the inputs the screens pass).
+ *
+ *   RequestView = {title, assets, details: {first, more}, calls, warning,
+ *                  needsAcknowledgement, blocked, raw, canEditFees}
+ *
+ * Nothing here decides what is signed or how risky a request is: the warning
+ * is the existing reviews' levels and reasons, and `needsAcknowledgement` /
+ * `blocked` are passed through from the screen (`gate`). The one wording
+ * change: once a preview is ready, the unknown-call reason says the balance
+ * changes come from a simulation.
+ *
+ * Assets: a simulation's balance changes when it is ready; otherwise (still
+ * loading, not available on the network, or the nodes failed) what the
+ * request itself says it sends, marked as not simulated.
+ */
+import BigNumber from 'bignumber.js';
+import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  readTronCallData,
+  toTronAddress,
+} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+
+export const ASSET_COPY = {
+  loading: 'Checking what this transaction does…',
+  unavailable: 'Preview not available on this network.',
+  failed: 'Preview not available right now.',
+  reverted: 'This transaction would fail. You would still pay the network fee.',
+  noChanges: 'No balance changes',
+  fallback: 'From the request, not simulated. Other tokens may also move.',
+};
+export const PREVIEW_UNKNOWN_CALL_REASON =
+  'The wallet could not read this call. The balance changes above come from a simulation; check them before you approve.';
+const SIGN_BLOCKED_REASON =
+  'This account needs a quick update before it can sign this kind of request. Switch off batch sending from the Home screen, then try again.';
+const SIGN_OPAQUE_REASON =
+  'This request asks you to sign an unreadable code, not a message. It could approve something you cannot see here. Only continue if you trust this site and know why it needs this.';
+
+const EVM_TX_METHODS = ['eth_sendTransaction', 'eth_signTransaction'];
+const TYPED_DATA_METHODS = [
+  'eth_signTypedData',
+  'eth_signTypedData_v3',
+  'eth_signTypedData_v4',
+];
+const SOLANA_TX_METHODS = [
+  'solana_signTransaction',
+  'solana_signAndSendTransaction',
+  'solana_signAllTransactions',
+];
+const TRON_TX_METHODS = ['tron_signTransaction', 'tron_sendTransaction'];
+const NATIVE_DECIMALS = {eip155: 18, solana: 9, tron: 6};
+const ADDRESS_SHAPE = {
+  eip155: /^0x[0-9a-fA-F]{40}$/,
+  solana: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/,
+  tron: /^T[1-9A-HJ-NP-Za-km-z]{33}$/,
+};
+const UNLIMITED = 2n ** 128n;
+const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
+const NFT_TYPES = ['erc721', 'erc1155', 'trc721', 'trc1155'];
+const DATE_LABELS = /valid until|expires|order period/i;
+const TRC20_TRANSFER = 'a9059cbb';
+
+const shortAddress = value => {
+  const text = String(value ?? '');
+  return text.length > 12 ? `${text.slice(0, 6)}…${text.slice(-4)}` : text;
+};
+
+const toBigInt = value => {
+  try {
+    if (value === undefined || value === null || value === '') {
+      return null;
+    }
+    return BigInt(value);
+  } catch (e) {
+    return null;
+  }
+};
+
+const safeJson = value => {
+  try {
+    return JSON.stringify(
+      value,
+      (key, item) => (typeof item === 'bigint' ? item.toString() : item),
+      2,
+    );
+  } catch (e) {
+    return String(value);
+  }
+};
+
+const hostOf = url => {
+  const text = String(url || '');
+  return text.replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, '');
+};
+
+// |amount| in whole units as a plain decimal (never exponent notation), or
+// the raw integer marked "(raw)" when the decimals are not known.
+const formatUnits = (amount, decimals) => {
+  const raw = amount < 0n ? -amount : amount;
+  if (!Number.isInteger(decimals) || decimals < 0) {
+    return `${raw} (raw)`;
+  }
+  return new BigNumber(raw.toString()).shiftedBy(-decimals).toFixed();
+};
+
+const formatFiatAbs = value => {
+  const abs = value.abs();
+  if (abs.isZero() || abs.gte(0.01)) {
+    return abs.toFixed(2);
+  }
+  return abs.precision(2).toFixed();
+};
+
+// What the screen knows about one chain: its coin and the wallet's tokens.
+const createChainContext = ({chainId, nativeCoin, coins, fiatSymbol}) => {
+  const namespace = String(chainId || '').split(':')[0];
+  const chainCoins = (Array.isArray(coins) ? coins : []).filter(
+    coin => coin && coin.chain_name === nativeCoin?.chain_name,
+  );
+  const liveNative =
+    chainCoins.find(coin => coin.type === 'coin') || nativeCoin || {};
+  const nativeDecimals = Number(
+    liveNative.decimal ?? nativeCoin?.decimal ?? NATIVE_DECIMALS[namespace],
+  );
+  const native = {
+    symbol: nativeCoin?.chain_symbol || nativeCoin?.symbol || '',
+    name: liveNative.name || nativeCoin?.name || '',
+    icon: liveNative.icon || nativeCoin?.icon || null,
+    decimals: Number.isInteger(nativeDecimals) ? nativeDecimals : null,
+    rate: liveNative.currencyRate ?? nativeCoin?.currencyRate ?? null,
+    balance: liveNative.totalAmount ?? null,
+    verified: true,
+  };
+  const findCoin = contract => {
+    const key = String(contract ?? '').toLowerCase();
+    return key
+      ? chainCoins.find(
+          coin =>
+            coin.type !== 'coin' &&
+            String(coin.contractAddress ?? '').toLowerCase() === key,
+        )
+      : undefined;
+  };
+  // A token the wallet does not hold is never shown with an icon or as
+  // verified, whatever name its contract reports.
+  const tokenInfo = (contract, tokenMeta, assetDecimals) => {
+    const coin = findCoin(contract);
+    if (coin) {
+      const decimals = Number(coin.decimal);
+      return {
+        symbol: coin.symbol || shortAddress(contract),
+        name: coin.name || '',
+        icon: coin.icon || null,
+        decimals: Number.isInteger(decimals) ? decimals : null,
+        rate: coin.currencyRate ?? null,
+        balance: coin.totalAmount ?? null,
+        verified: true,
+      };
+    }
+    const meta = tokenMeta?.[contract];
+    if (meta?.symbol) {
+      return {
+        symbol: String(meta.symbol),
+        name: String(meta.name || ''),
+        icon: null,
+        decimals: Number.isInteger(meta.decimals) ? meta.decimals : null,
+        rate: null,
+        balance: null,
+        verified: false,
+      };
+    }
+    return {
+      symbol: shortAddress(contract),
+      name: '',
+      icon: null,
+      decimals: Number.isInteger(assetDecimals) ? assetDecimals : null,
+      rate: null,
+      balance: null,
+      verified: false,
+    };
+  };
+  const fiatOf = (amount, decimals, rate) => {
+    const value = new BigNumber(rate ?? NaN);
+    if (!Number.isInteger(decimals) || !value.isFinite() || value.lte(0)) {
+      return null;
+    }
+    return new BigNumber(amount.toString()).shiftedBy(-decimals).times(value);
+  };
+  return {
+    namespace,
+    native,
+    tokenInfo,
+    fiatOf,
+    formatFiat: value => `${fiatSymbol || ''}${formatFiatAbs(value)}`,
+    isAddress: value =>
+      typeof value === 'string' && !!ADDRESS_SHAPE[namespace]?.test(value),
+  };
+};
+
+// Balance changes → Assets items, with the signed fiat total when every item
+// has a price.
+const toAssetItems = (changes, tokenMeta, chain) => {
+  const items = [];
+  let total = new BigNumber(0);
+  let allPriced = true;
+  for (const {asset, delta} of changes) {
+    const amount = toBigInt(delta);
+    if (amount === null || amount === 0n) {
+      continue;
+    }
+    const direction = amount < 0n ? 'out' : 'in';
+    const abs = amount < 0n ? -amount : amount;
+    if (NFT_TYPES.includes(asset.type)) {
+      allPriced = false;
+      items.push({
+        direction,
+        amount: abs.toString(),
+        symbol: `${shortAddress(asset.contract)} #${asset.tokenId}`,
+        name: '',
+        icon: null,
+        fiat: null,
+        verified: false,
+        isNft: true,
+      });
+      continue;
+    }
+    const info =
+      asset.type === 'native'
+        ? chain.native
+        : chain.tokenInfo(asset.contract, tokenMeta, asset.decimals);
+    const fiat = info.verified
+      ? chain.fiatOf(abs, info.decimals, info.rate)
+      : null;
+    if (fiat) {
+      total = direction === 'out' ? total.minus(fiat) : total.plus(fiat);
+    } else {
+      allPriced = false;
+    }
+    items.push({
+      direction,
+      amount: formatUnits(abs, info.decimals),
+      symbol: info.symbol,
+      name: info.name,
+      icon: info.icon,
+      fiat: fiat ? chain.formatFiat(fiat) : null,
+      verified: info.verified,
+      isNft: false,
+    });
+  }
+  const totalFiat =
+    items.length && allPriced
+      ? `${total.isNegative() ? '−' : '+'}${chain.formatFiat(total)}`
+      : null;
+  return {items, totalFiat};
+};
+
+// What a request says it sends, for when the preview does not work: the coin
+// value and plain token transfers. Approvals and other calls add nothing.
+const evmCallChanges = ({tx, decoded}) => {
+  const changes = [];
+  const value = toBigInt(tx?.value) ?? 0n;
+  if (value > 0n) {
+    changes.push({asset: {type: 'native', contract: null}, delta: -value});
+  }
+  const amount = toBigInt(decoded?.args?._value);
+  if (decoded?.method === 'transfer' && tx?.to && amount !== null) {
+    changes.push({
+      asset: {type: 'erc20', contract: tx.to},
+      delta: -amount,
+    });
+  }
+  return changes;
+};
+
+const tronChanges = transaction => {
+  const contracts = transaction?.raw_data?.contract;
+  const contract =
+    Array.isArray(contracts) && contracts.length === 1 ? contracts[0] : null;
+  const value = contract?.parameter?.value || {};
+  const changes = [];
+  if (contract?.type === 'TransferContract') {
+    const amount = toBigInt(value.amount) ?? 0n;
+    changes.push({asset: {type: 'native', contract: null}, delta: -amount});
+  } else if (contract?.type === 'TriggerSmartContract') {
+    const callValue = toBigInt(value.call_value) ?? 0n;
+    if (callValue > 0n) {
+      changes.push({
+        asset: {type: 'native', contract: null},
+        delta: -callValue,
+      });
+    }
+    const data = readTronCallData(value.data);
+    if (data && data.startsWith(TRC20_TRANSFER) && data.length >= 136) {
+      changes.push({
+        asset: {type: 'trc20', contract: toTronAddress(value.contract_address)},
+        delta: -BigInt(`0x${data.slice(72, 136)}`),
+      });
+    }
+  }
+  return changes;
+};
+
+const sumChanges = changes => {
+  const totals = new Map();
+  for (const change of changes) {
+    const key = `${change.asset.type}|${String(
+      change.asset.contract,
+    ).toLowerCase()}`;
+    const entry = totals.get(key);
+    if (entry) {
+      entry.delta += change.delta;
+    } else {
+      totals.set(key, {asset: change.asset, delta: change.delta});
+    }
+  }
+  return [...totals.values()].map(entry => ({
+    asset: entry.asset,
+    delta: entry.delta.toString(),
+  }));
+};
+
+const isSimulatable = ({method, evmReview, batchReview}) =>
+  (EVM_TX_METHODS.includes(method) && !!evmReview?.tx) ||
+  (method === 'wallet_sendCalls' && !!batchReview?.batch) ||
+  SOLANA_TX_METHODS.includes(method) ||
+  TRON_TX_METHODS.includes(method);
+
+const buildAssets = (input, chain) => {
+  const {method, requestId, simulation, evmReview, batchReview, signTypeData} =
+    input;
+  if (!isSimulatable(input)) {
+    return {
+      state: 'none',
+      items: [],
+      totalFiat: null,
+      note: null,
+      simulated: false,
+      canRetry: false,
+    };
+  }
+  const current =
+    simulation && simulation.requestId === requestId ? simulation : undefined;
+  const state = current?.state || 'loading';
+  if (state === 'ready' && current.result) {
+    if (current.result.status === 'reverted') {
+      return {
+        state,
+        items: [],
+        totalFiat: null,
+        note: ASSET_COPY.reverted,
+        simulated: true,
+        canRetry: false,
+      };
+    }
+    const {items, totalFiat} = toAssetItems(
+      current.result.changes || [],
+      current.tokenMeta,
+      chain,
+    );
+    return {
+      state,
+      items,
+      totalFiat,
+      note: items.length ? null : ASSET_COPY.noChanges,
+      simulated: true,
+      canRetry: false,
+    };
+  }
+  let fallback = [];
+  if (EVM_TX_METHODS.includes(method) && evmReview?.tx) {
+    fallback = evmCallChanges(evmReview);
+  } else if (method === 'wallet_sendCalls' && batchReview?.calls) {
+    fallback = batchReview.calls.flatMap(evmCallChanges);
+  } else if (TRON_TX_METHODS.includes(method)) {
+    fallback = tronChanges(signTypeData);
+  }
+  const {items, totalFiat} = toAssetItems(sumChanges(fallback), {}, chain);
+  const stateNote = ASSET_COPY[state] || ASSET_COPY.loading;
+  return {
+    state: ASSET_COPY[state] ? state : 'loading',
+    items,
+    totalFiat,
+    note: items.length ? `${stateNote} ${ASSET_COPY.fallback}` : stateNote,
+    simulated: false,
+    canRetry: state === 'failed',
+  };
+};
+
+const addressRow = (key, label, value) => ({
+  key,
+  label,
+  kind: 'address',
+  value: shortAddress(value),
+  copy: String(value),
+});
+
+const tokenRow = (contract, chain) => {
+  const info = chain.tokenInfo(contract);
+  return {
+    key: 'token',
+    label: 'Token',
+    kind: 'token',
+    value: info.symbol,
+    copy: String(contract),
+    icon: info.icon,
+    verified: info.verified,
+  };
+};
+
+const amountRow = (raw, info) => {
+  const amount = toBigInt(raw);
+  if (amount === null || amount >= UNLIMITED) {
+    return {
+      key: 'amount',
+      label: 'Amount',
+      kind: 'amount',
+      value: 'Unlimited',
+      danger: true,
+    };
+  }
+  const formatted = formatUnits(amount, info.decimals);
+  return {
+    key: 'amount',
+    label: 'Amount',
+    kind: 'amount',
+    value: info.verified ? `${formatted} ${info.symbol}` : formatted,
+    danger: false,
+  };
+};
+
+const balanceRow = info =>
+  info?.verified && info.balance != null && info.balance !== ''
+    ? {
+        key: 'balance',
+        label: 'Your balance',
+        kind: 'text',
+        value: `${info.balance} ${info.symbol}`,
+      }
+    : null;
+
+// A review row as shown: addresses get copy, dates and amounts their kind.
+const genericRow = (row, index, chain) => {
+  const value = String(row?.value ?? '');
+  const key = `row-${index}`;
+  if (chain.isAddress(value)) {
+    return addressRow(key, row.label, value);
+  }
+  if (DATE_LABELS.test(String(row?.label))) {
+    return {key, label: row.label, kind: 'date', value};
+  }
+  return {key, label: row.label, kind: 'text', value};
+};
+
+const arg = (args, ...names) => {
+  for (const name of names) {
+    if (args?.[name] !== undefined) {
+      return args[name];
+    }
+  }
+  return undefined;
+};
+
+// Details of one EVM call: the rows that say what it does, the review rows it
+// replaced, and the token or coin whose balance is worth showing.
+const evmCallDetails = ({tx, decoded, risk}, chain) => {
+  const args = decoded?.args || {};
+  const rows = [];
+  const consumed = new Set();
+  let balanceOf = null;
+  const kind = risk?.kind;
+  if (
+    (kind === 'approve' || kind === 'revoke') &&
+    decoded?.method === 'approve'
+  ) {
+    const info = chain.tokenInfo(tx.to);
+    rows.push(addressRow('spender', 'Spender', arg(args, '_spender', 'to')));
+    rows.push(tokenRow(tx.to, chain));
+    if (kind === 'approve') {
+      rows.push(amountRow(arg(args, '_value', 'tokenId'), info));
+    }
+    consumed.add('Spender').add('Amount / Token ID');
+    balanceOf = info;
+  } else if (kind === 'approveForAll' || kind === 'revoke') {
+    rows.push(addressRow('operator', 'Operator', arg(args, 'operator')));
+    rows.push(addressRow('collection', 'Collection', tx.to));
+    consumed.add('Operator');
+  } else if (kind === 'erc20Transfer') {
+    const info = chain.tokenInfo(tx.to);
+    rows.push(addressRow('to', 'To', arg(args, '_to', 'to')));
+    rows.push(tokenRow(tx.to, chain));
+    rows.push(amountRow(arg(args, '_value'), info));
+    consumed.add('To').add('Amount');
+    balanceOf = info;
+  } else if (kind === 'tokenTransfer') {
+    const owner = arg(args, 'from', '_from');
+    rows.push(addressRow('to', 'To', arg(args, 'to', '_to')));
+    rows.push(addressRow('collection', 'Collection', tx.to));
+    rows.push({
+      key: 'tokenId',
+      label: 'Token ID',
+      kind: 'text',
+      value: String(arg(args, 'tokenId', 'id', '_tokenId') ?? ''),
+    });
+    // Moving an NFT out of another account that approved this one.
+    if (
+      owner &&
+      String(owner).toLowerCase() !== String(tx.from).toLowerCase()
+    ) {
+      rows.push(addressRow('owner', 'Token owner', owner));
+    }
+    consumed.add('From').add('To').add('Token ID');
+  } else if (kind === 'nativeTransfer') {
+    if (tx.to) {
+      rows.push(addressRow('to', 'To', tx.to));
+    }
+    rows.push(amountRow(tx.value ?? '0', chain.native));
+    balanceOf = chain.native;
+  } else if (kind !== 'contractCreation' && tx?.to) {
+    rows.push(addressRow('contract', 'Contract', tx.to));
+    const value = toBigInt(tx.value) ?? 0n;
+    if (value > 0n) {
+      rows.push(amountRow(value, chain.native));
+    }
+  }
+  const more = (risk?.rows || [])
+    .filter(row => !consumed.has(row.label))
+    .map((row, index) => genericRow(row, index, chain));
+  more.push({
+    key: 'method',
+    label: 'Method',
+    kind: 'text',
+    value:
+      decoded?.signature ||
+      decoded?.selector ||
+      (tx?.data && tx.data !== '0x' ? 'Contract call' : 'Transfer'),
+  });
+  return {rows, more, balanceOf};
+};
+
+// The token a typed-data signature is about, when there is exactly one.
+const typedDataToken = signTypeData => {
+  const parsed = parseEvmTypedDataParam(signTypeData);
+  if (!parsed || parsed.version !== 'V4') {
+    return null;
+  }
+  const {domain = {}, message = {}, primaryType} = parsed.data;
+  switch (primaryType) {
+    case 'Permit':
+    case 'TransferWithAuthorization':
+    case 'ReceiveWithAuthorization':
+      return domain.verifyingContract || null;
+    case 'PermitSingle':
+      return message?.details?.token || null;
+    case 'PermitTransferFrom':
+    case 'PermitWitnessTransferFrom':
+      return Array.isArray(message?.permitted)
+        ? null
+        : message?.permitted?.token || null;
+    default:
+      return null;
+  }
+};
+
+const reviewRowsDetails = (input, chain) => {
+  const isTyped = TYPED_DATA_METHODS.includes(input.method);
+  const token = isTyped ? typedDataToken(input.signTypeData) : null;
+  const info = token ? chain.tokenInfo(token) : null;
+  const rows = (input.requestReview?.rows || []).map((row, index) => {
+    if (token && row.label === 'Token') {
+      return tokenRow(token, chain);
+    }
+    if (token && row.label === 'Amount') {
+      const value = String(row.value);
+      return /^\d+$/.test(value)
+        ? amountRow(value, info)
+        : {key: 'amount', label: 'Amount', kind: 'amount', value, danger: true};
+    }
+    return genericRow(row, index, chain);
+  });
+  return {rows, balanceOf: info};
+};
+
+const siteRow = peer => ({
+  key: 'site',
+  label: 'Site',
+  kind: 'site',
+  value: peer?.name || hostOf(peer?.url) || 'Unknown site',
+  copy: String(peer?.url || ''),
+});
+
+const fromRow = (address, signerName) => ({
+  key: 'from',
+  label: 'From',
+  kind: 'wallet',
+  value: signerName
+    ? `${signerName} (${shortAddress(address)})`
+    : shortAddress(address),
+  copy: String(address || ''),
+});
+
+const networkRow = nativeCoin => ({
+  key: 'network',
+  label: 'Network',
+  kind: 'text',
+  value: String(nativeCoin?.chain_display_name || nativeCoin?.name || ''),
+});
+
+const methodRow = method => ({
+  key: 'method',
+  label: 'Method',
+  kind: 'text',
+  value: String(method || ''),
+});
+
+const titleOf = ({method, evmReview, signReview, requestReview}) => {
+  if (method === 'wallet_sendCalls') {
+    return 'Batch transaction';
+  }
+  if (evmReview) {
+    switch (evmReview.risk?.kind) {
+      case 'approve':
+      case 'approveForAll':
+        return 'Approve';
+      case 'revoke':
+        return 'Remove approval';
+      case 'nativeTransfer':
+      case 'erc20Transfer':
+        return 'Send';
+      default:
+        return 'Transaction';
+    }
+  }
+  if (signReview) {
+    return 'Sign message';
+  }
+  if (TYPED_DATA_METHODS.includes(method)) {
+    switch (requestReview?.kind) {
+      case 'permit':
+      case 'permitTransfer':
+        return 'Approve';
+      case 'revoke':
+        return 'Remove approval';
+      case 'order':
+        return 'Sign order';
+      default:
+        return 'Sign';
+    }
+  }
+  return 'Transaction';
+};
+
+const buildWarning = (input, assets) => {
+  let level = 'none';
+  const reasons = [];
+  const add = (reviewLevel, list) => {
+    if (LEVEL_RANK[reviewLevel] > LEVEL_RANK[level]) {
+      level = reviewLevel;
+    }
+    (list || []).forEach(reason => {
+      if (reason && !reasons.includes(reason)) {
+        reasons.push(reason);
+      }
+    });
+  };
+  if (input.signState === 'blocked') {
+    add('danger', [SIGN_BLOCKED_REASON]);
+  } else if (input.signState === 'opaque') {
+    add('danger', [SIGN_OPAQUE_REASON]);
+  }
+  if (input.evmReview?.risk) {
+    add(input.evmReview.risk.level, input.evmReview.risk.reasons);
+  }
+  if (input.batchReview) {
+    add(
+      input.batchReview.level,
+      input.batchReview.error ? [input.batchReview.error.message] : [],
+    );
+    (input.batchReview.calls || []).forEach(call =>
+      add(call.risk?.level, call.risk?.reasons),
+    );
+  }
+  if (input.requestReview) {
+    add(input.requestReview.level, input.requestReview.reasons);
+  }
+  const previewed = assets.state === 'ready' && assets.simulated;
+  return {
+    level,
+    reasons: previewed
+      ? reasons.map(reason =>
+          reason === UNDECODABLE_CALLDATA_WARNING
+            ? PREVIEW_UNKNOWN_CALL_REASON
+            : reason,
+        )
+      : reasons,
+  };
+};
+
+const rawOf = ({evmReview, batchReview, signTypeData, transactionData}) => {
+  if (evmReview?.tx) {
+    return safeJson(evmReview.tx);
+  }
+  if (batchReview?.batch) {
+    return safeJson(batchReview.batch);
+  }
+  if (typeof signTypeData === 'string') {
+    return signTypeData;
+  }
+  if (signTypeData !== undefined && signTypeData !== null) {
+    return safeJson(signTypeData);
+  }
+  return safeJson(transactionData?.params ?? null);
+};
+
+export const buildWalletConnectRequestView = input => {
+  const chain = createChainContext(input);
+  const {method, evmReview, batchReview, nativeCoin, signerName, peer} = input;
+  const assets = buildAssets(input, chain);
+  const fromAddress =
+    evmReview?.tx?.from || batchReview?.batch?.from || nativeCoin?.address;
+  const tail = balanceOf =>
+    [
+      fromRow(fromAddress, signerName),
+      balanceRow(balanceOf),
+      networkRow(nativeCoin),
+    ].filter(Boolean);
+
+  let details;
+  let calls = [];
+  if (evmReview?.tx) {
+    const call = evmCallDetails(evmReview, chain);
+    details = {
+      first: [siteRow(peer), ...call.rows, ...tail(call.balanceOf)],
+      more: call.more,
+    };
+  } else if (method === 'wallet_sendCalls') {
+    calls = (batchReview?.calls || []).map((call, index) => {
+      const callDetails = evmCallDetails(call, chain);
+      return {
+        title: `Call ${index + 1}`,
+        details: {first: callDetails.rows, more: callDetails.more},
+      };
+    });
+    details = {
+      first: [siteRow(peer), ...tail(null)],
+      more: [methodRow(method)],
+    };
+  } else {
+    const review = reviewRowsDetails(input, chain);
+    details = {
+      first: [siteRow(peer), ...review.rows, ...tail(review.balanceOf)],
+      more: [methodRow(method)],
+    };
+  }
+
+  return {
+    title: titleOf(input),
+    assets,
+    details,
+    calls,
+    warning: buildWarning(input, assets),
+    needsAcknowledgement: !!input.gate?.needsAcknowledgement,
+    blocked: !!input.gate?.blocked,
+    raw: rawOf(input),
+    canEditFees:
+      EVM_TX_METHODS.includes(method) && !!evmReview?.tx && !evmReview.error,
+  };
+};

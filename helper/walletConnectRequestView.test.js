@@ -1,0 +1,825 @@
+/**
+ * The WalletConnect request screen's view model: title, Assets (simulated, or
+ * read from the request when the preview does not work), Details (first rows
+ * and Show more), warning and raw text. Mobile and web render it as is.
+ *
+ *   npx jest dok-wallet-blockchain-networks/helper/walletConnectRequestView.test.js
+ */
+import {ethers} from 'ethers';
+import {buildWalletConnectRequestView} from 'dok-wallet-blockchain-networks/helper/walletConnectRequestView';
+import {
+  reviewEvmWalletConnectTx,
+  reviewWalletSendCalls,
+} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
+import {reviewEvmTypedData} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {reviewEvmSignMessage} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
+import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+
+const CHAIN = 'eip155:56';
+const FROM = '0x8894E0a0c962CB723c1976a4421c95949bE2D4E3';
+const TO = '0x2222222222222222222222222222222222222222';
+const SPENDER = '0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af';
+const USDT = '0x55d398326f99059fF775485246999027B3197955';
+const FAKE = '0x9999999999999999999999999999999999999999';
+const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
+const DEADLINE = 1798761600; // 2027-01-01 00:00 UTC
+const erc20 = new ethers.Interface([
+  'function transfer(address _to, uint256 _value)',
+  'function approve(address _spender, uint256 _value)',
+]);
+
+const nativeCoin = {
+  key: CHAIN,
+  symbol: 'BNB',
+  name: 'BNB',
+  chain_name: 'binance_smart_chain',
+  chain_display_name: 'BNB Smart Chain',
+  chain_symbol: 'BNB',
+  type: 'coin',
+  decimal: 18,
+  currencyRate: '600',
+  icon: 'bnb.png',
+  address: FROM,
+};
+const coins = [
+  {...nativeCoin, totalAmount: '1.5'},
+  {
+    symbol: 'USDT',
+    name: 'Tether USD',
+    chain_name: 'binance_smart_chain',
+    type: 'token',
+    contractAddress: USDT,
+    decimal: 18,
+    currencyRate: '1',
+    icon: 'usdt.png',
+    totalAmount: '25',
+  },
+  // Same symbol on another chain: never used for BSC.
+  {
+    symbol: 'FAKE',
+    chain_name: 'ethereum',
+    type: 'token',
+    contractAddress: FAKE,
+    decimal: 6,
+  },
+];
+const base = {
+  requestId: 7,
+  chainId: CHAIN,
+  nativeCoin,
+  coins,
+  signerName: 'Main wallet',
+  peer: {name: 'Uniswap', url: 'https://app.uniswap.org'},
+  gate: {needsAcknowledgement: false, blocked: false},
+  fiatSymbol: '$',
+};
+
+const txView = (params, extra = {}) => {
+  const evmReview = reviewEvmWalletConnectTx(
+    {from: FROM, gas: '0x5208', ...params},
+    {chainId: CHAIN},
+  );
+  return buildWalletConnectRequestView({
+    ...base,
+    method: 'eth_sendTransaction',
+    evmReview,
+    ...extra,
+  });
+};
+const ready = (changes, extra = {}) => ({
+  requestId: 7,
+  state: 'ready',
+  result: {status: 'success', error: null, changes},
+  tokenMeta: {},
+  ...extra,
+});
+const typedPermit2 = amount =>
+  JSON.stringify({
+    types: {
+      EIP712Domain: [],
+      PermitSingle: [
+        {name: 'details', type: 'string'},
+        {name: 'spender', type: 'string'},
+        {name: 'sigDeadline', type: 'string'},
+      ],
+    },
+    primaryType: 'PermitSingle',
+    domain: {chainId: 56, name: 'Permit2', verifyingContract: PERMIT2},
+    message: {
+      details: {token: USDT, amount, expiration: DEADLINE, nonce: 0},
+      spender: SPENDER,
+      sigDeadline: DEADLINE,
+    },
+  });
+const typedView = signTypeData =>
+  buildWalletConnectRequestView({
+    ...base,
+    method: 'eth_signTypedData_v4',
+    signTypeData,
+    requestReview: {
+      blocked: false,
+      ...reviewEvmTypedData(signTypeData, {chainId: CHAIN}),
+    },
+  });
+const find = (rows, label) => rows.find(row => row.label === label);
+const labels = rows => rows.map(row => row.label);
+
+describe('title', () => {
+  it.each([
+    [
+      'approve',
+      {to: USDT, data: erc20.encodeFunctionData('approve', [SPENDER, 5n])},
+      'Approve',
+    ],
+    [
+      'revoke',
+      {to: USDT, data: erc20.encodeFunctionData('approve', [SPENDER, 0n])},
+      'Remove approval',
+    ],
+    [
+      'token transfer',
+      {to: USDT, data: erc20.encodeFunctionData('transfer', [TO, 5n])},
+      'Send',
+    ],
+    ['native transfer', {to: TO, value: '0x1'}, 'Send'],
+    ['unknown call', {to: TO, data: '0x3593564c00'}, 'Transaction'],
+  ])('names a %s', (_name, params, title) => {
+    expect(txView(params).title).toBe(title);
+  });
+
+  it('names typed data, messages and batches', () => {
+    expect(typedView(typedPermit2('5')).title).toBe('Approve');
+    const login = JSON.stringify({
+      types: {EIP712Domain: [], Login: [{name: 'contents', type: 'string'}]},
+      primaryType: 'Login',
+      domain: {chainId: 56},
+      message: {contents: 'hi'},
+    });
+    expect(typedView(login).title).toBe('Sign');
+    expect(
+      buildWalletConnectRequestView({
+        ...base,
+        method: 'personal_sign',
+        signTypeData: 'Hello',
+        signReview: reviewEvmSignMessage('Hello'),
+      }).title,
+    ).toBe('Sign message');
+    const batchReview = reviewWalletSendCalls(
+      {from: FROM, chainId: '0x38', calls: [{to: TO, value: '0x1'}]},
+      {chainId: CHAIN, account: FROM},
+    );
+    expect(
+      buildWalletConnectRequestView({
+        ...base,
+        method: 'wallet_sendCalls',
+        batchReview,
+      }).title,
+    ).toBe('Batch transaction');
+  });
+});
+
+describe('details', () => {
+  it('shows a Permit2 approval like the reference screen', () => {
+    const view = typedView(typedPermit2((2n ** 160n - 1n).toString()));
+    expect(labels(view.details.first)).toEqual([
+      'Site',
+      'Spender',
+      'Token',
+      'Amount',
+      'Allowance expires',
+      'From',
+      'Your balance',
+      'Network',
+    ]);
+    const first = view.details.first;
+    expect(find(first, 'Site')).toMatchObject({
+      kind: 'site',
+      value: 'Uniswap',
+      copy: 'https://app.uniswap.org',
+    });
+    expect(find(first, 'Spender')).toMatchObject({
+      kind: 'address',
+      copy: SPENDER,
+    });
+    expect(find(first, 'Token')).toMatchObject({
+      kind: 'token',
+      value: 'USDT',
+      icon: 'usdt.png',
+      verified: true,
+      copy: USDT,
+    });
+    expect(find(first, 'Amount')).toMatchObject({
+      kind: 'amount',
+      value: 'Unlimited',
+      danger: true,
+    });
+    expect(find(first, 'Allowance expires')).toMatchObject({
+      kind: 'date',
+      value: '2027-01-01 00:00 UTC',
+    });
+    expect(find(first, 'From')).toMatchObject({
+      kind: 'wallet',
+      value: 'Main wallet (0x8894…D4E3)',
+      copy: FROM,
+    });
+    expect(find(first, 'Your balance')).toMatchObject({value: '25 USDT'});
+    expect(find(first, 'Network')).toMatchObject({value: 'BNB Smart Chain'});
+    expect(labels(view.details.more)).toEqual(['Method']);
+    expect(view.warning.level).toBe('danger');
+  });
+
+  it('formats an ERC-20 approval amount with the token decimals', () => {
+    const view = txView({
+      to: USDT,
+      data: erc20.encodeFunctionData('approve', [SPENDER, 25n * 10n ** 17n]),
+    });
+    expect(labels(view.details.first)).toEqual([
+      'Site',
+      'Spender',
+      'Token',
+      'Amount',
+      'From',
+      'Your balance',
+      'Network',
+    ]);
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      value: '2.5 USDT',
+      danger: false,
+    });
+    expect(labels(view.details.more)).toEqual([
+      'Gas limit',
+      'Network fee',
+      'Method',
+    ]);
+    expect(find(view.details.more, 'Method').value).toBe(
+      'approve(address,uint256)',
+    );
+  });
+
+  it('marks an unlimited ERC-20 approval as danger', () => {
+    const view = txView({
+      to: USDT,
+      data: erc20.encodeFunctionData('approve', [SPENDER, ethers.MaxUint256]),
+    });
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      value: 'Unlimited',
+      danger: true,
+    });
+  });
+
+  it('shows an unknown token unverified, without an icon, with the raw amount', () => {
+    const view = txView({
+      to: FAKE,
+      data: erc20.encodeFunctionData('transfer', [TO, 123n]),
+    });
+    expect(find(view.details.first, 'Token')).toMatchObject({
+      kind: 'token',
+      value: '0x9999…9999',
+      verified: false,
+      icon: null,
+    });
+    expect(find(view.details.first, 'Amount').value).toBe('123 (raw)');
+    expect(find(view.details.first, 'Your balance')).toBeUndefined();
+  });
+
+  it('shows an NFT transfer with its receiver and id up front', () => {
+    const nft = new ethers.Interface([
+      'function safeTransferFrom(address from, address to, uint256 tokenId)',
+    ]);
+    const view = txView({
+      to: FAKE,
+      data: nft.encodeFunctionData('safeTransferFrom', [FROM, TO, 42n]),
+    });
+    expect(labels(view.details.first)).toEqual([
+      'Site',
+      'To',
+      'Collection',
+      'Token ID',
+      'From',
+      'Network',
+    ]);
+    expect(find(view.details.first, 'Token ID').value).toBe('42');
+    expect(labels(view.details.more)).toEqual([
+      'Gas limit',
+      'Network fee',
+      'Method',
+    ]);
+  });
+
+  it('names the owner when an NFT is moved out of another account', () => {
+    const nft = new ethers.Interface([
+      'function transferFrom(address from, address to, uint256 tokenId)',
+    ]);
+    const view = txView({
+      to: FAKE,
+      data: nft.encodeFunctionData('transferFrom', [SPENDER, TO, 42n]),
+    });
+    expect(find(view.details.first, 'Token owner')).toMatchObject({
+      kind: 'address',
+      copy: SPENDER,
+    });
+  });
+
+  it('shows the receiver and amount of a native send', () => {
+    const view = txView({to: TO, value: '0xde0b6b3a7640000'});
+    expect(find(view.details.first, 'To')).toMatchObject({
+      kind: 'address',
+      copy: TO,
+    });
+    expect(find(view.details.first, 'Amount').value).toBe('1 BNB');
+    expect(find(view.details.first, 'Your balance').value).toBe('1.5 BNB');
+  });
+
+  it('turns a Solana review row holding an address into an address row', () => {
+    const account = 'H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS';
+    const view = buildWalletConnectRequestView({
+      ...base,
+      chainId: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+      nativeCoin: {
+        ...nativeCoin,
+        chain_name: 'solana',
+        chain_display_name: 'Solana',
+        symbol: 'SOL',
+        chain_symbol: 'SOL',
+        address: account,
+      },
+      method: 'solana_signTransaction',
+      signTypeData: {transaction: 'AAA'},
+      requestReview: {
+        level: 'none',
+        reasons: [],
+        blocked: false,
+        rows: [
+          {label: 'Send SOL to', value: account},
+          {label: 'Amount', value: '0.5 SOL'},
+        ],
+      },
+      simulation: {
+        requestId: 7,
+        state: 'unavailable',
+        result: null,
+        tokenMeta: {},
+      },
+    });
+    expect(find(view.details.first, 'Send SOL to')).toMatchObject({
+      kind: 'address',
+      copy: account,
+    });
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      kind: 'text',
+      value: '0.5 SOL',
+    });
+  });
+
+  it('gives each wallet_sendCalls call its own details', () => {
+    const batchReview = reviewWalletSendCalls(
+      {
+        from: FROM,
+        chainId: '0x38',
+        calls: [
+          {to: TO, value: '0x1'},
+          {
+            to: USDT,
+            data: erc20.encodeFunctionData('transfer', [TO, 10n ** 18n]),
+          },
+        ],
+      },
+      {chainId: CHAIN, account: FROM},
+    );
+    const view = buildWalletConnectRequestView({
+      ...base,
+      method: 'wallet_sendCalls',
+      batchReview,
+    });
+    expect(view.calls).toHaveLength(2);
+    expect(view.calls[1].title).toBe('Call 2');
+    expect(find(view.calls[1].details.first, 'Amount').value).toBe('1 USDT');
+    expect(labels(view.details.first)).toEqual(['Site', 'From', 'Network']);
+  });
+});
+
+describe('assets from a simulation', () => {
+  const swap = {
+    to: '0x1906c1d672b88cD1B9aC7593301cA990F94Eae07',
+    data: '0x3593564c00',
+  };
+
+  it('shows a swap as token out, coin in, with the balance change', () => {
+    const view = txView(swap, {
+      simulation: ready([
+        {
+          asset: {type: 'erc20', contract: USDT.toLowerCase()},
+          delta: '-2000000000000000000',
+        },
+        {asset: {type: 'native', contract: null}, delta: '4646000000000000'},
+      ]),
+    });
+    expect(view.assets).toEqual({
+      state: 'ready',
+      simulated: true,
+      canRetry: false,
+      note: null,
+      items: [
+        {
+          direction: 'out',
+          amount: '2',
+          symbol: 'USDT',
+          name: 'Tether USD',
+          icon: 'usdt.png',
+          fiat: '$2.00',
+          verified: true,
+          isNft: false,
+        },
+        {
+          direction: 'in',
+          amount: '0.004646',
+          symbol: 'BNB',
+          name: 'BNB',
+          icon: 'bnb.png',
+          fiat: '$2.79',
+          verified: true,
+          isNft: false,
+        },
+      ],
+      totalFiat: '+$0.79',
+    });
+  });
+
+  it('replaces the unknown-call reason once a preview is ready, keeping the level', () => {
+    const loading = txView(swap);
+    expect(loading.warning.level).toBe('danger');
+    expect(loading.warning.reasons).toContain(UNDECODABLE_CALLDATA_WARNING);
+    const view = txView(swap, {simulation: ready([])});
+    expect(view.warning.level).toBe('danger');
+    expect(view.warning.reasons).not.toContain(UNDECODABLE_CALLDATA_WARNING);
+    expect(view.warning.reasons).toContain(
+      'The wallet could not read this call. The balance changes above come from a simulation; check them before you approve.',
+    );
+  });
+
+  it('never shows a token the wallet does not know as verified, whatever it calls itself', () => {
+    const view = txView(swap, {
+      simulation: ready(
+        [
+          {
+            asset: {
+              type: 'erc20',
+              contract: '0x7777777777777777777777777777777777777777',
+            },
+            delta: '1000000',
+          },
+        ],
+        {
+          tokenMeta: {
+            '0x7777777777777777777777777777777777777777': {
+              symbol: 'USDT',
+              name: 'Tether USD',
+              decimals: 6,
+            },
+          },
+        },
+      ),
+    });
+    expect(view.assets.items[0]).toEqual({
+      direction: 'in',
+      amount: '1',
+      symbol: 'USDT',
+      name: 'Tether USD',
+      icon: null,
+      fiat: null,
+      verified: false,
+      isNft: false,
+    });
+    expect(view.assets.totalFiat).toBeNull();
+  });
+
+  it('formats amounts without exponents', () => {
+    const view = txView(swap, {
+      simulation: ready(
+        [
+          {asset: {type: 'native', contract: null}, delta: '-1'},
+          {
+            asset: {
+              type: 'erc20',
+              contract: '0x7777777777777777777777777777777777777777',
+            },
+            delta: '123456789012345678901234567890',
+          },
+          {
+            asset: {
+              type: 'erc20',
+              contract: '0x8888888888888888888888888888888888888888',
+            },
+            delta: '5',
+          },
+        ],
+        {
+          tokenMeta: {
+            '0x8888888888888888888888888888888888888888': {
+              symbol: 'ZERO',
+              name: 'Zero',
+              decimals: 0,
+            },
+          },
+        },
+      ),
+    });
+    const [wei, raw, zero] = view.assets.items;
+    expect(wei.amount).toBe('0.000000000000000001');
+    expect(raw).toMatchObject({
+      amount: '123456789012345678901234567890 (raw)',
+      symbol: '0x7777…7777',
+      verified: false,
+    });
+    expect(zero.amount).toBe('5');
+    view.assets.items.forEach(item => expect(item.amount).not.toMatch(/e[+-]/));
+  });
+
+  it('shows an NFT as a count with its id', () => {
+    const view = txView(swap, {
+      simulation: ready([
+        {asset: {type: 'erc721', contract: FAKE, tokenId: '42'}, delta: '-1'},
+      ]),
+    });
+    expect(view.assets.items[0]).toMatchObject({
+      direction: 'out',
+      amount: '1',
+      symbol: '0x9999…9999 #42',
+      isNft: true,
+    });
+  });
+
+  it('says when the transaction would fail, and when nothing moves', () => {
+    expect(
+      txView(swap, {
+        simulation: {
+          ...ready([]),
+          result: {status: 'reverted', error: 'x', changes: []},
+        },
+      }).assets,
+    ).toMatchObject({
+      state: 'ready',
+      items: [],
+      note: 'This transaction would fail. You would still pay the network fee.',
+    });
+    expect(txView(swap, {simulation: ready([])}).assets.note).toBe(
+      'No balance changes',
+    );
+  });
+
+  it('has no Assets card for messages and typed data', () => {
+    expect(typedView(typedPermit2('5')).assets.state).toBe('none');
+  });
+});
+
+describe('assets when the preview does not work', () => {
+  const transfer = {
+    to: USDT,
+    data: erc20.encodeFunctionData('transfer', [TO, 3n * 10n ** 18n]),
+  };
+  const fallbackNote =
+    'From the request, not simulated. Other tokens may also move.';
+
+  it('reads a token transfer from the request when the network has no preview', () => {
+    const view = txView(transfer, {
+      simulation: {
+        requestId: 7,
+        state: 'unavailable',
+        result: null,
+        tokenMeta: {},
+      },
+    });
+    expect(view.assets).toEqual({
+      state: 'unavailable',
+      simulated: false,
+      canRetry: false,
+      note: `Preview not available on this network. ${fallbackNote}`,
+      items: [
+        {
+          direction: 'out',
+          amount: '3',
+          symbol: 'USDT',
+          name: 'Tether USD',
+          icon: 'usdt.png',
+          fiat: '$3.00',
+          verified: true,
+          isNft: false,
+        },
+      ],
+      totalFiat: '−$3.00',
+    });
+  });
+
+  it('offers to try again when the nodes failed', () => {
+    const view = txView(transfer, {
+      simulation: {requestId: 7, state: 'failed', result: null, tokenMeta: {}},
+    });
+    expect(view.assets).toMatchObject({
+      state: 'failed',
+      canRetry: true,
+      note: `Preview not available right now. ${fallbackNote}`,
+    });
+    expect(view.assets.items).toHaveLength(1);
+  });
+
+  it('shows the coin sent while the preview is loading', () => {
+    const view = txView({to: TO, value: '0xde0b6b3a7640000'});
+    expect(view.assets).toMatchObject({
+      state: 'loading',
+      simulated: false,
+      note: `Checking what this transaction does… ${fallbackNote}`,
+      items: [{direction: 'out', amount: '1', symbol: 'BNB'}],
+    });
+  });
+
+  it('shows nothing for an approval, without the fallback sentence', () => {
+    const view = txView(
+      {to: USDT, data: erc20.encodeFunctionData('approve', [SPENDER, 5n])},
+      {
+        simulation: {
+          requestId: 7,
+          state: 'failed',
+          result: null,
+          tokenMeta: {},
+        },
+      },
+    );
+    expect(view.assets).toMatchObject({
+      items: [],
+      note: 'Preview not available right now.',
+      canRetry: true,
+    });
+  });
+
+  it('sums a batch per asset', () => {
+    const batchReview = reviewWalletSendCalls(
+      {
+        from: FROM,
+        chainId: '0x38',
+        calls: [
+          {to: TO, value: '0xde0b6b3a7640000'},
+          {to: TO, value: '0xde0b6b3a7640000'},
+          {
+            to: USDT,
+            data: erc20.encodeFunctionData('transfer', [TO, 10n ** 18n]),
+          },
+        ],
+      },
+      {chainId: CHAIN, account: FROM},
+    );
+    const view = buildWalletConnectRequestView({
+      ...base,
+      method: 'wallet_sendCalls',
+      batchReview,
+      simulation: {
+        requestId: 7,
+        state: 'unavailable',
+        result: null,
+        tokenMeta: {},
+      },
+    });
+    expect(
+      view.assets.items.map(item => `${item.amount} ${item.symbol}`),
+    ).toEqual(['2 BNB', '1 USDT']);
+  });
+
+  it('reads a Tron TRC-20 transfer from the request', () => {
+    const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    const view = buildWalletConnectRequestView({
+      ...base,
+      chainId: 'tron:0x2b6653dc',
+      nativeCoin: {
+        ...nativeCoin,
+        chain_name: 'tron',
+        chain_display_name: 'Tron',
+        symbol: 'TRX',
+        chain_symbol: 'TRX',
+        decimal: 6,
+        currencyRate: '0.3',
+      },
+      coins: [
+        {
+          symbol: 'USDT',
+          name: 'Tether USD',
+          chain_name: 'tron',
+          type: 'token',
+          contractAddress: TRON_USDT,
+          decimal: 6,
+          currencyRate: '1',
+          icon: 'usdt.png',
+        },
+      ],
+      method: 'tron_signTransaction',
+      signTypeData: {
+        visible: true,
+        raw_data: {
+          contract: [
+            {
+              type: 'TriggerSmartContract',
+              parameter: {
+                value: {
+                  owner_address: 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo',
+                  contract_address: TRON_USDT,
+                  data: `a9059cbb${'0'.repeat(
+                    24,
+                  )}ad0d8b54b3b8a1b6c3f3d0b9e0e7c0f1a2b3c4d5${(2500000)
+                    .toString(16)
+                    .padStart(64, '0')}`,
+                  call_value: 0,
+                },
+              },
+            },
+          ],
+        },
+      },
+      requestReview: {level: 'none', reasons: [], rows: [], blocked: false},
+      simulation: {
+        requestId: 7,
+        state: 'unavailable',
+        result: null,
+        tokenMeta: {},
+      },
+    });
+    expect(view.assets.items).toEqual([
+      {
+        direction: 'out',
+        amount: '2.5',
+        symbol: 'USDT',
+        name: 'Tether USD',
+        icon: 'usdt.png',
+        fiat: '$2.50',
+        verified: true,
+        isNft: false,
+      },
+    ]);
+  });
+
+  it('treats a simulation for another request as still loading', () => {
+    const view = txView(transfer, {simulation: {...ready([]), requestId: 8}});
+    expect(view.assets.state).toBe('loading');
+  });
+});
+
+describe('gate and the rest', () => {
+  it('passes the acknowledgement and block through, whatever the preview does', () => {
+    const gate = {needsAcknowledgement: true, blocked: false};
+    const swap = {to: TO, data: '0x3593564c00'};
+    for (const simulation of [
+      undefined,
+      ready([]),
+      {requestId: 7, state: 'failed', result: null, tokenMeta: {}},
+    ]) {
+      const view = txView(swap, {gate, simulation});
+      expect(view.needsAcknowledgement).toBe(true);
+      expect(view.blocked).toBe(false);
+    }
+    expect(
+      txView(swap, {gate: {needsAcknowledgement: false, blocked: true}})
+        .blocked,
+    ).toBe(true);
+  });
+
+  it('offers Advanced fees only for a readable single EVM transaction', () => {
+    expect(txView({to: TO, value: '0x1'}).canEditFees).toBe(true);
+    expect(txView({to: 'not an address'}).canEditFees).toBe(false);
+    expect(typedView(typedPermit2('5')).canEditFees).toBe(false);
+  });
+
+  it('gives the raw request for the Raw transaction view', () => {
+    const view = txView({to: TO, value: '0x1'});
+    // The canonical tx the signer gets (addresses lower-cased).
+    expect(JSON.parse(view.raw)).toMatchObject({
+      from: FROM.toLowerCase(),
+      to: TO,
+      value: '0x1',
+    });
+    expect(
+      buildWalletConnectRequestView({
+        ...base,
+        method: 'personal_sign',
+        signTypeData: 'Hello',
+        signReview: reviewEvmSignMessage('Hello'),
+      }).raw,
+    ).toBe('Hello');
+  });
+
+  it('warns about an unreadable message and a blocked signer', () => {
+    const opaque = buildWalletConnectRequestView({
+      ...base,
+      method: 'personal_sign',
+      signTypeData: '0x' + 'ab'.repeat(32),
+      signReview: {digestSized: true, readable: false},
+      signState: 'opaque',
+    });
+    expect(opaque.warning.level).toBe('danger');
+    expect(opaque.warning.reasons[0]).toMatch(/unreadable code/);
+    const blocked = buildWalletConnectRequestView({
+      ...base,
+      method: 'personal_sign',
+      signTypeData: '0x' + 'ab'.repeat(32),
+      signReview: {digestSized: true, readable: false},
+      signState: 'blocked',
+    });
+    expect(blocked.warning.reasons[0]).toMatch(/Switch off batch sending/);
+  });
+});
