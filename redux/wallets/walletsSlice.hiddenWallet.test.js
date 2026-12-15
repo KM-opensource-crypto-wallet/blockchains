@@ -52,6 +52,7 @@ import {configureStore} from '@reduxjs/toolkit';
 import {
   addHiddenWalletPlaceholders,
   hideWalletWithCode,
+  rehideWalletsOnBackground,
   revealHiddenWallet,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
@@ -59,13 +60,35 @@ import {
   closeWallet,
   isWalletKeyOpen,
   isWalletSealed,
+  openWallet,
   resetHiddenWalletVault,
+  sealWallet,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
+import {fetchCoinByChainAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {hashSecretCode} from 'utils/hideWallet';
 
 const HEX = '0x' + '7'.repeat(64);
+const SALT = 'ab'.repeat(16);
+// A private-key wallet's vault entry (its chain named by chainExisting).
+const KEY_ENTRY = {
+  privateKey: HEX,
+  chainExisting: {ethereum: {privateKey: HEX}},
+};
+// A code's check values, as the hide screen saves them (fewer rounds).
+const checkValues = async code => ({
+  isHidden: true,
+  secretCodeSalt: SALT,
+  secretCodeIterations: 1000,
+  secretCodeHash: await hashSecretCode(code, SALT, 1000),
+});
 const makeStore = allWallets =>
   configureStore({
-    reducer: {wallets: walletsSlice.reducer},
+    reducer: {
+      wallets: walletsSlice.reducer,
+      // What creating a wallet reads from the other slices.
+      settings: (state = {localCurrency: 'USD'}) => state,
+      currency: (state = {currencies: []}) => state,
+    },
     middleware: gdm => gdm({serializableCheck: false}),
     preloadedState: {
       wallets: {
@@ -125,18 +148,136 @@ describe('hidden wallet thunks', () => {
         walletName: 'Old',
         privateKey: HEX,
         coins: [],
-        hideSettings: {
-          isHidden: true,
-          secretCodeSalt: 's',
-          secretCodeHash: 'h',
-        },
+        hideSettings: await checkValues('abcde'),
       },
     ]);
     await store
-      .dispatch(revealHiddenWallet({clientId: 'b', code: 'abc'}))
+      .dispatch(revealHiddenWallet({clientId: 'b', code: 'ABCDE'}))
       .unwrap();
     expect(isWalletSealed('b')).toBe(true);
     expect(isWalletKeyOpen('b')).toBe(true);
+  });
+
+  it('a wallet hidden before sealing existed opens only with its own code', async () => {
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+      {
+        clientId: 'b',
+        walletName: 'Old',
+        privateKey: HEX,
+        coins: [],
+        hideSettings: await checkValues('abcde'),
+      },
+    ]);
+    await expect(
+      store
+        .dispatch(revealHiddenWallet({clientId: 'b', code: 'other-code'}))
+        .unwrap(),
+    ).rejects.toBeDefined();
+    expect(isWalletSealed('b')).toBe(false);
+    expect(store.getState().wallets.allWallets[1].hideSettings.isHidden).toBe(
+      true,
+    );
+  });
+
+  it('a restored hidden wallet stays a hidden wallet once revealed', async () => {
+    const hideSettings = await checkValues('abcde');
+    await sealWallet('h', KEY_ENTRY, 'abcde');
+    closeWallet('h');
+    fetchCoinByChainAPI.mockResolvedValueOnce({
+      _id: 'eth',
+      chain_name: 'ethereum',
+      symbol: 'ETH',
+      type: 'coin',
+    });
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+    ]);
+    store.dispatch(
+      addHiddenWalletPlaceholders({wallets: [{clientId: 'h', hideSettings}]}),
+    );
+    await store
+      .dispatch(revealHiddenWallet({clientId: 'h', code: 'abcde'}))
+      .unwrap();
+    const wallets = store.getState().wallets.allWallets;
+    expect(wallets.map(w => w.clientId)).toEqual(['a', 'h']);
+    expect(wallets[1].isHiddenPlaceholder).toBeUndefined();
+    expect(wallets[1].hideSettings).toMatchObject({
+      isHidden: false,
+      secretCodeHash: hideSettings.secretCodeHash,
+    });
+    // Still sealed with its code, and its key open while revealed.
+    expect(isWalletSealed('h')).toBe(true);
+    expect(isWalletKeyOpen('h')).toBe(true);
+  });
+
+  it('keeps a restored hidden wallet when rebuilding it fails', async () => {
+    const hideSettings = await checkValues('abcde');
+    await sealWallet('h', KEY_ENTRY, 'abcde');
+    closeWallet('h');
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+    ]);
+    store.dispatch(
+      addHiddenWalletPlaceholders({wallets: [{clientId: 'h', hideSettings}]}),
+    );
+    fetchCoinByChainAPI.mockRejectedValueOnce(new Error('offline'));
+    await expect(
+      store
+        .dispatch(revealHiddenWallet({clientId: 'h', code: 'abcde'}))
+        .unwrap(),
+    ).rejects.toBeDefined();
+    const wallets = store.getState().wallets.allWallets;
+    expect(wallets.map(w => w.clientId)).toEqual(['a', 'h']);
+    expect(wallets[1]).toMatchObject({
+      isHiddenPlaceholder: true,
+      hideSettings: {
+        isHidden: true,
+        secretCodeHash: hideSettings.secretCodeHash,
+      },
+    });
+    expect(isWalletSealed('h')).toBe(true);
+    expect(isWalletKeyOpen('h')).toBe(false);
+  });
+
+  it('refuses a new code when the wallet hid itself while it was being saved', async () => {
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+      {
+        clientId: 'b',
+        walletName: 'Savings',
+        privateKey: HEX,
+        coins: [],
+        hideSettings: {
+          ...(await checkValues('oldcode1')),
+          isHidden: false,
+          relockOption: 'BACKGROUND',
+        },
+      },
+    ]);
+    await sealWallet('b', {privateKey: HEX}, 'oldcode1');
+    const saving = store.dispatch(
+      hideWalletWithCode({
+        clientId: 'b',
+        code: 'newcode1',
+        settings: {
+          ...(await checkValues('newcode1')),
+          relockOption: 'BACKGROUND',
+        },
+      }),
+    );
+    // The app goes to the background while the new code is being wrapped.
+    store.dispatch(rehideWalletsOnBackground());
+    await expect(saving.unwrap()).rejects.toBeDefined();
+    // Still the old code everywhere: its check values and its sealed copy.
+    const b = store.getState().wallets.allWallets[1];
+    expect(b.hideSettings.secretCodeHash).toBe(
+      (await checkValues('oldcode1')).secretCodeHash,
+    );
+    closeWallet('b');
+    await expect(openWallet('b', 'oldcode1')).resolves.toMatchObject({
+      privateKey: HEX,
+    });
   });
 
   it('adds hidden entries for sealed wallets restored from the vault, only with check values', () => {

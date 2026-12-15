@@ -5,6 +5,11 @@ import {
   createVaultSync,
 } from 'dok-wallet-blockchain-networks/security/vaultSync';
 import {extractVaultPayload} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
+import {
+  applyHiddenWalletsToPayload,
+  resetHiddenWalletVault,
+  sealWallet,
+} from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import * as secureStore from 'security/secureStore';
 
 jest.mock('services/logger', () => ({
@@ -135,6 +140,7 @@ describe('vaultSync', () => {
     });
     secureStore.__reset();
     vault.__resetForTests();
+    resetHiddenWalletVault();
     onError = jest.fn();
     sync = createVaultSync({debounceMs: 500, onError});
     store = configureStore({
@@ -567,6 +573,40 @@ describe('vaultSync', () => {
       tab.dispatch(walletsStub.actions.deleteWallet('c'));
       await tabSync.flush();
       expect(Object.keys((await vault.readSecrets()).wallets)).toEqual(['a']);
+    });
+
+    it('keeps the hiding another tab set on a wallet this tab still shows', async () => {
+      const walletX = {clientId: 'x', privateKey: HEX(9), coins: []};
+      const checkValues = {
+        secretCodeHash: 'h',
+        secretCodeSalt: 's',
+        secretCodeIterations: 1000,
+      };
+      await vault.createVault('pw');
+      resetHiddenWalletVault();
+      await vault.saveSecrets(extractVaultPayload([walletA, walletX]));
+      tabSync.markSynced(extractVaultPayload([walletA, walletX]));
+      // The other tab hides X: its sealed copy and its code's check values,
+      // no plain keys. This tab never learns of it (it has no open key).
+      await sealWallet('x', extractVaultPayload([walletX]).wallets.x, 'abcde');
+      const hidden = await applyHiddenWalletsToPayload({
+        ...extractVaultPayload([walletA]),
+        wallets: {
+          ...extractVaultPayload([walletA]).wallets,
+          x: {hideSettings: checkValues},
+        },
+      });
+      resetHiddenWalletVault();
+      await vault.saveSecrets(hidden);
+
+      // This tab still shows X with its keys and writes.
+      tab.dispatch(createWalletFulfilled([walletA, walletX, walletC]));
+      await tabSync.flush();
+      const stored = await vault.readSecrets();
+      expect(stored.wallets.x).toEqual({hideSettings: checkValues});
+      expect(stored.sealed.x).toEqual(hidden.sealed.x);
+      expect(Object.keys(stored.wallets).sort()).toEqual(['a', 'c', 'x']);
+      expect(onError).not.toHaveBeenCalled();
     });
 
     it('without the option, a stale write drops what it does not know (the old behaviour)', async () => {

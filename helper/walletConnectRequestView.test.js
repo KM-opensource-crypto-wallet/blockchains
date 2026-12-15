@@ -366,6 +366,37 @@ describe('details', () => {
     expect(find(view.details.first, 'Your balance').value).toBe('1.5 BNB');
   });
 
+  it('reads an EVM value in 18 decimals whatever the wallet coin uses (Hedera EVM)', () => {
+    // Hedera's coin is kept in tinybars (8 decimals); its EVM side (chain
+    // 295) sends value in weibars (18), like every EVM chain.
+    const hederaCoin = {
+      ...nativeCoin,
+      key: 'eip155:295',
+      symbol: 'HBAR',
+      name: 'Hedera',
+      chain_name: 'hedera',
+      chain_display_name: 'Hedera',
+      chain_symbol: 'HBAR',
+      decimal: 8,
+      currencyRate: '0.2',
+    };
+    const evmReview = reviewEvmWalletConnectTx(
+      {from: FROM, to: TO, value: '0xde0b6b3a7640000', gas: '0x5208'},
+      {chainId: 'eip155:295'},
+    );
+    const view = buildWalletConnectRequestView({
+      ...base,
+      chainId: 'eip155:295',
+      nativeCoin: hederaCoin,
+      coins: [{...hederaCoin, totalAmount: '3'}],
+      method: 'eth_sendTransaction',
+      evmReview,
+      simulation: {requestId: 7, state: 'unavailable', result: null},
+    });
+    expect(find(view.details.first, 'Amount').value).toBe('1 HBAR');
+    expect(view.assets.items[0]).toMatchObject({amount: '1', fiat: '$0.20'});
+  });
+
   it('turns a Solana review row holding an address into an address row', () => {
     const account = 'H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS';
     const view = buildWalletConnectRequestView({

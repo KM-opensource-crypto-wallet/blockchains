@@ -3,14 +3,16 @@
  * throws). The link comes from the backend; the coins bought through it are
  * delivered to the address the link names. So:
  *  - it must be an https link, and
- *  - when it names a delivery address, that must be the address the app
- *    asked for (the user's own).
+ *  - every delivery address it names must be the address the app asked for
+ *    (the user's own), also in the links it carries (the backend wraps the
+ *    Transak widget in a page of ours: dokwallet.com/buy-tk?url=<widget>).
  * A link that names no address (the provider got it in a server-side call)
  * cannot be checked here and is let through.
  */
 
 // Parameter names the providers use for the delivery address, lower-cased
 // with separators removed (wallet_address, walletAddress, cryptoAddress, ...).
+// The whole value must be the user's address.
 const DELIVERY_ADDRESS_PARAMS = new Set([
   'address',
   'walletaddress',
@@ -21,6 +23,35 @@ const DELIVERY_ADDRESS_PARAMS = new Set([
   'useraddress',
   'toaddress',
 ]);
+
+// Parameter names that carry several delivery addresses at once: JSON
+// (MoonPay walletAddresses={"eth":"0x..."}, Coinbase addresses={"0x...":
+// ["base"]} and destinationWallets=[{"address":"0x..."}]) or a list
+// (wallets=eth:0x...,base:0x...). Every address in them must be the user's.
+const MULTI_ADDRESS_PARAMS = new Set([
+  'walletaddresses',
+  'addresses',
+  'destinationwallets',
+  'wallets',
+]);
+
+// Any other name that mentions an address or a wallet (receiveAddress,
+// walletAddressesData, walletAddress[eth], ...) is read like the names
+// above, so a provider parameter we do not list cannot carry someone else's
+// address either. Only values shaped like an address count there (flags,
+// amounts and chain names never do), and names that mention an address but
+// do not say where the coins go are skipped: the coin's own contract
+// (contractAddress, tokenAddress, mintAddress), proofs and ids
+// (addressSignature, walletId), form flags (disableWalletAddressForm), the
+// wallet type and version, memos and tags, e-mail addresses, partner and
+// fee wallets.
+const MENTIONS_DELIVERY = /address|wallet/;
+const NOT_DELIVERY =
+  /contract|token|asset|mint|sign|hash|ids?$|form|type|version|memo|tag|mail|fee|partner|referr|affiliate/;
+
+// Links inside the link are read this many levels deep; a link nested
+// deeper cannot be checked, so it is refused.
+const MAX_LINK_DEPTH = 3;
 
 export const BUY_LINK_PROBLEMS = {
   NOT_HTTPS: 'not_https',
@@ -47,10 +78,43 @@ const normalizeName = name =>
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
 
-const sameAddress = (a, b) =>
-  typeof a === 'string' &&
-  typeof b === 'string' &&
-  a.trim().toLowerCase() === b.trim().toLowerCase();
+// EVM (0x + 40 hex) and bech32/bech32m (bc1..., ltc1..., cosmos1...,
+// addr1...: written all lower- or all upper-case) are the same address in
+// any case. Every other format (base58: Solana, Tron, XRP, legacy Bitcoin;
+// Stellar; TON; ...) is case-sensitive: a case-changed address is another
+// account, so it must match exactly.
+const EVM_ADDRESS = /^0x[0-9a-f]{40}$/i;
+const BECH32_ADDRESS = /^[a-z0-9]+1[02-9ac-hj-np-z]{6,}$/;
+
+const isBech32 = address =>
+  (address === address.toLowerCase() || address === address.toUpperCase()) &&
+  BECH32_ADDRESS.test(address.toLowerCase());
+
+const sameAddress = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string') {
+    return false;
+  }
+  const first = a.trim();
+  const second = b.trim();
+  if (first === second) {
+    return true;
+  }
+  const caseless =
+    (EVM_ADDRESS.test(first) && EVM_ADDRESS.test(second)) ||
+    (isBech32(first) && isBech32(second));
+  return caseless && first.toLowerCase() === second.toLowerCase();
+};
+
+// Shaped like an address of a chain the wallet supports: one word of 25 or
+// more letters, digits, '_', ':' or '-' (0x..., base58, bech32,
+// bitcoincash:..., TON), a Hedera account id (0.0.1234) or a Filecoin id
+// address (f01234). A UUID is not one.
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const looksLikeAddress = text =>
+  (/^[\w:-]{25,}$/.test(text) ||
+    /^\d+\.\d+\.\d+(-[a-z]{5})?$/.test(text) ||
+    /^[ft]0\d+$/i.test(text)) &&
+  !UUID.test(text);
 
 /** Every name=value pair after the `?` and after the `#` of a link. */
 const readParams = url => {
@@ -78,6 +142,104 @@ const readParams = url => {
 };
 
 /**
+ * The link a parameter value is, or null. A link encoded once more is
+ * decoded again, so encoding it twice does not hide it.
+ */
+const readLink = value => {
+  let text = value.trim();
+  while (/^https?%3a/i.test(text)) {
+    const decoded = decode(text);
+    if (decoded === text) {
+      break;
+    }
+    text = decoded;
+  }
+  return /^https?:\/\//i.test(text) ? text : null;
+};
+
+/** Every string in parsed JSON, object keys included. */
+const jsonStrings = node => {
+  if (typeof node === 'string') {
+    return [node];
+  }
+  if (!node || typeof node !== 'object') {
+    return [];
+  }
+  const keys = Array.isArray(node) ? [] : Object.keys(node);
+  return keys.concat(...Object.values(node).map(jsonStrings));
+};
+
+/**
+ * The values in a field that may hold several addresses: every string of a
+ * JSON object or array (keys too: some providers key by address), otherwise
+ * each item of a comma-separated list. Null for JSON that cannot be read:
+ * the provider might still read it, so it is not guessed at.
+ */
+const readListedValues = value => {
+  const text = value.trim();
+  if (!/^[[{]/.test(text)) {
+    return text.split(/[\s,;]+/);
+  }
+  try {
+    return jsonStrings(JSON.parse(text));
+  } catch (e) {
+    return null;
+  }
+};
+
+/**
+ * A listed value is fine when it is the user's address (also as
+ * `chain:address`) or is not shaped like an address at all (chain names,
+ * tags, amounts).
+ */
+const isOwnOrNotAddress = (item, walletAddress) => {
+  const text = item.trim();
+  const readings = [text, text.replace(/^[a-z][\w-]{0,23}:/i, '')];
+  return (
+    readings.some(reading => sameAddress(reading, walletAddress)) ||
+    !readings.some(looksLikeAddress)
+  );
+};
+
+/** True when one name=value pair delivers only to the user's address. */
+const isOwnDeliveryParam = (name, value, walletAddress) => {
+  if (!value.trim()) {
+    return true;
+  }
+  if (DELIVERY_ADDRESS_PARAMS.has(name)) {
+    return sameAddress(value, walletAddress);
+  }
+  const listsAddresses =
+    MULTI_ADDRESS_PARAMS.has(name) ||
+    (MENTIONS_DELIVERY.test(name) && !NOT_DELIVERY.test(name));
+  if (!listsAddresses) {
+    return true;
+  }
+  const listed = readListedValues(value);
+  return (
+    listed !== null &&
+    listed.every(item => isOwnOrNotAddress(item, walletAddress))
+  );
+};
+
+/**
+ * True when every delivery address in the link, and in the links its
+ * parameters carry (up to MAX_LINK_DEPTH deep), is the user's.
+ */
+const deliversToUser = (url, walletAddress, depth) =>
+  readParams(url).every(([name, value]) => {
+    const link = readLink(value);
+    if (
+      link &&
+      (depth >= MAX_LINK_DEPTH ||
+        !deliversToUser(link, walletAddress, depth + 1))
+    ) {
+      return false;
+    }
+    return isOwnDeliveryParam(name, value, walletAddress);
+  });
+
+/**
  * Null when the link may be opened, otherwise one of BUY_LINK_PROBLEMS.
  * `walletAddress` is the delivery address the app asked for;
  * `deliveryAddress` is the one the backend says it gave the provider, when
@@ -97,10 +259,7 @@ export const getBuyLinkProblem = (url, walletAddress, deliveryAddress) => {
   ) {
     return BUY_LINK_PROBLEMS.ADDRESS_MISMATCH;
   }
-  const named = readParams(url.trim()).filter(
-    ([name, value]) => DELIVERY_ADDRESS_PARAMS.has(name) && value.trim(),
-  );
-  return named.every(([, value]) => sameAddress(value, walletAddress))
+  return deliversToUser(url.trim(), walletAddress, 0)
     ? null
     : BUY_LINK_PROBLEMS.ADDRESS_MISMATCH;
 };

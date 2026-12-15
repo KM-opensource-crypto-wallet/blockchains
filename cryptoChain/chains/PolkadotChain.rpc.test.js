@@ -67,6 +67,9 @@ const {
 } = require('dok-wallet-blockchain-networks/rpcUrls/rpcUrls');
 
 const PRIVATE_KEY = 'ab'.repeat(32);
+// Genesis of the chain every fake api is connected to; a WalletConnect
+// payload must name it to be signed (see PolkadotChain.walletConnect.test.js).
+const GENESIS = `0x${'91'.repeat(32)}`;
 
 /**
  * An ApiPromise test double covering only what PolkadotChain touches.
@@ -94,10 +97,15 @@ const fakeApi = ({free = '5000000000', overrides = {}} = {}) => {
         submitExtrinsic: jest.fn().mockResolvedValue('0xhash'),
       },
     },
+    genesisHash: {toHex: () => GENESIS},
     registry: {
       signedExtensions: ['CheckNonce'],
       setSignedExtensions: jest.fn(),
-      createType: jest.fn(() => ({sign: () => ({signature: '0xsig'})})),
+      createType: jest.fn((type, value) =>
+        type === 'Hash'
+          ? {toHex: () => value}
+          : {sign: () => ({signature: '0xsig'})},
+      ),
     },
     disconnect: jest.fn().mockResolvedValue(undefined),
   };
@@ -352,7 +360,10 @@ describe('PolkadotChain RPC selection', () => {
     await expect(
       chain.sendRawTransaction({
         signTypeData: {
-          transactionPayload: {signedExtensions: ['CheckMortality']},
+          transactionPayload: {
+            genesisHash: GENESIS,
+            signedExtensions: ['CheckMortality'],
+          },
         },
         privateKey: PRIVATE_KEY,
       }),

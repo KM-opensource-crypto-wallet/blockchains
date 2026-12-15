@@ -16,11 +16,36 @@ import {
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {PolkadotHttpProvider} from 'dok-wallet-blockchain-networks/rpcUrls/polkadotHttpProvider';
 
+export const POLKADOT_OTHER_NETWORK_MESSAGE =
+  'This request is for another network than the one the wallet is connected to. Nothing was signed.';
+
 // Errors that come from our own validation, not from the RPC. They are
 // deterministic, so retrying them on another endpoint would only repeat them.
-const POLKADOT_BUSINESS_ERRORS = ['polkadot_receiver_should_1_dot'];
+const POLKADOT_BUSINESS_ERRORS = [
+  'polkadot_receiver_should_1_dot',
+  POLKADOT_OTHER_NETWORK_MESSAGE,
+];
 const isPolkadotBusinessError = e =>
   POLKADOT_BUSINESS_ERRORS.includes(e?.message);
+
+// Whether a WalletConnect payload's genesisHash is the connected chain's.
+// Read through the same `Hash` codec the signed payload uses, so a JSON byte
+// array names the same network as its hex string. Missing, or a value the
+// codec refuses (wrong length, not bytes), is not this network: without it
+// the payload would be signed over a zero genesis.
+const isConnectedGenesis = (api, genesisHash) => {
+  if (genesisHash === undefined || genesisHash === null) {
+    return false;
+  }
+  try {
+    return (
+      api.registry.createType('Hash', genesisHash).toHex() ===
+      api.genesisHash.toHex()
+    );
+  } catch (e) {
+    return false;
+  }
+};
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -183,18 +208,16 @@ export const PolkadotChain = () => {
     },
     // Read-only decode of the call inside a polkadot_signTransaction payload
     // for the review screen, with this connection's metadata. Resolves
-    // {otherNetwork: true} when the payload names another network (its call
-    // cannot be read with this metadata), and null when no node answered or
-    // the call could not be decoded. Nothing here is signed.
+    // {otherNetwork: true} when the payload's genesis is not this chain's
+    // (another network, or none that can be read: its call cannot be read
+    // with this metadata, and sendRawTransaction refuses it), and null when
+    // no node answered or the call could not be decoded. Nothing here is
+    // signed.
     describeWalletConnectCall: async ({signTypeData}) => {
       try {
         return await retryFunc(async api => {
           const transactionPayload = getPolkadotTxPayload(signTypeData);
-          const genesisHash = transactionPayload?.genesisHash;
-          if (
-            typeof genesisHash === 'string' &&
-            genesisHash.toLowerCase() !== api.genesisHash.toHex().toLowerCase()
-          ) {
+          if (!isConnectedGenesis(api, transactionPayload?.genesisHash)) {
             return {otherNetwork: true};
           }
           // A call that does not decode is an answer (null), not a node
@@ -221,15 +244,20 @@ export const PolkadotChain = () => {
       }
     },
     // WalletConnect polkadot_signTransaction: signs only, the dApp broadcasts.
+    // Refuses (business error: no eviction, no other endpoint) a payload whose
+    // genesis is not this chain's, before the key or the registry is touched.
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         return await retryFunc(async api => {
+          const transactionPayload = getPolkadotTxPayload(signTypeData);
+          if (!isConnectedGenesis(api, transactionPayload?.genesisHash)) {
+            throw new Error(POLKADOT_OTHER_NETWORK_MESSAGE);
+          }
           const keyring = new Keyring({ss58Format: 0});
           const keypair = keyring.addFromSeed(
             // eslint-disable-next-line no-undef
             Buffer.from(privateKey, 'hex'),
           );
-          const transactionPayload = getPolkadotTxPayload(signTypeData);
           // The registry is shared by every call on this cached api, so
           // restore its signed extensions after signing with the dApp's.
           const previousSignedExtensions = api.registry.signedExtensions;

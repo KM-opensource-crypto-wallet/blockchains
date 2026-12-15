@@ -137,8 +137,12 @@ const createChainContext = ({
   );
   const liveNative =
     chainCoins.find(coin => coin.type === 'coin') || nativeCoin || {};
+  // An EVM request's value is in wei (18 decimals) on every chain, also where
+  // the wallet keeps the coin in other units (Hedera: tinybars, 8).
   const nativeDecimals = Number(
-    liveNative.decimal ?? nativeCoin?.decimal ?? NATIVE_DECIMALS[namespace],
+    namespace === 'eip155'
+      ? NATIVE_DECIMALS.eip155
+      : liveNative.decimal ?? nativeCoin?.decimal ?? NATIVE_DECIMALS[namespace],
   );
   const native = {
     symbol: nativeCoin?.chain_symbol || nativeCoin?.symbol || '',

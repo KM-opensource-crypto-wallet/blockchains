@@ -66,8 +66,8 @@ import {
   restoreItemOfVaultEntry,
 } from 'dok-wallet-blockchain-networks/security/vaultOnlyWallets';
 import {
+  closeWallet,
   entryHasKeys,
-  forgetWallet,
   isWalletSealed,
   openWallet,
   sealWallet,
@@ -437,6 +437,14 @@ export const createWallet = createAsyncThunk(
     if (walletData?.phrase) {
       newStoreWallet.phrase = walletData.phrase;
     }
+    // A hidden wallet rebuilt from its vault entry (revealHiddenWallet)
+    // keeps its code; it is on screen now, so revealed.
+    if (walletData?.hideSettings) {
+      newStoreWallet.hideSettings = {
+        ...walletData.hideSettings,
+        isHidden: false,
+      };
+    }
     if (!walletData.replace) {
       if (allWallets.length === 0 && !newStoreWallet.walletName) {
         newStoreWallet.walletName = 'Main Wallet';
@@ -543,9 +551,25 @@ export const hideWalletWithCode = createAsyncThunk(
       item => item?.clientId === clientId,
     );
     const entry = extractVaultPayload(wallet ? [wallet] : []).wallets[clientId];
+    // A wallet that hid itself meanwhile (relock on background) keeps its
+    // code: the new settings would be refused, so its sealed copy must not
+    // change either, or neither code would open it.
+    const stillOnScreen = () =>
+      !selectAllWallets(getState())?.find(item => item?.clientId === clientId)
+        ?.hideSettings?.isHidden;
     if (entry && entryHasKeys(entry)) {
       // The same form of the code the check values are made from.
-      await sealWallet(clientId, entry, normalizeSecretCode(code));
+      const sealedNow = await sealWallet(
+        clientId,
+        entry,
+        normalizeSecretCode(code),
+        {canCommit: stillOnScreen},
+      );
+      if (!sealedNow) {
+        throw new Error('The wallet was hidden before the code was saved');
+      }
+    } else if (!stillOnScreen()) {
+      throw new Error('The wallet was hidden before the code was saved');
     }
     dispatch(setWalletHideSettings({clientId, ...settings}));
   },
@@ -566,21 +590,29 @@ export const revealHiddenWallet = createAsyncThunk(
     );
     if (isWalletSealed(clientId) && listed?.isHiddenPlaceholder) {
       // Restored from the vault without its wallet data: rebuilt from its
-      // own phrase or key, under its id, as a visible wallet.
+      // own phrase or key, under its id. It stays a hidden wallet, revealed
+      // now: same code, sealed copy kept, its key open. The placeholder is
+      // replaced only once the rebuilt wallet exists (createWallet), so a
+      // failed rebuild leaves it as it was.
       const entry = await openWallet(clientId, code);
       const item = restoreItemOfVaultEntry(entry);
       if (!item) {
+        closeWallet(clientId);
         throw new Error('The hidden wallet has no phrase or key to restore');
       }
-      dispatch(removeHiddenWalletPlaceholder({clientId}));
-      await dispatch(
-        createWallet({
-          ...item,
-          walletName: 'Restored wallet',
-          restoreClientId: clientId,
-        }),
-      ).unwrap();
-      forgetWallet(clientId);
+      try {
+        await dispatch(
+          createWallet({
+            ...item,
+            walletName: 'Restored wallet',
+            restoreClientId: clientId,
+            hideSettings: listed.hideSettings,
+          }),
+        ).unwrap();
+      } catch (error) {
+        closeWallet(clientId);
+        throw error;
+      }
       return;
     }
     if (isWalletSealed(clientId)) {
@@ -590,6 +622,20 @@ export const revealHiddenWallet = createAsyncThunk(
       const wallet = selectAllWallets(getState())?.find(
         item => item?.clientId === clientId,
       );
+      // Not sealed yet (hidden before sealing existed): only its own code's
+      // check values say the code is right.
+      const settings = wallet?.hideSettings;
+      const matches =
+        !!settings &&
+        (await verifySecretCode(
+          code,
+          settings.secretCodeSalt,
+          settings.secretCodeIterations,
+          settings.secretCodeHash,
+        ));
+      if (!matches) {
+        throw new Error('This code does not open this wallet');
+      }
       const entry = extractVaultPayload(wallet ? [wallet] : []).wallets[
         clientId
       ];
@@ -1845,20 +1891,47 @@ export const walletConnect = createAsyncThunk(
         // the URL the dApp claims in its metadata.
         const pendingRequest =
           thunkAPI.getState()?.walletConnect?.transactionRequestData;
-        const verify =
-          pendingRequest?.id === id
-            ? getWalletConnectVerifyStatus(pendingRequest.verifyContext)
-            : null;
+        // The request on screen: ids are unique only within one session.
+        const isPendingRequest =
+          !!pendingRequest &&
+          pendingRequest.id === id &&
+          pendingRequest.topic === topic;
+        const verify = isPendingRequest
+          ? getWalletConnectVerifyStatus(pendingRequest.verifyContext)
+          : null;
         const verifiedOrigin =
           verify?.status === 'verified' ? verify.origin : undefined;
         // Also set for a request sent from another domain than the site
-        // registered: a signature bound to a site (ton_signData) then names
-        // where the request really came from.
-        const requestOrigin =
-          pendingRequest?.id === id
-            ? getWalletConnectRequestOrigin(pendingRequest.verifyContext) ||
-              undefined
-            : undefined;
+        // registered, or by a site Verify flags as a scam: a signature bound
+        // to a site (ton_signData) then names where the request really came
+        // from.
+        const requestOrigin = isPendingRequest
+          ? getWalletConnectRequestOrigin(pendingRequest.verifyContext) ||
+            undefined
+          : undefined;
+        // Without the request on screen there is no origin to name, and the
+        // signer would fall back to the URL the dApp claims: nothing is
+        // signed then.
+        if (method === 'ton_signData' && !isPendingRequest) {
+          logger.warn('walletconnect.review_mismatch', {
+            method,
+            chain_name,
+            requestId: id,
+            pendingId: pendingRequest?.id,
+          });
+          showToast({
+            type: 'errorToast',
+            title: 'Request changed',
+            message:
+              'The request changed after it was reviewed. Ask the dApp to send it again.',
+          });
+          await respondWithError({
+            code: 5000,
+            message: 'Request changed after review',
+          });
+          clearPending();
+          return thunkAPI.rejectWithValue('review_mismatch');
+        }
         const signedTransactionData = canonicalTx || editedTronTx;
         tx = await executor[wcMethod]({
           payload: signedTransactionData
@@ -4514,7 +4587,16 @@ export const walletsSlice = createSlice({
       if (payload.replace) {
         state.allWallets = [newStoreWallet];
       } else {
-        const allWallets = state.allWallets;
+        // A hidden wallet's placeholder is replaced by the wallet rebuilt
+        // under its id (in the same step, so there is never a moment with
+        // neither or both).
+        const allWallets = state.allWallets.filter(
+          wallet =>
+            !(
+              wallet?.isHiddenPlaceholder &&
+              wallet?.clientId === newStoreWallet.clientId
+            ),
+        );
         state.allWallets = [...allWallets, newStoreWallet];
         // A wallet rebuilt in the background does not take the user away
         // from the wallet they are looking at.

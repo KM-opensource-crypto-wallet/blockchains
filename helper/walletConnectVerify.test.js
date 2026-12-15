@@ -1,4 +1,5 @@
 import {
+  getWalletConnectRequestOrigin,
   getWalletConnectVerifyStatus,
   isRiskyVerifyStatus,
   verifyHost,
@@ -77,5 +78,39 @@ describe('verifyHost', () => {
     );
     expect(verifyHost('not a url')).toBe('not a url');
     expect(verifyHost(undefined)).toBe('');
+  });
+});
+
+describe('getWalletConnectRequestOrigin', () => {
+  it('gives the origin Verify reports, also for a site flagged as a scam', () => {
+    expect(
+      getWalletConnectRequestOrigin({
+        verified: {validation: 'VALID', origin: 'https://a.example'},
+      }),
+    ).toBe('https://a.example');
+    expect(
+      getWalletConnectRequestOrigin({
+        verified: {validation: 'INVALID', origin: 'https://b.example'},
+      }),
+    ).toBe('https://b.example');
+    expect(
+      getWalletConnectRequestOrigin({
+        verified: {
+          isScam: true,
+          validation: 'INVALID',
+          origin: 'https://evil.example',
+        },
+      }),
+    ).toBe('https://evil.example');
+  });
+
+  it('gives nothing when Verify could not tell', () => {
+    expect(
+      getWalletConnectRequestOrigin({
+        verified: {validation: 'UNKNOWN', origin: 'https://c.example'},
+      }),
+    ).toBe('');
+    expect(getWalletConnectRequestOrigin({verified: {isScam: true}})).toBe('');
+    expect(getWalletConnectRequestOrigin(undefined)).toBe('');
   });
 });

@@ -526,6 +526,101 @@ describe('walletConnect thunk: verified origin for signing', () => {
   });
 });
 
+// ton_signData binds the signature to a site. The site named is the origin
+// WalletConnect Verify reported for the request on screen (also when Verify
+// flags it as a scam); when the store's pending request is another one,
+// nothing is signed rather than falling back to the URL the dApp claims.
+describe('walletConnect thunk: site of a ton_signData signature', () => {
+  const TON_CHAIN = 'ton:-239';
+  const TON_ADDRESS = 'UQ' + 'A'.repeat(46);
+  const REAL_ORIGIN = 'https://evil.example';
+  const tonCoin = {
+    _id: 'ton',
+    chain_name: 'ton',
+    type: 'coin',
+    address: TON_ADDRESS,
+    symbol: 'TON',
+  };
+  const tonExecutor = {signMessage: jest.fn(async () => ({signature: 's'}))};
+  const tonParams = {type: 'text', text: 'hello'};
+  const tonPending = (overrides = {}) => ({
+    id: REQUEST_ID,
+    topic: TOPIC,
+    chainId: TON_CHAIN,
+    method: 'ton_signData',
+    params: tonParams,
+    ...overrides,
+  });
+  const tonStore = pending => {
+    const state = makeState(pending);
+    state.wallets.allWallets = [
+      {...wallet, coins: [tonCoin], selectedCoin: 'ton'},
+    ];
+    return configureMockStore([thunk])(state);
+  };
+  const signTon = store =>
+    store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'ton',
+          chainId: TON_CHAIN,
+          method: 'ton_signData',
+          walletAddress: TON_ADDRESS,
+          signTypeData: tonParams,
+          domain: 'https://honest.example',
+        }),
+      ),
+    );
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getWalletConnect.mockReturnValue(connector);
+    getCoin.mockResolvedValue({chain: tonExecutor});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it('names the real origin of a site Verify flags as a scam', async () => {
+    await signTon(
+      tonStore(
+        tonPending({
+          verifyContext: {
+            verified: {
+              isScam: true,
+              validation: 'INVALID',
+              origin: REAL_ORIGIN,
+            },
+          },
+        }),
+      ),
+    );
+    expect(tonExecutor.signMessage).toHaveBeenCalledTimes(1);
+    expect(tonExecutor.signMessage.mock.calls[0][0].requestOrigin).toBe(
+      REAL_ORIGIN,
+    );
+  });
+
+  it.each([
+    ['another request', {id: REQUEST_ID + 1}],
+    ['the same id from another session', {topic: 'other-topic'}],
+  ])('signs nothing when the pending request is %s', async (_, overrides) => {
+    await signTon(tonStore(tonPending(overrides)));
+    expect(tonExecutor.signMessage).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
+  });
+
+  it('signs nothing when no request is pending', async () => {
+    await signTon(tonStore(null));
+    expect(tonExecutor.signMessage).not.toHaveBeenCalled();
+    expect(errorReply()).toMatchObject({code: 5000});
+  });
+});
+
 // wallet_getCallsStatus answers only for batch ids recorded here, so the
 // record has to exist before the dApp can receive the id.
 describe('walletConnect thunk: wallet_sendCalls batch record', () => {

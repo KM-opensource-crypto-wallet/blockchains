@@ -251,6 +251,21 @@ export const createVaultSync = ({
       }
       // Sealed copies another tab wrote are kept as well.
       adoptSealedWallets(stored);
+      // A wallet another tab hid while this tab still shows it without
+      // hiding: this tab holds no key to its sealed copy, so its stale entry
+      // must not replace the stored one (that would drop the hiding, or the
+      // code's check values that reveal it).
+      for (const [id, entry] of Object.entries(stored?.wallets || {})) {
+        if (
+          stored?.sealed?.[id] &&
+          entry?.hideSettings &&
+          payload.wallets[id] &&
+          !payload.wallets[id].hideSettings &&
+          !isWalletKeyOpen(id)
+        ) {
+          payload.wallets[id] = entry;
+        }
+      }
     }
     // Hidden wallets: re-seal the revealed ones, keep only the sealed copy
     // of the hidden ones (security/hiddenWalletVault).

@@ -88,14 +88,22 @@ export const getSealedWalletIds = () => Object.keys(sealed);
 /**
  * Seals `entry` (the wallet's vault entry) under a new wallet key wrapped
  * with `code`. The key stays open: the wallet is still on screen.
+ * `canCommit`, when given, is asked once the (slow) wrapping is done: false
+ * leaves the wallet's current sealed copy and key as they are, and the call
+ * resolves false. Resolves true when the new copy replaced the old one.
  */
-export const sealWallet = async (clientId, entry, code) => {
+export const sealWallet = async (clientId, entry, code, {canCommit} = {}) => {
   const walletKey = generateDek();
   const wrap = await wrapDek(walletKey, code);
   const blob = await encryptHiddenWalletEntry(walletKey, entry);
+  if (canCommit && !canCommit()) {
+    zeroBytes(walletKey);
+    return false;
+  }
   closeKey(clientId);
   sealed[clientId] = {wrap, blob};
   openKeys.set(clientId, walletKey);
+  return true;
 };
 
 /**
