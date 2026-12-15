@@ -15,11 +15,14 @@
  *                          moved";
  *          'failed'      – the nodes failed or did not answer within 8 s (the
  *                          screen offers Try again).
- *   tokenMeta: {[contract]: {name, symbol, decimals}} read from the chain for
- *   up to 5 tokens the wallet does not know.
+ *   tokenMeta: {[contract]: {name, symbol, decimals}} for tokens the wallet
+ *   does not hold: from our coin list when it lists the contract on this
+ *   chain (with `icon` and `listed: true`, decimals as the chain reports
+ *   them), else read from the chain for up to 5 of them.
  * Never throws.
  */
 import {logger} from 'services/logger';
+import {findCatalogTokens} from 'dok-wallet-blockchain-networks/service/catalogTokens';
 import {
   parseEvmSimulation,
   parseSolanaSimulation,
@@ -68,7 +71,11 @@ const simulate = async ({
       calls: calls.map(toCall(from)),
     });
     return answer
-      ? {result: parseEvmSimulation(answer, {account}), chain, fungible: 'erc20'}
+      ? {
+          result: parseEvmSimulation(answer, {account}),
+          chain,
+          fungible: 'erc20',
+        }
       : null;
   }
   if (SOLANA_METHODS.includes(method)) {
@@ -91,7 +98,11 @@ const simulate = async ({
       account,
     });
     return items
-      ? {result: parseSolanaSimulation(items, {account}), chain: null}
+      ? {
+          result: parseSolanaSimulation(items, {account}),
+          chain: null,
+          fungible: 'spl',
+        }
       : null;
   }
   if (TRON_METHODS.includes(method)) {
@@ -124,10 +135,18 @@ const isSupported = ({method, evmTx, evmBatch}) =>
   SOLANA_METHODS.includes(method) ||
   TRON_METHODS.includes(method);
 
-// Names and decimals of up to 5 tokens the wallet does not know, read from
-// their contracts; a contract that cannot be read is left out.
-const readTokenMeta = async ({result, chain, fungible, knownContracts}) => {
-  if (!chain?.getContract || !fungible) {
+// Names and decimals of the tokens the wallet does not hold: our coin list's
+// entry for the contract on this chain (decimals as the chain reports them
+// when it can be read), else what up to 5 contracts report; a token neither
+// names is left out.
+const readTokenMeta = async ({
+  result,
+  chain,
+  chainName,
+  fungible,
+  knownContracts,
+}) => {
+  if (!fungible) {
     return {};
   }
   const known = new Set(
@@ -144,21 +163,40 @@ const readTokenMeta = async ({result, chain, fungible, knownContracts}) => {
       unknown.push(asset.contract);
     }
   }
-  const settled = await Promise.allSettled(
-    unknown
-      .slice(0, TOKEN_META_LIMIT)
-      .map(contractAddress => chain.getContract({contractAddress})),
-  );
-  const meta = {};
+  if (!unknown.length) {
+    return {};
+  }
+  const onChain = unknown.slice(0, TOKEN_META_LIMIT);
+  const [listed, settled] = await Promise.all([
+    findCatalogTokens({chainName, contracts: unknown}).catch(() => ({})),
+    chain?.getContract
+      ? Promise.allSettled(
+          onChain.map(contractAddress => chain.getContract({contractAddress})),
+        )
+      : [],
+  ]);
+  const read = {};
   settled.forEach((outcome, i) => {
     const value = outcome.status === 'fulfilled' ? outcome.value : null;
     const decimals = Number(value?.decimals);
     if (value?.symbol && Number.isInteger(decimals) && decimals >= 0) {
-      meta[unknown[i]] = {
+      read[onChain[i]] = {
         name: String(value.name ?? ''),
         symbol: String(value.symbol),
         decimals,
       };
+    }
+  });
+  const meta = {};
+  unknown.forEach(contract => {
+    if (listed[contract]) {
+      meta[contract] = {
+        ...listed[contract],
+        decimals: read[contract]?.decimals ?? listed[contract].decimals,
+        listed: true,
+      };
+    } else if (read[contract]) {
+      meta[contract] = read[contract];
     }
   });
   return meta;
@@ -174,7 +212,12 @@ export const fetchWalletConnectSimulation = async ({
   account,
   knownContracts = [],
 }) => {
-  const unavailable = {requestId, state: 'unavailable', result: null, tokenMeta: {}};
+  const unavailable = {
+    requestId,
+    state: 'unavailable',
+    result: null,
+    tokenMeta: {},
+  };
   if (!isSupported({method, evmTx, evmBatch})) {
     return unavailable;
   }
@@ -199,13 +242,14 @@ export const fetchWalletConnectSimulation = async ({
       }
       const tokenMeta =
         outcome.result.status === 'success'
-          ? await readTokenMeta({...outcome, knownContracts})
+          ? await readTokenMeta({...outcome, chainName, knownContracts})
           : {};
       return {requestId, state: 'ready', result: outcome.result, tokenMeta};
     })();
     const timeout = new Promise(resolve => {
       timer = setTimeout(
-        () => resolve({requestId, state: 'failed', result: null, tokenMeta: {}}),
+        () =>
+          resolve({requestId, state: 'failed', result: null, tokenMeta: {}}),
         WALLET_CONNECT_SIMULATION_TIMEOUT_MS,
       );
     });

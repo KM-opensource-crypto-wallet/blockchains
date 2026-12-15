@@ -168,8 +168,9 @@ const createChainContext = ({
         )
       : undefined;
   };
-  // A token the wallet does not hold is never shown with an icon or as
-  // verified, whatever name its contract reports.
+  // A token the wallet does not hold is never shown as verified or priced.
+  // Only our own coin list's entry for the contract (`listed`) brings an
+  // icon; a name the contract reports never does.
   const tokenInfo = (contract, tokenMeta, assetDecimals) => {
     const coin = findCoin(contract);
     if (coin) {
@@ -207,6 +208,22 @@ const createChainContext = ({
       };
     }
     const meta = tokenMeta?.[contract];
+    if (meta?.symbol && meta.listed) {
+      // The decimals the chain gave with the change (Solana) count first.
+      const decimals = Number.isInteger(assetDecimals)
+        ? assetDecimals
+        : meta.decimals;
+      return {
+        symbol: String(meta.symbol),
+        name: String(meta.name || ''),
+        icon: meta.icon ? String(meta.icon) : null,
+        decimals: Number.isInteger(decimals) ? decimals : null,
+        rate: null,
+        balance: null,
+        verified: false,
+        listed: true,
+      };
+    }
     if (meta?.symbol) {
       return {
         symbol: String(meta.symbol),
@@ -293,6 +310,7 @@ const toAssetItems = (changes, tokenMeta, chain) => {
       icon: info.icon,
       fiat: fiat ? chain.formatFiat(fiat) : null,
       verified: info.verified,
+      ...(info.listed ? {listed: true} : {}),
       isNft: false,
     });
   }

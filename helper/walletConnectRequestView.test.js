@@ -563,6 +563,61 @@ describe('assets from a simulation', () => {
     expect(view.assets.totalFiat).toBeNull();
   });
 
+  it('names a token from our coin list with its icon, still unverified and unpriced', () => {
+    const LISTED = '0x7777777777777777777777777777777777777777';
+    const listedMeta = {
+      [LISTED]: {
+        symbol: 'USDT',
+        name: 'Tether USD',
+        decimals: 18,
+        icon: 'usdt.png',
+        listed: true,
+      },
+    };
+    const view = txView(swap, {
+      simulation: ready(
+        [
+          {
+            asset: {type: 'erc20', contract: LISTED},
+            delta: '1000000000000000000',
+          },
+        ],
+        {tokenMeta: listedMeta},
+      ),
+    });
+    expect(view.assets.items[0]).toEqual({
+      direction: 'in',
+      amount: '1',
+      symbol: 'USDT',
+      name: 'Tether USD',
+      icon: 'usdt.png',
+      fiat: null,
+      verified: false,
+      listed: true,
+      isNft: false,
+    });
+    expect(view.assets.totalFiat).toBeNull();
+    // The decimals the chain gave with the change (Solana) count over the
+    // list's.
+    const solanaLike = txView(swap, {
+      simulation: ready(
+        [
+          {
+            asset: {type: 'erc20', contract: LISTED, decimals: 6},
+            delta: '-1000000',
+          },
+        ],
+        {tokenMeta: listedMeta},
+      ),
+    });
+    expect(solanaLike.assets.items[0]).toMatchObject({
+      direction: 'out',
+      amount: '1',
+      symbol: 'USDT',
+      listed: true,
+    });
+  });
+
   it('formats amounts without exponents', () => {
     const view = txView(swap, {
       simulation: ready(
