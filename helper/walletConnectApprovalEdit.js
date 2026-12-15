@@ -223,6 +223,50 @@ export const findEditableApproval = request => {
 // and the signer reads typed data through the same JSON.parse.
 const jsonCopy = value => JSON.parse(JSON.stringify(value));
 
+// JSON with every object's keys in order, so two copies of the same typed
+// data compare equal however their keys were written.
+const sortedJson = value =>
+  JSON.stringify(value, (key, item) =>
+    isPlainObject(item)
+      ? Object.fromEntries(
+          Object.keys(item)
+            .sort()
+            .map(name => [name, item[name]]),
+        )
+      : item,
+  );
+const hexOf = value =>
+  typeof value === 'string' && value.length > 0
+    ? value.toLowerCase().replace(/^0x/, '')
+    : null;
+
+/**
+ * Whether the store's copy of a signature or Tron request (`stored`) is the
+ * copy the user reviewed (`reviewed`), for an approval of `kind` from
+ * findEditableApproval. The walletConnect thunk edits only its own stored copy,
+ * so it must first know that copy is the reviewed one. Typed data: the same
+ * parsed data (key order ignored). Tron: the same raw_data_hex and txID.
+ * An EVM approve is bound by the review digest instead: false here.
+ */
+export const isSameReviewedRequest = (kind, stored, reviewed) => {
+  if (kind === 'permit' || kind === 'permit2') {
+    const a = parseEvmTypedDataParam(stored)?.data;
+    const b = parseEvmTypedDataParam(reviewed)?.data;
+    return !!a && !!b && sortedJson(a) === sortedJson(b);
+  }
+  if (kind === 'tronApprove') {
+    const hex = hexOf(stored?.raw_data_hex);
+    const txID = hexOf(stored?.txID);
+    return (
+      !!hex &&
+      !!txID &&
+      hex === hexOf(reviewed?.raw_data_hex) &&
+      txID === hexOf(reviewed?.txID)
+    );
+  }
+  return false;
+};
+
 /**
  * The request with only its approval amount changed: the EVM tx, the typed
  * data (a string stays a string) or the Tron transaction (raw_data_hex and

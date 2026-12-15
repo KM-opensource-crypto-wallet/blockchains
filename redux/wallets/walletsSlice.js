@@ -123,6 +123,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/walletConnectFeeOverrides';
 import {
   findEditableApproval,
+  isSameReviewedRequest,
   validateWalletConnectApprovalAmount,
   withApprovalAmount,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectApprovalEdit';
@@ -1572,7 +1573,9 @@ export const walletConnect = createAsyncThunk(
     // applied to the store's copy of the request only now, after the review
     // check above, and only to an approval of a fungible token. The typed
     // data and the Tron transaction are read from the store, never from the
-    // payload. The fee settings below then apply to the edited tx.
+    // payload, and only when the store's copy is the one the user reviewed
+    // (same session, id, chain and method, and the same content as the
+    // payload's copy). The fee settings below then apply to the edited tx.
     let editedSignTypeData = null;
     let editedTronTx = null;
     if (approvalAmount != null) {
@@ -1584,6 +1587,7 @@ export const walletConnect = createAsyncThunk(
         const isReviewedPending =
           !!pending &&
           pending.id === id &&
+          pending.topic === topic &&
           reviewedRequestId === id &&
           pending.chainId === chainId &&
           pending.method === method;
@@ -1606,6 +1610,15 @@ export const walletConnect = createAsyncThunk(
         const editable = findEditableApproval(request);
         if (!editable) {
           refusedReason = 'request';
+        } else if (
+          editable.kind !== 'evmApprove' &&
+          !isSameReviewedRequest(
+            editable.kind,
+            request.signTypeData ?? request.tronTx,
+            signTypeData,
+          )
+        ) {
+          refusedReason = 'changed';
         } else {
           const token = await checkWalletConnectApprovalToken({
             editable,
@@ -1635,7 +1648,10 @@ export const walletConnect = createAsyncThunk(
         refusedReason = e?.field || 'unknown';
       }
       if (refusedReason) {
-        const message = 'Approval amount not valid';
+        const message =
+          refusedReason === 'changed'
+            ? 'Request changed after review'
+            : 'Approval amount not valid';
         logger.warn('walletconnect.approval_edit_refused', {
           method,
           chain_name,

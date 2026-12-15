@@ -1397,36 +1397,69 @@ describe('walletConnect thunk: approval amount', () => {
     });
   });
 
-  it('signs the Permit from the store with the amount set, whatever the payload carries', async () => {
-    store = configureMockStore([thunk])(
+  const permitStore = (pendingOverrides = {}) =>
+    configureMockStore([thunk])(
       stateWith(
         pendingRequest({
           sessionId: SESSION,
           method: 'eth_signTypedData_v4',
           params: [FROM, JSON.stringify(PERMIT)],
+          ...pendingOverrides,
         }),
       ),
     );
-    const tampered = {
-      ...PERMIT,
-      message: {...PERMIT.message, spender: FROM},
-    };
-    await store.dispatch(
+  const approvePermit = (reviewedPermit, overrides) =>
+    store.dispatch(
       walletConnect(
         basePayload({
           method: 'eth_signTypedData_v4',
-          signTypeData: JSON.stringify(tampered),
+          signTypeData: reviewedPermit,
           reviewedRequestId: REQUEST_ID,
           approvalAmount: '7',
+          ...overrides,
         }),
       ),
     );
+
+  it('signs the stored Permit with the amount set when it is the one reviewed', async () => {
+    store = permitStore();
+    // The screen's copy may be an object while the store holds the text.
+    await approvePermit(PERMIT);
     expect(executor.signTypedData).toHaveBeenCalledTimes(1);
     const {signTypeData} = executor.signTypedData.mock.calls[0][0];
     expect(JSON.parse(signTypeData)).toEqual({
       ...PERMIT,
       message: {...PERMIT.message, value: '7'},
     });
+  });
+
+  it('refuses a Permit amount when the stored request is not the one reviewed', async () => {
+    store = permitStore();
+    const reviewedOther = {
+      ...PERMIT,
+      message: {...PERMIT.message, spender: FROM},
+    };
+    await approvePermit(JSON.stringify(reviewedOther));
+    expect(executor.signTypedData).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      'walletconnect.approval_edit_refused',
+      {
+        method: 'eth_signTypedData_v4',
+        chain_name: 'ethereum',
+        reason: 'changed',
+      },
+    );
+  });
+
+  it('refuses a Permit amount for a request of another session', async () => {
+    store = permitStore({topic: 'topic-2'});
+    await approvePermit(JSON.stringify(PERMIT));
+    expect(executor.signTypedData).not.toHaveBeenCalled();
+    expect(errorReply()?.code).toBe(5000);
   });
 
   it('refuses a Permit amount when the reviewed request is not the pending one', async () => {
@@ -1487,5 +1520,42 @@ describe('walletConnect thunk: approval amount', () => {
     const {payload} = tronExecutor.signRawTransaction.mock.calls[0][0];
     expect(payload.transactionData).toEqual(tronTx(5000000n));
     expect(tronUtils.transaction.txCheck(payload.transactionData)).toBe(true);
+  });
+
+  it('refuses a Tron amount when the stored transaction is not the one reviewed', async () => {
+    getCoin.mockResolvedValue({chain: tronExecutor});
+    const reviewedTx = tronTx(1000000n);
+    store = configureMockStore([thunk])(
+      stateWith(
+        pendingRequest({
+          sessionId: SESSION,
+          chainId: TRON_CHAIN,
+          method: 'tron_signTransaction',
+          params: {
+            address: TRON_OWNER,
+            transaction: {transaction: tronTx(2n ** 256n - 1n)},
+          },
+        }),
+      ),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'tron',
+          chainId: TRON_CHAIN,
+          method: 'tron_signTransaction',
+          walletAddress: TRON_OWNER,
+          transactionData: reviewedTx,
+          signTypeData: reviewedTx,
+          reviewedRequestId: REQUEST_ID,
+          approvalAmount: '5000000',
+        }),
+      ),
+    );
+    expect(tronExecutor.signRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
   });
 });

@@ -17,6 +17,7 @@ import {
   parseApprovalAmount,
   validateWalletConnectApprovalAmount,
   withApprovalAmount,
+  isSameReviewedRequest,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectApprovalEdit';
 
 const FROM = '0x2222222222222222222222222222222222222222';
@@ -513,5 +514,73 @@ describe('cleanApprovalAmountText', () => {
     [undefined, ''],
   ])('cleans %p to %p', (text, expected) => {
     expect(cleanApprovalAmountText(text)).toBe(expected);
+  });
+});
+
+// The signing code edits its own stored copy of the request; it does so only
+// when that copy is the one the user reviewed.
+describe('isSameReviewedRequest', () => {
+  const typed = {
+    types: {
+      EIP712Domain: [{name: 'verifyingContract', type: 'address'}],
+      Permit: [
+        {name: 'spender', type: 'address'},
+        {name: 'value', type: 'uint256'},
+      ],
+    },
+    primaryType: 'Permit',
+    domain: {verifyingContract: '0x1111111111111111111111111111111111111111'},
+    message: {
+      spender: '0x2222222222222222222222222222222222222222',
+      value: '5',
+    },
+  };
+
+  it('matches the same typed data as text or object, in any key order', () => {
+    const reordered = {
+      message: {value: '5', spender: typed.message.spender},
+      primaryType: 'Permit',
+      domain: typed.domain,
+      types: typed.types,
+    };
+    expect(
+      isSameReviewedRequest('permit', JSON.stringify(typed), reordered),
+    ).toBe(true);
+  });
+
+  it('does not match typed data with any other value', () => {
+    const other = {
+      ...typed,
+      message: {
+        ...typed.message,
+        spender: '0x3333333333333333333333333333333333333333',
+      },
+    };
+    expect(isSameReviewedRequest('permit2', typed, other)).toBe(false);
+    expect(isSameReviewedRequest('permit', typed, '{not json')).toBe(false);
+    expect(isSameReviewedRequest('permit', undefined, undefined)).toBe(false);
+  });
+
+  it('matches a Tron transaction by its hex and txID', () => {
+    const tx = {raw_data_hex: 'AB01', txID: 'cd02', raw_data: {}};
+    expect(
+      isSameReviewedRequest('tronApprove', tx, {
+        raw_data_hex: 'ab01',
+        txID: '0xCD02',
+      }),
+    ).toBe(true);
+    expect(
+      isSameReviewedRequest('tronApprove', tx, {...tx, txID: 'cd03'}),
+    ).toBe(false);
+    expect(
+      isSameReviewedRequest('tronApprove', tx, {...tx, raw_data_hex: 'ab02'}),
+    ).toBe(false);
+    expect(
+      isSameReviewedRequest('tronApprove', {txID: 'cd02'}, {txID: 'cd02'}),
+    ).toBe(false);
+  });
+
+  it('does not apply to an EVM approve, which the review digest binds', () => {
+    expect(isSameReviewedRequest('evmApprove', {}, {})).toBe(false);
   });
 });
