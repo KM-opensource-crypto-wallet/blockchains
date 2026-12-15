@@ -130,11 +130,14 @@ describe('EVMChain WalletConnect signers', () => {
   beforeEach(() => {
     walletCalls.populate.length = 0;
     walletCalls.sign.length = 0;
+    // Every ethers provider answers getTransactionCount.
     providers[PROXY_URL] = {
       broadcastTransaction: jest.fn(async () => ({hash: HASH})),
+      getTransactionCount: jest.fn(async () => 3),
     };
     providers[FREE_1] = {
       broadcastTransaction: jest.fn(async () => ({hash: HASH})),
+      getTransactionCount: jest.fn(async () => 3),
     };
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -315,6 +318,7 @@ describe('EVMChain WalletConnect signers', () => {
     it('returns the node gas estimate and fee data as text when the site gave no limit', async () => {
       providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
       providers[PROXY_URL].estimateGas = jest.fn(async () => 46000n);
+      providers[PROXY_URL].getTransactionCount = jest.fn(async () => 7);
       const estimate = await loadChain().estimateWalletConnectTx({
         tx: withoutLimit,
       });
@@ -323,7 +327,13 @@ describe('EVMChain WalletConnect signers', () => {
         gasPrice: '30000000000',
         maxFeePerGas: '62000000000',
         maxPriorityFeePerGas: '2000000000',
+        nonce: '7',
       });
+      // The account's next nonce, counting its pending transactions.
+      expect(providers[PROXY_URL].getTransactionCount).toHaveBeenCalledWith(
+        FROM,
+        'pending',
+      );
       expect(providers[PROXY_URL].estimateGas).toHaveBeenCalledWith({
         from: FROM,
         to: TO,
@@ -341,6 +351,19 @@ describe('EVMChain WalletConnect signers', () => {
       expect(estimate.gasLimit).toBeNull();
       expect(estimate.gasPrice).toBe('30000000000');
       expect(providers[PROXY_URL].estimateGas).not.toHaveBeenCalled();
+    });
+
+    it('gives no nonce when the node cannot read it', async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => 46000n);
+      providers[PROXY_URL].getTransactionCount = jest.fn(async () => {
+        throw new Error('rate limited');
+      });
+      const estimate = await loadChain().estimateWalletConnectTx({
+        tx: withoutLimit,
+      });
+      expect(estimate.nonce).toBeNull();
+      expect(estimate.gasPrice).toBe('30000000000');
     });
 
     it('keeps the fee data when the gas estimate reverts', async () => {

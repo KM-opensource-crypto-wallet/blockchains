@@ -117,6 +117,10 @@ import {
   getWalletSendCallsDigest,
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {
+  applyWalletConnectFeeOverrides,
+  validateWalletConnectFeeOverrides,
+} from 'dok-wallet-blockchain-networks/helper/walletConnectFeeOverrides';
+import {
   EVM_MESSAGE_SIGN_METHODS,
   reviewEvmSignMessage,
 } from 'dok-wallet-blockchain-networks/helper/evmSignReview';
@@ -1425,6 +1429,7 @@ export const walletConnect = createAsyncThunk(
       privateKey,
       reviewedTxDigest,
       reviewedRequestId,
+      feeOverrides,
     } = payload;
     const {
       getWalletConnect,
@@ -1551,6 +1556,40 @@ export const walletConnect = createAsyncThunk(
         await respondWithError({code: 5000, message});
         clearPending();
         return thunkAPI.rejectWithValue('review_mismatch');
+      }
+    }
+    // Fee and nonce the user set under Advanced: checked and applied to the
+    // store-rebuilt tx only now, after the review check above passed against
+    // the dApp's own request. Only a single EVM transaction takes them.
+    if (feeOverrides != null) {
+      let fieldRefused = null;
+      try {
+        if (!canonicalTx || isBatch) {
+          fieldRefused = 'request';
+        } else {
+          canonicalTx = applyWalletConnectFeeOverrides(
+            canonicalTx,
+            validateWalletConnectFeeOverrides(feeOverrides, canonicalTx),
+          );
+        }
+      } catch (e) {
+        fieldRefused = e?.field || 'unknown';
+      }
+      if (fieldRefused) {
+        const message = 'Fee settings not valid';
+        logger.warn('walletconnect.fee_overrides_refused', {
+          method,
+          chain_name,
+          field: fieldRefused,
+        });
+        showToast({
+          type: 'errorToast',
+          title: 'Request not sent',
+          message: 'The fee settings are not valid. Check them and try again.',
+        });
+        await respondWithError({code: 5000, message});
+        clearPending();
+        return thunkAPI.rejectWithValue('fee_overrides_invalid');
       }
     }
     const effectiveSignerAddress = expectedSignerAddress ?? canonicalTx?.from;

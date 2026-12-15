@@ -5,6 +5,7 @@
  *   npx jest dok-wallet-blockchain-networks/service/walletConnectFee.test.js
  */
 import {
+  fetchEvmWalletConnectFeeDefaults,
   fetchEvmWalletConnectFeeEstimate,
   WALLET_CONNECT_FEE_ESTIMATE_TIMEOUT_MS,
 } from 'dok-wallet-blockchain-networks/service/walletConnectFee';
@@ -71,6 +72,54 @@ describe('fetchEvmWalletConnectFeeEstimate', () => {
     try {
       mockEstimate.mockReturnValue(new Promise(() => {}));
       const pending = fetchEvmWalletConnectFeeEstimate({
+        chain_name: 'ethereum',
+        tx: TX,
+      });
+      await jest.advanceTimersByTimeAsync(
+        WALLET_CONNECT_FEE_ESTIMATE_TIMEOUT_MS,
+      );
+      await expect(pending).resolves.toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+// What Advanced starts from: the network's fees, gas and the next nonce,
+// whoever set the fee.
+describe('fetchEvmWalletConnectFeeDefaults', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('asks the chain even when the wallet sets the fee', async () => {
+    const tx = {from: '0x1', to: '0x2', gasLimit: '0x5208'};
+    mockEstimate.mockResolvedValue({...ESTIMATE, nonce: '4'});
+    await expect(
+      fetchEvmWalletConnectFeeDefaults({chain_name: 'ethereum', tx}),
+    ).resolves.toEqual({...ESTIMATE, nonce: '4'});
+    expect(mockEstimate).toHaveBeenCalledWith({tx});
+  });
+
+  it('asks nothing without a chain or a tx', async () => {
+    await expect(
+      fetchEvmWalletConnectFeeDefaults({chain_name: undefined, tx: TX}),
+    ).resolves.toBeNull();
+    await expect(
+      fetchEvmWalletConnectFeeDefaults({chain_name: 'ethereum', tx: null}),
+    ).resolves.toBeNull();
+    expect(mockEstimate).not.toHaveBeenCalled();
+  });
+
+  it('resolves null on failure or once the time limit passes', async () => {
+    mockEstimate.mockRejectedValueOnce(new Error('all nodes down'));
+    await expect(
+      fetchEvmWalletConnectFeeDefaults({chain_name: 'ethereum', tx: TX}),
+    ).resolves.toBeNull();
+    jest.useFakeTimers();
+    try {
+      mockEstimate.mockReturnValue(new Promise(() => {}));
+      const pending = fetchEvmWalletConnectFeeDefaults({
         chain_name: 'ethereum',
         tx: TX,
       });

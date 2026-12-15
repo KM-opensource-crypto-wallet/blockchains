@@ -212,6 +212,96 @@ describe('walletConnect thunk: review binding for EVM transactions', () => {
     );
   });
 
+  it('signs with the fee and nonce the user set, the rest as the dApp asked', async () => {
+    const {tx, digest} = reviewed();
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides: {gasPrice: '2', gasLimit: '60000', nonce: '9'},
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).toHaveBeenCalledTimes(1);
+    const {payload} = executor.sendRawTransaction.mock.calls[0][0];
+    expect(payload.transactionData).toEqual({
+      ...tx,
+      gasPrice: '0x2',
+      gasLimit: '0xea60',
+      nonce: '0x9',
+    });
+  });
+
+  it.each([
+    ['another fee family', {maxFeePerGas: '5'}],
+    ['a field that is not a fee', {to: FROM}],
+    ['a negative value', {gasPrice: '-1'}],
+  ])('refuses with 5000 and signs nothing for %s', async (_, feeOverrides) => {
+    const {tx, digest} = reviewed();
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides,
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Fee settings not valid',
+    });
+    expect(store.getActions().map(a => a.type)).toContain(
+      'walletConnect/clearWalletConnectTransactionData',
+    );
+  });
+
+  it('still checks the dApp request first when fee settings are sent', async () => {
+    store = configureMockStore([thunk])(
+      makeState(pendingRequest({params: [{...params0, to: FROM}]})),
+    );
+    const {tx, digest} = reviewed();
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides: {gasPrice: '2'},
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
+  });
+
+  it('refuses fee settings sent with a message signature', async () => {
+    store = configureMockStore([thunk])(
+      makeState(pendingRequest({method: 'personal_sign'})),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          method: 'personal_sign',
+          signTypeData: '0x68656c6c6f',
+          feeOverrides: {gasPrice: '2'},
+        }),
+      ),
+    );
+    expect(executor.personalSign).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Fee settings not valid',
+    });
+  });
+
   it('refuses when the pending request id is not the one that was reviewed', async () => {
     store = configureMockStore([thunk])(
       makeState(pendingRequest({id: REQUEST_ID + 1})),
@@ -522,6 +612,32 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
     expect(errorReply()).toEqual({
       code: 5000,
       message: 'Request changed after review',
+    });
+  });
+
+  it('refuses fee settings for a batch', async () => {
+    getCoin.mockResolvedValue({
+      chain: executor,
+      waitForConfirmation: jest.fn(),
+    });
+    const store = configureMockStore([thunk])(makeState(pendingBatch()));
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          method: 'wallet_sendCalls',
+          transactionData: {},
+          reviewedTxDigest: reviewWalletSendCalls(batchParams0, {
+            chainId: CHAIN,
+          }).digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides: {gasPrice: '2'},
+        }),
+      ),
+    );
+    expect(executor.sendBatchTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Fee settings not valid',
     });
   });
 

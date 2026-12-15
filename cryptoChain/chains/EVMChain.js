@@ -2105,12 +2105,20 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 })
                 .catch(() => null)
             : null;
+        // The account's next nonce, counting its pending transactions
+        // (what Advanced starts from); null when the node cannot read it.
+        const nonce = request.from
+          ? await evmProvider
+              .getTransactionCount(request.from, 'pending')
+              .catch(() => null)
+          : null;
         const text = value => (value == null ? null : value.toString());
         return {
           gasLimit: text(gasLimit),
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),
           maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          nonce: text(nonce),
         };
       }, null),
     personalSign: async ({signTypeData, privateKey}) =>
