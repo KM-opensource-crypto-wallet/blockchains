@@ -158,23 +158,35 @@ const readParams = url => {
 const MAX_DECODES = 4;
 const UNREADABLE = Symbol('unreadable');
 
+// An encoded `%`, `?`, `#`, `&` or `=`: what is left of a link or a query
+// after it was encoded once more than it was read.
+const ENCODED_DELIMITER = /%(?:25|3f|23|26|3d)/i;
+
 /**
- * The link inside a parameter value, to check its parameters too: any value
- * with a query or a fragment, whatever its scheme looks like (a browser also
- * opens `https:/host`, `https:\\host`, `//host`). A value whose query is
- * still encoded (an encoded `?`, `#` or `%`) is decoded again first, so
- * encoding a link more than once does not hide it; UNREADABLE when it is
- * still encoded after MAX_DECODES more decodes. Null for a plain value.
+ * The links inside a parameter value, to check their parameters too: any
+ * reading of the value with a query or a fragment, whatever its scheme looks
+ * like (a browser also opens `https:/host`, `https:\\host`, `//host`). The
+ * value as it is, and again after each further decode while an encoded
+ * delimiter is left in it: the page that opens an inner link may decode it
+ * once more, so encoding a link (or part of its query) more than once does
+ * not hide it. UNREADABLE when it is still encoded after MAX_DECODES more
+ * decodes.
  */
-const readLink = value => {
+const readLinks = value => {
+  const links = [];
   let text = value.trim();
-  for (let round = 0; !/[?#]/.test(text) && /%(?:25|3f|23)/i.test(text); ) {
-    if (round++ >= MAX_DECODES) {
+  for (let round = 0; ; round++) {
+    if (/[?#]/.test(text)) {
+      links.push(text);
+    }
+    if (!ENCODED_DELIMITER.test(text)) {
+      return links;
+    }
+    if (round >= MAX_DECODES) {
       return UNREADABLE;
     }
     text = decode(text);
   }
-  return /[?#]/.test(text) ? text : null;
 };
 
 /** Every string in parsed JSON, object keys included. */
@@ -248,12 +260,11 @@ const isOwnDeliveryParam = (name, value, walletAddress) => {
  */
 const deliversToUser = (url, walletAddress, depth) =>
   readParams(url).every(([name, value]) => {
-    const link = readLink(value);
+    const links = readLinks(value);
     if (
-      link === UNREADABLE ||
-      (link &&
-        (depth >= MAX_LINK_DEPTH ||
-          !deliversToUser(link, walletAddress, depth + 1)))
+      links === UNREADABLE ||
+      (links.length > 0 && depth >= MAX_LINK_DEPTH) ||
+      !links.every(link => deliversToUser(link, walletAddress, depth + 1))
     ) {
       return false;
     }

@@ -209,6 +209,18 @@ describe('getBuyLinkProblem', () => {
         )}`,
       ],
       [
+        'an encoded parameter after its own query',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          `https://global.transak.com/?a=1${enc(`&walletAddress=${OTHER}`)}`,
+        )}`,
+      ],
+      [
+        'an encoded parameter in its fragment',
+        `https://dokwallet.com/buy-tk?url=${enc(
+          `https://global.transak.com/#a=1${enc(`&walletAddress=${OTHER}`)}`,
+        )}`,
+      ],
+      [
         'encoded six times',
         `https://dokwallet.com/buy-tk?url=${enc(
           enc(enc(enc(enc(enc(transakWidget(MINE)))))),
