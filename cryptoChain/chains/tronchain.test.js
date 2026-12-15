@@ -871,4 +871,177 @@ describe('isNftContract', () => {
       TronChain().isNftContract({contractAddress: USDT}),
     ).resolves.toBe(true);
   });
+  // The exact fee of a WalletConnect transaction and whether it can be paid
+  // (helper/tronNetworkFee has the rules; this reads the numbers).
+  describe('estimateWalletConnectFee', () => {
+    const OWNER = '41aaaa';
+    const CREATOR = '41cccc';
+    const chainParameters = [
+      {key: 'getEnergyFee', value: 100},
+      {key: 'getTransactionFee', value: 1000},
+      {key: 'getCreateAccountFee', value: 100000},
+      {key: 'getCreateNewAccountFeeInSystemContract', value: 1000000},
+      {key: 'getMemoFee', value: 1000000},
+    ];
+    const approve = {
+      visible: false,
+      raw_data_hex: 'ab'.repeat(211),
+      raw_data: {
+        fee_limit: 150000000,
+        contract: [
+          {
+            type: 'TriggerSmartContract',
+            parameter: {
+              value: {
+                owner_address: OWNER,
+                contract_address: '41usdt',
+                data: '095ea7b3',
+              },
+            },
+          },
+        ],
+      },
+    };
+    const useChain = ({
+      balance = 7183500,
+      creatorEnergy = 0,
+      accounts = {},
+    } = {}) => {
+      const requests = [];
+      const instanceWeb = fakeTronWeb({
+        trx: {
+          getChainParameters: jest.fn().mockResolvedValue(chainParameters),
+          getAccountResources: jest.fn(async address =>
+            address === CREATOR
+              ? {EnergyLimit: creatorEnergy}
+              : {freeNetLimit: 600, freeNetUsed: 0},
+          ),
+          getUnconfirmedAccount: jest.fn(async address =>
+            address === OWNER ? {balance} : accounts[address] || {},
+          ),
+        },
+        fullNode: {
+          instance: {defaults: {}},
+          request: jest.fn(async (path, body) => {
+            requests.push({path, body});
+            if (path === 'wallet/triggerconstantcontract') {
+              return {result: {result: true}, energy_used: 99764};
+            }
+            if (path === 'wallet/getcontract') {
+              return {
+                consume_user_resource_percent: 30,
+                origin_energy_limit: 10000000,
+                origin_address: CREATOR,
+              };
+            }
+            return {};
+          }),
+        },
+        address: {toHex: jest.fn(address => String(address))},
+      });
+      useTronWeb(instanceWeb);
+      return {chain: TronChain(), requests};
+    };
+
+    it('works out the approve that burned the balance, and refuses it', async () => {
+      const {chain, requests} = useChain();
+      const fee = await chain.estimateWalletConnectFee({transaction: approve});
+      expect(fee).toMatchObject({
+        type: 'TriggerSmartContract',
+        feeSun: 9976400,
+        balanceSun: 7183500,
+        problem: 'balance',
+        energy: {needed: 99764, byContract: 0, burned: 99764},
+        bandwidth: {bytes: 345, burnedSun: 0},
+      });
+      expect(requests.map(request => request.path)).toEqual(
+        expect.arrayContaining([
+          'wallet/triggerconstantcontract',
+          'wallet/getcontract',
+        ]),
+      );
+    });
+
+    it('lets the contract creator pay its share from its energy', async () => {
+      const {chain} = useChain({balance: 20000000, creatorEnergy: 1000000});
+      const fee = await chain.estimateWalletConnectFee({transaction: approve});
+      expect(fee.energy.byContract).toBe(69834);
+      expect(fee.feeSun).toBe(2993000);
+      expect(fee.problem).toBeNull();
+    });
+
+    it('charges a TRX send to an address not on chain the new-account fees', async () => {
+      const {chain} = useChain({balance: 1500000});
+      const fee = await chain.estimateWalletConnectFee({
+        transaction: {
+          raw_data_hex: 'ab'.repeat(136),
+          raw_data: {
+            contract: [
+              {
+                type: 'TransferContract',
+                parameter: {
+                  value: {
+                    owner_address: OWNER,
+                    to_address: '41new',
+                    amount: 500000,
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      expect(fee).toMatchObject({
+        activationSun: 1100000,
+        totalSun: 1600000,
+        problem: 'balance',
+      });
+    });
+
+    it('treats a contract account as on chain, though the node gives it no create time', async () => {
+      const {chain} = useChain({
+        balance: 1500000,
+        accounts: {'41contract': {address: '41contract', type: 'Contract'}},
+      });
+      const fee = await chain.estimateWalletConnectFee({
+        transaction: {
+          raw_data_hex: 'ab'.repeat(136),
+          raw_data: {
+            contract: [
+              {
+                type: 'TransferContract',
+                parameter: {
+                  value: {
+                    owner_address: OWNER,
+                    to_address: '41contract',
+                    amount: 500000,
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      expect(fee).toMatchObject({activationSun: 0, feeSun: 0, problem: null});
+    });
+
+    it('gives null for a transaction it cannot price', async () => {
+      const {chain} = useChain();
+      await expect(
+        chain.estimateWalletConnectFee({
+          transaction: {
+            raw_data_hex: 'abab',
+            raw_data: {
+              contract: [{type: 'VoteWitnessContract', parameter: {value: {}}}],
+            },
+          },
+        }),
+      ).resolves.toBeNull();
+      await expect(
+        chain.estimateWalletConnectFee({
+          transaction: {raw_data: approve.raw_data},
+        }),
+      ).resolves.toBeNull();
+    });
+  });
 });

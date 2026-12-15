@@ -16,6 +16,11 @@ import {TronScan} from 'dok-wallet-blockchain-networks/service/tronScan';
 import dayjs from 'dayjs';
 import trc20Abi from 'dok-wallet-blockchain-networks/abis/trc20.json';
 import {getTronTakeoverReason} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {
+  TRON_FEE_TYPES,
+  computeTronNetworkFee,
+  tronTxBandwidthBytes,
+} from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 
 // WalletConnect: a transaction that hands the account to other keys is never
 // signed, whatever the dApp sends.
@@ -595,6 +600,123 @@ export const TronChain = () => {
           );
         }
         return answer;
+      });
+    },
+    // The exact TRX a WalletConnect transaction burns and whether the
+    // account can pay it (helper/tronNetworkFee has the rules). Reads the
+    // chain prices, the account's resources and balance, and for a contract
+    // call the node's energy for it and the contract's energy sharing (its
+    // creator's staked energy); for a TRX or TRC-10 send whether the
+    // receiver exists. Null for a transaction it cannot price (another type,
+    // no raw data); throws when every node failed.
+    estimateWalletConnectFee: async ({transaction}) => {
+      const contracts = transaction?.raw_data?.contract;
+      const contract =
+        Array.isArray(contracts) && contracts.length === 1
+          ? contracts[0]
+          : null;
+      const type = contract?.type;
+      const bytes = tronTxBandwidthBytes(transaction);
+      if (!TRON_FEE_TYPES.includes(type) || !bytes) {
+        return null;
+      }
+      const value = contract.parameter?.value || {};
+      const visible = transaction.visible === true;
+      const owner = value.owner_address;
+      return retryFunc(async tronWeb => {
+        const isCall = type === 'TriggerSmartContract';
+        const [params, resources, account] = await Promise.all([
+          getChainData(tronWeb),
+          tronWeb.trx.getAccountResources(owner),
+          getAccount({tronWeb, address: owner, fresh: true}),
+        ]);
+        const input = {
+          type,
+          bytes,
+          freeBandwidth:
+            (resources?.freeNetLimit || 0) - (resources?.freeNetUsed || 0),
+          stakedBandwidth:
+            (resources?.NetLimit || 0) - (resources?.NetUsed || 0),
+          bandwidthPriceSun: params.transactionFee,
+          balanceSun: account?.balance || 0,
+        };
+        if (isCall) {
+          const [answer, deployed] = await Promise.all([
+            tronWeb.fullNode.request(
+              'wallet/triggerconstantcontract',
+              {
+                owner_address: owner,
+                contract_address: value.contract_address,
+                data: value.data,
+                call_value: value.call_value || 0,
+                ...(value.call_token_value
+                  ? {
+                      call_token_value: value.call_token_value,
+                      token_id: value.token_id,
+                    }
+                  : {}),
+                visible,
+              },
+              'post',
+            ),
+            tronWeb.fullNode.request(
+              'wallet/getcontract',
+              {value: value.contract_address, visible},
+              'post',
+            ),
+          ]);
+          if (!answer?.result) {
+            throw new Error(
+              answer?.Error ||
+                'triggerconstantcontract answer without a result',
+            );
+          }
+          // The chain omits a zero percent: the creator then pays all it can.
+          const userPercent = Number(
+            deployed?.consume_user_resource_percent ?? 0,
+          );
+          const creator = deployed?.origin_address;
+          const sharesEnergy =
+            !!creator &&
+            userPercent < 100 &&
+            tronWeb.address.toHex(creator) !== tronWeb.address.toHex(owner);
+          let creatorEnergy = 0;
+          if (sharesEnergy) {
+            const creatorResources = await tronWeb.trx.getAccountResources(
+              creator,
+            );
+            creatorEnergy = Math.min(
+              (creatorResources?.EnergyLimit || 0) -
+                (creatorResources?.EnergyUsed || 0),
+              Number(deployed?.origin_energy_limit || 0),
+            );
+          }
+          Object.assign(input, {
+            energyUsed: answer.energy_used,
+            stakedEnergy:
+              (resources?.EnergyLimit || 0) - (resources?.EnergyUsed || 0),
+            energyPriceSun: params.energyFee,
+            userPercent: sharesEnergy ? userPercent : 100,
+            creatorEnergy,
+            sendsSun: value.call_value || 0,
+            feeLimitSun: transaction.raw_data.fee_limit || 0,
+          });
+        } else {
+          // The node answers {} for an address not on chain. Not
+          // checkNewAccount: a contract's account has no create_time, and
+          // it would add 1.1 TRX that is not charged.
+          const receiver = await tronWeb.trx.getUnconfirmedAccount(
+            value.to_address,
+          );
+          Object.assign(input, {
+            newAccount: !receiver?.address,
+            newAccountFeeSun: params.newAccountFee,
+            createAccountBandwidthFeeSun: params.accountCreationFee,
+            sendsSun: type === 'TransferContract' ? value.amount || 0 : 0,
+          });
+        }
+        const fee = computeTronNetworkFee(input);
+        return fee ? {type, ...fee} : null;
       });
     },
     // ERC-165 supportsInterface(ERC-721), as on EVM chains: an approval

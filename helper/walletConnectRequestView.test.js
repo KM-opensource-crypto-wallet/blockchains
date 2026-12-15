@@ -6,7 +6,10 @@
  *   npx jest dok-wallet-blockchain-networks/helper/walletConnectRequestView.test.js
  */
 import {ethers} from 'ethers';
-import {buildWalletConnectRequestView} from 'dok-wallet-blockchain-networks/helper/walletConnectRequestView';
+import {
+  buildWalletConnectRequestView,
+  getWalletConnectNetworkFeeGate,
+} from 'dok-wallet-blockchain-networks/helper/walletConnectRequestView';
 import {
   reviewEvmWalletConnectTx,
   reviewWalletSendCalls,
@@ -1267,5 +1270,193 @@ describe('approval amount edit', () => {
       approvalEdit: {offered: true, edited: false},
     });
     expect(find(view.calls[0].details.first, 'Amount').edit).toBeUndefined();
+  });
+});
+
+// Tron charges a failed transaction: the screen shows the exact fee
+// (service/walletConnectNetworkFee) and Confirm is blocked when the wallet
+// cannot pay it.
+describe('Tron network fee', () => {
+  const tronCoin = {
+    ...nativeCoin,
+    chain_name: 'tron',
+    chain_display_name: 'Tron',
+    symbol: 'TRX',
+    chain_symbol: 'TRX',
+    decimal: 6,
+    currencyRate: '0.3',
+  };
+  const approveFee = (overrides = {}) => ({
+    type: 'TriggerSmartContract',
+    feeSun: 9976400,
+    totalSun: 9976400,
+    balanceSun: 7183500,
+    feeLimitSun: 150000000,
+    activationSun: 0,
+    energy: {
+      needed: 99764,
+      byContract: 0,
+      byStake: 0,
+      burned: 99764,
+      priceSun: 100,
+    },
+    bandwidth: {bytes: 345, burnedSun: 0},
+    problem: 'balance',
+    ...overrides,
+  });
+  const tronView = (networkFee, extra = {}) =>
+    buildWalletConnectRequestView({
+      ...base,
+      chainId: 'tron:0x2b6653dc',
+      nativeCoin: tronCoin,
+      coins: [],
+      method: 'tron_signTransaction',
+      signTypeData: {
+        raw_data: {
+          contract: [{type: 'TriggerSmartContract', parameter: {value: {}}}],
+        },
+      },
+      requestReview: {level: 'none', reasons: [], rows: [], blocked: false},
+      networkFee,
+      ...extra,
+    });
+
+  it('shows the exact fee and refuses a wallet that cannot pay it', () => {
+    const view = tronView({requestId: 7, state: 'ready', fee: approveFee()});
+    expect(view.networkFee).toEqual({
+      state: 'ready',
+      native: '9.9764',
+      note: 'Fee limit 150 TRX',
+      problem: 'balance',
+    });
+    expect(view.warning.level).toBe('danger');
+    expect(view.warning.reasons).toEqual([
+      'Not enough TRX: this transaction needs 9.9764 TRX with its network fee, and this wallet has 7.1835 TRX. On Tron a transaction that runs out of TRX fails and still burns the TRX it used.',
+    ]);
+  });
+
+  it('shows the fee without a warning when the wallet can pay it', () => {
+    const view = tronView({
+      requestId: 7,
+      state: 'ready',
+      fee: approveFee({balanceSun: 20000000, problem: null}),
+    });
+    expect(view.networkFee).toMatchObject({native: '9.9764', problem: null});
+    expect(view.warning).toEqual({level: 'none', reasons: []});
+  });
+
+  it('explains a fee limit below what the call needs', () => {
+    const view = tronView({
+      requestId: 7,
+      state: 'ready',
+      fee: approveFee({
+        feeLimitSun: 5000000,
+        balanceSun: 100000000,
+        problem: 'fee_limit',
+      }),
+    });
+    expect(view.warning.reasons).toEqual([
+      'The site set a fee limit of 5 TRX, but this transaction needs 9.9764 TRX of energy. It would fail and still burn up to 5 TRX.',
+    ]);
+  });
+
+  it('says when energy and bandwidth cover it', () => {
+    const view = tronView({
+      requestId: 7,
+      state: 'ready',
+      fee: approveFee({feeSun: 0, totalSun: 0, problem: null, balanceSun: 1}),
+    });
+    expect(view.networkFee).toMatchObject({
+      native: '0',
+      note: 'Covered by your energy and bandwidth',
+    });
+  });
+
+  it('names the account activation in a TRX send', () => {
+    const view = tronView({
+      requestId: 7,
+      state: 'ready',
+      fee: approveFee({
+        type: 'TransferContract',
+        feeSun: 1100000,
+        totalSun: 1600000,
+        balanceSun: 5000000,
+        feeLimitSun: null,
+        activationSun: 1100000,
+        problem: null,
+      }),
+    });
+    expect(view.networkFee).toMatchObject({
+      native: '1.1',
+      note: "Includes 1.1 TRX to activate the receiver's account",
+    });
+  });
+
+  it('warns, without blocking, when the fee could not be worked out', () => {
+    for (const state of ['failed', 'unavailable']) {
+      const view = tronView({requestId: 7, state, fee: null});
+      expect(view.networkFee).toEqual({
+        state,
+        native: null,
+        note: 'Could not be worked out',
+        problem: null,
+      });
+      expect(view.warning.level).toBe('warn');
+      expect(view.warning.reasons[0]).toMatch(
+        /^The network fee could not be worked out\. On Tron/,
+      );
+    }
+  });
+
+  it('is checking while the answer is missing or for another request', () => {
+    for (const networkFee of [
+      undefined,
+      {requestId: 8, state: 'ready', fee: approveFee()},
+    ]) {
+      const view = tronView(networkFee);
+      expect(view.networkFee).toEqual({
+        state: 'loading',
+        native: null,
+        note: 'Checking…',
+        problem: null,
+      });
+      expect(view.warning.level).toBe('none');
+    }
+  });
+
+  it('has no Tron fee card on other chains', () => {
+    expect(txView({to: TO, value: '0x1'}).networkFee).toBeNull();
+  });
+
+  it('holds Confirm while checking and blocks it on a problem', () => {
+    const gate = networkFee =>
+      getWalletConnectNetworkFeeGate({
+        requestId: 7,
+        method: 'tron_sendTransaction',
+        networkFee,
+      });
+    expect(gate(undefined)).toEqual({pending: true, blocked: false});
+    expect(gate({requestId: 8, state: 'ready', fee: approveFee()})).toEqual({
+      pending: true,
+      blocked: false,
+    });
+    expect(gate({requestId: 7, state: 'ready', fee: approveFee()})).toEqual({
+      pending: false,
+      blocked: true,
+    });
+    expect(
+      gate({requestId: 7, state: 'ready', fee: approveFee({problem: null})}),
+    ).toEqual({pending: false, blocked: false});
+    expect(gate({requestId: 7, state: 'failed', fee: null})).toEqual({
+      pending: false,
+      blocked: false,
+    });
+    expect(
+      getWalletConnectNetworkFeeGate({
+        requestId: 7,
+        method: 'eth_sendTransaction',
+        networkFee: undefined,
+      }),
+    ).toEqual({pending: false, blocked: false});
   });
 });

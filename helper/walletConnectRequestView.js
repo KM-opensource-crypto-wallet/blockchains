@@ -4,7 +4,12 @@
  * never throws for the inputs the screens pass).
  *
  *   RequestView = {title, assets, details: {first, more}, calls, warning,
- *                  needsAcknowledgement, blocked, raw, canEditFees}
+ *                  needsAcknowledgement, blocked, raw, canEditFees,
+ *                  networkFee}
+ *   networkFee (Tron transactions, else null): {state, native, note,
+ *     problem} from `input.networkFee` (service/walletConnectNetworkFee);
+ *     its problem is a danger reason in the warning, and the screen blocks
+ *     Confirm through getWalletConnectNetworkFeeGate.
  *
  * Nothing here decides what is signed or how risky a request is: the warning
  * is the existing reviews' levels and reasons, and `needsAcknowledgement` /
@@ -788,6 +793,114 @@ const titleOf = ({method, evmReview, signReview, requestReview}) => {
   return 'Transaction';
 };
 
+// Tron: the exact fee of the transaction and whether the wallet can pay it
+// (service/walletConnectNetworkFee). On Tron a transaction that runs out of
+// TRX is not refused: it fails and burns the TRX it used.
+const TRX_DECIMALS = 6;
+const RUNS_OUT_OF_TRX =
+  'On Tron a transaction that runs out of TRX fails and still burns the TRX it used.';
+export const TRON_FEE_UNKNOWN_REASON = `The network fee could not be worked out. ${RUNS_OUT_OF_TRX} Check this wallet has enough TRX.`;
+const trx = sun =>
+  new BigNumber(String(sun ?? 0)).shiftedBy(-TRX_DECIMALS).toFixed();
+
+// The service's answer for this request, or undefined while it is missing.
+const networkFeeFor = ({method, requestId, networkFee}) =>
+  TRON_TX_METHODS.includes(method) &&
+  networkFee &&
+  networkFee.requestId === requestId
+    ? networkFee
+    : undefined;
+
+/**
+ * What the network fee does to Confirm: `pending` while a Tron fee is being
+ * worked out, `blocked` when the wallet cannot pay it or the fee limit is too
+ * low. A fee that could not be worked out blocks nothing (the banner warns).
+ */
+export const getWalletConnectNetworkFeeGate = ({
+  requestId,
+  method,
+  networkFee,
+}) => {
+  if (!TRON_TX_METHODS.includes(method)) {
+    return {pending: false, blocked: false};
+  }
+  const answer = networkFeeFor({method, requestId, networkFee});
+  return {
+    pending: !answer,
+    blocked: answer?.state === 'ready' && !!answer.fee?.problem,
+  };
+};
+
+const networkFeeView = input => {
+  if (!TRON_TX_METHODS.includes(input.method)) {
+    return null;
+  }
+  const answer = networkFeeFor(input);
+  if (!answer) {
+    return {state: 'loading', native: null, note: 'Checking…', problem: null};
+  }
+  if (answer.state !== 'ready' || !answer.fee) {
+    return {
+      state: answer.state,
+      native: null,
+      note: 'Could not be worked out',
+      problem: null,
+    };
+  }
+  const {fee} = answer;
+  let note = null;
+  if (!fee.feeSun) {
+    note = 'Covered by your energy and bandwidth';
+  } else if (fee.activationSun) {
+    note = `Includes ${trx(
+      fee.activationSun,
+    )} TRX to activate the receiver's account`;
+  } else if (fee.feeLimitSun) {
+    note = `Fee limit ${trx(fee.feeLimitSun)} TRX`;
+  }
+  return {
+    state: 'ready',
+    native: trx(fee.feeSun),
+    note,
+    problem: fee.problem || null,
+  };
+};
+
+const networkFeeWarning = input => {
+  const view = networkFeeView(input);
+  if (!view || view.state === 'loading') {
+    return null;
+  }
+  if (view.state !== 'ready') {
+    return {level: 'warn', reason: TRON_FEE_UNKNOWN_REASON};
+  }
+  const {fee} = networkFeeFor(input);
+  if (fee.problem === 'fee_limit') {
+    const callerEnergy = fee.energy.needed - fee.energy.byContract;
+    return {
+      level: 'danger',
+      reason: `The site set a fee limit of ${trx(
+        fee.feeLimitSun,
+      )} TRX, but this transaction needs ${trx(
+        callerEnergy * fee.energy.priceSun,
+      )} TRX of energy. It would fail and still burn up to ${trx(
+        fee.feeLimitSun,
+      )} TRX.`,
+    };
+  }
+  if (fee.problem === 'balance') {
+    return {
+      level: 'danger',
+      reason: `Not enough TRX: this transaction needs ${trx(
+        fee.totalSun,
+      )} TRX with its network fee, and this wallet has ${trx(
+        fee.balanceSun,
+      )} TRX. ${RUNS_OUT_OF_TRX}`,
+    };
+  }
+  return null;
+};
+
 const buildWarning = (input, assets) => {
   let level = 'none';
   const reasons = [];
@@ -820,6 +933,10 @@ const buildWarning = (input, assets) => {
   }
   if (input.requestReview) {
     add(input.requestReview.level, input.requestReview.reasons);
+  }
+  const feeWarning = networkFeeWarning(input);
+  if (feeWarning) {
+    add(feeWarning.level, [feeWarning.reason]);
   }
   const previewed = assets.state === 'ready' && assets.simulated;
   return {
@@ -921,5 +1038,6 @@ export const buildWalletConnectRequestView = input => {
     raw: rawOf(input),
     canEditFees:
       EVM_TX_METHODS.includes(method) && !!evmReview?.tx && !evmReview.error,
+    networkFee: networkFeeView(input),
   };
 };
