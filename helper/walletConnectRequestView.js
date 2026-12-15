@@ -400,17 +400,19 @@ const readAssets = (input, chain) => {
   };
 };
 
-// An approval moves nothing by itself: no card unless the preview shows it
-// moving something or failing ("No balance changes" next to an unlimited
-// approval would read as harmless).
+// An approval moves nothing by itself: once a preview has shown that
+// ("No balance changes" next to an unlimited approval would read as
+// harmless) the card is left out. Until then, or when the preview could not
+// run, the card stays and says so: a contract's "approve" may do more.
 const buildAssets = (input, chain) => {
   const assets = readAssets(input, chain);
   const isApproval = APPROVAL_KINDS.includes(input.evmReview?.risk?.kind);
-  return isApproval &&
+  const shownNothing =
+    assets.state === 'ready' &&
+    assets.simulated &&
     !assets.items.length &&
-    assets.note !== ASSET_COPY.reverted
-    ? NO_ASSETS
-    : assets;
+    assets.note === ASSET_COPY.noChanges;
+  return isApproval && shownNothing ? NO_ASSETS : assets;
 };
 
 const addressRow = (key, label, value) => ({

@@ -667,24 +667,49 @@ describe('assets when the preview does not work', () => {
     });
   });
 
-  it('has no Assets card for an approval that moves nothing', () => {
+  it('drops the Assets card of an approval only once a preview shows nothing moving', () => {
     const approve = {
       to: USDT,
       data: erc20.encodeFunctionData('approve', [SPENDER, ethers.MaxUint256]),
     };
-    for (const simulation of [
-      undefined,
-      {requestId: 7, state: 'failed', result: null, tokenMeta: {}},
-      {requestId: 7, state: 'unavailable', result: null, tokenMeta: {}},
-      ready([]),
-    ]) {
-      expect(txView(approve, {simulation}).assets).toMatchObject({
-        state: 'none',
-        items: [],
-        note: null,
-        canRetry: false,
-      });
-    }
+    expect(txView(approve, {simulation: ready([])}).assets).toMatchObject({
+      state: 'none',
+      items: [],
+      note: null,
+    });
+    // Not checked yet, or could not be checked: the card says so.
+    expect(txView(approve).assets).toMatchObject({
+      state: 'loading',
+      note: 'Checking what this transaction does…',
+    });
+    expect(
+      txView(approve, {
+        simulation: {
+          requestId: 7,
+          state: 'failed',
+          result: null,
+          tokenMeta: {},
+        },
+      }).assets,
+    ).toMatchObject({
+      state: 'failed',
+      items: [],
+      note: 'Preview not available right now.',
+      canRetry: true,
+    });
+    expect(
+      txView(approve, {
+        simulation: {
+          requestId: 7,
+          state: 'unavailable',
+          result: null,
+          tokenMeta: {},
+        },
+      }).assets,
+    ).toMatchObject({
+      state: 'unavailable',
+      note: 'Preview not available on this network.',
+    });
     // Whatever an approval does move is still shown.
     const moved = txView(approve, {
       simulation: ready([
