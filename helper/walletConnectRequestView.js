@@ -336,18 +336,21 @@ const isSimulatable = ({method, evmReview, batchReview}) =>
   SOLANA_TX_METHODS.includes(method) ||
   TRON_TX_METHODS.includes(method);
 
-const buildAssets = (input, chain) => {
+const NO_ASSETS = {
+  state: 'none',
+  items: [],
+  totalFiat: null,
+  note: null,
+  simulated: false,
+  canRetry: false,
+};
+const APPROVAL_KINDS = ['approve', 'approveForAll', 'revoke'];
+
+const readAssets = (input, chain) => {
   const {method, requestId, simulation, evmReview, batchReview, signTypeData} =
     input;
   if (!isSimulatable(input)) {
-    return {
-      state: 'none',
-      items: [],
-      totalFiat: null,
-      note: null,
-      simulated: false,
-      canRetry: false,
-    };
+    return NO_ASSETS;
   }
   const current =
     simulation && simulation.requestId === requestId ? simulation : undefined;
@@ -395,6 +398,19 @@ const buildAssets = (input, chain) => {
     simulated: false,
     canRetry: state === 'failed',
   };
+};
+
+// An approval moves nothing by itself: no card unless the preview shows it
+// moving something or failing ("No balance changes" next to an unlimited
+// approval would read as harmless).
+const buildAssets = (input, chain) => {
+  const assets = readAssets(input, chain);
+  const isApproval = APPROVAL_KINDS.includes(input.evmReview?.risk?.kind);
+  return isApproval &&
+    !assets.items.length &&
+    assets.note !== ASSET_COPY.reverted
+    ? NO_ASSETS
+    : assets;
 };
 
 const addressRow = (key, label, value) => ({

@@ -667,23 +667,34 @@ describe('assets when the preview does not work', () => {
     });
   });
 
-  it('shows nothing for an approval, without the fallback sentence', () => {
-    const view = txView(
-      {to: USDT, data: erc20.encodeFunctionData('approve', [SPENDER, 5n])},
-      {
-        simulation: {
-          requestId: 7,
-          state: 'failed',
-          result: null,
-          tokenMeta: {},
+  it('has no Assets card for an approval that moves nothing', () => {
+    const approve = {
+      to: USDT,
+      data: erc20.encodeFunctionData('approve', [SPENDER, ethers.MaxUint256]),
+    };
+    for (const simulation of [
+      undefined,
+      {requestId: 7, state: 'failed', result: null, tokenMeta: {}},
+      {requestId: 7, state: 'unavailable', result: null, tokenMeta: {}},
+      ready([]),
+    ]) {
+      expect(txView(approve, {simulation}).assets).toMatchObject({
+        state: 'none',
+        items: [],
+        note: null,
+        canRetry: false,
+      });
+    }
+    // Whatever an approval does move is still shown.
+    const moved = txView(approve, {
+      simulation: ready([
+        {
+          asset: {type: 'erc20', contract: USDT.toLowerCase()},
+          delta: '-1000000000000000000',
         },
-      },
-    );
-    expect(view.assets).toMatchObject({
-      items: [],
-      note: 'Preview not available right now.',
-      canRetry: true,
+      ]),
     });
+    expect(moved.assets.items.map(item => item.amount)).toEqual(['1']);
   });
 
   it('sums a batch per asset', () => {
