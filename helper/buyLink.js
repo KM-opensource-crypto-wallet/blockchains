@@ -295,3 +295,17 @@ export const getBuyLinkProblem = (url, walletAddress, deliveryAddress) => {
     ? null
     : BUY_LINK_PROBLEMS.ADDRESS_MISMATCH;
 };
+
+const BUY_LINK_REQUEST_FAILED =
+  'The provider could not be reached. Please try again.';
+// The backend's own words when the provider refused to start a purchase
+// (e.g. "Transak did not open a purchase: <the provider's reason>").
+const PROVIDER_REFUSED = /^[\w .-]{1,40} did not open a purchase\b/;
+
+/** What to tell the user when the backend could not make a provider link. */
+export const getBuyLinkRequestError = error => {
+  const message = error?.response?.data?.message;
+  return typeof message === 'string' && PROVIDER_REFUSED.test(message)
+    ? message.slice(0, 240)
+    : BUY_LINK_REQUEST_FAILED;
+};

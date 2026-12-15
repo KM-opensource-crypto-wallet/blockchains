@@ -8,6 +8,7 @@ import {
   BUY_LINK_MESSAGES,
   BUY_LINK_PROBLEMS,
   getBuyLinkProblem,
+  getBuyLinkRequestError,
 } from 'dok-wallet-blockchain-networks/helper/buyLink';
 
 const MINE = '0x2222222222222222222222222222222222222222';
@@ -513,5 +514,35 @@ describe('getBuyLinkProblem', () => {
     ])('opens the %s link', (_, mine, url) => {
       expect(getBuyLinkProblem(url, mine)).toBeNull();
     });
+  });
+});
+
+// What the app says when the backend could not make a provider link.
+describe('getBuyLinkRequestError', () => {
+  const failed = message => ({response: {data: {status: 'failure', message}}});
+
+  it("passes on the backend's own word that the provider did not open a purchase", () => {
+    expect(
+      getBuyLinkRequestError(
+        failed('Transak did not open a purchase: Invalid wallet address'),
+      ),
+    ).toBe('Transak did not open a purchase: Invalid wallet address');
+  });
+
+  it('says only to try again for anything else', () => {
+    const generic = 'The provider could not be reached. Please try again.';
+    expect(
+      getBuyLinkRequestError(failed('Request failed with status code 400')),
+    ).toBe(generic);
+    expect(getBuyLinkRequestError(new Error('Network Error'))).toBe(generic);
+    expect(getBuyLinkRequestError(undefined)).toBe(generic);
+    expect(getBuyLinkRequestError(failed({nested: true}))).toBe(generic);
+  });
+
+  it('keeps the message short', () => {
+    const long = `Transak did not open a purchase: ${'x'.repeat(500)}`;
+    expect(getBuyLinkRequestError(failed(long)).length).toBeLessThanOrEqual(
+      240,
+    );
   });
 });
