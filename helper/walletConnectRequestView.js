@@ -23,6 +23,7 @@ import {
   toTronAddress,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 
 export const ASSET_COPY = {
   loading: 'Checking what this transaction does…',
@@ -91,9 +92,14 @@ const safeJson = value => {
   }
 };
 
+// The host of a URL as a browser reads it (never the user info before an
+// "@"), or '' when it is not one.
 const hostOf = url => {
-  const text = String(url || '');
-  return text.replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, '');
+  try {
+    return new URL(String(url || '')).host;
+  } catch (e) {
+    return '';
+  }
 };
 
 // |amount| in whole units as a plain decimal (never exponent notation), or
@@ -622,13 +628,20 @@ const reviewRowsDetails = (input, chain) => {
   return {rows, balanceOf: info};
 };
 
-const siteRow = peer => ({
-  key: 'site',
-  label: 'Site',
-  kind: 'site',
-  value: peer?.name || hostOf(peer?.url) || 'Unknown site',
-  copy: String(peer?.url || ''),
-});
+// The requesting site. `host` is the origin WalletConnect Verify confirmed
+// when it did, else the host of the URL the site gave about itself.
+const siteRow = (peer, verifyContext) => {
+  const {status, origin} = getWalletConnectVerifyStatus(verifyContext);
+  return {
+    key: 'site',
+    label: 'Site',
+    kind: 'site',
+    value: peer?.name || hostOf(peer?.url) || 'Unknown site',
+    copy: String(peer?.url || ''),
+    host: status === 'verified' ? hostOf(origin) : hostOf(peer?.url),
+    status,
+  };
+};
 
 const fromRow = (address, signerName) => ({
   key: 'from',
@@ -755,7 +768,8 @@ const rawOf = ({evmReview, batchReview, signTypeData, transactionData}) => {
 
 export const buildWalletConnectRequestView = input => {
   const chain = createChainContext(input);
-  const {method, evmReview, batchReview, nativeCoin, signerName, peer} = input;
+  const {method, evmReview, batchReview, nativeCoin, signerName} = input;
+  const site = siteRow(input.peer, input.transactionData?.verifyContext);
   const assets = buildAssets(input, chain);
   const fromAddress =
     evmReview?.tx?.from || batchReview?.batch?.from || nativeCoin?.address;
@@ -771,7 +785,7 @@ export const buildWalletConnectRequestView = input => {
   if (evmReview?.tx) {
     const call = evmCallDetails(evmReview, chain);
     details = {
-      first: [siteRow(peer), ...call.rows, ...tail(call.balanceOf)],
+      first: [site, ...call.rows, ...tail(call.balanceOf)],
       more: call.more,
     };
   } else if (method === 'wallet_sendCalls') {
@@ -783,13 +797,13 @@ export const buildWalletConnectRequestView = input => {
       };
     });
     details = {
-      first: [siteRow(peer), ...tail(null)],
+      first: [site, ...tail(null)],
       more: [methodRow(method)],
     };
   } else {
     const review = reviewRowsDetails(input, chain);
     details = {
-      first: [siteRow(peer), ...review.rows, ...tail(review.balanceOf)],
+      first: [site, ...review.rows, ...tail(review.balanceOf)],
       more: [methodRow(method)],
     };
   }

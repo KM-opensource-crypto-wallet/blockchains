@@ -667,6 +667,43 @@ describe('assets when the preview does not work', () => {
     });
   });
 
+  it('shows the site host parsed as a URL, or the origin Verify confirmed', () => {
+    const transfer = {to: SPENDER, value: '0x1'};
+    const site = extra => txView(transfer, extra).details.first[0];
+    // Not confirmed: the host of the URL the site gave, never what precedes
+    // an "@" (user info), and nothing when it is not a URL.
+    expect(site()).toMatchObject({host: 'app.uniswap.org', status: 'unknown'});
+    expect(
+      site({
+        peer: {name: 'Uniswap', url: 'https://app.uniswap.org@evil.example/x'},
+      }),
+    ).toMatchObject({value: 'Uniswap', host: 'evil.example'});
+    expect(site({peer: {name: '', url: 'not a url'}})).toMatchObject({
+      value: 'Unknown site',
+      host: '',
+    });
+    // Confirmed by WalletConnect Verify: the attested origin.
+    expect(
+      site({
+        peer: {name: 'Uniswap', url: 'https://app.uniswap.org@evil.example'},
+        transactionData: {
+          verifyContext: {
+            verified: {validation: 'VALID', origin: 'https://app.uniswap.org'},
+          },
+        },
+      }),
+    ).toMatchObject({host: 'app.uniswap.org', status: 'verified'});
+    expect(
+      site({
+        transactionData: {
+          verifyContext: {
+            verified: {validation: 'INVALID', origin: 'https://evil.example'},
+          },
+        },
+      }),
+    ).toMatchObject({host: 'app.uniswap.org', status: 'mismatch'});
+  });
+
   it('drops the Assets card of an approval only once a preview shows nothing moving', () => {
     const approve = {
       to: USDT,
