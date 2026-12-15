@@ -56,6 +56,7 @@ import {
   selectVisibleWallets,
   isBatchDelegationExposed,
   selectVisibleWalletNames,
+  selectWalletConnectSignerCoins,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
@@ -121,6 +122,12 @@ import {
   validateWalletConnectFeeOverrides,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectFeeOverrides';
 import {
+  findEditableApproval,
+  validateWalletConnectApprovalAmount,
+  withApprovalAmount,
+} from 'dok-wallet-blockchain-networks/helper/walletConnectApprovalEdit';
+import {checkWalletConnectApprovalToken} from 'dok-wallet-blockchain-networks/service/walletConnectApprovalToken';
+import {
   EVM_MESSAGE_SIGN_METHODS,
   reviewEvmSignMessage,
 } from 'dok-wallet-blockchain-networks/helper/evmSignReview';
@@ -135,6 +142,8 @@ import {
 } from 'dok-wallet-blockchain-networks/service/moralis';
 import {
   BATCH_DELEGATION_NOTICE_ADDRESSES,
+  EVM_SIGN_REQUEST_HANDLERS,
+  NON_EVM_METHOD_HANDLERS,
   OLD_BATCH_CONTRACT_ADDRESS,
   config,
   isWalletConnectMethodForChain,
@@ -1430,6 +1439,7 @@ export const walletConnect = createAsyncThunk(
       reviewedTxDigest,
       reviewedRequestId,
       feeOverrides,
+      approvalAmount,
     } = payload;
     const {
       getWalletConnect,
@@ -1556,6 +1566,90 @@ export const walletConnect = createAsyncThunk(
         await respondWithError({code: 5000, message});
         clearPending();
         return thunkAPI.rejectWithValue('review_mismatch');
+      }
+    }
+    // The approval amount the user set (helper/walletConnectApprovalEdit):
+    // applied to the store's copy of the request only now, after the review
+    // check above, and only to an approval of a fungible token. The typed
+    // data and the Tron transaction are read from the store, never from the
+    // payload. The fee settings below then apply to the edited tx.
+    let editedSignTypeData = null;
+    let editedTronTx = null;
+    if (approvalAmount != null) {
+      let refusedReason = null;
+      try {
+        const amount = validateWalletConnectApprovalAmount(approvalAmount);
+        const state = thunkAPI.getState();
+        const pending = state?.walletConnect?.transactionRequestData;
+        const isReviewedPending =
+          !!pending &&
+          pending.id === id &&
+          reviewedRequestId === id &&
+          pending.chainId === chainId &&
+          pending.method === method;
+        let request = null;
+        if (isEvmTransaction && !isBatch) {
+          request = canonicalTx ? {method, tx: canonicalTx} : null;
+        } else if (isReviewedPending && EVM_SIGN_REQUEST_HANDLERS[method]) {
+          request = {
+            method,
+            signTypeData: EVM_SIGN_REQUEST_HANDLERS[method](pending.params)
+              ?.signTypeData,
+          };
+        } else if (isReviewedPending && NON_EVM_METHOD_HANDLERS[method]) {
+          request = {
+            method,
+            tronTx: NON_EVM_METHOD_HANDLERS[method](pending.params)
+              ?.finaltransactionData,
+          };
+        }
+        const editable = findEditableApproval(request);
+        if (!editable) {
+          refusedReason = 'request';
+        } else {
+          const token = await checkWalletConnectApprovalToken({
+            editable,
+            chainName: chain_name,
+            coins: selectWalletConnectSignerCoins(pending?.sessionId)(state),
+          });
+          if (!token?.fungible) {
+            refusedReason = 'token';
+          } else {
+            const edited = withApprovalAmount(request, amount);
+            if (editable.kind === 'evmApprove') {
+              canonicalTx = edited;
+            } else if (editable.kind === 'tronApprove') {
+              const {
+                rebuildTronTransaction,
+              } = require('dok-wallet-blockchain-networks/helper/tronTxRebuild');
+              editedTronTx = rebuildTronTransaction(
+                request.tronTx,
+                edited.raw_data,
+              );
+            } else {
+              editedSignTypeData = edited;
+            }
+          }
+        }
+      } catch (e) {
+        refusedReason = e?.field || 'unknown';
+      }
+      if (refusedReason) {
+        const message = 'Approval amount not valid';
+        logger.warn('walletconnect.approval_edit_refused', {
+          method,
+          chain_name,
+          reason: refusedReason,
+        });
+        showToast({
+          type: 'errorToast',
+          title: 'Request not sent',
+          message:
+            'The approval amount could not be used. Ask the site to send the request again.',
+        });
+        await respondWithError({code: 5000, message});
+        clearPending();
+        return thunkAPI.rejectWithValue('approval_amount_invalid');
       }
     }
     // Fee and nonce the user set under Advanced: checked and applied to the
@@ -1749,16 +1843,17 @@ export const walletConnect = createAsyncThunk(
             ? getWalletConnectRequestOrigin(pendingRequest.verifyContext) ||
               undefined
             : undefined;
+        const signedTransactionData = canonicalTx || editedTronTx;
         tx = await executor[wcMethod]({
-          payload: canonicalTx
-            ? {...payload, transactionData: canonicalTx}
+          payload: signedTransactionData
+            ? {...payload, transactionData: signedTransactionData}
             : payload,
           chain_name,
           chainId,
           domain,
           verifiedOrigin,
           requestOrigin,
-          signTypeData: signTypeData,
+          signTypeData: editedTronTx ?? editedSignTypeData ?? signTypeData,
           privateKey: privateKey,
         });
       }

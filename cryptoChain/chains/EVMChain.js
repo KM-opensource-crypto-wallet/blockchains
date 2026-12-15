@@ -286,6 +286,9 @@ const FEES_BY_RPC_CHAINS = Object.keys(CHAIN_CONFIG).filter(
   name => CHAIN_CONFIG[name].fees_by_rpc,
 );
 const TIMEOUT = 45000;
+// supportsInterface(bytes4) with the ERC-721 interface id 0x80ac58cd.
+const SUPPORTS_ERC721_CALL =
+  '0x01ffc9a780ac58cd00000000000000000000000000000000000000000000000000000000';
 // Confirmation budget when a caller passes no retries/interval.
 const DEFAULT_WAIT_MS = 60000;
 // Poll step when a caller passes a non-positive interval.
@@ -1253,6 +1256,25 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           throw e;
         }
       }, {}),
+    // ERC-165 supportsInterface(ERC-721). ERC-20 and ERC-721 share the
+    // approve selector, so an approval amount is offered for editing only
+    // when this is false. A revert means "not an NFT"; when no node answers
+    // the contract counts as one.
+    isNftContract: async ({contractAddress}) =>
+      retryFunc(async evmProvider => {
+        try {
+          const answer = await evmProvider.call({
+            to: contractAddress,
+            data: SUPPORTS_ERC721_CALL,
+          });
+          return /^0x0{63}1$/.test(String(answer));
+        } catch (e) {
+          if (e?.code === 'CALL_EXCEPTION') {
+            return false;
+          }
+          throw e;
+        }
+      }, true),
     getBalance: async ({address}) =>
       retryFunc(async evmProvider => {
         try {

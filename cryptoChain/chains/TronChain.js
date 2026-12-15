@@ -69,6 +69,8 @@ const encodeSignedTronTxHex = (rawDataHex, signatureHex) =>
 export const TRON_MAX_FEE_LIMIT_SUN = 1000000000;
 export const TRON_MIN_FEE_LIMIT_SUN = 30000000;
 const TRON_FEE_LIMIT_MARGIN = 3;
+// supportsInterface(bytes4) with the ERC-721 interface id 0x80ac58cd.
+const SUPPORTS_ERC721_DATA = `01ffc9a780ac58cd${'0'.repeat(56)}`;
 export const getTronFeeLimit = (energyUsed, energyFee) => {
   const cost = Number(energyUsed) * Number(energyFee);
   if (!Number.isFinite(cost) || cost <= 0) {
@@ -595,6 +597,31 @@ export const TronChain = () => {
         return answer;
       });
     },
+    // ERC-165 supportsInterface(ERC-721), as on EVM chains: an approval
+    // amount is offered for editing only when this is false. A revert means
+    // "not an NFT"; when no node answers the contract counts as one.
+    isNftContract: async ({contractAddress}) =>
+      retryFunc(async tronWeb => {
+        const answer = await tronWeb.fullNode.request(
+          'wallet/triggerconstantcontract',
+          {
+            owner_address: contractAddress,
+            contract_address: contractAddress,
+            data: SUPPORTS_ERC721_DATA,
+            visible: true,
+          },
+          'post',
+        );
+        if (answer?.result?.result !== true) {
+          throw new Error(
+            answer?.result?.message || 'supportsInterface could not be read',
+          );
+        }
+        if (answer?.transaction?.ret?.[0]?.ret === 'REVERT') {
+          return false;
+        }
+        return /^0{63}1$/.test(String(answer?.constant_result?.[0]));
+      }, true),
     getContract: async ({contractAddress}) =>
       retryFunc(async tronWeb => {
         try {

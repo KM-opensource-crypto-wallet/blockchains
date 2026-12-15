@@ -799,3 +799,76 @@ describe('simulateWalletConnectTransaction', () => {
     ).rejects.toThrow('down');
   });
 });
+
+// ERC-165 supportsInterface(ERC-721): an approval amount is offered for
+// editing only for a contract that is not an NFT. A revert means "not one";
+// when no node answers the contract counts as one.
+describe('isNftContract', () => {
+  const USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const word = bit => `${'0'.repeat(63)}${bit}`;
+  const answering = request => {
+    const tron = fakeTronWeb();
+    tron.fullNode.request = request;
+    return tron;
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getPremiumRPCUrl.mockReturnValue('');
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('asks supportsInterface(0x80ac58cd) and reads true as an NFT', async () => {
+    const tron = answering(
+      jest.fn(async () => ({
+        result: {result: true},
+        constant_result: [word(1)],
+      })),
+    );
+    useTronWeb(tron);
+    await expect(
+      TronChain().isNftContract({contractAddress: USDT}),
+    ).resolves.toBe(true);
+    expect(tron.fullNode.request).toHaveBeenCalledWith(
+      'wallet/triggerconstantcontract',
+      {
+        owner_address: USDT,
+        contract_address: USDT,
+        data: `01ffc9a780ac58cd${'0'.repeat(56)}`,
+        visible: true,
+      },
+      'post',
+    );
+  });
+
+  it.each([
+    ['false', {result: {result: true}, constant_result: [word(0)]}],
+    [
+      'a revert',
+      {
+        result: {result: true},
+        constant_result: [''],
+        transaction: {ret: [{ret: 'REVERT'}]},
+      },
+    ],
+  ])('is not an NFT for %s', async (_, answer) => {
+    useTronWeb(answering(jest.fn(async () => answer)));
+    await expect(
+      TronChain().isNftContract({contractAddress: USDT}),
+    ).resolves.toBe(false);
+  });
+
+  it('counts the contract as an NFT when no node answers', async () => {
+    useTronWeb(
+      answering(
+        jest.fn(async () => ({
+          result: {code: 'CONTRACT_VALIDATE_ERROR', message: 'no contract'},
+        })),
+      ),
+    );
+    await expect(
+      TronChain().isNftContract({contractAddress: USDT}),
+    ).resolves.toBe(true);
+  });
+});

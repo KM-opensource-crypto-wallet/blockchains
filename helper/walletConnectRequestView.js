@@ -124,7 +124,13 @@ const formatFiatAbs = value => {
 };
 
 // What the screen knows about one chain: its coin and the wallet's tokens.
-const createChainContext = ({chainId, nativeCoin, coins, fiatSymbol}) => {
+const createChainContext = ({
+  chainId,
+  nativeCoin,
+  coins,
+  fiatSymbol,
+  approvalEdit,
+}) => {
   const namespace = String(chainId || '').split(':')[0];
   const chainCoins = (Array.isArray(coins) ? coins : []).filter(
     coin => coin && coin.chain_name === nativeCoin?.chain_name,
@@ -167,6 +173,28 @@ const createChainContext = ({chainId, nativeCoin, coins, fiatSymbol}) => {
         rate: coin.currencyRate ?? null,
         balance: coin.totalAmount ?? null,
         verified: true,
+      };
+    }
+    // What the approval's contract reported (decimals, symbol) when the
+    // modal read it for an amount edit: unverified like any other read.
+    const approvalToken = approvalEdit?.token;
+    if (
+      !tokenMeta?.[contract] &&
+      approvalToken?.contract &&
+      String(approvalToken.contract).toLowerCase() ===
+        String(contract ?? '').toLowerCase() &&
+      Number.isInteger(approvalToken.decimals)
+    ) {
+      return {
+        symbol: approvalToken.symbol
+          ? String(approvalToken.symbol)
+          : shortAddress(contract),
+        name: '',
+        icon: null,
+        decimals: approvalToken.decimals,
+        rate: null,
+        balance: null,
+        verified: false,
       };
     }
     const meta = tokenMeta?.[contract];
@@ -627,9 +655,38 @@ const typedDataToken = signTypeData => {
   }
 };
 
+// The token of a Tron approve(address,uint256), so its amount is shown in
+// token units like an EVM one.
+const tronApproveToken = tx => {
+  const contracts = tx?.raw_data?.contract;
+  if (
+    !Array.isArray(contracts) ||
+    contracts.length !== 1 ||
+    contracts[0]?.type !== 'TriggerSmartContract'
+  ) {
+    return null;
+  }
+  const value = contracts[0].parameter?.value;
+  const data = readTronCallData(value?.data);
+  return data &&
+    data.startsWith('095ea7b3') &&
+    typeof value?.contract_address === 'string'
+    ? toTronAddress(value.contract_address)
+    : null;
+};
+
+const reviewRowsToken = input => {
+  if (TYPED_DATA_METHODS.includes(input.method)) {
+    return typedDataToken(input.signTypeData);
+  }
+  if (TRON_TX_METHODS.includes(input.method)) {
+    return tronApproveToken(input.signTypeData);
+  }
+  return null;
+};
+
 const reviewRowsDetails = (input, chain) => {
-  const isTyped = TYPED_DATA_METHODS.includes(input.method);
-  const token = isTyped ? typedDataToken(input.signTypeData) : null;
+  const token = reviewRowsToken(input);
   const info = token ? chain.tokenInfo(token) : null;
   const rows = (input.requestReview?.rows || []).map((row, index) => {
     if (token && row.label === 'Token') {
@@ -828,6 +885,24 @@ export const buildWalletConnectRequestView = input => {
     details = {
       first: [site, ...review.rows, ...tail(review.balanceOf)],
       more: [methodRow(method)],
+    };
+  }
+
+  // The Amount row of an approval the user may edit (the modal decides:
+  // helper/walletConnectApprovalEdit + the token check), never a call in a
+  // batch.
+  if (input.approvalEdit?.offered) {
+    details = {
+      ...details,
+      first: details.first.map(row =>
+        row.key === 'amount'
+          ? {
+              ...row,
+              edit: 'approval',
+              ...(input.approvalEdit.edited ? {edited: true} : {}),
+            }
+          : row,
+      ),
     };
   }
 

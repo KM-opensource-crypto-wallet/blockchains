@@ -13,6 +13,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {reviewEvmTypedData} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {reviewEvmSignMessage} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
+import {reviewTronTransaction} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 
 const CHAIN = 'eip155:56';
@@ -1062,5 +1063,178 @@ describe('gate and the rest', () => {
       signState: 'blocked',
     });
     expect(blocked.warning.reasons[0]).toMatch(/Switch off batch sending/);
+  });
+});
+
+// The approval amount the user may edit: the modal decides whether an edit is
+// offered (approvalEdit.offered) and passes the edited request in place of the
+// dApp's; the view flags the Amount row and tags an edited one.
+describe('approval amount edit', () => {
+  const approveOf = (token, amount) => ({
+    to: token,
+    data: erc20.encodeFunctionData('approve', [SPENDER, amount]),
+  });
+  const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const tronApprove = amount => ({
+    visible: true,
+    txID: 'ab'.repeat(32),
+    raw_data_hex: '0a02',
+    raw_data: {
+      contract: [
+        {
+          type: 'TriggerSmartContract',
+          parameter: {
+            value: {
+              owner_address: 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo',
+              contract_address: TRON_USDT,
+              data: `095ea7b3${'0'.repeat(
+                24,
+              )}ad0d8b54b3b8a1b6c3f3d0b9e0e7c0f1a2b3c4d5${amount
+                .toString(16)
+                .padStart(64, '0')}`,
+            },
+          },
+        },
+      ],
+    },
+  });
+  const tronView = (amount, approvalEdit) =>
+    buildWalletConnectRequestView({
+      ...base,
+      chainId: 'tron:0x2b6653dc',
+      nativeCoin: {
+        ...nativeCoin,
+        chain_name: 'tron',
+        chain_display_name: 'Tron',
+        symbol: 'TRX',
+        chain_symbol: 'TRX',
+        decimal: 6,
+      },
+      coins: [
+        {
+          symbol: 'USDT',
+          name: 'Tether USD',
+          chain_name: 'tron',
+          type: 'token',
+          contractAddress: TRON_USDT,
+          decimal: 6,
+          icon: 'usdt.png',
+        },
+      ],
+      method: 'tron_signTransaction',
+      signTypeData: tronApprove(amount),
+      requestReview: reviewTronTransaction(tronApprove(amount)),
+      approvalEdit,
+    });
+
+  it('flags the Amount row of an approve the user may edit', () => {
+    const view = txView(approveOf(USDT, ethers.MaxUint256), {
+      approvalEdit: {offered: true, edited: false},
+    });
+    expect(find(view.details.first, 'Amount')).toEqual({
+      key: 'amount',
+      label: 'Amount',
+      kind: 'amount',
+      value: 'Unlimited',
+      danger: true,
+      edit: 'approval',
+    });
+  });
+
+  it('offers no edit unless the modal says so', () => {
+    const view = txView(approveOf(USDT, ethers.MaxUint256));
+    expect(find(view.details.first, 'Amount').edit).toBeUndefined();
+  });
+
+  it('shows the edited amount with an Edited tag, and the edited tx as raw', () => {
+    const view = txView(approveOf(USDT, 5n * 10n ** 18n), {
+      approvalEdit: {offered: true, edited: true},
+    });
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      value: '5 USDT',
+      danger: false,
+      edit: 'approval',
+      edited: true,
+    });
+    expect(view.raw).toContain(
+      erc20
+        .encodeFunctionData('approve', [SPENDER, 5n * 10n ** 18n])
+        .slice(-64),
+    );
+  });
+
+  it('reads an unknown token with the decimals and symbol its contract reported', () => {
+    const view = txView(approveOf(FAKE, 5000000n), {
+      approvalEdit: {
+        offered: true,
+        edited: false,
+        token: {contract: FAKE, symbol: 'MYS', decimals: 6},
+      },
+    });
+    expect(find(view.details.first, 'Token')).toMatchObject({
+      value: 'MYS',
+      verified: false,
+      icon: null,
+    });
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      value: '5',
+      edit: 'approval',
+    });
+  });
+
+  it('flags the Amount of a Permit2 PermitSingle', () => {
+    const signTypeData = typedPermit2(String(2n ** 160n - 1n));
+    const view = buildWalletConnectRequestView({
+      ...base,
+      method: 'eth_signTypedData_v4',
+      signTypeData,
+      requestReview: {
+        blocked: false,
+        ...reviewEvmTypedData(signTypeData, {chainId: CHAIN}),
+      },
+      approvalEdit: {offered: true, edited: false},
+    });
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      value: 'Unlimited',
+      edit: 'approval',
+    });
+  });
+
+  it('shows a Tron approval amount in token units, flagged when offered', () => {
+    const view = tronView(5000000n, {offered: true, edited: true});
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      kind: 'amount',
+      value: '5 USDT',
+      danger: false,
+      edit: 'approval',
+      edited: true,
+    });
+  });
+
+  it('shows an unlimited Tron approval as Unlimited', () => {
+    const view = tronView(2n ** 256n - 1n, {offered: false});
+    expect(find(view.details.first, 'Amount')).toMatchObject({
+      value: 'Unlimited',
+      danger: true,
+    });
+    expect(find(view.details.first, 'Amount').edit).toBeUndefined();
+  });
+
+  it('never flags a call inside a batch', () => {
+    const batchReview = reviewWalletSendCalls(
+      {
+        from: FROM,
+        chainId: '0x38',
+        calls: [{...approveOf(USDT, ethers.MaxUint256), value: '0x0'}],
+      },
+      {chainId: CHAIN, account: FROM},
+    );
+    const view = buildWalletConnectRequestView({
+      ...base,
+      method: 'wallet_sendCalls',
+      batchReview,
+      approvalEdit: {offered: true, edited: false},
+    });
+    expect(find(view.calls[0].details.first, 'Amount').edit).toBeUndefined();
   });
 });
