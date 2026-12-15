@@ -488,7 +488,7 @@ describe('assets from a simulation', () => {
     expect(view.warning.level).toBe('danger');
     expect(view.warning.reasons).not.toContain(UNDECODABLE_CALLDATA_WARNING);
     expect(view.warning.reasons).toContain(
-      'The wallet could not read this call. The balance changes above come from a simulation; check them before you approve.',
+      'The wallet could not read this call. The preview above is a simulation: it does not show approvals or permission changes, and a contract can act differently when the transaction is sent. Only continue if you trust this site.',
     );
   });
 
@@ -597,8 +597,10 @@ describe('assets from a simulation', () => {
       items: [],
       note: 'This transaction would fail. You would still pay the network fee.',
     });
+    // The preview reads balances only: it never says the request is
+    // harmless.
     expect(txView(swap, {simulation: ready([])}).assets.note).toBe(
-      'No balance changes',
+      'No balance changes found. Approvals and permission changes are not shown here.',
     );
   });
 
@@ -643,6 +645,33 @@ describe('assets when the preview does not work', () => {
       ],
       totalFiat: '−$3.00',
     });
+  });
+
+  it('says when the preview could not be read, with what the request sends', () => {
+    const unreadable = {
+      requestId: 7,
+      state: 'unreadable',
+      result: null,
+      tokenMeta: {},
+    };
+    const view = txView(transfer, {simulation: unreadable});
+    expect(view.assets).toMatchObject({
+      state: 'unreadable',
+      simulated: false,
+      canRetry: false,
+      note: `The preview of this transaction could not be read. ${fallbackNote}`,
+    });
+    expect(view.assets.items).toHaveLength(1);
+    // Not a preview: the unknown-call reason stays as it is.
+    expect(
+      txView(
+        {
+          to: '0x1906c1d672b88cD1B9aC7593301cA990F94Eae07',
+          data: '0x3593564c00',
+        },
+        {simulation: unreadable},
+      ).warning.reasons,
+    ).toContain(UNDECODABLE_CALLDATA_WARNING);
   });
 
   it('offers to try again when the nodes failed', () => {
@@ -701,7 +730,56 @@ describe('assets when the preview does not work', () => {
           },
         },
       }),
-    ).toMatchObject({host: 'app.uniswap.org', status: 'mismatch'});
+    ).toMatchObject({host: 'evil.example', status: 'mismatch'});
+    // Where Verify saw the request come from wins over the site's claim.
+    expect(
+      site({
+        transactionData: {
+          verifyContext: {
+            verified: {
+              validation: 'VALID',
+              origin: 'https://evil.example',
+              isScam: true,
+            },
+          },
+        },
+      }),
+    ).toMatchObject({host: 'evil.example', status: 'scam'});
+  });
+
+  it('shows coin sent along with a token call, and keeps its Assets card', () => {
+    // approve() that also sends 10 BNB: an empty preview must not hide it.
+    const view = txView(
+      {
+        to: USDT,
+        value: '0x8ac7230489e80000',
+        data: erc20.encodeFunctionData('approve', [SPENDER, 1n]),
+      },
+      {simulation: ready([])},
+    );
+    expect(find(view.details.first, 'Value')).toMatchObject({
+      kind: 'amount',
+      value: '10 BNB',
+    });
+    expect(view.assets.state).toBe('ready');
+    const transferWithValue = txView({
+      to: USDT,
+      value: '0x1',
+      data: erc20.encodeFunctionData('transfer', [TO, 1n]),
+    });
+    expect(find(transferWithValue.details.first, 'Value').value).toBe(
+      '0.000000000000000001 BNB',
+    );
+    // Nothing sent along: no Value row.
+    expect(
+      find(
+        txView({
+          to: USDT,
+          data: erc20.encodeFunctionData('transfer', [TO, 1n]),
+        }).details.first,
+        'Value',
+      ),
+    ).toBeUndefined();
   });
 
   it('drops the Assets card of an approval only once a preview shows nothing moving', () => {

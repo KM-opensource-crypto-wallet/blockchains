@@ -10,6 +10,9 @@
  *                          its status 'reverted' means the transaction would
  *                          fail;
  *          'unavailable' – the method or the network has no preview;
+ *          'unreadable'  – the node answered, but the answer (or an event in
+ *                          it) could not be read: never shown as "nothing
+ *                          moved";
  *          'failed'      – the nodes failed or did not answer within 8 s (the
  *                          screen offers Try again).
  *   tokenMeta: {[contract]: {name, symbol, decimals}} read from the chain for
@@ -190,6 +193,9 @@ export const fetchWalletConnectSimulation = async ({
       });
       if (!outcome) {
         return unavailable;
+      }
+      if (outcome.result.status === 'unreadable') {
+        return {requestId, state: 'unreadable', result: null, tokenMeta: {}};
       }
       const tokenMeta =
         outcome.result.status === 'success'

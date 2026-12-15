@@ -29,12 +29,15 @@ export const ASSET_COPY = {
   loading: 'Checking what this transaction does…',
   unavailable: 'Preview not available on this network.',
   failed: 'Preview not available right now.',
+  unreadable: 'The preview of this transaction could not be read.',
   reverted: 'This transaction would fail. You would still pay the network fee.',
-  noChanges: 'No balance changes',
+  // The preview reads balances only; it never says a request is harmless.
+  noChanges:
+    'No balance changes found. Approvals and permission changes are not shown here.',
   fallback: 'From the request, not simulated. Other tokens may also move.',
 };
 export const PREVIEW_UNKNOWN_CALL_REASON =
-  'The wallet could not read this call. The balance changes above come from a simulation; check them before you approve.';
+  'The wallet could not read this call. The preview above is a simulation: it does not show approvals or permission changes, and a contract can act differently when the transaction is sent. Only continue if you trust this site.';
 const SIGN_BLOCKED_REASON =
   'This account needs a quick update before it can sign this kind of request. Switch off batch sending from the Home screen, then try again.';
 const SIGN_OPAQUE_REASON =
@@ -351,6 +354,8 @@ const NO_ASSETS = {
   canRetry: false,
 };
 const APPROVAL_KINDS = ['approve', 'approveForAll', 'revoke'];
+// Calls whose detail rows show only the token side.
+const TOKEN_CALL_KINDS = [...APPROVAL_KINDS, 'erc20Transfer', 'tokenTransfer'];
 
 const readAssets = (input, chain) => {
   const {method, requestId, simulation, evmReview, batchReview, signTypeData} =
@@ -412,7 +417,10 @@ const readAssets = (input, chain) => {
 // run, the card stays and says so: a contract's "approve" may do more.
 const buildAssets = (input, chain) => {
   const assets = readAssets(input, chain);
-  const isApproval = APPROVAL_KINDS.includes(input.evmReview?.risk?.kind);
+  // An approval that also sends coin keeps its card.
+  const sendsCoin = (toBigInt(input.evmReview?.tx?.value) ?? 0n) > 0n;
+  const isApproval =
+    APPROVAL_KINDS.includes(input.evmReview?.risk?.kind) && !sendsCoin;
   const shownNothing =
     assets.state === 'ready' &&
     assets.simulated &&
@@ -570,6 +578,16 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
       rows.push(amountRow(value, chain.native));
     }
   }
+  // Coin sent along with a token call (approve, transfer, …): the rows above
+  // show the token side only, and Assets may be left out or empty.
+  const sentValue = toBigInt(tx?.value) ?? 0n;
+  if (TOKEN_CALL_KINDS.includes(kind) && sentValue > 0n) {
+    rows.push({
+      ...amountRow(sentValue, chain.native),
+      key: 'value',
+      label: 'Value',
+    });
+  }
   const more = (risk?.rows || [])
     .filter(row => !consumed.has(row.label))
     .map((row, index) => genericRow(row, index, chain));
@@ -638,7 +656,12 @@ const siteRow = (peer, verifyContext) => {
     kind: 'site',
     value: peer?.name || hostOf(peer?.url) || 'Unknown site',
     copy: String(peer?.url || ''),
-    host: status === 'verified' ? hostOf(origin) : hostOf(peer?.url),
+    // Where Verify saw the request come from (confirmed, another domain, or
+    // a known scam) over the site's own claim.
+    host:
+      status !== 'unknown' && hostOf(origin)
+        ? hostOf(origin)
+        : hostOf(peer?.url),
     status,
   };
 };

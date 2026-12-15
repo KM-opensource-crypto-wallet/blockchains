@@ -262,15 +262,82 @@ describe('parseEvmSimulation', () => {
     );
   });
 
-  it('never throws on garbage', () => {
+  it('never throws on garbage, and never calls it "nothing moved"', () => {
     const empty = {status: 'success', error: null, changes: []};
-    expect(parseEvmSimulation(undefined, {account: BSC_SENDER})).toEqual(empty);
-    expect(parseEvmSimulation('x', {account: BSC_SENDER})).toEqual(empty);
+    const unreadable = {status: 'unreadable', error: 'unreadable', changes: []};
+    expect(parseEvmSimulation(undefined, {account: BSC_SENDER})).toEqual(
+      unreadable,
+    );
+    expect(parseEvmSimulation('x', {account: BSC_SENDER})).toEqual(unreadable);
+    // A log without topics is an anonymous event: not ours to read.
     expect(
       parseEvmSimulation([{calls: [{status: '0x1', logs: [{topics: 'x'}]}]}], {
         account: BSC_SENDER,
       }),
     ).toEqual(empty);
+  });
+});
+
+describe('parseEvmSimulation, a log it cannot read', () => {
+  it('is unreadable, never the real transfer dropped as "nothing moved"', () => {
+    // Any contract the call touches can emit a TransferBatch with junk data.
+    const result = JSON.parse(JSON.stringify(bscUsdt.answer.result));
+    result[0].calls[0].logs.push({
+      address: '0x3333333333333333333333333333333333333333',
+      topics: [
+        '0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb',
+        word('01'),
+        word(BSC_SENDER.slice(2).toLowerCase()),
+        word('02'),
+      ],
+      data: '0x1234',
+    });
+    expect(parseEvmSimulation(result, {account: BSC_SENDER})).toEqual({
+      status: 'unreadable',
+      error: 'unreadable',
+      changes: [],
+    });
+  });
+});
+
+describe('parseSolanaSimulation, accounts handed to someone else', () => {
+  const ATTACKER = 'CJnMogN8G7zUGxdVfEpyn53i1m7UqsTdCTgfZGwpKmSx';
+  // Nothing transferred; only the fee paid, and one account's owner changed.
+  const handOver = change => {
+    const item = solanaItem(solUsdc);
+    const post = JSON.parse(JSON.stringify(item.pre));
+    post[0].lamports = item.pre[0].lamports - 5000;
+    change(post);
+    return {...item, post, feeLamports: '5000'};
+  };
+
+  it('counts a token account given to another owner as its whole balance leaving', () => {
+    const item = handOver(post => {
+      post[1].data.parsed.info.owner = ATTACKER;
+    });
+    expect(
+      parseSolanaSimulation([item], {account: SOL_SENDER}).changes,
+    ).toEqual([
+      {
+        asset: {type: 'spl', contract: USDC_MINT, decimals: 6},
+        delta: '-3573507947',
+      },
+    ]);
+  });
+
+  it('counts the wallet account given to a program as its SOL leaving', () => {
+    const item = handOver(post => {
+      post[0].owner = ATTACKER;
+    });
+    const before = BigInt(item.pre[0].lamports);
+    expect(
+      parseSolanaSimulation([item], {account: SOL_SENDER}).changes,
+    ).toEqual([
+      {
+        asset: {type: 'native', contract: null},
+        delta: (-before + 5000n).toString(),
+      },
+    ]);
   });
 });
 
@@ -368,8 +435,8 @@ describe('parseSolanaSimulation', () => {
 
   it('never throws on garbage', () => {
     expect(parseSolanaSimulation(null, {account: SOL_SENDER})).toEqual({
-      status: 'success',
-      error: null,
+      status: 'unreadable',
+      error: 'unreadable',
       changes: [],
     });
     expect(

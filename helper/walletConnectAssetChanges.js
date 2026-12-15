@@ -4,7 +4,12 @@
  * decides what is signed or how risky a request is.
  *
  *   Change   = {asset: {type, contract, tokenId?, decimals?}, delta}
- *   SimResult = {status: 'success'|'reverted', error, changes: Change[]}
+ *   SimResult = {status: 'success'|'reverted'|'unreadable', error,
+ *                changes: Change[]}
+ *
+ * 'unreadable': the answer, or one of its events, could not be read. Never
+ * reported as "nothing moved": an event a contract makes up must not hide the
+ * real changes beside it.
  *
  * `delta` is a signed integer string in the asset's smallest unit; movements
  * of one asset are netted and a zero net is dropped. `contract` is lower-case
@@ -38,6 +43,11 @@ const HEX = /^[0-9a-f]*$/;
 
 const success = changes => ({status: 'success', error: null, changes});
 const reverted = error => ({status: 'reverted', error, changes: []});
+const unreadable = () => ({
+  status: 'unreadable',
+  error: 'unreadable',
+  changes: [],
+});
 
 const toBigInt = value => {
   try {
@@ -182,7 +192,7 @@ const readTokenLogs = ({logs, native, account, types, tally}) => {
 export const parseEvmSimulation = (result, {account} = {}) => {
   try {
     if (!Array.isArray(result)) {
-      return success([]);
+      return unreadable();
     }
     const me = plainHex(account);
     const tally = createTally();
@@ -243,7 +253,7 @@ export const parseEvmSimulation = (result, {account} = {}) => {
     }
     return success(tally.changes());
   } catch (e) {
-    return success([]);
+    return unreadable();
   }
 };
 
@@ -261,13 +271,15 @@ const tokenInfoOf = account => {
  * `pre` / `post` are the jsonParsed accounts at `addresses` before and after
  * (null for an account that does not exist). The account's SOL change is its
  * own lamports; its token changes are those of token accounts it owns, by
- * mint. A missing side counts as zero. The network fee is added back when the
- * account paid it (the fee card shows it).
+ * mint. A missing side counts as zero, and so does a side the account does
+ * not own: a token account handed to another owner, or the wallet account
+ * given to a program, is its whole balance leaving. The network fee is added
+ * back when the account paid it (the fee card shows it).
  */
 export const parseSolanaSimulation = (items, {account} = {}) => {
   try {
     if (!Array.isArray(items)) {
-      return success([]);
+      return unreadable();
     }
     const tally = createTally();
     for (const item of items) {
@@ -283,23 +295,33 @@ export const parseSolanaSimulation = (items, {account} = {}) => {
         const before = pre[i] ?? null;
         const after = post[i] ?? null;
         if (address === account) {
+          // Given to a program, the account's SOL is no longer the wallet's.
+          const kept =
+            after && (!before || after.owner === before.owner) ? after : null;
           tally.add(
             {type: 'native', contract: null},
-            toBigInt(after?.lamports) - toBigInt(before?.lamports),
+            toBigInt(kept?.lamports) - toBigInt(before?.lamports),
           );
         }
-        const info = tokenInfoOf(after) || tokenInfoOf(before);
-        if (info && info.owner === account) {
-          const amountOf = state =>
-            toBigInt(tokenInfoOf(state)?.tokenAmount?.amount);
-          tally.add(
-            {
-              type: 'spl',
-              contract: info.mint,
-              decimals: Number(info.tokenAmount.decimals),
-            },
-            amountOf(after) - amountOf(before),
-          );
+        // Each side counts only while the account owns the token account,
+        // so a change of owner is the whole balance leaving (or arriving).
+        const owned = state => {
+          const info = tokenInfoOf(state);
+          return info && info.owner === account ? info : null;
+        };
+        const splOf = info => ({
+          type: 'spl',
+          contract: info.mint,
+          decimals: Number(info.tokenAmount.decimals),
+        });
+        const amountOf = info => toBigInt(info.tokenAmount.amount);
+        const mineBefore = owned(before);
+        const mineAfter = owned(after);
+        if (mineBefore) {
+          tally.add(splOf(mineBefore), -amountOf(mineBefore));
+        }
+        if (mineAfter) {
+          tally.add(splOf(mineAfter), amountOf(mineAfter));
         }
       });
       if (item?.feeLamports != null && item.feePayer === account) {
@@ -308,7 +330,7 @@ export const parseSolanaSimulation = (items, {account} = {}) => {
     }
     return success(tally.changes());
   } catch (e) {
-    return success([]);
+    return unreadable();
   }
 };
 
@@ -488,6 +510,6 @@ export const parseTronSimulation = (response, {account, transaction} = {}) => {
     readTokenLogs({logs, native, account: me, types: TRON_TYPES, tally});
     return success(tally.changes());
   } catch (e) {
-    return success([]);
+    return unreadable();
   }
 };

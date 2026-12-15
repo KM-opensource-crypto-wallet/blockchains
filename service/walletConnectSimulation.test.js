@@ -145,6 +145,37 @@ it('keeps a simulated failure as a ready result with status reverted', async () 
   });
 });
 
+it("answers unreadable, not ready, when the node's answer cannot be read", async () => {
+  const word = hex => `0x${hex.padStart(64, '0')}`;
+  mockEvm.simulateWalletConnectCalls.mockResolvedValue([
+    {
+      calls: [
+        {
+          status: '0x1',
+          logs: [
+            {
+              address: '0x3333333333333333333333333333333333333333',
+              topics: [
+                '0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb',
+                word('1'),
+                word('2'),
+                word('3'),
+              ],
+              data: '0x1234',
+            },
+          ],
+        },
+      ],
+    },
+  ]);
+  await expect(fetchWalletConnectSimulation(evmRequest)).resolves.toEqual({
+    requestId: 41,
+    state: 'unreadable',
+    result: null,
+    tokenMeta: {},
+  });
+});
+
 it('reads names and decimals only for unknown tokens, at most five', async () => {
   const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
   const word = hex => `0x${hex.replace(/^0x/, '').padStart(64, '0')}`;
