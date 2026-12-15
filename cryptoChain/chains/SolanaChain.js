@@ -38,7 +38,11 @@ import bs58 from 'bs58';
 import {Buffer} from 'buffer';
 import nacl from 'tweetnacl';
 import {getSolanaContract} from 'dok-wallet-blockchain-networks/service/solflare';
-import {getSolanaTakeoverReason} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
+import {
+  getSolanaFeeFacts,
+  getSolanaTakeoverReason,
+} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
+import {computeSolanaNetworkFee} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
 import {nanoid} from 'nanoid';
 import {
   getFreeRPCUrl,
@@ -1091,6 +1095,58 @@ export const SolanaChain = () => {
           return items;
         } catch (e) {
           console.log('Error for solana simulation rpc', url, 'Errors:', e);
+          lastError = e;
+        }
+      }
+      throw lastError;
+    },
+    // The network fee of WalletConnect transactions for the request screen
+    // (helper/solanaNetworkFee): the node's fee for each message, else the
+    // one worked out from the transaction (the node has none for a blockhash
+    // it has not finalized), and the wallet's balance. Read-only. Null for a
+    // transaction that cannot be read; throws when every node failed.
+    estimateWalletConnectFee: async ({transactions, account}) => {
+      const facts = (Array.isArray(transactions) ? transactions : []).map(
+        base64 => ({base64, facts: getSolanaFeeFacts(base64, account)}),
+      );
+      if (!facts.length || facts.some(item => !item.facts)) {
+        return null;
+      }
+      const rpcs = [
+        getPremiumRPCUrl('solana'),
+        ...getFreeRPCUrl('solana'),
+      ].filter(Boolean);
+      let lastError = new Error('No Solana node to read the fee from');
+      for (const url of rpcs) {
+        try {
+          const rpc = createRawSolanaRpc(url);
+          const balance = await rpc('getBalance', [
+            account,
+            {commitment: 'finalized'},
+          ]);
+          const items = [];
+          for (const item of facts) {
+            const message = VersionedTransaction.deserialize(
+              Buffer.from(item.base64, 'base64'),
+            ).message;
+            const fee = await rpc('getFeeForMessage', [
+              Buffer.from(message.serialize()).toString('base64'),
+              {commitment: 'finalized'},
+            ]).catch(() => null);
+            items.push({
+              ...item.facts,
+              feeLamports:
+                fee?.value == null ? item.facts.feeLamports : String(fee.value),
+            });
+          }
+          return computeSolanaNetworkFee({
+            wallet: account,
+            balanceLamports:
+              balance?.value == null ? null : String(balance.value),
+            transactions: items,
+          });
+        } catch (e) {
+          console.log('Error for solana fee rpc', url, 'Errors:', e);
           lastError = e;
         }
       }

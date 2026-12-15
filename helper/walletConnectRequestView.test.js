@@ -1479,8 +1479,8 @@ describe('Tron network fee', () => {
     }
   });
 
-  it('has no Tron fee card on other chains', () => {
-    expect(txView({to: TO, value: '0x1'}).networkFee).toBeNull();
+  it('has no fee card for a signature', () => {
+    expect(typedView(typedPermit2('1')).networkFee).toBeNull();
   });
 
   it('holds Confirm while checking and blocks it on a problem', () => {
@@ -1509,9 +1509,254 @@ describe('Tron network fee', () => {
     expect(
       getWalletConnectNetworkFeeGate({
         requestId: 7,
-        method: 'eth_sendTransaction',
+        method: 'personal_sign',
         networkFee: undefined,
       }),
     ).toEqual({pending: false, blocked: false});
+  });
+});
+
+describe('EVM network fee', () => {
+  const GWEI = 1000000000n;
+  // BSC without EIP-1559 fee data: the network gas price, 3 gwei.
+  const legacy = {
+    gasNeeded: '21000',
+    gasPrice: String(3n * GWEI),
+    maxFeePerGas: null,
+    maxPriorityFeePerGas: null,
+    balanceWei: String(15n * 10n ** 17n),
+  };
+  const answer = (fee, requestId = 7) => ({requestId, state: 'ready', fee});
+  const evmView = (networkFee, params = {}, extra = {}) =>
+    txView({to: TO, value: '0x0', ...params}, {networkFee, ...extra});
+  const gateOf = (networkFee, params = {}, extra = {}) =>
+    getWalletConnectNetworkFeeGate({
+      requestId: 7,
+      method: 'eth_sendTransaction',
+      networkFee,
+      evmReview: reviewEvmWalletConnectTx(
+        {from: FROM, gas: '0x5208', to: TO, value: '0x0', ...params},
+        {chainId: CHAIN},
+      ),
+      ...extra,
+    });
+
+  it('shows the fee the signer will pay', () => {
+    const view = evmView(answer(legacy));
+    expect(view.networkFee).toEqual({
+      state: 'ready',
+      native: '0.000063',
+      note: null,
+      problem: null,
+    });
+    expect(view.warning).toEqual({level: 'none', reasons: []});
+    expect(gateOf(answer(legacy))).toEqual({pending: false, blocked: false});
+  });
+
+  it('shows the likely EIP-1559 fee and the most it can cost', () => {
+    const view = evmView(
+      answer({
+        ...legacy,
+        gasPrice: String(30n * GWEI),
+        maxFeePerGas: String(62n * GWEI),
+        maxPriorityFeePerGas: String(2n * GWEI),
+      }),
+    );
+    expect(view.networkFee).toMatchObject({
+      native: '0.000672',
+      note: 'Up to 0.001302 BNB',
+    });
+  });
+
+  it('rounds the amount up to six significant digits', () => {
+    const view = evmView(answer({...legacy, gasPrice: '1234567891'}));
+    expect(view.networkFee.native).toBe('0.000025926');
+  });
+
+  it('blocks a wallet that cannot pay the value and the fee', () => {
+    const value = '0x' + (15n * 10n ** 17n).toString(16);
+    const view = evmView(answer(legacy), {value});
+    expect(view.networkFee.problem).toBe('balance');
+    expect(view.warning.level).toBe('danger');
+    expect(view.warning.reasons).toContain(
+      'Not enough BNB: this transaction needs up to 1.500063 BNB with its network fee, and this wallet has 1.5 BNB.',
+    );
+    expect(gateOf(answer(legacy), {value})).toEqual({
+      pending: false,
+      blocked: true,
+    });
+  });
+
+  it('blocks a gas limit below what the transaction needs', () => {
+    const fee = {...legacy, gasNeeded: '46000'};
+    const view = evmView(answer(fee));
+    expect(view.networkFee.problem).toBe('gas_limit');
+    expect(view.warning.reasons).toContain(
+      'The gas limit of 21,000 is below the 46,000 this transaction needs. It would run out of gas, fail and still cost up to 0.000063 BNB.',
+    );
+    expect(gateOf(answer(fee))).toEqual({pending: false, blocked: true});
+  });
+
+  it('prices the saved Advanced settings and checks the balance against them', () => {
+    const customFee = {
+      overrides: {gasPrice: String(10n * GWEI)},
+      high: false,
+      changed: true,
+    };
+    const fee = {...legacy, balanceWei: String(100000n * GWEI)};
+    const view = evmView(answer(fee), {}, {customFee});
+    expect(view.networkFee).toMatchObject({
+      native: '0.00021',
+      note: 'Custom',
+      problem: 'balance',
+    });
+    expect(gateOf(answer(fee))).toEqual({pending: false, blocked: false});
+    expect(gateOf(answer(fee), {}, {customFee})).toEqual({
+      pending: false,
+      blocked: true,
+    });
+    const high = evmView(
+      answer(legacy),
+      {},
+      {customFee: {...customFee, high: true}},
+    );
+    expect(high.networkFee.note).toBe('Custom · well above the network fee');
+  });
+
+  it("falls back to the site's own limit and price when the nodes fail", () => {
+    const view = evmView(
+      {requestId: 7, state: 'failed', fee: null},
+      {
+        gasPrice: String(5n * GWEI),
+      },
+    );
+    expect(view.networkFee).toEqual({
+      state: 'failed',
+      native: '0.000105',
+      note: 'Max set by the site',
+      problem: null,
+    });
+    const unknown = evmView({requestId: 7, state: 'failed', fee: null});
+    expect(unknown.networkFee).toEqual({
+      state: 'failed',
+      native: null,
+      note: 'Could not be worked out',
+      problem: null,
+    });
+    // On EVM a transaction the wallet cannot pay is refused, not charged.
+    expect(unknown.warning.level).toBe('none');
+    expect(gateOf({requestId: 7, state: 'failed', fee: null})).toEqual({
+      pending: false,
+      blocked: false,
+    });
+  });
+
+  it('is checking until the answer for this request arrives', () => {
+    expect(evmView(undefined).networkFee).toEqual({
+      state: 'loading',
+      native: null,
+      note: 'Checking…',
+      problem: null,
+    });
+    expect(gateOf(answer(legacy, 8))).toEqual({pending: true, blocked: false});
+  });
+});
+
+describe('Solana network fee', () => {
+  const WALLET = 'H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS';
+  const solanaFee = overrides => ({
+    feeLamports: '5200',
+    sendsLamports: '0',
+    totalLamports: '5200',
+    balanceLamports: '1000000000',
+    paidBySite: false,
+    problem: null,
+    ...overrides,
+  });
+  const solanaView = networkFee =>
+    buildWalletConnectRequestView({
+      ...base,
+      chainId: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+      nativeCoin: {
+        ...nativeCoin,
+        chain_name: 'solana',
+        chain_display_name: 'Solana',
+        symbol: 'SOL',
+        chain_symbol: 'SOL',
+        decimal: 9,
+        address: WALLET,
+      },
+      coins: [],
+      method: 'solana_signAndSendTransaction',
+      signTypeData: {transaction: 'AAA'},
+      requestReview: {
+        level: 'none',
+        reasons: [],
+        blocked: false,
+        rows: [
+          {label: 'Fee payer', value: WALLET},
+          {label: 'Network fee (max)', value: '0.0000052 SOL'},
+        ],
+      },
+      networkFee,
+    });
+  const gateOf = networkFee =>
+    getWalletConnectNetworkFeeGate({
+      requestId: 7,
+      method: 'solana_signTransaction',
+      networkFee,
+    });
+
+  it('shows the fee in its own card, not as a Details row', () => {
+    const view = solanaView({requestId: 7, state: 'ready', fee: solanaFee()});
+    expect(view.networkFee).toEqual({
+      state: 'ready',
+      native: '0.0000052',
+      note: null,
+      problem: null,
+    });
+    expect(labels(view.details.first)).not.toContain('Network fee (max)');
+    expect(labels(view.details.first)).toContain('Fee payer');
+  });
+
+  it('says when the site pays the fee', () => {
+    const view = solanaView({
+      requestId: 7,
+      state: 'ready',
+      fee: solanaFee({feeLamports: '0', totalLamports: '0', paidBySite: true}),
+    });
+    expect(view.networkFee).toMatchObject({
+      native: null,
+      note: 'Paid by the site',
+    });
+  });
+
+  it('blocks a wallet that cannot pay the fee and the SOL it sends', () => {
+    const fee = solanaFee({
+      sendsLamports: '1000000',
+      totalLamports: '1005200',
+      balanceLamports: '4000',
+      problem: 'balance',
+    });
+    const view = solanaView({requestId: 7, state: 'ready', fee});
+    expect(view.warning.level).toBe('danger');
+    expect(view.warning.reasons).toContain(
+      'Not enough SOL: this transaction needs at least 0.0010052 SOL with its network fee, and this wallet has 0.000004 SOL.',
+    );
+    expect(gateOf({requestId: 7, state: 'ready', fee})).toEqual({
+      pending: false,
+      blocked: true,
+    });
+  });
+
+  it('holds Confirm while checking and lets a failed check through', () => {
+    expect(gateOf(undefined)).toEqual({pending: true, blocked: false});
+    const failed = {requestId: 7, state: 'failed', fee: null};
+    expect(gateOf(failed)).toEqual({pending: false, blocked: false});
+    expect(solanaView(failed).networkFee).toMatchObject({
+      native: null,
+      note: 'Could not be worked out',
+    });
+    expect(solanaView(failed).warning.level).toBe('none');
   });
 });

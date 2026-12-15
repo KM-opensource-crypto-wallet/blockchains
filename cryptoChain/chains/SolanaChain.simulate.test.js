@@ -234,3 +234,65 @@ it('answers null for a transaction it cannot read', async () => {
   ).resolves.toBeNull();
   expect(calls).toHaveLength(0);
 });
+
+// The network fee for the request screen: the node's fee for each message
+// (the one worked out from the transaction when the node has none, e.g. for
+// a blockhash it has not finalized) and the wallet's balance.
+describe('estimateWalletConnectFee', () => {
+  const balance = value => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 1}, value}});
+  const nodeFee = value => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 1}, value}});
+
+  it("prices each transaction with the node's fee and checks the balance", async () => {
+    answers['https://premium.test'] = {getBalance: balance(6000), getFeeForMessage: nodeFee(7000)};
+    const fee = await SolanaChain().estimateWalletConnectFee({
+      transactions: [build()],
+      account: PAYER.toBase58(),
+    });
+    // build() also sends 1 lamport from the wallet.
+    expect(fee).toEqual({
+      feeLamports: '7000',
+      sendsLamports: '1',
+      totalLamports: '7001',
+      balanceLamports: '6000',
+      paidBySite: false,
+      problem: 'balance',
+    });
+    expect(calls.find(c => c.method === 'getBalance').params[0]).toBe(PAYER.toBase58());
+  });
+
+  it('uses the fee worked out from the transaction when the node has none', async () => {
+    answers['https://premium.test'] = {getBalance: balance(10 ** 9), getFeeForMessage: nodeFee(null)};
+    const fee = await SolanaChain().estimateWalletConnectFee({
+      transactions: [build()],
+      account: PAYER.toBase58(),
+    });
+    expect(fee.feeLamports).toBe('5000');
+    expect(fee.problem).toBeNull();
+  });
+
+  it('moves on to the next node, and throws when none answers', async () => {
+    answers['https://free.test'] = {getBalance: balance(10 ** 9), getFeeForMessage: nodeFee(5000)};
+    const fee = await SolanaChain().estimateWalletConnectFee({
+      transactions: [build()],
+      account: PAYER.toBase58(),
+    });
+    expect(fee.balanceLamports).toBe(String(10 ** 9));
+    delete answers['https://free.test'];
+    await expect(
+      SolanaChain().estimateWalletConnectFee({
+        transactions: [build()],
+        account: PAYER.toBase58(),
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('answers null for a transaction it cannot read, without asking a node', async () => {
+    await expect(
+      SolanaChain().estimateWalletConnectFee({
+        transactions: ['not a transaction'],
+        account: PAYER.toBase58(),
+      }),
+    ).resolves.toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+});

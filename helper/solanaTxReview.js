@@ -232,6 +232,49 @@ const takeoverOf = (ix, wallet) => {
   return null;
 };
 
+// SOL that the System instructions send or fund from `wallet` (transfers and
+// new accounts). Other ways SOL leaves (a program creating a token account
+// the wallet pays for) are not counted, so this is the least the transaction
+// takes from the wallet besides the fee.
+const lamportsSentBy = (instructions, wallet) =>
+  instructions.reduce((sum, ix) => {
+    if (ix.program !== SYSTEM_PROGRAM || ix.accounts[0] !== wallet) {
+      return sum;
+    }
+    const index = readU32(ix.data, 0);
+    let lamports = null;
+    if (index === SYSTEM_TRANSFER || index === SYSTEM_CREATE_ACCOUNT) {
+      lamports = readLamports(ix.data, 4);
+    } else if (index === SYSTEM_CREATE_ACCOUNT_WITH_SEED) {
+      lamports = createWithSeedLamports(ix.data);
+    }
+    return lamports === null ? sum : sum + lamports;
+  }, 0n);
+
+/**
+ * What the network fee check needs from one base64 transaction:
+ * {feePayer, feeLamports, sendsLamports} (decimal strings), or null when it
+ * cannot be read. feeLamports is worked out from the transaction itself (base
+ * fee per signature + priority fee); the node's getFeeForMessage is preferred
+ * when it answers.
+ */
+export const getSolanaFeeFacts = (base64Tx, walletAddress) => {
+  const tx = decode(base64Tx);
+  if (!tx) {
+    return null;
+  }
+  try {
+    const instructions = instructionsOf(tx);
+    return {
+      feePayer: tx.message.staticAccountKeys[0]?.toBase58() ?? null,
+      feeLamports: String(maxNetworkFee(tx, instructions)),
+      sendsLamports: String(lamportsSentBy(instructions, walletAddress)),
+    };
+  } catch (e) {
+    return null;
+  }
+};
+
 export const getSolanaTakeoverReason = (base64Tx, walletAddress) => {
   const tx = decode(base64Tx);
   if (!tx) {

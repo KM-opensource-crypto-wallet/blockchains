@@ -6,10 +6,14 @@
  *   RequestView = {title, assets, details: {first, more}, calls, warning,
  *                  needsAcknowledgement, blocked, raw, canEditFees,
  *                  networkFee}
- *   networkFee (Tron transactions, else null): {state, native, note,
- *     problem} from `input.networkFee` (service/walletConnectNetworkFee);
- *     its problem is a danger reason in the warning, and the screen blocks
- *     Confirm through getWalletConnectNetworkFeeGate.
+ *   networkFee (Tron, a single EVM transaction or Solana, else null):
+ *     {state, native, note, problem} from `input.networkFee`
+ *     (service/walletConnectNetworkFee); an EVM fee is priced here
+ *     (helper/evmNetworkFee) with the saved Advanced settings
+ *     (`input.customFee`, applied to the dApp's tx). Its problem is a danger
+ *     reason in the warning, and the screen blocks Confirm through
+ *     getWalletConnectNetworkFeeGate. Solana's "Network fee (max)" review row
+ *     moves into this card.
  *
  * Nothing here decides what is signed or how risky a request is: the warning
  * is the existing reviews' levels and reasons, and `needsAcknowledgement` /
@@ -29,6 +33,12 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
+import {
+  computeEvmNetworkFee,
+  EVM_FEE_PROBLEMS,
+} from 'dok-wallet-blockchain-networks/helper/evmNetworkFee';
+import {SOLANA_FEE_PROBLEMS} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
+import {applyWalletConnectFeeOverrides} from 'dok-wallet-blockchain-networks/helper/walletConnectFeeOverrides';
 
 export const ASSET_COPY = {
   loading: 'Checking what this transaction does…',
@@ -712,10 +722,18 @@ const reviewRowsToken = input => {
   return null;
 };
 
+// Solana's fee is shown in the Network fee card instead.
+const isFeeCardRow = (input, row) =>
+  SOLANA_TX_METHODS.includes(input.method) &&
+  /Network fee \(max\)$/.test(String(row?.label ?? ''));
+
 const reviewRowsDetails = (input, chain) => {
   const token = reviewRowsToken(input);
   const info = token ? chain.tokenInfo(token) : null;
-  const rows = (input.requestReview?.rows || []).map((row, index) => {
+  const reviewRows = (input.requestReview?.rows || []).filter(
+    row => !isFeeCardRow(input, row),
+  );
+  const rows = reviewRows.map((row, index) => {
     if (token && row.label === 'Token') {
       return tokenRow(token, chain);
     }
@@ -811,60 +829,106 @@ const titleOf = ({method, evmReview, signReview, requestReview}) => {
   return 'Transaction';
 };
 
-// Tron: the exact fee of the transaction and whether the wallet can pay it
-// (service/walletConnectNetworkFee). On Tron a transaction that runs out of
-// TRX is not refused: it fails and burns the TRX it used.
+// The network fee card (service/walletConnectNetworkFee): what the
+// transaction costs and whether the wallet can pay it, on Tron, for a single
+// EVM transaction and on Solana. On Tron a transaction that runs out of TRX
+// is not refused: it fails and burns the TRX it used.
 const TRX_DECIMALS = 6;
+const WEI_DECIMALS = 18;
+const LAMPORT_DECIMALS = 9;
 const RUNS_OUT_OF_TRX =
   'On Tron a transaction that runs out of TRX fails and still burns the TRX it used.';
 export const TRON_FEE_UNKNOWN_REASON = `The network fee could not be worked out. ${RUNS_OUT_OF_TRX} Check this wallet has enough TRX.`;
 const trx = sun =>
   new BigNumber(String(sun ?? 0)).shiftedBy(-TRX_DECIMALS).toFixed();
+// An amount of the chain's coin: six significant digits below 1, else eight
+// decimals; a fee or a total rounded up, a balance (`roundUp` false) down.
+const coinAmount = (units, decimals, roundUp = true) => {
+  const amount = new BigNumber(String(units ?? 0)).shiftedBy(-decimals);
+  const mode = roundUp ? BigNumber.ROUND_UP : BigNumber.ROUND_DOWN;
+  return (
+    amount.abs().gte(1)
+      ? amount.decimalPlaces(8, mode)
+      : amount.precision(6, mode)
+  ).toFixed();
+};
+const wholeNumber = value => new BigNumber(String(value)).toFormat();
+
+const feeChainOf = method => {
+  if (TRON_TX_METHODS.includes(method)) {
+    return 'tron';
+  }
+  if (EVM_TX_METHODS.includes(method)) {
+    return 'evm';
+  }
+  if (SOLANA_TX_METHODS.includes(method)) {
+    return 'solana';
+  }
+  return null;
+};
 
 // The service's answer for this request, or undefined while it is missing.
 const networkFeeFor = ({method, requestId, networkFee}) =>
-  TRON_TX_METHODS.includes(method) &&
-  networkFee &&
-  networkFee.requestId === requestId
+  feeChainOf(method) && networkFee && networkFee.requestId === requestId
     ? networkFee
     : undefined;
 
-/**
- * What the network fee does to Confirm: `pending` while a Tron fee is being
- * worked out, `blocked` when the wallet cannot pay it or the fee limit is too
- * low. A fee that could not be worked out blocks nothing (the banner warns).
- */
-export const getWalletConnectNetworkFeeGate = ({
-  requestId,
-  method,
-  networkFee,
-}) => {
-  if (!TRON_TX_METHODS.includes(method)) {
-    return {pending: false, blocked: false};
+// The EVM transaction the fee is for: the dApp's, with the saved Advanced
+// settings applied.
+const evmFeeTx = input => {
+  const tx = input.evmReview?.tx;
+  if (!tx || input.evmReview?.error) {
+    return null;
   }
-  const answer = networkFeeFor({method, requestId, networkFee});
-  return {
-    pending: !answer,
-    blocked: answer?.state === 'ready' && !!answer.fee?.problem,
-  };
+  return input.customFee?.overrides
+    ? applyWalletConnectFeeOverrides(tx, input.customFee.overrides)
+    : tx;
 };
 
-const networkFeeView = input => {
-  if (!TRON_TX_METHODS.includes(input.method)) {
+// The priced EVM fee: with the network figures when they came, else from the
+// transaction's own limit and price (null when it has neither).
+const evmFeeOf = (input, answer) => {
+  const tx = evmFeeTx(input);
+  if (!tx) {
     return null;
+  }
+  return answer?.state === 'ready' && answer.fee
+    ? computeEvmNetworkFee({tx, ...answer.fee})
+    : computeEvmNetworkFee({tx});
+};
+
+/**
+ * What the network fee does to Confirm: `pending` while the fee is being
+ * worked out, `blocked` when the wallet cannot pay it (or, on EVM, the gas
+ * limit / on Tron, the fee limit is too low). A fee that could not be worked
+ * out blocks nothing. `input` is the view's input (method, requestId,
+ * networkFee; evmReview and customFee for EVM).
+ */
+export const getWalletConnectNetworkFeeGate = input => {
+  const chain = feeChainOf(input.method);
+  if (!chain || (chain === 'evm' && !evmFeeTx(input))) {
+    return {pending: false, blocked: false};
   }
   const answer = networkFeeFor(input);
   if (!answer) {
-    return {state: 'loading', native: null, note: 'Checking…', problem: null};
+    return {pending: true, blocked: false};
   }
   if (answer.state !== 'ready' || !answer.fee) {
-    return {
-      state: answer.state,
-      native: null,
-      note: 'Could not be worked out',
-      problem: null,
-    };
+    return {pending: false, blocked: false};
   }
+  const problem =
+    chain === 'evm' ? evmFeeOf(input, answer)?.problem : answer.fee.problem;
+  return {pending: false, blocked: !!problem};
+};
+
+const view = (state, native, note, problem = null) => ({
+  state,
+  native,
+  note,
+  problem,
+});
+
+const tronFeeView = answer => {
   const {fee} = answer;
   let note = null;
   if (!fee.feeSun) {
@@ -876,23 +940,77 @@ const networkFeeView = input => {
   } else if (fee.feeLimitSun) {
     note = `Fee limit ${trx(fee.feeLimitSun)} TRX`;
   }
-  return {
-    state: 'ready',
-    native: trx(fee.feeSun),
-    note,
-    problem: fee.problem || null,
-  };
+  return view('ready', trx(fee.feeSun), note, fee.problem || null);
 };
 
-const networkFeeWarning = input => {
-  const view = networkFeeView(input);
-  if (!view || view.state === 'loading') {
+const evmFeeView = (input, answer, symbol) => {
+  const ready = answer.state === 'ready' && !!answer.fee;
+  const fee = evmFeeOf(input, answer);
+  if (!fee) {
+    return view(answer.state, null, 'Could not be worked out');
+  }
+  const custom = input.customFee
+    ? input.customFee.high
+      ? 'Custom · well above the network fee'
+      : 'Custom'
+    : null;
+  if (!ready) {
+    return view(
+      answer.state,
+      coinAmount(fee.maxFeeWei, WEI_DECIMALS),
+      custom || 'Max set by the site',
+    );
+  }
+  const max = coinAmount(fee.maxFeeWei, WEI_DECIMALS);
+  const upTo =
+    BigInt(fee.maxFeeWei) > BigInt(fee.feeWei)
+      ? `up to ${max} ${symbol}`.trim()
+      : null;
+  const note = [custom, upTo].filter(Boolean).join(' · ');
+  return view(
+    'ready',
+    coinAmount(fee.feeWei, WEI_DECIMALS),
+    note ? note.charAt(0).toUpperCase() + note.slice(1) : null,
+    fee.problem,
+  );
+};
+
+const solanaFeeView = answer => {
+  const {fee} = answer;
+  if (fee.paidBySite) {
+    return view('ready', null, 'Paid by the site', fee.problem || null);
+  }
+  return view(
+    'ready',
+    coinAmount(fee.feeLamports, LAMPORT_DECIMALS),
+    null,
+    fee.problem || null,
+  );
+};
+
+const networkFeeView = input => {
+  const chain = feeChainOf(input.method);
+  if (!chain || (chain === 'evm' && !evmFeeTx(input))) {
     return null;
   }
-  if (view.state !== 'ready') {
+  const answer = networkFeeFor(input);
+  if (!answer) {
+    return view('loading', null, 'Checking…');
+  }
+  if (chain === 'evm') {
+    return evmFeeView(input, answer, input.nativeCoin?.chain_symbol || '');
+  }
+  if (answer.state !== 'ready' || !answer.fee) {
+    return view(answer.state, null, 'Could not be worked out');
+  }
+  return chain === 'tron' ? tronFeeView(answer) : solanaFeeView(answer);
+};
+
+const tronFeeWarning = (answer, feeView) => {
+  if (feeView.state !== 'ready') {
     return {level: 'warn', reason: TRON_FEE_UNKNOWN_REASON};
   }
-  const {fee} = networkFeeFor(input);
+  const {fee} = answer;
   if (fee.problem === 'fee_limit') {
     const callerEnergy = fee.energy.needed - fee.energy.byContract;
     return {
@@ -917,6 +1035,71 @@ const networkFeeWarning = input => {
     };
   }
   return null;
+};
+
+// On EVM and Solana a fee that could not be worked out is not warned about:
+// a transaction the wallet cannot pay is refused, not charged.
+const evmFeeWarning = (input, answer, symbol) => {
+  const fee = answer.state === 'ready' ? evmFeeOf(input, answer) : null;
+  if (fee?.problem === EVM_FEE_PROBLEMS.GAS_LIMIT) {
+    return {
+      level: 'danger',
+      reason: `The gas limit of ${wholeNumber(
+        fee.gasLimit,
+      )} is below the ${wholeNumber(
+        fee.gasNeeded,
+      )} this transaction needs. It would run out of gas, fail and still cost up to ${coinAmount(
+        fee.maxFeeWei,
+        WEI_DECIMALS,
+      )} ${symbol}.`,
+    };
+  }
+  if (fee?.problem === EVM_FEE_PROBLEMS.BALANCE) {
+    return {
+      level: 'danger',
+      reason: `Not enough ${symbol}: this transaction needs up to ${coinAmount(
+        fee.totalWei,
+        WEI_DECIMALS,
+      )} ${symbol} with its network fee, and this wallet has ${coinAmount(
+        fee.balanceWei,
+        WEI_DECIMALS,
+        false,
+      )} ${symbol}.`,
+    };
+  }
+  return null;
+};
+
+const solanaFeeWarning = answer =>
+  answer.state === 'ready' &&
+  answer.fee?.problem === SOLANA_FEE_PROBLEMS.BALANCE
+    ? {
+        level: 'danger',
+        reason: `Not enough SOL: this transaction needs at least ${coinAmount(
+          answer.fee.totalLamports,
+          LAMPORT_DECIMALS,
+        )} SOL with its network fee, and this wallet has ${coinAmount(
+          answer.fee.balanceLamports,
+          LAMPORT_DECIMALS,
+          false,
+        )} SOL.`,
+      }
+    : null;
+
+const networkFeeWarning = input => {
+  const feeView = networkFeeView(input);
+  if (!feeView || feeView.state === 'loading') {
+    return null;
+  }
+  const answer = networkFeeFor(input);
+  const chain = feeChainOf(input.method);
+  if (chain === 'tron') {
+    return tronFeeWarning(answer, feeView);
+  }
+  if (chain === 'evm') {
+    return evmFeeWarning(input, answer, input.nativeCoin?.chain_symbol || '');
+  }
+  return solanaFeeWarning(answer);
 };
 
 const buildWarning = (input, assets) => {

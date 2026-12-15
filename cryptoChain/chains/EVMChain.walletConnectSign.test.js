@@ -396,6 +396,66 @@ describe('EVMChain WalletConnect signers', () => {
     });
   });
 
+  // The network figures behind the request screen's fee card.
+  describe('estimateWalletConnectFee', () => {
+    const feeData = {
+      gasPrice: 30000000000n,
+      maxFeePerGas: 62000000000n,
+      maxPriorityFeePerGas: 2000000000n,
+    };
+
+    it("returns the gas estimate, fee data and the sender's balance as text", async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => 46000n);
+      providers[PROXY_URL].getBalance = jest.fn(async () => 10n ** 18n);
+      const figures = await loadChain().estimateWalletConnectFee({
+        tx: canonicalTx,
+      });
+      expect(figures).toEqual({
+        gasNeeded: '46000',
+        gasPrice: '30000000000',
+        maxFeePerGas: '62000000000',
+        maxPriorityFeePerGas: '2000000000',
+        balanceWei: String(10n ** 18n),
+      });
+      // Estimated even though the site gave a limit: a lower limit fails.
+      expect(providers[PROXY_URL].estimateGas).toHaveBeenCalledWith({
+        from: FROM,
+        to: TO,
+        data: '0x095ea7b3',
+        value: '0x0',
+      });
+      expect(providers[PROXY_URL].getBalance).toHaveBeenCalledWith(FROM);
+    });
+
+    it('gives no estimate when it reverts and no balance when it cannot be read', async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => {
+        throw new Error('execution reverted');
+      });
+      providers[PROXY_URL].getBalance = jest.fn(async () => {
+        throw new Error('rate limited');
+      });
+      const figures = await loadChain().estimateWalletConnectFee({
+        tx: canonicalTx,
+      });
+      expect(figures.gasNeeded).toBeNull();
+      expect(figures.balanceWei).toBeNull();
+      expect(figures.maxFeePerGas).toBe('62000000000');
+    });
+
+    it('returns null when no node has fee data', async () => {
+      const down = jest.fn(async () => {
+        throw new Error('node down');
+      });
+      providers[PROXY_URL].getFeeData = down;
+      providers[FREE_1].getFeeData = down;
+      await expect(
+        loadChain().estimateWalletConnectFee({tx: canonicalTx}),
+      ).resolves.toBeNull();
+    });
+  });
+
   describe('personalSign (personal_sign / eth_sign)', () => {
     it('refuses a message that is not text', async () => {
       const chain = loadChain();

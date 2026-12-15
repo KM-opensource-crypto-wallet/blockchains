@@ -34,6 +34,7 @@ import {
 import bs58 from 'bs58';
 import {Buffer} from 'buffer';
 import {
+  getSolanaFeeFacts,
   getSolanaTakeoverReason,
   reviewSolanaRequest,
 } from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
@@ -633,5 +634,68 @@ describe('reviewSolanaRequest token instructions', () => {
       ),
     ]);
     expect(row(notPaying, 'Creates token account')).toBeUndefined();
+  });
+});
+
+describe('getSolanaFeeFacts', () => {
+  const ONE_SOL = 1000000000;
+
+  it('gives the fee payer, the fee and the SOL the wallet sends', () => {
+    const facts = getSolanaFeeFacts(
+      txBase64([
+        ComputeBudgetProgram.setComputeUnitLimit({units: 200000}),
+        ComputeBudgetProgram.setComputeUnitPrice({microLamports: 1000}),
+        SystemProgram.transfer({
+          fromPubkey: wallet.publicKey,
+          toPubkey: other,
+          lamports: ONE_SOL,
+        }),
+      ]),
+      WALLET,
+    );
+    // 5,000 per signature + 200,000 units x 1,000 micro-lamports.
+    expect(facts).toEqual({
+      feePayer: WALLET,
+      feeLamports: '5200',
+      sendsLamports: String(ONE_SOL),
+    });
+  });
+
+  it('counts a new account the wallet funds', () => {
+    const facts = getSolanaFeeFacts(
+      txBase64([
+        SystemProgram.createAccount({
+          fromPubkey: wallet.publicKey,
+          newAccountPubkey: tokenAccount,
+          lamports: 2039280,
+          space: 165,
+          programId: TOKEN_2022_PROGRAM_ID,
+        }),
+      ]),
+      WALLET,
+    );
+    expect(facts.sendsLamports).toBe('2039280');
+  });
+
+  it('does not count SOL another account sends, and names the other fee payer', () => {
+    const facts = getSolanaFeeFacts(
+      txBase64(
+        [
+          SystemProgram.transfer({
+            fromPubkey: other,
+            toPubkey: wallet.publicKey,
+            lamports: ONE_SOL,
+          }),
+        ],
+        other,
+      ),
+      WALLET,
+    );
+    expect(facts.feePayer).toBe(other.toBase58());
+    expect(facts.sendsLamports).toBe('0');
+  });
+
+  it('returns null for a transaction it cannot read', () => {
+    expect(getSolanaFeeFacts('not a transaction', WALLET)).toBeNull();
   });
 });

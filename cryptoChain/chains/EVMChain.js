@@ -2143,6 +2143,34 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           nonce: text(nonce),
         };
       }, null),
+    // Read-only figures behind the request screen's network fee
+    // (helper/evmNetworkFee): the node's gas estimate (always, so a site
+    // limit below it shows), its fee data and the sender's balance. Each a
+    // decimal string or null; null when no node gave fee data.
+    estimateWalletConnectFee: async ({tx}) =>
+      retryFunc(async evmProvider => {
+        const request = toEthersTransactionRequest(tx);
+        const feeData = await evmProvider.getFeeData();
+        const gasNeeded = await evmProvider
+          .estimateGas({
+            from: request.from,
+            to: request.to,
+            data: request.data,
+            value: request.value,
+          })
+          .catch(() => null);
+        const balance = request.from
+          ? await evmProvider.getBalance(request.from).catch(() => null)
+          : null;
+        const text = value => (value == null ? null : value.toString());
+        return {
+          gasNeeded: text(gasNeeded),
+          gasPrice: text(feeData?.gasPrice),
+          maxFeePerGas: text(feeData?.maxFeePerGas),
+          maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          balanceWei: text(balance),
+        };
+      }, null),
     personalSign: async ({signTypeData, privateKey}) =>
       retryFunc(async evmProvider => {
         try {
