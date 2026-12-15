@@ -292,6 +292,14 @@ const tronChanges = transaction => {
         delta: -callValue,
       });
     }
+    // TRC-10 tokens sent along with the call.
+    const tokenValue = toBigInt(value.call_token_value) ?? 0n;
+    if (tokenValue > 0n && value.token_id != null) {
+      changes.push({
+        asset: {type: 'trc10', contract: String(value.token_id)},
+        delta: -tokenValue,
+      });
+    }
     const data = readTronCallData(value.data);
     if (data && data.startsWith(TRC20_TRANSFER) && data.length >= 136) {
       changes.push({
@@ -495,23 +503,36 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     consumed.add('To').add('Amount');
     balanceOf = info;
   } else if (kind === 'tokenTransfer') {
-    const owner = arg(args, 'from', '_from');
-    rows.push(addressRow('to', 'To', arg(args, 'to', '_to')));
-    rows.push(addressRow('collection', 'Collection', tx.to));
-    rows.push({
-      key: 'tokenId',
-      label: 'Token ID',
-      kind: 'text',
-      value: String(arg(args, 'tokenId', 'id', '_tokenId') ?? ''),
-    });
-    // Moving an NFT out of another account that approved this one.
+    // transferFrom / safeTransferFrom (ERC-20, 721, 1155): the review's
+    // rows, moved up. ERC-20 and ERC-721 transferFrom share a selector, so a
+    // bare value is shown as "Amount / Token ID", never guessed.
+    const owner = arg(args, '_from', 'from');
+    const id = arg(args, 'tokenId', 'id', 'ids');
+    const amount = arg(args, '_value', 'amount', 'amounts');
+    rows.push(addressRow('to', 'To', arg(args, '_to', 'to')));
+    rows.push(addressRow('contract', 'Contract', tx.to));
+    if (id !== undefined) {
+      rows.push({
+        key: 'tokenId',
+        label: 'Token ID',
+        kind: 'text',
+        value: String(id),
+      });
+    }
+    if (amount !== undefined) {
+      const label = id !== undefined ? 'Amount' : 'Amount / Token ID';
+      rows.push({key: 'amount', label, kind: 'text', value: String(amount)});
+    }
+    // Moving tokens out of another account that approved this one.
     if (
       owner &&
       String(owner).toLowerCase() !== String(tx.from).toLowerCase()
     ) {
       rows.push(addressRow('owner', 'Token owner', owner));
     }
-    consumed.add('From').add('To').add('Token ID');
+    ['From', 'To', 'Token ID', 'Amount', 'Amount / Token ID'].forEach(label =>
+      consumed.add(label),
+    );
   } else if (kind === 'nativeTransfer') {
     if (tx.to) {
       rows.push(addressRow('to', 'To', tx.to));

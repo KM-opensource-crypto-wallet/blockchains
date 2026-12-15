@@ -737,15 +737,36 @@ describe('simulateWalletConnectTransaction', () => {
     );
   });
 
+  it('simulates a call with the TRC-10 tokens it carries', async () => {
+    const request = jest.fn(async () => ({result: {result: true}}));
+    useTronWeb(tronAnswering(request));
+    const withToken = JSON.parse(JSON.stringify(trigger));
+    Object.assign(withToken.raw_data.contract[0].parameter.value, {
+      call_token_value: 500,
+      token_id: 1002000,
+    });
+    await TronChain().simulateWalletConnectTransaction({
+      transaction: withToken,
+    });
+    expect(request.mock.calls[0][1]).toMatchObject({
+      call_token_value: 500,
+      token_id: 1002000,
+    });
+  });
+
   it('needs no node for a TRX or TRC-10 send', async () => {
     const tron = fakeTronWeb();
     useTronWeb(tron);
     const chain = TronChain();
     await expect(
-      chain.simulateWalletConnectTransaction({transaction: ofType('TransferContract')}),
+      chain.simulateWalletConnectTransaction({
+        transaction: ofType('TransferContract'),
+      }),
     ).resolves.toEqual({});
     await expect(
-      chain.simulateWalletConnectTransaction({transaction: ofType('TransferAssetContract')}),
+      chain.simulateWalletConnectTransaction({
+        transaction: ofType('TransferAssetContract'),
+      }),
     ).resolves.toEqual({});
     expect(tron.fullNode.request).not.toHaveBeenCalled();
   });
@@ -763,7 +784,9 @@ describe('simulateWalletConnectTransaction', () => {
     getPremiumRPCUrl.mockReturnValue('http://premium.test');
     const bad = tronAnswering(jest.fn().mockResolvedValue({Error: 'busy'}));
     const good = tronAnswering(jest.fn().mockResolvedValue(ANSWER));
-    TronWeb.mockImplementationOnce(() => bad).mockImplementationOnce(() => good);
+    TronWeb.mockImplementationOnce(() => bad).mockImplementationOnce(
+      () => good,
+    );
     await expect(
       TronChain().simulateWalletConnectTransaction({transaction: trigger}),
     ).resolves.toEqual(ANSWER);

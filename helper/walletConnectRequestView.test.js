@@ -293,7 +293,7 @@ describe('details', () => {
     expect(labels(view.details.first)).toEqual([
       'Site',
       'To',
-      'Collection',
+      'Contract',
       'Token ID',
       'From',
       'Network',
@@ -318,6 +318,41 @@ describe('details', () => {
       kind: 'address',
       copy: SPENDER,
     });
+    // ERC-20 and ERC-721 transferFrom share a selector: the value is shown
+    // as is, never as an empty token id.
+    expect(labels(view.details.first)).toEqual([
+      'Site',
+      'To',
+      'Contract',
+      'Amount / Token ID',
+      'Token owner',
+      'From',
+      'Network',
+    ]);
+    expect(find(view.details.first, 'Amount / Token ID').value).toBe('42');
+  });
+
+  it('shows the id and amount of an ERC-1155 transfer', () => {
+    const multi = new ethers.Interface([
+      'function safeTransferFrom(address from, address to, uint256 id, uint256 amount, bytes data)',
+    ]);
+    const view = txView({
+      to: FAKE,
+      data: multi.encodeFunctionData('safeTransferFrom', [
+        FROM,
+        TO,
+        7n,
+        3n,
+        '0x',
+      ]),
+    });
+    expect(find(view.details.first, 'Token ID').value).toBe('7');
+    expect(find(view.details.first, 'Amount').value).toBe('3');
+    expect(labels(view.details.more)).toEqual([
+      'Gas limit',
+      'Network fee',
+      'Method',
+    ]);
   });
 
   it('shows the receiver and amount of a native send', () => {
@@ -749,6 +784,61 @@ describe('assets when the preview does not work', () => {
         icon: 'usdt.png',
         fiat: '$2.50',
         verified: true,
+        isNft: false,
+      },
+    ]);
+  });
+
+  it('reads TRC-10 tokens a Tron contract call carries', () => {
+    const view = buildWalletConnectRequestView({
+      ...base,
+      chainId: 'tron:0x2b6653dc',
+      nativeCoin: {
+        ...nativeCoin,
+        chain_name: 'tron',
+        chain_display_name: 'Tron',
+        symbol: 'TRX',
+        chain_symbol: 'TRX',
+        decimal: 6,
+      },
+      coins: [],
+      method: 'tron_signTransaction',
+      signTypeData: {
+        visible: true,
+        raw_data: {
+          contract: [
+            {
+              type: 'TriggerSmartContract',
+              parameter: {
+                value: {
+                  owner_address: 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo',
+                  contract_address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+                  data: '12345678',
+                  call_token_value: 500,
+                  token_id: 1002000,
+                },
+              },
+            },
+          ],
+        },
+      },
+      requestReview: {level: 'none', reasons: [], rows: [], blocked: false},
+      simulation: {
+        requestId: 7,
+        state: 'failed',
+        result: null,
+        tokenMeta: {},
+      },
+    });
+    expect(view.assets.items).toEqual([
+      {
+        direction: 'out',
+        amount: '500 (raw)',
+        symbol: '1002000',
+        name: '',
+        icon: null,
+        fiat: null,
+        verified: false,
         isNft: false,
       },
     ]);

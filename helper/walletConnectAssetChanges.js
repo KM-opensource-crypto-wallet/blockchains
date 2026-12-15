@@ -232,7 +232,13 @@ export const parseEvmSimulation = (result, {account} = {}) => {
             tokenLogs.push(log);
           }
         }
-        readTokenLogs({logs: tokenLogs, native, account: me, types: EVM_TYPES, tally});
+        readTokenLogs({
+          logs: tokenLogs,
+          native,
+          account: me,
+          types: EVM_TYPES,
+          tally,
+        });
       }
     }
     return success(tally.changes());
@@ -395,20 +401,45 @@ export const parseTronSimulation = (response, {account, transaction} = {}) => {
       const value = contract?.parameter?.value || {};
       const owner = tronHex(value.owner_address);
       if (contract?.type === 'TransferContract') {
-        addMovement(tally, me, nativeAsset, owner, tronHex(value.to_address), toBigInt(value.amount));
+        addMovement(
+          tally,
+          me,
+          nativeAsset,
+          owner,
+          tronHex(value.to_address),
+          toBigInt(value.amount),
+        );
       } else if (contract?.type === 'TransferAssetContract') {
         addMovement(
           tally,
           me,
-          {type: 'trc10', contract: trc10Id(value.asset_name, transaction.visible)},
+          {
+            type: 'trc10',
+            contract: trc10Id(value.asset_name, transaction.visible),
+          },
           owner,
           tronHex(value.to_address),
           toBigInt(value.amount),
         );
       } else if (contract?.type === 'TriggerSmartContract') {
-        const move = {from: owner, to: tronHex(value.contract_address), amount: toBigInt(value.call_value)};
+        const move = {
+          from: owner,
+          to: tronHex(value.contract_address),
+          amount: toBigInt(value.call_value),
+        };
         native.push(move);
         addMovement(tally, me, nativeAsset, move.from, move.to, move.amount);
+        // TRC-10 tokens sent along with the call.
+        if (value.token_id !== undefined && value.token_id !== null) {
+          addMovement(
+            tally,
+            me,
+            {type: 'trc10', contract: String(value.token_id)},
+            move.from,
+            move.to,
+            toBigInt(value.call_token_value),
+          );
+        }
       }
     }
     const internal = Array.isArray(response?.internal_transactions)
@@ -421,9 +452,26 @@ export const parseTronSimulation = (response, {account, transaction} = {}) => {
       const amount = (Array.isArray(tx.callValueInfo) ? tx.callValueInfo : [])
         .filter(info => !info?.tokenId)
         .reduce((sum, info) => sum + toBigInt(info?.callValue), 0n);
-      const move = {from: tronHex(tx.caller_address), to: tronHex(tx.transferTo_address), amount};
+      const move = {
+        from: tronHex(tx.caller_address),
+        to: tronHex(tx.transferTo_address),
+        amount,
+      };
       native.push(move);
       addMovement(tally, me, nativeAsset, move.from, move.to, amount);
+      // TRC-10 tokens moved by the call.
+      for (const info of tx.callValueInfo || []) {
+        if (info?.tokenId) {
+          addMovement(
+            tally,
+            me,
+            {type: 'trc10', contract: String(info.tokenId)},
+            move.from,
+            move.to,
+            toBigInt(info.callValue),
+          );
+        }
+      }
     }
     const logs = (Array.isArray(response?.logs) ? response.logs : [])
       .filter(log => Array.isArray(log?.topics) && log.topics.length)

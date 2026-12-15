@@ -60,6 +60,8 @@ const tronTrigger = request => ({
             contract_address: request.contract_address,
             data: request.data,
             call_value: request.call_value,
+            call_token_value: request.call_token_value,
+            token_id: request.token_id,
           },
         },
       },
@@ -69,7 +71,9 @@ const tronTrigger = request => ({
 
 describe('parseEvmSimulation', () => {
   it('reads an ERC-20 transfer as a token leaving the sender', () => {
-    expect(parseEvmSimulation(bscUsdt.answer.result, {account: BSC_SENDER})).toEqual({
+    expect(
+      parseEvmSimulation(bscUsdt.answer.result, {account: BSC_SENDER}),
+    ).toEqual({
       status: 'success',
       error: null,
       changes: [
@@ -86,7 +90,10 @@ describe('parseEvmSimulation', () => {
       account: BSC_RECEIVER,
     });
     expect(changes).toEqual([
-      {asset: {type: 'erc20', contract: BSC_USDT}, delta: '1000000000000000000'},
+      {
+        asset: {type: 'erc20', contract: BSC_USDT},
+        delta: '1000000000000000000',
+      },
     ]);
   });
 
@@ -103,7 +110,9 @@ describe('parseEvmSimulation', () => {
 
   it('reports a reverted call with its message and no changes', () => {
     expect(
-      parseEvmSimulation(bscRevert.answer.result, {account: bscRevert.request.from}),
+      parseEvmSimulation(bscRevert.answer.result, {
+        account: bscRevert.request.from,
+      }),
     ).toEqual({
       status: 'reverted',
       error: 'execution reverted: BEP20: transfer amount exceeds balance',
@@ -130,7 +139,9 @@ describe('parseEvmSimulation', () => {
         ],
       },
     ];
-    expect(parseEvmSimulation(result, {account: BSC_SENDER}).changes).toEqual([]);
+    expect(parseEvmSimulation(result, {account: BSC_SENDER}).changes).toEqual(
+      [],
+    );
   });
 
   it('reads ERC-1155 single and batch transfers', () => {
@@ -162,7 +173,13 @@ describe('parseEvmSimulation', () => {
                   word(BSC_RECEIVER),
                   word(BSC_SENDER),
                 ],
-                data: coder.encode(['uint256[]', 'uint256[]'], [[7n, 8n], [1n, 2n]]),
+                data: coder.encode(
+                  ['uint256[]', 'uint256[]'],
+                  [
+                    [7n, 8n],
+                    [1n, 2n],
+                  ],
+                ),
               },
               // An unrelated event is ignored.
               {address: ERC1155, topics: [SINGLE], data: '0x'},
@@ -240,7 +257,9 @@ describe('parseEvmSimulation', () => {
         ],
       },
     ];
-    expect(parseEvmSimulation(result, {account: BSC_SENDER}).changes).toEqual([]);
+    expect(parseEvmSimulation(result, {account: BSC_SENDER}).changes).toEqual(
+      [],
+    );
   });
 
   it('never throws on garbage', () => {
@@ -257,30 +276,43 @@ describe('parseEvmSimulation', () => {
 
 describe('parseSolanaSimulation', () => {
   it('reads SOL and USDC leaving the sender, with the fee added back', () => {
-    expect(parseSolanaSimulation([solanaItem(solUsdc)], {account: SOL_SENDER})).toEqual({
+    expect(
+      parseSolanaSimulation([solanaItem(solUsdc)], {account: SOL_SENDER}),
+    ).toEqual({
       status: 'success',
       error: null,
       changes: [
         {asset: {type: 'native', contract: null}, delta: '-1'},
-        {asset: {type: 'spl', contract: USDC_MINT, decimals: 6}, delta: '-1000000'},
+        {
+          asset: {type: 'spl', contract: USDC_MINT, decimals: 6},
+          delta: '-1000000',
+        },
       ],
     });
   });
 
   it('reads the same transaction as incoming for the receiver', () => {
     expect(
-      parseSolanaSimulation([solanaItem(solUsdc)], {account: SOL_RECEIVER}).changes,
+      parseSolanaSimulation([solanaItem(solUsdc)], {account: SOL_RECEIVER})
+        .changes,
     ).toEqual([
       {asset: {type: 'native', contract: null}, delta: '1'},
-      {asset: {type: 'spl', contract: USDC_MINT, decimals: 6}, delta: '1000000'},
+      {
+        asset: {type: 'spl', contract: USDC_MINT, decimals: 6},
+        delta: '1000000',
+      },
     ]);
   });
 
   it('counts a token account that did not exist before as starting at zero', () => {
     expect(
-      parseSolanaSimulation([solanaItem(solAta)], {account: SOL_FRESH_OWNER}).changes,
+      parseSolanaSimulation([solanaItem(solAta)], {account: SOL_FRESH_OWNER})
+        .changes,
     ).toEqual([
-      {asset: {type: 'spl', contract: USDC_MINT, decimals: 6}, delta: '1000000'},
+      {
+        asset: {type: 'spl', contract: USDC_MINT, decimals: 6},
+        delta: '1000000',
+      },
     ]);
   });
 
@@ -301,7 +333,9 @@ describe('parseSolanaSimulation', () => {
     const item = solanaItem(solUsdc);
     const post = [...item.post];
     post[1] = null;
-    const {changes} = parseSolanaSimulation([{...item, post}], {account: SOL_SENDER});
+    const {changes} = parseSolanaSimulation([{...item, post}], {
+      account: SOL_SENDER,
+    });
     const pre = BigInt(item.pre[1].data.parsed.info.tokenAmount.amount);
     expect(changes[1].delta).toBe((-pre).toString());
   });
@@ -312,9 +346,12 @@ describe('parseSolanaSimulation', () => {
       parseSolanaSimulation([ok, ok], {account: SOL_SENDER}).changes[1].delta,
     ).toBe('-2000000');
     expect(
-      parseSolanaSimulation([ok, {...ok, err: {InstructionError: [1, {Custom: 1}]}}], {
-        account: SOL_SENDER,
-      }),
+      parseSolanaSimulation(
+        [ok, {...ok, err: {InstructionError: [1, {Custom: 1}]}}],
+        {
+          account: SOL_SENDER,
+        },
+      ),
     ).toEqual({
       status: 'reverted',
       error: '{"InstructionError":[1,{"Custom":1}]}',
@@ -353,7 +390,9 @@ describe('parseTronSimulation', () => {
     ).toEqual({
       status: 'success',
       error: null,
-      changes: [{asset: {type: 'trc20', contract: TRON_USDT}, delta: '-1000000'}],
+      changes: [
+        {asset: {type: 'trc20', contract: TRON_USDT}, delta: '-1000000'},
+      ],
     });
   });
 
@@ -363,7 +402,9 @@ describe('parseTronSimulation', () => {
         account: TRON_SENDER,
         transaction: tronTrigger(tronUsdtHex.request),
       }).changes,
-    ).toEqual([{asset: {type: 'trc20', contract: TRON_USDT}, delta: '-1000000'}]);
+    ).toEqual([
+      {asset: {type: 'trc20', contract: TRON_USDT}, delta: '-1000000'},
+    ]);
   });
 
   it('reads TRX received from a contract and the wrapped TRX it burns', () => {
@@ -384,7 +425,11 @@ describe('parseTronSimulation', () => {
         account: tronRevert.request.owner_address,
         transaction: tronTrigger(tronRevert.request),
       }),
-    ).toEqual({status: 'reverted', error: 'REVERT opcode executed', changes: []});
+    ).toEqual({
+      status: 'reverted',
+      error: 'REVERT opcode executed',
+      changes: [],
+    });
   });
 
   it('reads a plain TRX send without a node answer', () => {
@@ -405,7 +450,9 @@ describe('parseTronSimulation', () => {
         ],
       },
     };
-    expect(parseTronSimulation(null, {account: TRON_SENDER, transaction})).toEqual({
+    expect(
+      parseTronSimulation(null, {account: TRON_SENDER, transaction}),
+    ).toEqual({
       status: 'success',
       error: null,
       changes: [{asset: {type: 'native', contract: null}, delta: '-5'}],
@@ -432,7 +479,8 @@ describe('parseTronSimulation', () => {
       },
     };
     expect(
-      parseTronSimulation(null, {account: TRON_SENDER, transaction: trc10}).changes,
+      parseTronSimulation(null, {account: TRON_SENDER, transaction: trc10})
+        .changes,
     ).toEqual([{asset: {type: 'trc10', contract: '1002000'}, delta: '-9'}]);
     const paid = tronTrigger({...tronUsdt.request, call_value: 3});
     expect(
@@ -443,8 +491,44 @@ describe('parseTronSimulation', () => {
     ).toEqual([{asset: {type: 'native', contract: null}, delta: '-3'}]);
   });
 
+  it('counts TRC-10 tokens sent with a contract call and moved inside it', () => {
+    const withToken = tronTrigger({
+      ...tronUsdt.request,
+      call_token_value: 500,
+      token_id: 1002000,
+    });
+    expect(
+      parseTronSimulation(
+        {...tronUsdt.answer, logs: []},
+        {account: TRON_SENDER, transaction: withToken},
+      ).changes,
+    ).toEqual([{asset: {type: 'trc10', contract: '1002000'}, delta: '-500'}]);
+    const refund = {
+      ...tronUsdt.answer,
+      logs: [],
+      internal_transactions: [
+        {
+          caller_address: TRON_UNWRAPPER,
+          transferTo_address: TRON_SENDER,
+          callValueInfo: [{tokenId: '1002000', callValue: 200}, {callValue: 7}],
+        },
+      ],
+    };
+    expect(
+      parseTronSimulation(refund, {
+        account: TRON_SENDER,
+        transaction: tronTrigger(tronUsdt.request),
+      }).changes,
+    ).toEqual([
+      {asset: {type: 'native', contract: null}, delta: '7'},
+      {asset: {type: 'trc10', contract: '1002000'}, delta: '200'},
+    ]);
+  });
+
   it('never throws on garbage', () => {
-    expect(parseTronSimulation({logs: 'x'}, {account: TRON_SENDER, transaction: 7})).toEqual({
+    expect(
+      parseTronSimulation({logs: 'x'}, {account: TRON_SENDER, transaction: 7}),
+    ).toEqual({
       status: 'success',
       error: null,
       changes: [],

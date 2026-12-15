@@ -553,7 +553,10 @@ export const TronChain = () => {
     // every node failed.
     simulateWalletConnectTransaction: async ({transaction}) => {
       const contracts = transaction?.raw_data?.contract;
-      const contract = Array.isArray(contracts) && contracts.length === 1 ? contracts[0] : null;
+      const contract =
+        Array.isArray(contracts) && contracts.length === 1
+          ? contracts[0]
+          : null;
       if (
         contract?.type === 'TransferContract' ||
         contract?.type === 'TransferAssetContract'
@@ -572,6 +575,14 @@ export const TronChain = () => {
             contract_address: value.contract_address,
             data: value.data,
             call_value: value.call_value || 0,
+            // TRC-10 tokens the call carries: simulated with them, and the
+            // parser counts them leaving.
+            ...(value.call_token_value
+              ? {
+                  call_token_value: value.call_token_value,
+                  token_id: value.token_id,
+                }
+              : {}),
             visible: transaction.visible === true,
           },
           'post',
