@@ -15,17 +15,22 @@ import {sha256} from 'ethers';
 import {TronScan} from 'dok-wallet-blockchain-networks/service/tronScan';
 import dayjs from 'dayjs';
 import trc20Abi from 'dok-wallet-blockchain-networks/abis/trc20.json';
-import {getTronTakeoverReason} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {
+  getTronHiddenCallReason,
+  getTronTakeoverReason,
+} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {
   TRON_FEE_TYPES,
   computeTronNetworkFee,
   tronTxBandwidthBytes,
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 
-// WalletConnect: a transaction that hands the account to other keys is never
-// signed, whatever the dApp sends.
-const refuseTronTakeover = transaction => {
-  const reason = getTronTakeoverReason(transaction);
+// WalletConnect: a transaction that hands the account to other keys, or whose
+// contract call the screen cannot show, is never signed, whatever the dApp
+// sends.
+const refuseUnsafeTron = transaction => {
+  const reason =
+    getTronTakeoverReason(transaction) || getTronHiddenCallReason(transaction);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
@@ -2040,7 +2045,7 @@ export const TronChain = () => {
         }
       }),
     signRawTransaction: async ({payload, privateKey}) => {
-      refuseTronTakeover(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData);
       return retryFunc(async tronWeb => {
         try {
           const transactionData = await tronWeb.trx.sign(
@@ -2055,7 +2060,7 @@ export const TronChain = () => {
       });
     },
     sendRawTransaction: async ({payload, privateKey}) => {
-      refuseTronTakeover(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData);
       return retryFunc(async tronWeb => {
         try {
           const signedTransaction = await tronWeb.trx.sign(

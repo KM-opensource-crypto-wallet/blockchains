@@ -7,6 +7,8 @@
  * transfers are summarised; every other call stays danger.
  *   decoded: undefined / null – not decoded;
  *            {otherNetwork: true} – the payload is for another network;
+ *            {unreadable: true} – its call is not exactly one call of this
+ *            network (the signer refuses it);
  *            {section, method, args: string[], argNames: string[],
  *             decimals, symbol}
  */
@@ -78,6 +80,15 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
         'danger',
         'This transaction is for another network than the one the wallet is connected to, so the wallet cannot show what it does. Only continue if you trust this site.',
       );
+      return result;
+    }
+    if (decoded?.unreadable) {
+      result.rows.push({label: 'Call data', value: clip(payload.method)});
+      raise(
+        'danger',
+        'The wallet could not read this Polkadot transaction exactly, so it cannot be signed.',
+      );
+      result.blocked = true;
       return result;
     }
     if (!decoded || !decoded.section || !decoded.method) {

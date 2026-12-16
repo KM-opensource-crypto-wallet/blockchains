@@ -5,7 +5,11 @@
  *
  *   Change   = {asset: {type, contract, tokenId?, decimals?}, delta}
  *   SimResult = {status: 'success'|'reverted'|'unreadable', error,
- *                changes: Change[]}
+ *                changes: Change[], failed?: number[]}
+ *
+ * `failed`: which of several transactions (from 1) failed, when others did
+ * not. `changes` are then those of the others: one that always fails must not
+ * hide what the rest take.
  *
  * 'unreadable': the answer, or one of its events, could not be read. Never
  * reported as "nothing moved": an event a contract makes up must not hide the
@@ -22,7 +26,10 @@
  */
 import bs58 from 'bs58';
 import {AbiCoder, getBytes, hexlify, toUtf8String} from 'ethers';
-import {toTronAddress} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {
+  readTronAmount,
+  toTronAddress,
+} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 
 const TOPIC = {
   transfer: 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
@@ -265,6 +272,13 @@ const tokenInfoOf = account => {
     : null;
 };
 
+// Who may withdraw a stake account's SOL, or null for another account.
+const stakeWithdrawerOf = account =>
+  account?.data?.program === 'stake'
+    ? account.data.parsed?.info?.meta?.authorized?.withdrawer ?? null
+    : null;
+const STAKED_SOL = {type: 'stake', contract: null, decimals: 9};
+
 /**
  * Solana simulation → SimResult. Each item is one transaction:
  *   {addresses, pre, post, err, feeLamports, feePayer}
@@ -273,8 +287,9 @@ const tokenInfoOf = account => {
  * own lamports; its token changes are those of token accounts it owns, by
  * mint. A missing side counts as zero, and so does a side the account does
  * not own: a token account handed to another owner, or the wallet account
- * given to a program, is its whole balance leaving. The network fee is added
- * back when the account paid it (the fee card shows it).
+ * given to a program, is its whole balance leaving. SOL in a stake account
+ * counts (as an asset of its own) while the account may withdraw it. The
+ * network fee is added back when the account paid it (the fee card shows it).
  */
 export const parseSolanaSimulation = (items, {account} = {}) => {
   try {
@@ -282,11 +297,11 @@ export const parseSolanaSimulation = (items, {account} = {}) => {
       return unreadable();
     }
     const tally = createTally();
-    for (const item of items) {
+    const failed = [];
+    for (const [index, item] of items.entries()) {
       if (item?.err) {
-        return reverted(
-          typeof item.err === 'string' ? item.err : JSON.stringify(item.err),
-        );
+        failed.push(index + 1);
+        continue;
       }
       const addresses = Array.isArray(item?.addresses) ? item.addresses : [];
       const pre = Array.isArray(item?.pre) ? item.pre : [];
@@ -303,6 +318,14 @@ export const parseSolanaSimulation = (items, {account} = {}) => {
             toBigInt(kept?.lamports) - toBigInt(before?.lamports),
           );
         }
+        [
+          [before, -1n],
+          [after, 1n],
+        ].forEach(([state, sign]) => {
+          if (stakeWithdrawerOf(state) === account) {
+            tally.add(STAKED_SOL, sign * toBigInt(state.lamports));
+          }
+        });
         // Each side counts only while the account owns the token account,
         // so a change of owner is the whole balance leaving (or arriving).
         const owned = state => {
@@ -328,7 +351,12 @@ export const parseSolanaSimulation = (items, {account} = {}) => {
         tally.add({type: 'native', contract: null}, toBigInt(item.feeLamports));
       }
     }
-    return success(tally.changes());
+    if (failed.length && failed.length === items.length) {
+      const {err} = items[0];
+      return reverted(typeof err === 'string' ? err : JSON.stringify(err));
+    }
+    const result = success(tally.changes());
+    return failed.length ? {...result, failed} : result;
   } catch (e) {
     return unreadable();
   }
@@ -367,7 +395,7 @@ const tronBase58 = hex => toTronAddress(`41${hex}`);
 
 // TRC-10 ids are digits; in a hex (non-visible) transaction they are the hex
 // of those digits.
-const trc10Id = (name, visible) => {
+export const trc10Id = (name, visible) => {
   if (visible !== false) {
     return String(name);
   }
@@ -395,13 +423,17 @@ const tronMessage = message => {
  * `raw_data.contract`); `response` is the triggerconstantcontract answer, or
  * null when nothing had to be simulated (TRX / TRC-10 sends). TronGrid
  * answers result.result: true with a `message` for a reverted call, so a
- * message or a FAILED ret also counts as reverted.
+ * message or a FAILED ret also counts as reverted. Without result.result the
+ * node refused the question (a wrong address form, say) and ran nothing:
+ * unreadable, as is an amount this parser and the signer could read apart.
  */
 export const parseTronSimulation = (response, {account, transaction} = {}) => {
   try {
     if (response) {
+      if (response.result && response.result.result !== true) {
+        return unreadable();
+      }
       const failed =
-        (response.result && response.result.result !== true) ||
         !!response.result?.message ||
         response.transaction?.ret?.[0]?.ret === 'FAILED';
       if (failed) {
@@ -422,6 +454,12 @@ export const parseTronSimulation = (response, {account, transaction} = {}) => {
     for (const contract of contracts) {
       const value = contract?.parameter?.value || {};
       const owner = tronHex(value.owner_address);
+      const amount = readTronAmount(value.amount);
+      const callValue = readTronAmount(value.call_value);
+      const callTokenValue = readTronAmount(value.call_token_value);
+      if (amount === null || callValue === null || callTokenValue === null) {
+        return unreadable();
+      }
       if (contract?.type === 'TransferContract') {
         addMovement(
           tally,
@@ -429,7 +467,7 @@ export const parseTronSimulation = (response, {account, transaction} = {}) => {
           nativeAsset,
           owner,
           tronHex(value.to_address),
-          toBigInt(value.amount),
+          amount,
         );
       } else if (contract?.type === 'TransferAssetContract') {
         addMovement(
@@ -441,13 +479,13 @@ export const parseTronSimulation = (response, {account, transaction} = {}) => {
           },
           owner,
           tronHex(value.to_address),
-          toBigInt(value.amount),
+          amount,
         );
       } else if (contract?.type === 'TriggerSmartContract') {
         const move = {
           from: owner,
           to: tronHex(value.contract_address),
-          amount: toBigInt(value.call_value),
+          amount: callValue,
         };
         native.push(move);
         addMovement(tally, me, nativeAsset, move.from, move.to, move.amount);
@@ -459,7 +497,7 @@ export const parseTronSimulation = (response, {account, transaction} = {}) => {
             {type: 'trc10', contract: String(value.token_id)},
             move.from,
             move.to,
-            toBigInt(value.call_token_value),
+            callTokenValue,
           );
         }
       }

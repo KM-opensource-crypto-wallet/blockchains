@@ -7,7 +7,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {ApiPromise, WsProvider} from '@polkadot/api';
 import {Keyring} from '@polkadot/keyring';
-import {u8aToHex, u8aToU8a, u8aWrapBytes} from '@polkadot/util';
+import {isHex, u8aToHex, u8aToU8a, u8aWrapBytes} from '@polkadot/util';
 import {decodeAddress, encodeAddress} from '@polkadot/util-crypto';
 import {PolkadotScan} from 'dok-wallet-blockchain-networks/service/PolkadotScan';
 import {
@@ -19,11 +19,15 @@ import {PolkadotHttpProvider} from 'dok-wallet-blockchain-networks/rpcUrls/polka
 export const POLKADOT_OTHER_NETWORK_MESSAGE =
   'This request is for another network than the one the wallet is connected to. Nothing was signed.';
 
+export const POLKADOT_UNREADABLE_CALL_MESSAGE =
+  'The wallet could not read this transaction exactly. Nothing was signed.';
+
 // Errors that come from our own validation, not from the RPC. They are
 // deterministic, so retrying them on another endpoint would only repeat them.
 const POLKADOT_BUSINESS_ERRORS = [
   'polkadot_receiver_should_1_dot',
   POLKADOT_OTHER_NETWORK_MESSAGE,
+  POLKADOT_UNREADABLE_CALL_MESSAGE,
 ];
 const isPolkadotBusinessError = e =>
   POLKADOT_BUSINESS_ERRORS.includes(e?.message);
@@ -44,6 +48,20 @@ const isConnectedGenesis = (api, genesisHash) => {
     );
   } catch (e) {
     return false;
+  }
+};
+
+// The call a WalletConnect payload's `method` holds, or null when it is not
+// exactly one call of this chain. The codec ignores bytes behind a call and
+// fills in missing ones, so only a call that encodes back to the same bytes
+// is what will be signed; anything else could hide a tip, or a payload for
+// another network, behind the call the user is shown.
+const readExactCall = (api, method) => {
+  try {
+    const call = api.registry.createType('Call', method);
+    return isHex(method) && call.toHex() === method.toLowerCase() ? call : null;
+  } catch (e) {
+    return null;
   }
 };
 
@@ -210,8 +228,9 @@ export const PolkadotChain = () => {
     // for the review screen, with this connection's metadata. Resolves
     // {otherNetwork: true} when the payload's genesis is not this chain's
     // (another network, or none that can be read: its call cannot be read
-    // with this metadata, and sendRawTransaction refuses it), and null when
-    // no node answered or the call could not be decoded. Nothing here is
+    // with this metadata, and sendRawTransaction refuses it),
+    // {unreadable: true} when `method` is not exactly one call of this chain
+    // (refused as well), and null when no node answered. Nothing here is
     // signed.
     describeWalletConnectCall: async ({signTypeData}) => {
       try {
@@ -220,24 +239,20 @@ export const PolkadotChain = () => {
           if (!isConnectedGenesis(api, transactionPayload?.genesisHash)) {
             return {otherNetwork: true};
           }
-          // A call that does not decode is an answer (null), not a node
-          // failure: it must not drop the cached connection.
-          try {
-            const call = api.registry.createType(
-              'Call',
-              transactionPayload?.method,
-            );
-            return {
-              section: call.section,
-              method: call.method,
-              args: call.args.map(value => value.toString()),
-              argNames: call.meta.args.map(meta => meta.name.toString()),
-              decimals: api.registry.chainDecimals?.[0],
-              symbol: api.registry.chainTokens?.[0],
-            };
-          } catch (e) {
-            return null;
+          // A call that does not decode is an answer, not a node failure: it
+          // must not drop the cached connection.
+          const call = readExactCall(api, transactionPayload?.method);
+          if (!call) {
+            return {unreadable: true};
           }
+          return {
+            section: call.section,
+            method: call.method,
+            args: call.args.map(value => value.toString()),
+            argNames: call.meta.args.map(meta => meta.name.toString()),
+            decimals: api.registry.chainDecimals?.[0],
+            symbol: api.registry.chainTokens?.[0],
+          };
         }, null);
       } catch (e) {
         return null;
@@ -245,7 +260,8 @@ export const PolkadotChain = () => {
     },
     // WalletConnect polkadot_signTransaction: signs only, the dApp broadcasts.
     // Refuses (business error: no eviction, no other endpoint) a payload whose
-    // genesis is not this chain's, before the key or the registry is touched.
+    // genesis is not this chain's, or whose `method` is not exactly one call,
+    // before the key is touched.
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         return await retryFunc(async api => {
@@ -253,32 +269,23 @@ export const PolkadotChain = () => {
           if (!isConnectedGenesis(api, transactionPayload?.genesisHash)) {
             throw new Error(POLKADOT_OTHER_NETWORK_MESSAGE);
           }
+          if (!readExactCall(api, transactionPayload?.method)) {
+            throw new Error(POLKADOT_UNREADABLE_CALL_MESSAGE);
+          }
           const keyring = new Keyring({ss58Format: 0});
           const keypair = keyring.addFromSeed(
             // eslint-disable-next-line no-undef
             Buffer.from(privateKey, 'hex'),
           );
-          // The registry is shared by every call on this cached api, so
-          // restore its signed extensions after signing with the dApp's.
-          const previousSignedExtensions = api.registry.signedExtensions;
-          try {
-            if (transactionPayload?.signedExtensions) {
-              api.registry.setSignedExtensions(
-                transactionPayload.signedExtensions,
-              );
-            }
-            const payload = api.registry.createType(
-              'ExtrinsicPayload',
-              transactionPayload,
-              {version: transactionPayload?.version ?? 4},
-            );
-            const {signature} = payload.sign(keypair);
-            return {id: 1, signature};
-          } finally {
-            if (transactionPayload?.signedExtensions) {
-              api.registry.setSignedExtensions(previousSignedExtensions);
-            }
-          }
+          // Always with this chain's own signed extensions (the registry's):
+          // they say which fields, the tip among them, the signature covers.
+          const payload = api.registry.createType(
+            'ExtrinsicPayload',
+            transactionPayload,
+            {version: transactionPayload?.version ?? 4},
+          );
+          const {signature} = payload.sign(keypair);
+          return {id: 1, signature};
         });
       } catch (e) {
         console.error('Error in polkadot signTransaction', e);

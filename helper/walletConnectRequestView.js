@@ -22,15 +22,19 @@
  * changes come from a simulation.
  *
  * Assets: a simulation's balance changes when it is ready; otherwise (still
- * loading, not available on the network, or the nodes failed) what the
- * request itself says it sends, marked as not simulated.
+ * loading, not available on the network, the nodes failed, or the transaction
+ * fails in it) what the request itself says it sends, marked as not
+ * simulated. A site can make a preview fail on purpose, so a failing one
+ * never empties the card.
  */
 import BigNumber from 'bignumber.js';
 import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
+  readTronAmount,
   readTronCallData,
   toTronAddress,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {trc10Id} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {
@@ -45,12 +49,19 @@ export const ASSET_COPY = {
   unavailable: 'Preview not available on this network.',
   failed: 'Preview not available right now.',
   unreadable: 'The preview of this transaction could not be read.',
-  reverted: 'This transaction would fail. You would still pay the network fee.',
+  reverted:
+    'This transaction fails in the preview, but it could still go through when it is sent. You pay the network fee either way.',
   // The preview reads balances only; it never says a request is harmless.
   noChanges:
     'No balance changes found. Approvals and permission changes are not shown here.',
   fallback: 'From the request, not simulated. Other tokens may also move.',
 };
+const partFailedNote = failed =>
+  failed.length === 1
+    ? `Transaction ${failed[0]} fails in the preview, but it could still go through when it is sent.`
+    : `Transactions ${failed.join(
+        ', ',
+      )} fail in the preview, but they could still go through when they are sent.`;
 export const PREVIEW_UNKNOWN_CALL_REASON =
   'The wallet could not read this call. The preview above is a simulation: it does not show approvals or permission changes, and a contract can act differently when the transaction is sent. Only continue if you trust this site.';
 const SIGN_BLOCKED_REASON =
@@ -303,6 +314,8 @@ const toAssetItems = (changes, tokenMeta, chain) => {
     const info =
       asset.type === 'native'
         ? chain.native
+        : asset.type === 'stake'
+        ? {...chain.native, symbol: `staked ${chain.native.symbol}`}
         : chain.tokenInfo(asset.contract, tokenMeta, asset.decimals);
     const fiat = info.verified
       ? chain.fiatOf(abs, info.decimals, info.rate)
@@ -356,10 +369,18 @@ const tronChanges = transaction => {
   const value = contract?.parameter?.value || {};
   const changes = [];
   if (contract?.type === 'TransferContract') {
-    const amount = toBigInt(value.amount) ?? 0n;
+    const amount = readTronAmount(value.amount) ?? 0n;
     changes.push({asset: {type: 'native', contract: null}, delta: -amount});
+  } else if (contract?.type === 'TransferAssetContract') {
+    changes.push({
+      asset: {
+        type: 'trc10',
+        contract: trc10Id(value.asset_name, transaction.visible),
+      },
+      delta: -(readTronAmount(value.amount) ?? 0n),
+    });
   } else if (contract?.type === 'TriggerSmartContract') {
-    const callValue = toBigInt(value.call_value) ?? 0n;
+    const callValue = readTronAmount(value.call_value) ?? 0n;
     if (callValue > 0n) {
       changes.push({
         asset: {type: 'native', contract: null},
@@ -367,7 +388,7 @@ const tronChanges = transaction => {
       });
     }
     // TRC-10 tokens sent along with the call.
-    const tokenValue = toBigInt(value.call_token_value) ?? 0n;
+    const tokenValue = readTronAmount(value.call_token_value) ?? 0n;
     if (tokenValue > 0n && value.token_id != null) {
       changes.push({
         asset: {type: 'trc10', contract: String(value.token_id)},
@@ -431,17 +452,8 @@ const readAssets = (input, chain) => {
   const current =
     simulation && simulation.requestId === requestId ? simulation : undefined;
   const state = current?.state || 'loading';
-  if (state === 'ready' && current.result) {
-    if (current.result.status === 'reverted') {
-      return {
-        state,
-        items: [],
-        totalFiat: null,
-        note: ASSET_COPY.reverted,
-        simulated: true,
-        canRetry: false,
-      };
-    }
+  const isReverted = state === 'ready' && current.result?.status === 'reverted';
+  if (state === 'ready' && current.result && !isReverted) {
     const {items, totalFiat} = toAssetItems(
       current.result.changes || [],
       current.tokenMeta,
@@ -451,7 +463,11 @@ const readAssets = (input, chain) => {
       state,
       items,
       totalFiat,
-      note: items.length ? null : ASSET_COPY.noChanges,
+      note: current.result.failed?.length
+        ? partFailedNote(current.result.failed)
+        : items.length
+        ? null
+        : ASSET_COPY.noChanges,
       simulated: true,
       canRetry: false,
     };
@@ -465,9 +481,11 @@ const readAssets = (input, chain) => {
     fallback = tronChanges(signTypeData);
   }
   const {items, totalFiat} = toAssetItems(sumChanges(fallback), {}, chain);
-  const stateNote = ASSET_COPY[state] || ASSET_COPY.loading;
+  const stateNote = isReverted
+    ? ASSET_COPY.reverted
+    : ASSET_COPY[state] || ASSET_COPY.loading;
   return {
-    state: ASSET_COPY[state] ? state : 'loading',
+    state: isReverted || ASSET_COPY[state] ? state : 'loading',
     items,
     totalFiat,
     note: items.length ? `${stateNote} ${ASSET_COPY.fallback}` : stateNote,
@@ -636,7 +654,16 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     }
     rows.push(amountRow(tx.value ?? '0', chain.native));
     balanceOf = chain.native;
-  } else if (kind !== 'contractCreation' && tx?.to) {
+  } else if (kind === 'contractCreation') {
+    const value = toBigInt(tx?.value) ?? 0n;
+    if (value > 0n) {
+      rows.push({
+        ...amountRow(value, chain.native),
+        key: 'value',
+        label: 'Value',
+      });
+    }
+  } else if (tx?.to) {
     rows.push(addressRow('contract', 'Contract', tx.to));
     const value = toBigInt(tx.value) ?? 0n;
     if (value > 0n) {

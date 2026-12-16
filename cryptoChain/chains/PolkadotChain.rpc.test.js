@@ -33,6 +33,7 @@ jest.mock('@polkadot/keyring', () => ({
 }));
 
 jest.mock('@polkadot/util', () => ({
+  isHex: jest.fn(() => true),
   u8aToHex: jest.fn(),
   u8aToU8a: jest.fn(),
   u8aWrapBytes: jest.fn(),
@@ -102,7 +103,7 @@ const fakeApi = ({free = '5000000000', overrides = {}} = {}) => {
       signedExtensions: ['CheckNonce'],
       setSignedExtensions: jest.fn(),
       createType: jest.fn((type, value) =>
-        type === 'Hash'
+        type === 'Hash' || type === 'Call'
           ? {toHex: () => value}
           : {sign: () => ({signature: '0xsig'})},
       ),
@@ -352,7 +353,7 @@ describe('PolkadotChain RPC selection', () => {
     expect(PolkadotHttpProvider).toHaveBeenCalledWith(FREE_1);
   });
 
-  it('sendRawTransaction restores the registry signed extensions after signing', async () => {
+  it("sendRawTransaction never puts the dApp's signed extensions into the shared registry", async () => {
     const proxyApi = fakeApi();
     routeCreate({[PROXY_URL]: proxyApi});
     const chain = loadChain();
@@ -362,6 +363,7 @@ describe('PolkadotChain RPC selection', () => {
         signTypeData: {
           transactionPayload: {
             genesisHash: GENESIS,
+            method: '0x0503001234',
             signedExtensions: ['CheckMortality'],
           },
         },
@@ -369,11 +371,6 @@ describe('PolkadotChain RPC selection', () => {
       }),
     ).resolves.toEqual({id: 1, signature: '0xsig'});
 
-    expect(proxyApi.registry.setSignedExtensions).toHaveBeenNthCalledWith(1, [
-      'CheckMortality',
-    ]);
-    expect(proxyApi.registry.setSignedExtensions).toHaveBeenNthCalledWith(2, [
-      'CheckNonce',
-    ]);
+    expect(proxyApi.registry.setSignedExtensions).not.toHaveBeenCalled();
   });
 });

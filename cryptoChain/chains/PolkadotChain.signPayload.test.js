@@ -1,0 +1,164 @@
+/**
+ * WalletConnect polkadot_signTransaction with the real Polkadot metadata:
+ * what is signed is the one call the review shows, with this chain's own
+ * signed extensions. A `method` that is more or less than one call (a tip,
+ * or a whole payload for another network, behind it) is refused, and the
+ * site's own list of signed extensions is never used.
+ *
+ * Runner: repo jest.config.js (RN preset). The connection is a test double;
+ * its registry is real.
+ */
+import {Metadata, TypeRegistry} from '@polkadot/types';
+import polkadotMetadata from '@polkadot/types-support/metadata/static-polkadot';
+import {compactToU8a, hexToU8a, u8aConcat, u8aToHex} from '@polkadot/util';
+import {
+  blake2AsU8a,
+  encodeAddress,
+  signatureVerify,
+} from '@polkadot/util-crypto';
+import {Keyring} from '@polkadot/keyring';
+import {ApiPromise} from '@polkadot/api';
+import {PolkadotChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/PolkadotChain';
+import {reviewPolkadotTransaction} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
+
+jest.mock('@polkadot/api', () => ({
+  ApiPromise: {create: jest.fn()},
+  WsProvider: jest.fn(),
+}));
+jest.mock(
+  'dok-wallet-blockchain-networks/rpcUrls/polkadotHttpProvider',
+  () => ({PolkadotHttpProvider: jest.fn()}),
+);
+jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
+  getPremiumRPCUrl: () => 'https://premium.test',
+  getFreeRPCUrl: () => ['https://free.test'],
+  getRPCUrl: () => 'https://premium.test',
+}));
+jest.mock('dok-wallet-blockchain-networks/service/PolkadotScan', () => ({
+  PolkadotScan: {},
+}));
+
+const GENESIS =
+  '0x91b171bb158e2d3848fa23a9f1c25182fb8e20313b2c1eb49219da7a70ce90c3';
+const PRIVATE_KEY = '07'.repeat(32);
+const signer = new Keyring({ss58Format: 0}).addFromSeed(
+  hexToU8a(`0x${PRIVATE_KEY}`),
+);
+const RECEIVER = new Uint8Array(32).fill(9);
+const RECEIVER_ADDRESS = encodeAddress(RECEIVER, 0);
+const CANNOT_READ = /could not read this transaction exactly/;
+
+const registry = new TypeRegistry();
+registry.setMetadata(new Metadata(registry, polkadotMetadata));
+registry.setChainProperties(
+  registry.createType('ChainProperties', {
+    ss58Format: 0,
+    tokenDecimals: [10],
+    tokenSymbol: ['DOT'],
+  }),
+);
+const chainExtensions = [...registry.signedExtensions];
+
+// balances.transferKeepAlive(RECEIVER, 0.0001 DOT)
+const METHOD = u8aToHex(
+  u8aConcat([5, 3], [0], RECEIVER, compactToU8a(1000000n)),
+);
+const payloadOf = overrides => ({
+  address: signer.address,
+  method: METHOD,
+  nonce: '0x00000000',
+  tip: '0x00',
+  era: '0x00',
+  specVersion: '0x000003e8',
+  transactionVersion: '0x0000001a',
+  genesisHash: GENESIS,
+  blockHash: GENESIS,
+  signedExtensions: chainExtensions,
+  version: 4,
+  ...overrides,
+});
+// The bytes the chain checks a signature against.
+const signedBytes = overrides => {
+  const bytes = registry
+    .createType('ExtrinsicPayload', payloadOf(overrides), {version: 4})
+    .toU8a({method: true});
+  return bytes.length > 256 ? blake2AsU8a(bytes) : bytes;
+};
+const sign = overrides =>
+  PolkadotChain().sendRawTransaction({
+    signTypeData: {transactionPayload: payloadOf(overrides)},
+    privateKey: PRIVATE_KEY,
+  });
+const reviewOf = async overrides => {
+  const signTypeData = {transactionPayload: payloadOf(overrides)};
+  return reviewPolkadotTransaction(
+    signTypeData,
+    await PolkadotChain().describeWalletConnectCall({signTypeData}),
+  );
+};
+
+describe('Polkadot WalletConnect payload', () => {
+  beforeAll(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    ApiPromise.create.mockResolvedValue({
+      registry,
+      genesisHash: registry.createType('Hash', GENESIS),
+      disconnect: async () => {},
+    });
+  });
+  afterAll(() => console.error.mockRestore());
+
+  it('signs the call the review shows', async () => {
+    const review = await reviewOf({});
+    expect(review.level).toBe('none');
+    expect(review.rows).toContainEqual({
+      label: 'Sends',
+      value: `0.0001 DOT to ${RECEIVER_ADDRESS}`,
+    });
+    const {signature} = await sign({});
+    expect(
+      signatureVerify(signedBytes({}), signature, signer.address).isValid,
+    ).toBe(true);
+  });
+
+  // With no extensions of its own the payload would be just `method`: the
+  // site puts a whole payload there, with a tip of 9,999 DOT.
+  const withHiddenTip = {
+    method: u8aToHex(
+      registry
+        .createType(
+          'ExtrinsicPayload',
+          payloadOf({tip: `0x${(9999n * 10n ** 10n).toString(16)}`}),
+          {version: 4},
+        )
+        .toU8a({method: true}),
+    ),
+    signedExtensions: [],
+  };
+  it.each([
+    ['a whole payload behind the call', withHiddenTip],
+    [
+      'bytes behind the call',
+      {method: `${METHOD}00000b112233`, signedExtensions: chainExtensions},
+    ],
+    ['a call that is cut off', {method: METHOD.slice(0, -2)}],
+    ['bytes that are no call', {method: '0xffff00'}],
+    ['a call that is not hex', {method: 'transfer'}],
+  ])('shows as blocked and does not sign %s', async (_, overrides) => {
+    const review = await reviewOf(overrides);
+    expect(review.level).toBe('danger');
+    expect(review.blocked).toBe(true);
+    expect(review.rows.map(row => row.label)).not.toContain('Sends');
+    await expect(sign(overrides)).rejects.toThrow(CANNOT_READ);
+  });
+
+  it("signs with the chain's extensions, whatever list the site sends", async () => {
+    for (const signedExtensions of [[], ['CheckNonce'], ['Nope'], undefined]) {
+      const {signature} = await sign({signedExtensions});
+      expect(
+        signatureVerify(signedBytes({}), signature, signer.address).isValid,
+      ).toBe(true);
+      expect(registry.signedExtensions).toEqual(chainExtensions);
+    }
+  });
+});

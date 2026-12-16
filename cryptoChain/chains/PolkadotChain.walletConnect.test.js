@@ -70,6 +70,7 @@ const decodedCall = {
   method: 'transferKeepAlive',
   args: [{toString: () => '15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5'}],
   meta: {args: [{name: {toString: () => 'dest'}}]},
+  toHex: () => '0x0503001234',
 };
 
 /**

@@ -101,6 +101,13 @@ describe('reviewPolkadotTransaction', () => {
     expect(r.reasons[0]).toMatch(/another network/);
   });
 
+  it('blocks a payload whose call could not be read exactly', () => {
+    const r = reviewPolkadotTransaction(request(), {unreadable: true});
+    expect(r.level).toBe('danger');
+    expect(r.blocked).toBe(true);
+    expect(r.reasons[0]).toMatch(/cannot be signed/);
+  });
+
   it('shows a tip', () => {
     const r = reviewPolkadotTransaction(
       request({tip: '0x2540be400'}),

@@ -25,6 +25,7 @@ import {
   isWalletSealed,
   loadSealedWallets,
   openWallet,
+  resealWallet,
   resetHiddenWalletVault,
   rewrapWallet,
   adoptSealedWallets,
@@ -182,6 +183,66 @@ describe('hiddenWalletVault', () => {
       ...ENTRY,
       hideSettings: {secretCodeHash: 'h'},
     });
+  });
+
+  it('never seals an entry without keys over one that has them', async () => {
+    await sealWallet('w', ENTRY, '1234');
+    await expect(
+      resealWallet('w', {hideSettings: {secretCodeHash: 'h'}}),
+    ).resolves.toBe(false);
+    closeWallet('w');
+    await expect(openWallet('w', '1234')).resolves.toEqual(ENTRY);
+  });
+
+  it('a re-seal that was running when a new code was set does not undo it', async () => {
+    await sealWallet('w', ENTRY, '1234');
+    let resealing;
+    await sealWallet('w', ENTRY, '9999', {
+      canCommit: () => {
+        // A vault write starts to re-seal with the old wallet key just
+        // before the new code is in place.
+        resealing = resealWallet('w', NEWER);
+        return true;
+      },
+    });
+    await expect(resealing).resolves.toBe(false);
+    closeWallet('w');
+    await expect(openWallet('w', '9999')).resolves.toEqual(ENTRY);
+  });
+
+  it('at unlock, a wallet the saved list shows as not hidden but with only a sealed copy is hidden again', async () => {
+    const checkValues = {
+      secretCodeHash: 'h',
+      secretCodeSalt: 's',
+      secretCodeIterations: 1000,
+    };
+    await sealWallet('w', ENTRY, '1234');
+    closeWallet('w');
+    const stored = await applyHiddenWalletsToPayload({
+      v: 1,
+      wallets: {w: {hideSettings: checkValues}, other: ENTRY},
+    });
+    resetHiddenWalletVault();
+    loadSealedWallets(stored);
+    const {payload, relock, rehide} = await prepareHiddenWalletsForUnlock(
+      stored,
+      [{clientId: 'w', walletName: 'Savings'}, {clientId: 'other'}],
+    );
+    expect(rehide).toEqual([{clientId: 'w', ...checkValues}]);
+    expect(relock).toEqual([]);
+    expect(payload.wallets.other).toEqual(ENTRY);
+    expect(isWalletSealed('w')).toBe(true);
+  });
+
+  it('a sealed wallet that is not in the saved list is not hidden again', async () => {
+    await sealWallet('w', ENTRY, '1234');
+    const stored = await applyHiddenWalletsToPayload({
+      v: 1,
+      wallets: {w: {hideSettings: {secretCodeHash: 'h', secretCodeSalt: 's'}}},
+    });
+    loadSealedWallets(stored);
+    const {rehide} = await prepareHiddenWalletsForUnlock(stored, []);
+    expect(rehide).toEqual([]);
   });
 
   it('keeps sealed copies another tab wrote', async () => {

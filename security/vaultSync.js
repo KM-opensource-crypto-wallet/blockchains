@@ -22,6 +22,7 @@ import {
   closeWallet,
   entryHasKeys,
   forgetWallet,
+  holdsStoredCopy,
   isWalletKeyOpen,
   isWalletSealed,
   resealWallet,
@@ -250,20 +251,18 @@ export const createVaultSync = ({
         }
       }
       // Sealed copies another tab wrote are kept as well.
-      adoptSealedWallets(stored);
-      // A wallet another tab hid while this tab still shows it without
-      // hiding: this tab holds no key to its sealed copy, so its stale entry
-      // must not replace the stored one (that would drop the hiding, or the
-      // code's check values that reveal it).
+      adoptSealedWallets(stored, lastWritten ? previous : null);
+      // A sealed copy opens only with its own code, so it is written with
+      // the check values stored next to it: this tab may still show the
+      // wallet as not hidden, or know only the code from before. Its keys
+      // are in the sealed copy.
       for (const [id, entry] of Object.entries(stored?.wallets || {})) {
         if (
-          stored?.sealed?.[id] &&
-          entry?.hideSettings &&
           payload.wallets[id] &&
-          !payload.wallets[id].hideSettings &&
-          !isWalletKeyOpen(id)
+          entry?.hideSettings &&
+          holdsStoredCopy(id, stored)
         ) {
-          payload.wallets[id] = entry;
+          payload.wallets[id] = {hideSettings: entry.hideSettings};
         }
       }
     }
@@ -348,7 +347,8 @@ export const createVaultSync = ({
   // A revealed wallet hid itself again (or was hidden): its latest keys are
   // sealed, the writes holding them settle while its wallet key is still
   // open (so they re-seal instead of dropping the sealed copy), and only then
-  // do its keys and its wallet key leave memory.
+  // do its keys and its wallet key leave memory, in one step: a wallet key
+  // left open without the keys would let the next hiding seal nothing.
   listener.startListening({
     predicate: action => HIDING_ACTIONS.includes(action?.type),
     effect: async (action, api) => {
@@ -381,10 +381,10 @@ export const createVaultSync = ({
         }
         await settle();
         api.dispatch({type: CLEAR_KEYS_ACTION, payload: {clientIds: ids}});
-        await settle();
       } finally {
         ids.forEach(closeWallet);
       }
+      await settle();
     },
   });
 

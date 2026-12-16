@@ -601,3 +601,104 @@ describe('reviewEvmTypedData', () => {
     }
   });
 });
+
+// The review (BigInt) and the signers read an integer written as "0b1" or
+// "12h" as different numbers, so only spellings both read the same are signed.
+describe('integers in typed data', () => {
+  const UINT = name => ({name, type: 'uint256'});
+  const ADDRESS = name => ({name, type: 'address'});
+  const permit = (message, domain) =>
+    JSON.stringify({
+      types: {
+        EIP712Domain: [UINT('chainId'), ADDRESS('verifyingContract')],
+        Permit: [
+          ADDRESS('owner'),
+          ADDRESS('spender'),
+          UINT('value'),
+          UINT('nonce'),
+          UINT('deadline'),
+        ],
+      },
+      primaryType: 'Permit',
+      domain: {chainId: 1, verifyingContract: TOKEN, ...domain},
+      message: {
+        owner: OWNER,
+        spender: SPENDER,
+        value: '5',
+        nonce: 0,
+        deadline: DEADLINE,
+        ...message,
+      },
+    });
+  const permit2 = amount =>
+    JSON.stringify({
+      types: {
+        EIP712Domain: [UINT('chainId')],
+        PermitBatch: [
+          {name: 'details', type: 'PermitDetails[]'},
+          ADDRESS('spender'),
+        ],
+        PermitDetails: [
+          ADDRESS('token'),
+          {name: 'amount', type: 'uint160'},
+          {name: 'expiration', type: 'uint48'},
+        ],
+      },
+      primaryType: 'PermitBatch',
+      domain: {chainId: 1},
+      message: {
+        details: [{token: TOKEN, amount, expiration: DEADLINE}],
+        spender: SPENDER,
+      },
+    });
+  const ODD = [
+    `0b${'0'.repeat(74)}1`,
+    '0o71',
+    '0X10',
+    '12h',
+    ' 12',
+    '1e3',
+    '+5',
+    '0x',
+    '',
+    1.5,
+    true,
+    ['5'],
+  ];
+
+  it.each(ODD)('refuses a permit amount written as %j', value => {
+    expect(parseEvmTypedDataParam(permit({value}))).toBeNull();
+    const review = reviewEvmTypedData(permit({value}), {chainId: 'eip155:1'});
+    expect(review.level).toBe('danger');
+    expect(review.blocked).toBe(true);
+  });
+
+  it.each(ODD)('refuses a domain chain written as %j', chainId => {
+    expect(parseEvmTypedDataParam(permit({}, {chainId}))).toBeNull();
+  });
+
+  it('refuses one inside a list of structs', () => {
+    expect(parseEvmTypedDataParam(permit2('0b1'))).toBeNull();
+    expect(parseEvmTypedDataParam(permit2('1'))).not.toBeNull();
+  });
+
+  it.each(['5', '0x5', '0xfF', '007', 5, 1e60, '-5'])(
+    'still reads an integer written as %j',
+    value => {
+      expect(parseEvmTypedDataParam(permit({value}))).not.toBeNull();
+    },
+  );
+
+  it('leaves text fields and missing values alone', () => {
+    const data = {
+      types: {
+        EIP712Domain: [],
+        Login: [{name: 'note', type: 'string'}, UINT('id')],
+      },
+      primaryType: 'Login',
+      domain: {},
+      message: {note: '0b1 12h'},
+    };
+    expect(parseEvmTypedDataParam(data)).not.toBeNull();
+  });
+});

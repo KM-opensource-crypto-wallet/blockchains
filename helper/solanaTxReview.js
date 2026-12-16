@@ -1,8 +1,8 @@
 /*
  * Review of Solana WalletConnect transactions (pure, never throws). The bytes
  * are decoded exactly as SolanaChain signs them (base64 VersionedTransaction).
- * Refused: assigning the wallet account to another program, and handing the
- * owner or close authority of a token account the wallet controls to someone
+ * Refused: assigning the wallet account to another program (also by creating
+ * an account on its address), and handing the owner or close authority of a token account the wallet controls to someone
  * else. SOL leaving the wallet (transfers, new accounts it funds, closed token
  * accounts) is shown; System instructions for the wallet that it cannot read
  * are danger. Token delegations are graded like EVM approvals; instructions
@@ -51,6 +51,15 @@ const SYSTEM_ASSIGN = 1;
 const SYSTEM_TRANSFER = 2;
 const SYSTEM_CREATE_ACCOUNT_WITH_SEED = 3;
 const SYSTEM_ADVANCE_NONCE = 4;
+const SYSTEM_CREATE_ACCOUNT_ALLOW_PREFUND = 13;
+// Instructions that make a program the owner of an account, with the index
+// of that account. Creating an account on an address that holds no SOL (13:
+// also one that does) sets its owner like Assign.
+const SYSTEM_SETS_OWNER_OF = {
+  [SYSTEM_ASSIGN]: 0,
+  [SYSTEM_CREATE_ACCOUNT]: 1,
+  [SYSTEM_CREATE_ACCOUNT_ALLOW_PREFUND]: 0,
+};
 // Instructions the review reads itself; any other System instruction that
 // names the wallet is shown as one it cannot read.
 const SYSTEM_READ = [
@@ -206,11 +215,8 @@ const takeoverOf = (ix, wallet) => {
   if (
     ix.program === SYSTEM_PROGRAM &&
     ix.data.length >= 4 &&
-    ix.data[0] === SYSTEM_ASSIGN &&
-    ix.data[1] === 0 &&
-    ix.data[2] === 0 &&
-    ix.data[3] === 0 &&
-    ix.accounts[0] === wallet
+    readU32(ix.data, 0) in SYSTEM_SETS_OWNER_OF &&
+    ix.accounts[SYSTEM_SETS_OWNER_OF[readU32(ix.data, 0)]] === wallet
   ) {
     return 'This request assigns your wallet account to another program, which would take control of it.';
   }

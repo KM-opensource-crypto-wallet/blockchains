@@ -39,7 +39,14 @@ jest.mock('security/secureStore', () => {
   const writes = [];
   // `failSets`: how many upcoming writes of `failSetKey` should throw;
   // `failGets` likewise for reads of `failGetKey`.
-  const state = {failSetKey: null, failSets: 0, failGetKey: null, failGets: 0};
+  // `setDelayMs`: how long each write takes.
+  const state = {
+    failSetKey: null,
+    failSets: 0,
+    failGetKey: null,
+    failGets: 0,
+    setDelayMs: 0,
+  };
   return {
     capabilities: {biometric: false},
     __items: items,
@@ -52,6 +59,7 @@ jest.mock('security/secureStore', () => {
       state.failSets = 0;
       state.failGetKey = null;
       state.failGets = 0;
+      state.setDelayMs = 0;
     },
     get: async key => {
       if (state.failGets > 0 && key === state.failGetKey) {
@@ -64,6 +72,9 @@ jest.mock('security/secureStore', () => {
       if (state.failSets > 0 && key === state.failSetKey) {
         state.failSets -= 1;
         throw new Error('secure store write failed');
+      }
+      if (state.setDelayMs) {
+        await new Promise(resolve => setTimeout(resolve, state.setDelayMs));
       }
       writes.push(key);
       items.set(key, value);
@@ -316,6 +327,51 @@ describe('hidden wallet keys', () => {
     loadSealedWallets(stored);
     const again = await openWallet('b', '4321');
     expect(again.coins.tron_TRX.privateKey).toBe(HEX(9));
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('a second hiding action while the first one still saves keeps the sealed keys', async () => {
+    await hide();
+    await openWallet('b', '4321');
+    const {hideSettings} = store.getState().wallets.allWallets[1];
+    store.dispatch(
+      wallets.actions.setWallets([shown, {...secret, hideSettings}]),
+    );
+    store.dispatch(
+      wallets.actions.setWalletRevealed({clientId: 'b', isHidden: false}),
+    );
+    await flushAll(sync);
+
+    // The user opens another wallet, then taps again as soon as the hidden
+    // wallet's keys have left memory, while the vault is still being written.
+    secureStore.__state.setDelayMs = 20;
+    store.dispatch(
+      wallets.actions.setWalletRevealed({clientId: 'b', isHidden: true}),
+    );
+    while (store.getState().wallets.allWallets[1].privateKey) {
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    store.dispatch({type: 'wallets/setCurrentWalletClientId', payload: 'a'});
+    await flushAll(sync);
+    // Any later change of a key writes the vault again.
+    store.dispatch(
+      wallets.actions.setCoinKey({
+        clientId: 'a',
+        coin: {
+          chain_name: 'tron',
+          symbol: 'TRX',
+          address: 'T1',
+          privateKey: HEX(9),
+        },
+      }),
+    );
+    await flushAll(sync);
+
+    const stored = await vault.readSecrets();
+    resetHiddenWalletVault();
+    loadSealedWallets(stored);
+    const opened = await openWallet('b', '4321');
+    expect(opened.privateKey).toBe(HEX(7));
     expect(onError).not.toHaveBeenCalled();
   });
 });

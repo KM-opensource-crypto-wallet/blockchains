@@ -3,7 +3,8 @@
  * SetRegularKey that sets a key and SignerListSet that adds signers, both of
  * which let another key sign for the account. AccountDelete (sends the whole
  * balance away), NFT offers (the price is not checked) and any type outside
- * KNOWN_TYPES are danger. Payments, DEX offers and trust lines are summarised.
+ * KNOWN_TYPES are danger. Payments, DEX offers and trust lines are summarised;
+ * AMM deposits and burning an NFT are summarised with a warning.
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -196,6 +197,10 @@ const feeDropsOf = tx => {
     : null;
 };
 
+// An issued currency is identified by its code and its issuer.
+const describeAsset = asset =>
+  `${asset?.currency}${asset?.issuer ? ` (issuer ${asset.issuer})` : ''}`;
+
 const describeAmount = amount => {
   if (typeof amount === 'string') {
     const drops = BigInt(amount);
@@ -205,9 +210,7 @@ const describeAmount = amount => {
       .replace(/0+$/, '');
     return `${drops / 1000000n}${fraction ? `.${fraction}` : ''} XRP`;
   }
-  // An issued currency is identified by its code and its issuer.
-  const issuer = amount?.issuer ? ` (issuer ${amount.issuer})` : '';
-  return `${amount?.value} ${amount?.currency}${issuer}`;
+  return `${amount?.value} ${describeAsset(amount)}`;
 };
 
 export const reviewXrplRequest = signTypeData => {
@@ -320,6 +323,32 @@ export const reviewXrplRequest = signTypeData => {
           value: describeAmount(tx.LimitAmount),
         });
       }
+    } else if (type === 'AMMDeposit') {
+      const amounts = [tx.Amount, tx.Amount2].filter(
+        amount => amount !== undefined,
+      );
+      if (amounts.length) {
+        result.rows.push({
+          label: 'Deposits up to',
+          value: amounts.map(describeAmount).join(' and '),
+        });
+        raise(
+          'warn',
+          'This puts your funds into a liquidity pool. What you can take out later can be worth less.',
+        );
+      } else {
+        raise(
+          'danger',
+          'This puts your funds into a liquidity pool and does not say how much.',
+        );
+      }
+      result.rows.push({
+        label: 'Pool',
+        value: `${describeAsset(tx.Asset)} / ${describeAsset(tx.Asset2)}`,
+      });
+    } else if (type === 'NFTokenBurn') {
+      result.rows.push({label: 'NFT', value: String(tx.NFTokenID)});
+      raise('warn', 'This destroys this NFT. It cannot be brought back.');
     } else if (NFT_OFFER_TYPES.includes(type)) {
       if (tx.NFTokenID) {
         result.rows.push({label: 'NFT', value: String(tx.NFTokenID)});

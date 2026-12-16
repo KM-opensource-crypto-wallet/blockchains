@@ -158,6 +158,12 @@ const readParams = url => {
 const MAX_DECODES = 4;
 const UNREADABLE = Symbol('unreadable');
 
+// A browser drops tabs and line breaks from a link before it reads it, so
+// `%7<tab>7` is `%77` there and something else here: a link or a value with a
+// control character in any reading is not checked but refused.
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
+
 // An encoded `%`, `?`, `#`, `&` or `=`: what is left of a link or a query
 // after it was encoded once more than it was read.
 const ENCODED_DELIMITER = /%(?:25|3f|23|26|3d)/i;
@@ -170,12 +176,15 @@ const ENCODED_DELIMITER = /%(?:25|3f|23|26|3d)/i;
  * delimiter is left in it: the page that opens an inner link may decode it
  * once more, so encoding a link (or part of its query) more than once does
  * not hide it. UNREADABLE when it is still encoded after MAX_DECODES more
- * decodes.
+ * decodes, or has a control character in it.
  */
 const readLinks = value => {
   const links = [];
   let text = value.trim();
   for (let round = 0; ; round++) {
+    if (CONTROL_CHARACTER.test(text)) {
+      return UNREADABLE;
+    }
     if (/[?#]/.test(text)) {
       links.push(text);
     }
@@ -291,7 +300,8 @@ export const getBuyLinkProblem = (url, walletAddress, deliveryAddress) => {
   ) {
     return BUY_LINK_PROBLEMS.ADDRESS_MISMATCH;
   }
-  return deliversToUser(url.trim(), walletAddress, 0)
+  return !CONTROL_CHARACTER.test(url.trim()) &&
+    deliversToUser(url.trim(), walletAddress, 0)
     ? null
     : BUY_LINK_PROBLEMS.ADDRESS_MISMATCH;
 };

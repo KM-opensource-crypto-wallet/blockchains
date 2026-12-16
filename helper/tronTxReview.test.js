@@ -5,7 +5,9 @@
  *   npx jest dok-wallet-blockchain-networks/helper/tronTxReview.test.js
  */
 import {
+  getTronHiddenCallReason,
   getTronTakeoverReason,
+  readTronAmount,
   readTronCallData,
   reviewTronTransaction,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
@@ -191,5 +193,141 @@ describe('reviewTronTransaction fee limit', () => {
     const unreadable = withLimit('lots');
     expect(row(unreadable, 'Fee limit')).toBe('Unknown');
     expect(unreadable.level).toBe('danger');
+  });
+});
+
+// TronWeb signs sha3(function_selector) + parameter when `data` is empty, and
+// always fills in `data` itself: only a hand-made request leaves it out.
+describe('a contract call given without its data', () => {
+  const hidden = value =>
+    tx('TriggerSmartContract', {
+      owner_address: OWNER_HEX,
+      contract_address: CONTRACT_HEX,
+      function_selector: 'transfer(address,uint256)',
+      parameter: word('22'.repeat(20)) + word('64'),
+      ...value,
+    });
+
+  it.each([undefined, '', null])('is refused (data %j)', data => {
+    const review = reviewTronTransaction(hidden({data}));
+    expect(review.blocked).toBe(true);
+    expect(review.level).toBe('danger');
+    expect(getTronHiddenCallReason(hidden({data}))).toMatch(/cannot show/);
+  });
+
+  it('is not refused when the data is there: TronWeb signs the data', () => {
+    const t = hidden({data: 'a9059cbb' + word('22'.repeat(20)) + word('64')});
+    expect(getTronHiddenCallReason(t)).toBeNull();
+    expect(reviewTronTransaction(t).blocked).toBe(false);
+  });
+
+  it('leaves a call that only sends TRX alone', () => {
+    const t = tx('TriggerSmartContract', {
+      owner_address: OWNER_HEX,
+      contract_address: CONTRACT_HEX,
+      call_value: 5,
+    });
+    expect(getTronHiddenCallReason(t)).toBeNull();
+    expect(getTronHiddenCallReason(undefined)).toBeNull();
+  });
+});
+
+describe('Tron amounts', () => {
+  it.each([
+    [undefined, 0n],
+    [5, 5n],
+    ['5', 5n],
+    [1e17, 10n ** 17n],
+  ])('reads %j', (value, expected) => {
+    expect(readTronAmount(value)).toBe(expected);
+  });
+
+  it.each([
+    '1e9',
+    '0x10',
+    '5 ',
+    '-5',
+    -5,
+    1.5,
+    '9223372036854775808',
+    {},
+    true,
+  ])('does not read %j', value => {
+    expect(readTronAmount(value)).toBeNull();
+  });
+
+  it.each([
+    ['TransferContract', {amount: '1e9'}],
+    ['TransferAssetContract', {amount: '1e9', asset_name: '1002000'}],
+    ['TriggerSmartContract', {call_value: '1e9'}],
+    ['FreezeBalanceV2Contract', {frozen_balance: '1e9'}],
+  ])('marks a %s whose amount it cannot read as danger', (type, value) => {
+    expect(
+      reviewTronTransaction(
+        tx(type, {
+          owner_address: OWNER_HEX,
+          to_address: OTHER_HEX,
+          contract_address: CONTRACT_HEX,
+          ...value,
+        }),
+      ).level,
+    ).toBe('danger');
+  });
+});
+
+describe('staking and delegation rows', () => {
+  it('shows what a delegation lends, to whom and for how long', () => {
+    const review = reviewTronTransaction(
+      tx('DelegateResourceContract', {
+        owner_address: OWNER_HEX,
+        receiver_address: OTHER_HEX,
+        balance: 1000000000,
+        resource: 'ENERGY',
+        lock: true,
+        lock_period: 864000,
+      }),
+    );
+    expect(row(review, 'Amount')).toBe('1000 TRX');
+    expect(row(review, 'Resource')).toBe('ENERGY');
+    expect(row(review, 'Receiver')).toMatch(/^T[1-9A-HJ-NP-Za-km-z]{33}$/);
+    expect(row(review, 'Locked for')).toBe('864000 blocks (about 30 days)');
+    expect(review.level).toBe('warn');
+    expect(review.reasons.join(' ')).toMatch(/lends/i);
+  });
+
+  it('shows the default lock when the request names none', () => {
+    const review = reviewTronTransaction(
+      tx('DelegateResourceContract', {
+        owner_address: OWNER_HEX,
+        receiver_address: OTHER_HEX,
+        balance: 1000000,
+        lock: true,
+      }),
+    );
+    expect(row(review, 'Locked for')).toBe('86400 blocks (about 3 days)');
+    expect(row(review, 'Resource')).toBe('BANDWIDTH');
+  });
+
+  it.each([
+    ['FreezeBalanceV2Contract', {frozen_balance: 2500000}],
+    ['UnfreezeBalanceV2Contract', {unfreeze_balance: 2500000}],
+    ['UnDelegateResourceContract', {balance: 2500000}],
+  ])('shows the amount of a %s without a warning', (type, value) => {
+    const review = reviewTronTransaction(
+      tx(type, {owner_address: OWNER_HEX, ...value}),
+    );
+    expect(row(review, 'Amount')).toBe('2.5 TRX');
+    expect(row(review, 'Locked for')).toBeUndefined();
+    expect(review.level).toBe('none');
+  });
+
+  it('shows each vote', () => {
+    const review = reviewTronTransaction(
+      tx('VoteWitnessContract', {
+        owner_address: OWNER_HEX,
+        votes: [{vote_address: OTHER_HEX, vote_count: 7}],
+      }),
+    );
+    expect(row(review, 'Votes')).toMatch(/^7 for T/);
   });
 });

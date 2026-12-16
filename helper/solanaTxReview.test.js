@@ -254,6 +254,50 @@ describe('reviewSolanaRequest', () => {
     expect(getSolanaTakeoverReason(tx, WALLET)).toMatch(/assigns your wallet/);
   });
 
+  // Creating an account on the wallet's own address makes another program its
+  // owner, the same as Assign. It works while the wallet holds no SOL;
+  // CreateAccountAllowPrefund (13: new account first) also when it does.
+  it('blocks creating an account on the wallet address', () => {
+    const create = SystemProgram.createAccount({
+      fromPubkey: other,
+      newAccountPubkey: wallet.publicKey,
+      lamports: 1,
+      space: 0,
+      programId: other,
+    });
+    const allowPrefund = new TransactionInstruction({
+      programId: SystemProgram.programId,
+      keys: [
+        {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+        {pubkey: other, isSigner: true, isWritable: true},
+      ],
+      data: Buffer.concat([Buffer.from([13]), create.data.subarray(1)]),
+    });
+    for (const instruction of [create, allowPrefund]) {
+      const tx = txBase64([instruction]);
+      const r = reviewSolanaRequest({transaction: tx}, WALLET);
+      expect(r.blocked).toBe(true);
+      expect(r.level).toBe('danger');
+      expect(getSolanaTakeoverReason(tx, WALLET)).toMatch(
+        /assigns your wallet/,
+      );
+    }
+  });
+
+  it('does not block creating an account on another address', () => {
+    const tx = txBase64([
+      new TransactionInstruction({
+        programId: SystemProgram.programId,
+        keys: [
+          {pubkey: other, isSigner: true, isWritable: true},
+          {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+        ],
+        data: Buffer.alloc(52, 0).fill(13, 0, 1),
+      }),
+    ]);
+    expect(getSolanaTakeoverReason(tx, WALLET)).toBeNull();
+  });
+
   it.each([AuthorityType.AccountOwner, AuthorityType.CloseAccount])(
     'blocks handing a token account authority (%s) to someone else',
     authorityType => {

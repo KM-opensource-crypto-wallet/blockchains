@@ -4348,6 +4348,10 @@ export const walletsSlice = createSlice({
         return;
       }
       const currentWallet = getWalletByClientId(state, clientId);
+      // Hidden since the refresh started: these coins still carry its keys.
+      if (currentWallet?.hideSettings?.isHidden) {
+        return;
+      }
       if (Array.isArray(coinData) && currentWallet) {
         // A refresh that started before repairKnownBadContracts (e.g. an
         // interval running behind the lock screen) returns snapshots with the
@@ -4415,7 +4419,8 @@ export const walletsSlice = createSlice({
         const currentWallet = payload?.walletClientId
           ? getWalletByClientId(state, payload.walletClientId)
           : getCurrentWallet(state);
-        if (!currentWallet) {
+        // Hidden since the refresh started: see refreshCoins.fulfilled.
+        if (!currentWallet || currentWallet.hideSettings?.isHidden) {
           return;
         }
         const allCoins = Array.isArray(currentWallet.coins)
@@ -4561,6 +4566,19 @@ export const walletsSlice = createSlice({
     });
     builder.addCase(createWallet.fulfilled, (state, {payload}) => {
       const newStoreWallet = payload?.newStoreWallet;
+      // A wallet rebuilt under its own id twice at once (two taps on a
+      // restored hidden wallet): the first one stays, with what the user has
+      // done to it since.
+      if (
+        !payload?.replace &&
+        state.allWallets.some(
+          wallet =>
+            wallet?.clientId === newStoreWallet.clientId &&
+            !wallet.isHiddenPlaceholder,
+        )
+      ) {
+        return;
+      }
       const isFromImportWallet = payload?.isFromImportWallet;
       const privateKey = payload?.privateKey;
       const address = payload?.address;

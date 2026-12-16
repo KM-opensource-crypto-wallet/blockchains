@@ -20,6 +20,9 @@ import {reviewTronTransaction} from 'dok-wallet-blockchain-networks/helper/tronT
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 
 const CHAIN = 'eip155:56';
+// A site can make a preview fail on purpose, so it is never stated as certain.
+const REVERTED_NOTE =
+  'This transaction fails in the preview, but it could still go through when it is sent. You pay the network fee either way.';
 const FROM = '0x8894E0a0c962CB723c1976a4421c95949bE2D4E3';
 const TO = '0x2222222222222222222222222222222222222222';
 const SPENDER = '0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af';
@@ -685,7 +688,7 @@ describe('assets from a simulation', () => {
     ).toMatchObject({
       state: 'ready',
       items: [],
-      note: 'This transaction would fail. You would still pay the network fee.',
+      note: REVERTED_NOTE,
     });
     // The preview reads balances only: it never says the request is
     // harmless.
@@ -1758,5 +1761,149 @@ describe('Solana network fee', () => {
       note: 'Could not be worked out',
     });
     expect(solanaView(failed).warning.level).toBe('none');
+  });
+});
+
+describe('a preview that fails', () => {
+  const failed = {
+    requestId: 7,
+    state: 'ready',
+    result: {status: 'reverted', error: 'x', changes: []},
+    tokenMeta: {},
+  };
+  const fromRequest =
+    'From the request, not simulated. Other tokens may also move.';
+
+  it('keeps the coin a contract creation sends on the card and in Details', () => {
+    const view = txView(
+      {data: '0x6001600055', value: '0x8ac7230489e80000'},
+      {simulation: failed},
+    );
+    expect(view.assets).toMatchObject({
+      state: 'ready',
+      simulated: false,
+      note: `${REVERTED_NOTE} ${fromRequest}`,
+    });
+    expect(view.assets.items).toHaveLength(1);
+    expect(view.assets.items[0]).toMatchObject({
+      direction: 'out',
+      amount: '10',
+      symbol: 'BNB',
+    });
+    expect(find(view.details.first, 'Value')).toMatchObject({
+      value: expect.stringContaining('10'),
+    });
+  });
+
+  it('keeps a token transfer on the card', () => {
+    const view = txView(
+      {to: USDT, data: erc20.encodeFunctionData('transfer', [TO, 5n])},
+      {simulation: failed},
+    );
+    expect(view.assets.items[0]).toMatchObject({
+      direction: 'out',
+      symbol: 'USDT',
+    });
+  });
+
+  it('is not used as a reason to trust a call the wallet cannot read', () => {
+    const view = txView({to: FAKE, data: '0x3593564c00'}, {simulation: failed});
+    expect(view.warning.reasons).toContain(UNDECODABLE_CALLDATA_WARNING);
+  });
+
+  const tronView = (contract, simulation = failed) => {
+    const signTypeData = {visible: true, raw_data: {contract: [contract]}};
+    return buildWalletConnectRequestView({
+      ...base,
+      chainId: 'tron:0x2b6653dc',
+      nativeCoin: {
+        chain_name: 'tron',
+        chain_symbol: 'TRX',
+        symbol: 'TRX',
+        type: 'coin',
+        decimal: 6,
+        address: 'TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G',
+      },
+      coins: [],
+      method: 'tron_signTransaction',
+      signTypeData,
+      requestReview: reviewTronTransaction(signTypeData),
+      simulation,
+    });
+  };
+
+  it('keeps a TRC-10 send on the card', () => {
+    const view = tronView({
+      type: 'TransferAssetContract',
+      parameter: {
+        value: {
+          owner_address: 'TNXoiAJ3dct8Fjg4M9fkLFh9S2v9TXc32G',
+          to_address: 'TBXSw8fM4jpQkGc6zZjsVABFpVN7UvXPdV',
+          asset_name: '1002000',
+          amount: 5,
+        },
+      },
+    });
+    expect(view.assets.items[0]).toMatchObject({
+      direction: 'out',
+      amount: '5 (raw)',
+      symbol: '1002000',
+    });
+  });
+
+  const solanaView = result =>
+    buildWalletConnectRequestView({
+      ...base,
+      chainId: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+      nativeCoin: {
+        chain_name: 'solana',
+        chain_symbol: 'SOL',
+        symbol: 'SOL',
+        type: 'coin',
+        decimal: 9,
+        currencyRate: '100',
+      },
+      coins: [],
+      method: 'solana_signAllTransactions',
+      requestReview: {level: 'none', reasons: [], rows: []},
+      simulation: {...failed, result},
+    });
+
+  it('shows what the other Solana transactions take beside one that fails', () => {
+    const view = solanaView({
+      status: 'success',
+      error: null,
+      changes: [
+        {asset: {type: 'native', contract: null}, delta: '-50000000000'},
+      ],
+      failed: [2],
+    });
+    expect(view.assets.items[0]).toMatchObject({
+      direction: 'out',
+      amount: '50',
+    });
+    expect(view.assets.note).toBe(
+      'Transaction 2 fails in the preview, but it could still go through when it is sent.',
+    );
+  });
+
+  it('names staked SOL apart from the SOL in the wallet', () => {
+    const view = solanaView({
+      status: 'success',
+      error: null,
+      changes: [
+        {
+          asset: {type: 'stake', contract: null, decimals: 9},
+          delta: '-7000000000',
+        },
+      ],
+    });
+    expect(view.assets.items[0]).toMatchObject({
+      direction: 'out',
+      amount: '7',
+      symbol: 'staked SOL',
+      fiat: '$700.00',
+      verified: true,
+    });
   });
 });

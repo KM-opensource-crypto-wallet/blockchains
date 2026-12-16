@@ -407,22 +407,82 @@ describe('parseSolanaSimulation', () => {
     expect(changes[1].delta).toBe((-pre).toString());
   });
 
-  it('sums several transactions and reports a failed one', () => {
+  it('keeps the changes of the transactions that work beside one that fails', () => {
     const ok = solanaItem(solUsdc);
+    const failed = {...ok, err: {InstructionError: [1, {Custom: 1}]}};
     expect(
       parseSolanaSimulation([ok, ok], {account: SOL_SENDER}).changes[1].delta,
     ).toBe('-2000000');
+    const alone = parseSolanaSimulation([ok], {account: SOL_SENDER});
+    expect(parseSolanaSimulation([ok, failed], {account: SOL_SENDER})).toEqual({
+      ...alone,
+      failed: [2],
+    });
+    expect(parseSolanaSimulation([failed, ok], {account: SOL_SENDER})).toEqual({
+      ...alone,
+      failed: [1],
+    });
+  });
+
+  it('is reverted only when every transaction fails', () => {
+    const failed = {
+      ...solanaItem(solUsdc),
+      err: {InstructionError: [1, {Custom: 1}]},
+    };
     expect(
-      parseSolanaSimulation(
-        [ok, {...ok, err: {InstructionError: [1, {Custom: 1}]}}],
-        {
-          account: SOL_SENDER,
-        },
-      ),
+      parseSolanaSimulation([failed, failed], {account: SOL_SENDER}),
     ).toEqual({
       status: 'reverted',
       error: '{"InstructionError":[1,{"Custom":1}]}',
       changes: [],
+    });
+  });
+
+  describe('staked SOL', () => {
+    const OTHER = '5zePrh5CYemC3TrpkvELrfPhG96V5d5mmRcivRkDUrSb';
+    const wallet = lamports => ({lamports, owner: '1'.repeat(32), data: ['']});
+    const stake = (lamports, withdrawer = SOL_SENDER) => ({
+      lamports,
+      owner: 'Stake11111111111111111111111111111111111111',
+      data: {
+        program: 'stake',
+        parsed: {
+          type: 'delegated',
+          info: {meta: {authorized: {staker: withdrawer, withdrawer}}},
+        },
+      },
+    });
+    const changesOf = (pre, post) =>
+      parseSolanaSimulation(
+        [{addresses: [SOL_SENDER, OTHER], pre, post, err: null}],
+        {account: SOL_SENDER},
+      ).changes;
+    const STAKED = {type: 'stake', contract: null, decimals: 9};
+    const NATIVE = {type: 'native', contract: null};
+
+    it('counts stake withdrawn to someone else as leaving', () => {
+      expect(changesOf([wallet(10), stake(700)], [wallet(10), null])).toEqual([
+        {asset: STAKED, delta: '-700'},
+      ]);
+    });
+
+    it('counts the right to withdraw given away as the whole stake leaving', () => {
+      expect(
+        changesOf([wallet(10), stake(700)], [wallet(10), stake(700, OTHER)]),
+      ).toEqual([{asset: STAKED, delta: '-700'}]);
+    });
+
+    it('shows SOL that is staked as moved, not lost', () => {
+      expect(changesOf([wallet(710), null], [wallet(10), stake(700)])).toEqual([
+        {asset: NATIVE, delta: '-700'},
+        {asset: STAKED, delta: '700'},
+      ]);
+    });
+
+    it('ignores a stake account of another wallet', () => {
+      expect(
+        changesOf([wallet(10), stake(700, OTHER)], [wallet(10), null]),
+      ).toEqual([]);
     });
   });
 
@@ -600,5 +660,55 @@ describe('parseTronSimulation', () => {
       error: null,
       changes: [],
     });
+  });
+});
+
+describe('parseTronSimulation answers that are not a run of the call', () => {
+  const request = amount => ({
+    visible: true,
+    raw_data: {
+      contract: [
+        {
+          type: 'TransferAssetContract',
+          parameter: {
+            value: {
+              owner_address: TRON_SENDER,
+              to_address: TRON_UNWRAPPER,
+              asset_name: '1002000',
+              amount,
+            },
+          },
+        },
+      ],
+    },
+  });
+
+  // The node refused the question (a wrong address form, say), so it says
+  // nothing about the transaction.
+  it('does not call a refused question a failed transaction', () => {
+    expect(
+      parseTronSimulation(
+        {result: {code: 'OTHER_ERROR', message: '4e6f20636f6e7472616374'}},
+        {
+          account: TRON_SENDER,
+          transaction: tronTrigger(tronUsdt.request),
+        },
+      ).status,
+    ).toBe('unreadable');
+  });
+
+  it('never reports an amount it cannot read as nothing moved', () => {
+    expect(
+      parseTronSimulation(null, {
+        account: TRON_SENDER,
+        transaction: request('1e9'),
+      }).status,
+    ).toBe('unreadable');
+    expect(
+      parseTronSimulation(null, {
+        account: TRON_SENDER,
+        transaction: request('5'),
+      }).changes,
+    ).toEqual([{asset: {type: 'trc10', contract: '1002000'}, delta: '-5'}]);
   });
 });

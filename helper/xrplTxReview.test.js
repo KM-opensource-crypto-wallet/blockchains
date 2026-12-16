@@ -175,6 +175,46 @@ describe('reviewXrplRequest', () => {
     expect(accept.blocked).toBe(false);
   });
 
+  it('shows what an AMM deposit puts into which pool, with a warning', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'AMMDeposit',
+        Asset: {currency: 'XRP'},
+        Asset2: {currency: 'USD', issuer: OTHER},
+        Amount: '50000000000',
+        Amount2: {currency: 'USD', value: '10', issuer: OTHER},
+      }),
+    );
+    expect(row(r, 'Deposits up to')).toBe(
+      `50000 XRP and 10 USD (issuer ${OTHER})`,
+    );
+    expect(row(r, 'Pool')).toBe(`XRP / USD (issuer ${OTHER})`);
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/liquidity pool/);
+  });
+
+  it('marks an AMM deposit that names no amount as danger', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'AMMDeposit',
+        Asset: {currency: 'XRP'},
+        Asset2: {currency: 'USD', issuer: OTHER},
+        LPTokenOut: {currency: '03AB', value: '100', issuer: OTHER},
+      }),
+    );
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/does not say how much/);
+  });
+
+  it('shows which NFT a burn destroys, with a warning', () => {
+    const r = reviewXrplRequest(
+      request({TransactionType: 'NFTokenBurn', NFTokenID: 'AB12'}),
+    );
+    expect(row(r, 'NFT')).toBe('AB12');
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/destroys this NFT/);
+  });
+
   it('marks a transaction type the wallet does not check as danger', () => {
     const r = reviewXrplRequest(
       request({TransactionType: 'PaymentChannelCreate', Amount: '1000000'}),

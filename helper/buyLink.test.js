@@ -233,6 +233,39 @@ describe('getBuyLinkProblem', () => {
       );
     });
 
+    // A browser drops tabs and line breaks from a link before it reads it, so
+    // `%7<tab>7` becomes `%77` (w) there.
+    const broken = char =>
+      [...'walletAddress']
+        .map(letter => {
+          const hex = letter.charCodeAt(0).toString(16);
+          return `%${hex[0]}${char}${hex[1]}`;
+        })
+        .join('');
+    it.each([
+      ['tab', '\t'],
+      ['line feed', '\n'],
+      ['carriage return', '\r'],
+    ])('refuses a link with a %s hidden in it', (_, char) => {
+      const inner = `https://global.transak.com/?apiKey=k&${broken(
+        char,
+      )}=${OTHER}`;
+      for (const url of [
+        `https://dokwallet.com/buy-tk?url=${enc(inner)}`,
+        `https://dokwallet.com/buy-tk?url=${enc(enc(inner))}`,
+        `https://buy.moonpay.com/?walletAddress=${MINE}&${broken(
+          char,
+        )}=${OTHER}`,
+      ]) {
+        // What the browser makes of it: it would deliver to the other address.
+        const opened = new URL(url);
+        expect(getBuyLinkProblem(opened.href, MINE)).not.toBeNull();
+        expect(getBuyLinkProblem(url, MINE)).toBe(
+          BUY_LINK_PROBLEMS.ADDRESS_MISMATCH,
+        );
+      }
+    });
+
     it('still opens such inner links when they deliver to the user', () => {
       for (const inner of [
         `https:/global.transak.com/?walletAddress=${MINE}`,

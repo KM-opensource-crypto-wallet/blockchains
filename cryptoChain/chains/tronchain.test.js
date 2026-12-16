@@ -332,6 +332,42 @@ describe('TronChain', () => {
       },
     );
 
+    it.each(['signRawTransaction', 'sendRawTransaction'])(
+      '%s refuses a contract call given without its data',
+      async method => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        const error = await instance[method]({
+          payload: {
+            transactionData: {
+              ...permissionUpdate,
+              raw_data: {
+                contract: [
+                  {
+                    type: 'TriggerSmartContract',
+                    parameter: {
+                      value: {
+                        owner_address: '41' + '11'.repeat(20),
+                        contract_address: '41' + '33'.repeat(20),
+                        function_selector: 'transfer(address,uint256)',
+                        parameter: '0'.repeat(128),
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+          privateKey: 'aa'.repeat(32),
+        }).then(
+          () => null,
+          e => e,
+        );
+        expect(String(error?.message ?? error)).toMatch(/cannot show/);
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        console.error.mockRestore();
+      },
+    );
+
     it('still signs an ordinary transfer', async () => {
       const result = await instance.signRawTransaction({
         payload: {transactionData: transfer},

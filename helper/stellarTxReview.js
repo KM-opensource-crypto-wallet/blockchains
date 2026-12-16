@@ -80,8 +80,19 @@ export const getStellarTakeoverReason = transaction =>
     ? 'This request changes who can sign for your Stellar account.'
     : null;
 
-const assetName = asset =>
-  !asset || asset.isNative?.() ? 'XLM' : asset.code ?? String(asset);
+// Anyone can issue an asset with any code: the issuer tells them apart.
+const assetName = asset => {
+  if (!asset || asset.isNative?.()) {
+    return 'XLM';
+  }
+  return asset.code ? `${asset.code} (issuer ${asset.issuer})` : String(asset);
+};
+
+// Who a path payment pays: the paying account itself when it is a swap.
+const receiverOf = (op, transaction) => {
+  const source = (transaction?.innerTransaction ?? transaction)?.source;
+  return op.destination === (op.source ?? source) ? 'You get' : 'Receiver gets';
+};
 
 const shortId = id => {
   const text = String(id ?? '');
@@ -169,6 +180,10 @@ export const reviewStellarTransaction = xdr => {
             op.destination
           }`,
         });
+        result.rows.push({
+          label: `${receiverOf(op, transaction)} at least`,
+          value: `${op.destMin} ${assetName(op.destAsset)}`,
+        });
         break;
       case 'pathPaymentStrictReceive':
         result.rows.push({
@@ -176,6 +191,10 @@ export const reviewStellarTransaction = xdr => {
           value: `${op.sendMax} ${assetName(op.sendAsset)} to ${
             op.destination
           }`,
+        });
+        result.rows.push({
+          label: receiverOf(op, transaction),
+          value: `${op.destAmount} ${assetName(op.destAsset)}`,
         });
         break;
       case 'createAccount':

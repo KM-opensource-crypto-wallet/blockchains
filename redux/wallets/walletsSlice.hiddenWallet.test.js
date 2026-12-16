@@ -52,8 +52,11 @@ import {configureStore} from '@reduxjs/toolkit';
 import {
   addHiddenWalletPlaceholders,
   hideWalletWithCode,
+  refreshCoins,
+  refreshCurrentCoin,
   rehideWalletsOnBackground,
   revealHiddenWallet,
+  setWalletRevealed,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {
@@ -209,6 +212,103 @@ describe('hidden wallet thunks', () => {
     // Still sealed with its code, and its key open while revealed.
     expect(isWalletSealed('h')).toBe(true);
     expect(isWalletKeyOpen('h')).toBe(true);
+  });
+
+  it('a restored hidden wallet opened twice while it is rebuilt is listed once', async () => {
+    const hideSettings = await checkValues('abcde');
+    await sealWallet('h', KEY_ENTRY, 'abcde');
+    closeWallet('h');
+    const ethereum = {
+      _id: 'eth',
+      chain_name: 'ethereum',
+      symbol: 'ETH',
+      type: 'coin',
+    };
+    const answers = [];
+    fetchCoinByChainAPI.mockImplementation(
+      () => new Promise(resolve => answers.push(() => resolve(ethereum))),
+    );
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+    ]);
+    store.dispatch(
+      addHiddenWalletPlaceholders({wallets: [{clientId: 'h', hideSettings}]}),
+    );
+    const reveal = () =>
+      store.dispatch(revealHiddenWallet({clientId: 'h', code: 'abcde'}));
+    const taps = [reveal(), reveal()];
+    while (answers.length < 2) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    answers[0]();
+    await taps[0];
+    // The wallet is hidden again before the second rebuild is done.
+    store.dispatch(setWalletRevealed({clientId: 'h', isHidden: true}));
+    answers[1]();
+    await taps[1];
+    fetchCoinByChainAPI.mockReset();
+
+    const listed = store
+      .getState()
+      .wallets.allWallets.filter(wallet => wallet.clientId === 'h');
+    expect(listed).toHaveLength(1);
+    expect(listed[0].isHiddenPlaceholder).toBeUndefined();
+    // What the user did after the first one stays: it is hidden.
+    expect(listed[0].hideSettings.isHidden).toBe(true);
+  });
+
+  describe('a balance refresh that ends after its wallet was hidden', () => {
+    const HIDDEN_COIN = {
+      _id: 'eth',
+      chain_name: 'ethereum',
+      symbol: 'ETH',
+      address: '0xb',
+    };
+    const REFRESHED = {...HIDDEN_COIN, privateKey: HEX, totalAmount: '5'};
+    const stateWith = async isHidden => ({
+      ...walletsSlice.reducer(undefined, {type: '@@init'}),
+      allWallets: [
+        {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+        {
+          clientId: 'b',
+          walletName: 'Savings',
+          coins: [HIDDEN_COIN],
+          hideSettings: {...(await checkValues('code12')), isHidden},
+        },
+      ],
+      currentWalletClientId: 'a',
+    });
+    const refreshes = [
+      refreshCoins.fulfilled(
+        {coinData: [REFRESHED], currentWalletClientId: 'b'},
+        'r1',
+        undefined,
+      ),
+      refreshCurrentCoin.fulfilled(
+        {updatedCurrentCoin: REFRESHED, walletClientId: 'b'},
+        'r2',
+        undefined,
+      ),
+    ];
+
+    it.each(refreshes.map(action => [action.type, action]))(
+      '%s does not put its keys back into memory',
+      async (_, action) => {
+        const state = await stateWith(true);
+        const after = walletsSlice.reducer(state, action);
+        expect(after.allWallets[1].coins).toEqual([HIDDEN_COIN]);
+        expect(JSON.stringify(after.allWallets)).not.toContain(HEX);
+      },
+    );
+
+    it.each(refreshes.map(action => [action.type, action]))(
+      '%s still updates a wallet that is shown',
+      async (_, action) => {
+        const state = await stateWith(false);
+        const after = walletsSlice.reducer(state, action);
+        expect(after.allWallets[1].coins[0].totalAmount).toBe('5');
+      },
+    );
   });
 
   it('keeps a restored hidden wallet when rebuilding it fails', async () => {

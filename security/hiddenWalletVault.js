@@ -141,16 +141,21 @@ export const rewrapWallet = async (clientId, code) => {
   return true;
 };
 
-/** Re-seals the latest entry of a revealed wallet (its key is open). */
+/**
+ * Re-seals the latest entry of a revealed wallet (its key is open). An entry
+ * without keys (they already left memory) never replaces a sealed copy, and
+ * a copy made while the wallet was closed or got a new code is dropped.
+ */
 export const resealWallet = async (clientId, entry) => {
   const walletKey = openKeys.get(clientId);
-  if (!walletKey || !sealed[clientId]) {
+  if (!walletKey || !sealed[clientId] || !entryHasKeys(entry)) {
     return false;
   }
-  sealed[clientId] = {
-    ...sealed[clientId],
-    blob: await encryptHiddenWalletEntry(walletKey, entry),
-  };
+  const blob = await encryptHiddenWalletEntry(walletKey, entry);
+  if (openKeys.get(clientId) !== walletKey) {
+    return false;
+  }
+  sealed[clientId] = {...sealed[clientId], blob};
   return true;
 };
 
@@ -163,20 +168,33 @@ export const forgetWallet = clientId => {
   delete sealed[clientId];
 };
 
+const sameCopy = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
 /**
- * Web, several tabs: sealed copies another tab wrote that this tab does not
- * have yet are kept in this tab's writes too.
+ * Web, several tabs: sealed copies another tab wrote since this tab last saw
+ * the vault (`previous`: what it held then) are kept in this tab's writes
+ * too. Without `previous`, the ones this tab does not have. A wallet open in
+ * this tab keeps this tab's copy.
  */
-export const adoptSealedWallets = stored => {
+export const adoptSealedWallets = (stored, previous) => {
   if (!isPlainObject(stored?.sealed)) {
     return;
   }
   for (const [clientId, entry] of Object.entries(stored.sealed)) {
-    if (!sealed[clientId] && entry?.wrap && entry?.blob) {
+    const isNew = previous
+      ? !sameCopy(entry, previous.sealed?.[clientId])
+      : !sealed[clientId];
+    if (isNew && !openKeys.has(clientId) && entry?.wrap && entry?.blob) {
       sealed[clientId] = entry;
     }
   }
 };
+
+/** This tab would write back exactly the sealed copy the vault holds. */
+export const holdsStoredCopy = (clientId, stored) =>
+  Boolean(sealed[clientId]) &&
+  !openKeys.has(clientId) &&
+  sameCopy(sealed[clientId], stored?.sealed?.[clientId]);
 
 /**
  * Before each vault write: re-seal revealed wallets from their latest plain
@@ -194,8 +212,11 @@ export const applyHiddenWalletsToPayload = async payload => {
     if (!entryHasKeys(plain) || !openKeys.has(clientId)) {
       continue;
     }
-    await resealWallet(clientId, plain);
-    written[clientId] = base64Encode(openKeys.get(clientId));
+    const resealed = await resealWallet(clientId, plain);
+    const walletKey = openKeys.get(clientId);
+    if (resealed && walletKey) {
+      written[clientId] = base64Encode(walletKey);
+    }
   }
   const out = {...payload, wallets};
   delete out.sealed;
@@ -237,6 +258,10 @@ const reopenKey = async (clientId, stored) => {
  *  - a wallet whose hiding was removed: its plain keys; the sealed copy goes;
  *  - any other sealed wallet: only its code's check values. `relock` lists
  *    the ones shown as revealed: the caller hides them again.
+ *  - `rehide` lists the ones the saved list shows as not hidden at all while
+ *    the vault has only their sealed copy (another tab, or a lost save of
+ *    the list, kept the list from before the hiding), with their code's
+ *    check values: the caller hides them with those (setWalletHideSettings).
  * `payload` is not changed.
  */
 export const prepareHiddenWalletsForUnlock = async (payload, allWallets) => {
@@ -247,6 +272,7 @@ export const prepareHiddenWalletsForUnlock = async (payload, allWallets) => {
   );
   const wallets = {...(payload?.wallets || {})};
   const relock = [];
+  const rehide = [];
   for (const clientId of Object.keys(sealed)) {
     const wallet = byId.get(clientId);
     const plain = wallets[clientId];
@@ -272,8 +298,16 @@ export const prepareHiddenWalletsForUnlock = async (payload, allWallets) => {
     if (revealed) {
       relock.push(clientId);
     }
+    if (
+      wallet &&
+      !wallet.hideSettings &&
+      plain?.hideSettings?.secretCodeHash &&
+      plain.hideSettings.secretCodeSalt
+    ) {
+      rehide.push({clientId, ...plain.hideSettings});
+    }
   }
   const out = {...payload, wallets};
   delete out.openKeys;
-  return {payload: out, relock};
+  return {payload: out, relock, rehide};
 };

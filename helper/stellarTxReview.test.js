@@ -142,6 +142,53 @@ describe('reviewStellarTransaction amounts and fee', () => {
     expect(r.level).toBe('none');
   });
 
+  // Anyone can issue an asset called USDC: the issuer tells them apart.
+  it('names the issuer of an asset', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(Operation.payment({destination: other, asset: USDC, amount: '5'})),
+    );
+    expect(row(r, 'Sends')).toBe(
+      `5.0000000 USDC (issuer ${other}) to ${other}`,
+    );
+  });
+
+  it('shows what a swap gives back', () => {
+    const own = wallet.publicKey();
+    const send = destination =>
+      reviewStellarTransaction(
+        xdrOf(
+          Operation.pathPaymentStrictSend({
+            sendAsset: Asset.native(),
+            sendAmount: '50000',
+            destination,
+            destAsset: USDC,
+            destMin: '0.0000001',
+          }),
+        ),
+      );
+    expect(row(send(own), 'Sends')).toBe(`50000.0000000 XLM to ${own}`);
+    expect(row(send(own), 'You get at least')).toBe(
+      `0.0000001 USDC (issuer ${other})`,
+    );
+    expect(row(send(other), 'You get at least')).toBeUndefined();
+    expect(row(send(other), 'Receiver gets at least')).toBe(
+      `0.0000001 USDC (issuer ${other})`,
+    );
+    const receive = reviewStellarTransaction(
+      xdrOf(
+        Operation.pathPaymentStrictReceive({
+          sendAsset: Asset.native(),
+          sendMax: '50000',
+          destination: own,
+          destAsset: USDC,
+          destAmount: '3',
+        }),
+      ),
+    );
+    expect(row(receive, 'Sends up to')).toBe(`50000.0000000 XLM to ${own}`);
+    expect(row(receive, 'You get')).toBe(`3.0000000 USDC (issuer ${other})`);
+  });
+
   it('shows what offers sell and buy', () => {
     const r = reviewStellarTransaction(
       xdrOf(
@@ -153,7 +200,9 @@ describe('reviewStellarTransaction amounts and fee', () => {
         }),
       ),
     );
-    expect(row(r, 'Offer')).toBe('sells 10.0000000 XLM for USDC at 0.5 each');
+    expect(row(r, 'Offer')).toBe(
+      `sells 10.0000000 XLM for USDC (issuer ${other}) at 0.5 each`,
+    );
     const buy = reviewStellarTransaction(
       xdrOf(
         Operation.manageBuyOffer({
@@ -164,7 +213,9 @@ describe('reviewStellarTransaction amounts and fee', () => {
         }),
       ),
     );
-    expect(row(buy, 'Offer')).toBe('buys 4.0000000 USDC with XLM at 2 each');
+    expect(row(buy, 'Offer')).toBe(
+      `buys 4.0000000 USDC (issuer ${other}) with XLM at 2 each`,
+    );
     const removed = reviewStellarTransaction(
       xdrOf(
         Operation.manageSellOffer({
@@ -192,7 +243,9 @@ describe('reviewStellarTransaction amounts and fee', () => {
         }),
       ),
     );
-    expect(row(r, 'Trust line')).toBe('USDC, limit 1000.0000000');
+    expect(row(r, 'Trust line')).toBe(
+      `USDC (issuer ${other}), limit 1000.0000000`,
+    );
     expect(row(r, 'Deposits into pool')).toBe(
       'up to 5.0000000 and 7.0000000 (pool abababab…abababab)',
     );
