@@ -11,15 +11,9 @@
 import {normalizeNamespaces} from '@walletconnect/utils';
 import {config} from 'dok-wallet-blockchain-networks/config/config';
 import {isHederaUnactivated} from 'dok-wallet-blockchain-networks/helper';
+import {BTC_VARIANT_CHAIN_NAMES} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
 
-// bip122 has one chain id for every Bitcoin address type, so the type is the
-// user's choice in the modal rather than the dApp's.
-export const BTC_VARIANT_CHAIN_NAMES = [
-  'bitcoin',
-  'bitcoin_segwit',
-  'bitcoin_legacy',
-  'bitcoin_taproot',
-];
+export {BTC_VARIANT_CHAIN_NAMES};
 
 const unique = items => [...new Set(items)];
 

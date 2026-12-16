@@ -112,6 +112,30 @@ describe('reviewWalletConnectRequest', () => {
     ).toBe('none');
   });
 
+  it('reviews every Bitcoin request with the addresses of the account', () => {
+    const [own, second] = [
+      'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu',
+      'bc1qp59yckz4ae5c4efgw2s5wfyvrz0ala7rgvuz8z',
+    ];
+    const bitcoinReview = (method, signTypeData) =>
+      reviewWalletConnectRequest({
+        method,
+        chainId: 'bip122:000000000019d6689c085ae165831e93',
+        signTypeData,
+        walletAddress: own,
+        bitcoinAddresses: [{address: own}, {address: second, balance: '9'}],
+      });
+    expect(
+      bitcoinReview('sendTransfer', {recipientAddress: second, amount: '1500'})
+        .transfer,
+    ).toEqual({amountSats: '1500', toOwnAddress: true});
+    expect(
+      bitcoinReview('signMessage', {message: 'hi', address: second}).rows,
+    ).toEqual([{label: 'Signs with', value: second}]);
+    expect(bitcoinReview('signMessage', {message: 'hi'})).toBeNull();
+    expect(bitcoinReview('getAccountAddresses', {}).rows).toHaveLength(2);
+  });
+
   it('turns a reviewer that throws into danger', () => {
     const review = reviewWalletConnectRequest({
       method: 'signPsbt',

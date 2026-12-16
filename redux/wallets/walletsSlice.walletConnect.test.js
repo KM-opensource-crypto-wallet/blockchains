@@ -768,6 +768,133 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
   });
 });
 
+describe('walletConnect thunk: Bitcoin account of the session', () => {
+  const BTC_CHAIN = 'bip122:000000000019d6689c085ae165831e93';
+  const entry = (address, balance) => ({
+    address,
+    derivePath: "m/84'/0'/0'/0/0",
+    balance,
+    privateKey: `wif-${address}`,
+  });
+  const bitcoinCoin = (address, others) => ({
+    _id: `btc-${address}`,
+    chain_name: 'bitcoin',
+    type: 'coin',
+    symbol: 'BTC',
+    address,
+    privateKey: `wif-${address}`,
+    deriveAddresses: [entry(address, '1'), ...others],
+  });
+  // The session belongs to the second wallet; the first is open on screen.
+  const open = {
+    ...wallet,
+    coins: [coin, bitcoinCoin('open0', [entry('open1', '5')])],
+  };
+  const owner = {
+    clientId: 'client2',
+    phrase: 'y',
+    coins: [bitcoinCoin('own0', [entry('own1', '5')])],
+    walletData: {session1: []},
+  };
+  const btcExecutor = {
+    sendRawTransaction: jest.fn(async () => ({txid: 'tx1'})),
+    signPsbt: jest.fn(async () => ({psbt: 'signed'})),
+  };
+  const approve = async (method, params, pending = {}) => {
+    const store = configureMockStore([thunk])({
+      ...makeState(
+        pendingRequest({
+          chainId: BTC_CHAIN,
+          method,
+          params,
+          sessionId: 'session1',
+          ...pending,
+        }),
+      ),
+      wallets: {allWallets: [open, owner], currentWalletClientId: 'client1'},
+    });
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'bitcoin',
+          chainId: BTC_CHAIN,
+          method,
+          signTypeData: params,
+          walletAddress: 'own0',
+          privateKey: 'wif-own0',
+          reviewedRequestId: REQUEST_ID,
+        }),
+      ),
+    );
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getWalletConnect.mockReturnValue(connector);
+    getCoin.mockResolvedValue({chain: btcExecutor});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it('gives the signer the addresses of the wallet the session belongs to', async () => {
+    const params = {recipientAddress: 'bc1q', amount: '1500'};
+    await approve('sendTransfer', params);
+    const [call] = btcExecutor.sendRawTransaction.mock.calls[0];
+    expect(call).toMatchObject({
+      signTypeData: params,
+      privateKey: 'wif-own0',
+      chain_name: 'bitcoin',
+    });
+    expect(call.bitcoinAccount.addresses.map(item => item.address)).toEqual([
+      'own0',
+      'own1',
+    ]);
+    expect(connector.respondSessionRequest).toHaveBeenCalledWith({
+      topic: TOPIC,
+      response: {id: REQUEST_ID, result: {txid: 'tx1'}, jsonrpc: '2.0'},
+    });
+  });
+
+  it('leaves the signer with the connected address when the request is no longer the pending one', async () => {
+    await approve(
+      'sendTransfer',
+      {recipientAddress: 'bc1q', amount: '1500'},
+      {id: REQUEST_ID + 1},
+    );
+    const [call] = btcExecutor.sendRawTransaction.mock.calls[0];
+    expect(call.bitcoinAccount).toBeUndefined();
+  });
+
+  it('says "Sending" for a PSBT the wallet broadcasts, "Signing" otherwise', async () => {
+    const titleOf = async broadcast => {
+      showToast.mockClear();
+      await approve('signPsbt', {psbt: 'x', signInputs: [], broadcast});
+      return showToast.mock.calls[0][0].title;
+    };
+    await expect(titleOf(true)).resolves.toBe('Sending transaction');
+    await expect(titleOf(false)).resolves.toBe('Signing request');
+  });
+
+  it('passes no Bitcoin account on other chains', async () => {
+    getCoin.mockResolvedValue({chain: executor});
+    const store = configureMockStore([thunk])(
+      makeState(
+        pendingRequest({method: 'personal_sign', params: ['0xdead', FROM]}),
+      ),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({method: 'personal_sign', signTypeData: '0xdead'}),
+      ),
+    );
+    expect(executor.personalSign.mock.calls[0][0]).not.toHaveProperty(
+      'bitcoinAccount',
+    );
+  });
+});
+
 describe('checkBatchDelegation (Home notice)', () => {
   const LISTED = BATCH_DELEGATION_NOTICE_ADDRESSES[0];
   const OURS = OLD_BATCH_CONTRACT_ADDRESS.ethereum;

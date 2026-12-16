@@ -15,7 +15,12 @@
  *                            Solana: a SolanaNetworkFee
  *                              (SolanaChain.estimateWalletConnectFee,
  *                              helper/solanaNetworkFee);
- *          'none'        – the method has no fee to read here;
+ *                            Bitcoin (sendTransfer): a BitcoinTransferFee
+ *                              (BitcoinChain.estimateWalletConnectFee,
+ *                              helper/bitcoinNetworkFee) over
+ *                              `bitcoinAddresses`, the account's addresses;
+ *          'none'        – the method has no fee to read here (a PSBT's is in
+ *                          its review);
  *          'unavailable' – the transaction is of a kind it cannot price;
  *          'failed'      – the nodes failed or did not answer within 8 s.
  * Never throws.
@@ -34,7 +39,14 @@ const SOLANA_METHODS = [
 
 // Resolves the fee, null when the request cannot be priced; throws when the
 // nodes failed. `failedWhenNull`: a null answer means no node answered.
-const readerFor = ({method, chainName, transaction, evmTx, account}) => {
+const readerFor = ({
+  method,
+  chainName,
+  transaction,
+  evmTx,
+  account,
+  bitcoinAddresses,
+}) => {
   if (TRON_METHODS.includes(method)) {
     return {
       read: () => {
@@ -83,6 +95,21 @@ const readerFor = ({method, chainName, transaction, evmTx, account}) => {
       failedWhenNull: false,
     };
   }
+  if (method === 'sendTransfer') {
+    return {
+      read: () => {
+        const {
+          BitcoinChain,
+        } = require('dok-wallet-blockchain-networks/cryptoChain/chains/BitcoinChain');
+        return BitcoinChain().estimateWalletConnectFee({
+          signTypeData: transaction,
+          chain_name: chainName,
+          addresses: bitcoinAddresses,
+        });
+      },
+      failedWhenNull: false,
+    };
+  }
   return null;
 };
 
@@ -103,8 +130,16 @@ export const fetchWalletConnectNetworkFee = async ({
   transaction,
   evmTx,
   account,
+  bitcoinAddresses,
 }) => {
-  const reader = readerFor({method, chainName, transaction, evmTx, account});
+  const reader = readerFor({
+    method,
+    chainName,
+    transaction,
+    evmTx,
+    account,
+    bitcoinAddresses,
+  });
   if (!reader) {
     return {requestId, state: 'none', fee: null};
   }

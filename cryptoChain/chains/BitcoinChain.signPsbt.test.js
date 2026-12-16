@@ -173,6 +173,121 @@ describe('BitcoinChain.signPsbt (bip122 WalletConnect)', () => {
     expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
   });
 
+  describe('with the wallet’s other addresses', () => {
+    // eslint-disable-next-line no-undef
+    const secondKey = ECPair.fromPrivateKey(Buffer.alloc(32, 3), {network});
+    const PAYMENTS = {
+      bitcoin: p2wpkhOf,
+      bitcoin_segwit: p2shP2wpkhOf,
+      bitcoin_legacy: p2pkhOf,
+      bitcoin_taproot: key =>
+        bitcoin.payments.p2tr({
+          internalPubkey: key.publicKey.subarray(1, 33),
+          network,
+        }),
+    };
+    const accountOf = paymentOf => ({
+      addresses: [walletKey, secondKey].map(key => ({
+        address: paymentOf(key).address,
+        derivePath: "m/84'/1'/0'/0/0",
+        privateKey: key.toWIF(),
+      })),
+    });
+    // One input of each address, witnessUtxo only, as AppKit builds them.
+    const buildTwoInputs = paymentOf => {
+      const prevTxs = [walletKey, secondKey].map(key =>
+        buildPrevTx(paymentOf(key)),
+      );
+      const psbt = new bitcoin.Psbt({network});
+      [walletKey, secondKey].forEach((key, i) =>
+        psbt.addInput({
+          hash: prevTxs[i].getId(),
+          index: 0,
+          witnessUtxo: {script: paymentOf(key).output, value: 10000},
+        }),
+      );
+      psbt.addOutput({address: p2wpkhOf(strangerKey).address, value: 15000});
+      fetchBitcoinTransactionDetails.mockImplementation(
+        async ({transaction_data}) => ({
+          data: transaction_data.map(item => ({
+            ...item,
+            txhash: prevTxs.find(tx => tx.getId() === item.txid).toHex(),
+          })),
+        }),
+      );
+      return psbt.toBase64();
+    };
+    const sign = (data, chain_name, bitcoinAccount) =>
+      BitcoinChain().signPsbt({
+        signTypeData: data,
+        privateKey: walletWif,
+        chain_name,
+        bitcoinAccount,
+      });
+
+    it.each(Object.keys(PAYMENTS))(
+      'signs each input with the key of its own address (%s)',
+      async chain_name => {
+        const paymentOf = PAYMENTS[chain_name];
+        const account = accountOf(paymentOf);
+        broadcastBitcoinTransaction.mockResolvedValue('txid-2');
+        const psbt = buildTwoInputs(paymentOf);
+        for (const signInputs of [
+          [],
+          account.addresses.map(({address}, index) => ({address, index})),
+        ]) {
+          broadcastBitcoinTransaction.mockClear();
+          await sign({psbt, signInputs, broadcast: true}, chain_name, account);
+          const tx = bitcoin.Transaction.fromHex(
+            broadcastBitcoinTransaction.mock.calls[0][0].txHex,
+          );
+          expect(tx.ins).toHaveLength(2);
+          const signers = tx.ins.map(
+            input => input.witness[1] || input.script.subarray(-33),
+          );
+          if (chain_name !== 'bitcoin_taproot') {
+            expect(signers.map(key => key.toString('hex'))).toEqual(
+              [walletKey, secondKey].map(key => key.publicKey.toString('hex')),
+            );
+          }
+        }
+      },
+    );
+
+    it('signs only what the site lists', async () => {
+      const account = accountOf(p2wpkhOf);
+      const result = await sign(
+        {
+          psbt: buildTwoInputs(p2wpkhOf),
+          signInputs: [{index: 1, address: account.addresses[1].address}],
+        },
+        'bitcoin',
+        account,
+      );
+      const {inputs} = decode(result.psbt).data;
+      expect(inputs[0].finalScriptWitness).toBeUndefined();
+      expect(inputs[1].finalScriptWitness).toBeDefined();
+    });
+
+    it.each([
+      ['an address that is not ours', () => p2wpkhOf(strangerKey).address],
+      ['another of our addresses', () => p2wpkhOf(secondKey).address],
+    ])('refuses an input named with %s', async (_, addressOf) => {
+      await expect(
+        sign(
+          {
+            psbt: buildTwoInputs(p2wpkhOf),
+            signInputs: [{index: 0, address: addressOf()}],
+            broadcast: true,
+          },
+          'bitcoin',
+          accountOf(p2wpkhOf),
+        ),
+      ).rejects.toThrow(/input #0/i);
+      expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
+    });
+  });
+
   describe('signature types (sighash)', () => {
     const own = () => p2wpkhOf(walletKey);
     // `inputSighash` is the type stored in the PSBT input; the dApp's

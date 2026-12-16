@@ -6,14 +6,17 @@
  *   RequestView = {title, assets, details: {first, more}, calls, warning,
  *                  needsAcknowledgement, blocked, raw, canEditFees,
  *                  networkFee}
- *   networkFee (Tron, a single EVM transaction or Solana, else null):
+ *   networkFee (Tron, a single EVM transaction, Solana or Bitcoin, else null):
  *     {state, native, note, problem} from `input.networkFee`
  *     (service/walletConnectNetworkFee); an EVM fee is priced here
  *     (helper/evmNetworkFee) with the saved Advanced settings
  *     (`input.customFee`, applied to the dApp's tx). Its problem is a danger
  *     reason in the warning, and the screen blocks Confirm through
  *     getWalletConnectNetworkFeeGate. Solana's "Network fee (max)" review row
- *     moves into this card.
+ *     and a PSBT's "Network fee" row move into this card; a PSBT's fee comes
+ *     from its review. A request the wallet only signs says that the fee is
+ *     charged only if the site sends it, and a balance that is too low asks
+ *     for the "I understand" tick there instead of blocking Confirm.
  *
  * Nothing here decides what is signed or how risky a request is: the warning
  * is the existing reviews' levels and reasons, and `needsAcknowledgement` /
@@ -25,7 +28,8 @@
  * loading, not available on the network, the nodes failed, or the transaction
  * fails in it) what the request itself says it sends, marked as not
  * simulated. A site can make a preview fail on purpose, so a failing one
- * never empties the card.
+ * never empties the card. A Bitcoin transaction says itself what it moves, so
+ * its card comes from the request's review and is never a simulation.
  */
 import BigNumber from 'bignumber.js';
 import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
@@ -42,6 +46,7 @@ import {
   EVM_FEE_PROBLEMS,
 } from 'dok-wallet-blockchain-networks/helper/evmNetworkFee';
 import {SOLANA_FEE_PROBLEMS} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
+import {BITCOIN_FEE_PROBLEMS} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
 import {applyWalletConnectFeeOverrides} from 'dok-wallet-blockchain-networks/helper/walletConnectFeeOverrides';
 
 export const ASSET_COPY = {
@@ -55,6 +60,15 @@ export const ASSET_COPY = {
   noChanges:
     'No balance changes found. Approvals and permission changes are not shown here.',
   fallback: 'From the request, not simulated. Other tokens may also move.',
+};
+const COLLECTIBLES_NOTE =
+  'Inscriptions and runes on these coins are not shown.';
+const BITCOIN_ASSET_COPY = {
+  toOwnAddress:
+    'This payment goes to an address of this wallet. Only the network fee leaves it.',
+  psbt: `Includes the network fee. ${COLLECTIBLES_NOTE}`,
+  psbtNothing: `No BTC leaves or enters this wallet. ${COLLECTIBLES_NOTE}`,
+  psbtUnknown: `What leaves this wallet could not be worked out from this transaction. ${COLLECTIBLES_NOTE}`,
 };
 const partFailedNote = failed =>
   failed.length === 1
@@ -81,15 +95,26 @@ const SOLANA_TX_METHODS = [
   'solana_signAllTransactions',
 ];
 const TRON_TX_METHODS = ['tron_signTransaction', 'tron_sendTransaction'];
-const NATIVE_DECIMALS = {eip155: 18, solana: 9, tron: 6};
+// Only signed: the site decides whether to send it (a PSBT: see isSignOnly).
+const SIGN_ONLY_TX_METHODS = [
+  'eth_signTransaction',
+  'solana_signTransaction',
+  'solana_signAllTransactions',
+  'tron_signTransaction',
+];
+const NATIVE_DECIMALS = {eip155: 18, solana: 9, tron: 6, bip122: 8};
 const ADDRESS_SHAPE = {
   eip155: /^0x[0-9a-fA-F]{40}$/,
   solana: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/,
   tron: /^T[1-9A-HJ-NP-Za-km-z]{33}$/,
+  bip122:
+    /^(?:(?:bc|tb)1[02-9ac-hj-np-z]{11,87}|[123mn][1-9A-HJ-NP-Za-km-z]{25,34})$/,
 };
 const UNLIMITED = 2n ** 128n;
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const NFT_TYPES = ['erc721', 'erc1155', 'trc721', 'trc1155'];
+// Always shown in full, also when the text happens to look like an address.
+const MEMO_LABELS = /^Memo/;
 const DATE_LABELS = /valid until|expires|order period/i;
 const TRC20_TRANSFER = 'a9059cbb';
 
@@ -443,11 +468,46 @@ const APPROVAL_KINDS = ['approve', 'approveForAll', 'revoke'];
 // Calls whose detail rows show only the token side.
 const TOKEN_CALL_KINDS = [...APPROVAL_KINDS, 'erc20Transfer', 'tokenTransfer'];
 
+// A Bitcoin transaction's inputs and outputs are all it can move, so the card
+// is read from the request's review: nothing to simulate.
+const bitcoinAssets = ({method, requestReview}, chain) => {
+  const card = (sats, note, state = 'ready') => ({
+    ...NO_ASSETS,
+    ...toAssetItems(
+      [{asset: {type: 'native', contract: null}, delta: String(sats)}],
+      {},
+      chain,
+    ),
+    state,
+    note,
+    // Drawn as certain, not grey.
+    simulated: state === 'ready',
+  });
+  const transfer = method === 'sendTransfer' && requestReview?.transfer;
+  if (transfer) {
+    return transfer.toOwnAddress
+      ? card(0n, BITCOIN_ASSET_COPY.toOwnAddress)
+      : card(-BigInt(transfer.amountSats), null);
+  }
+  const moves = method === 'signPsbt' && requestReview?.moves;
+  if (moves) {
+    if (!moves.complete) {
+      return card(0n, BITCOIN_ASSET_COPY.psbtUnknown, 'unreadable');
+    }
+    const change = BigInt(moves.inSats) - BigInt(moves.outSats);
+    return card(
+      change,
+      change === 0n ? BITCOIN_ASSET_COPY.psbtNothing : BITCOIN_ASSET_COPY.psbt,
+    );
+  }
+  return null;
+};
+
 const readAssets = (input, chain) => {
   const {method, requestId, simulation, evmReview, batchReview, signTypeData} =
     input;
   if (!isSimulatable(input)) {
-    return NO_ASSETS;
+    return bitcoinAssets(input, chain) || NO_ASSETS;
   }
   const current =
     simulation && simulation.requestId === requestId ? simulation : undefined;
@@ -568,7 +628,7 @@ const balanceRow = info =>
 const genericRow = (row, index, chain) => {
   const value = String(row?.value ?? '');
   const key = `row-${index}`;
-  if (chain.isAddress(value)) {
+  if (chain.isAddress(value) && !MEMO_LABELS.test(String(row?.label))) {
     return addressRow(key, row.label, value);
   }
   if (DATE_LABELS.test(String(row?.label))) {
@@ -749,10 +809,11 @@ const reviewRowsToken = input => {
   return null;
 };
 
-// Solana's fee is shown in the Network fee card instead.
+// Solana's and a PSBT's fee is shown in the Network fee card instead.
 const isFeeCardRow = (input, row) =>
-  SOLANA_TX_METHODS.includes(input.method) &&
-  /Network fee \(max\)$/.test(String(row?.label ?? ''));
+  (SOLANA_TX_METHODS.includes(input.method) &&
+    /Network fee \(max\)$/.test(String(row?.label ?? ''))) ||
+  (input.method === 'signPsbt' && row?.label === 'Network fee');
 
 const reviewRowsDetails = (input, chain) => {
   const token = reviewRowsToken(input);
@@ -772,7 +833,11 @@ const reviewRowsDetails = (input, chain) => {
     }
     return genericRow(row, index, chain);
   });
-  return {rows, balanceOf: info};
+  // A Bitcoin payment spends the coin itself.
+  return {
+    rows,
+    balanceOf: input.method === 'sendTransfer' ? chain.native : info,
+  };
 };
 
 // The requesting site. `host` is the origin WalletConnect Verify confirmed
@@ -819,6 +884,12 @@ const methodRow = method => ({
   value: String(method || ''),
 });
 
+const BITCOIN_TITLES = {
+  sendTransfer: 'Send',
+  signMessage: 'Sign message',
+  getAccountAddresses: 'Share addresses',
+};
+
 const titleOf = ({method, evmReview, signReview, requestReview}) => {
   if (method === 'wallet_sendCalls') {
     return 'Batch transaction';
@@ -853,16 +924,17 @@ const titleOf = ({method, evmReview, signReview, requestReview}) => {
         return 'Sign';
     }
   }
-  return 'Transaction';
+  return BITCOIN_TITLES[method] || 'Transaction';
 };
 
 // The network fee card (service/walletConnectNetworkFee): what the
 // transaction costs and whether the wallet can pay it, on Tron, for a single
-// EVM transaction and on Solana. On Tron a transaction that runs out of TRX
+// EVM transaction, on Solana and for a Bitcoin payment. On Tron a transaction that runs out of TRX
 // is not refused: it fails and burns the TRX it used.
 const TRX_DECIMALS = 6;
 const WEI_DECIMALS = 18;
 const LAMPORT_DECIMALS = 9;
+const SAT_DECIMALS = 8;
 const RUNS_OUT_OF_TRX =
   'On Tron a transaction that runs out of TRX fails and still burns the TRX it used.';
 export const TRON_FEE_UNKNOWN_REASON = `The network fee could not be worked out. ${RUNS_OUT_OF_TRX} Check this wallet has enough TRX.`;
@@ -881,6 +953,17 @@ const coinAmount = (units, decimals, roundUp = true) => {
 };
 const wholeNumber = value => new BigNumber(String(value)).toFormat();
 
+const SIGN_ONLY_FEE_NOTE = 'Charged only if the site sends it';
+const SIGN_ONLY_BALANCE_REASON =
+  'You can still sign it, but it fails if the site sends it now.';
+const isSignOnly = ({method, signTypeData}) => {
+  if (method !== 'signPsbt') {
+    return SIGN_ONLY_TX_METHODS.includes(method);
+  }
+  const data = Array.isArray(signTypeData) ? signTypeData[0] : signTypeData;
+  return !data?.broadcast;
+};
+
 const feeChainOf = method => {
   if (TRON_TX_METHODS.includes(method)) {
     return 'tron';
@@ -891,7 +974,7 @@ const feeChainOf = method => {
   if (SOLANA_TX_METHODS.includes(method)) {
     return 'solana';
   }
-  return null;
+  return method === 'sendTransfer' ? 'bitcoin' : null;
 };
 
 // The service's answer for this request, or undefined while it is missing.
@@ -924,11 +1007,16 @@ const evmFeeOf = (input, answer) => {
     : computeEvmNetworkFee({tx});
 };
 
+// 'balance' in every chain's fee problems: the wallet cannot pay the fee.
+const BALANCE_PROBLEM = BITCOIN_FEE_PROBLEMS.BALANCE;
+
 /**
  * What the network fee does to Confirm: `pending` while the fee is being
  * worked out, `blocked` when the wallet cannot pay it (or, on EVM, the gas
- * limit / on Tron, the fee limit is too low). A fee that could not be worked
- * out blocks nothing. `input` is the view's input (method, requestId,
+ * limit / on Tron, the fee limit is too low). When the wallet cannot pay for
+ * a request it only signs, `needsAcknowledgement` (the "I understand" tick)
+ * instead: nothing is charged unless the site sends it. A fee that could not
+ * be worked out blocks nothing. `input` is the view's input (method, requestId,
  * networkFee; evmReview and customFee for EVM).
  */
 export const getWalletConnectNetworkFeeGate = input => {
@@ -945,6 +1033,9 @@ export const getWalletConnectNetworkFeeGate = input => {
   }
   const problem =
     chain === 'evm' ? evmFeeOf(input, answer)?.problem : answer.fee.problem;
+  if (problem === BALANCE_PROBLEM && isSignOnly(input)) {
+    return {pending: false, blocked: false, needsAcknowledgement: true};
+  }
   return {pending: false, blocked: !!problem};
 };
 
@@ -1015,7 +1106,38 @@ const solanaFeeView = answer => {
   );
 };
 
-const networkFeeView = input => {
+// A PSBT's fee comes from its review: its inputs and outputs fix it.
+const psbtFeeView = fee => {
+  if (fee?.state === 'open') {
+    return view('ready', null, 'Set by whoever completes the transaction');
+  }
+  return fee?.state === 'ready'
+    ? view(
+        'ready',
+        coinAmount(fee.sats, SAT_DECIMALS),
+        fee.verified ? null : 'Not verified',
+      )
+    : view('unavailable', null, 'Could not be worked out');
+};
+
+const bitcoinFeeView = ({fee}) =>
+  view(
+    'ready',
+    coinAmount(fee.feeSats, SAT_DECIMALS),
+    'Estimate',
+    fee.problem || null,
+  );
+
+const FEE_VIEWS = {
+  tron: tronFeeView,
+  solana: solanaFeeView,
+  bitcoin: bitcoinFeeView,
+};
+
+const readNetworkFeeView = input => {
+  if (input.method === 'signPsbt') {
+    return psbtFeeView(input.requestReview?.fee);
+  }
   const chain = feeChainOf(input.method);
   if (!chain || (chain === 'evm' && !evmFeeTx(input))) {
     return null;
@@ -1030,7 +1152,19 @@ const networkFeeView = input => {
   if (answer.state !== 'ready' || !answer.fee) {
     return view(answer.state, null, 'Could not be worked out');
   }
-  return chain === 'tron' ? tronFeeView(answer) : solanaFeeView(answer);
+  return FEE_VIEWS[chain](answer);
+};
+
+const networkFeeView = input => {
+  const feeView = readNetworkFeeView(input);
+  // Nothing to add when there is no fee to charge.
+  if (!isSignOnly(input) || !(Number(feeView?.native) > 0)) {
+    return feeView;
+  }
+  return {
+    ...feeView,
+    note: [feeView.note, SIGN_ONLY_FEE_NOTE].filter(Boolean).join(' · '),
+  };
 };
 
 const tronFeeWarning = (answer, feeView) => {
@@ -1113,20 +1247,49 @@ const solanaFeeWarning = answer =>
       }
     : null;
 
-const networkFeeWarning = input => {
+const bitcoinFeeWarning = answer =>
+  answer.state === 'ready' &&
+  answer.fee?.problem === BITCOIN_FEE_PROBLEMS.BALANCE
+    ? {
+        level: 'danger',
+        reason: `Not enough BTC: this payment needs ${coinAmount(
+          answer.fee.totalSats,
+          SAT_DECIMALS,
+        )} BTC with its network fee, and this wallet has ${coinAmount(
+          answer.fee.availableSats,
+          SAT_DECIMALS,
+          false,
+        )} BTC.`,
+      }
+    : null;
+
+const readNetworkFeeWarning = input => {
   const feeView = networkFeeView(input);
   if (!feeView || feeView.state === 'loading') {
     return null;
   }
   const answer = networkFeeFor(input);
   const chain = feeChainOf(input.method);
+  if (!chain) {
+    return null;
+  }
   if (chain === 'tron') {
     return tronFeeWarning(answer, feeView);
+  }
+  if (chain === 'bitcoin') {
+    return bitcoinFeeWarning(answer);
   }
   if (chain === 'evm') {
     return evmFeeWarning(input, answer, input.nativeCoin?.chain_symbol || '');
   }
   return solanaFeeWarning(answer);
+};
+
+const networkFeeWarning = input => {
+  const warning = readNetworkFeeWarning(input);
+  return warning && getWalletConnectNetworkFeeGate(input).needsAcknowledgement
+    ? {...warning, reason: `${warning.reason} ${SIGN_ONLY_BALANCE_REASON}`}
+    : warning;
 };
 
 const buildWarning = (input, assets) => {

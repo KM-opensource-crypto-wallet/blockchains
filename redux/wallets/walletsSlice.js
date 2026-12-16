@@ -117,6 +117,7 @@ import {
   getEvmWalletConnectTxDigest,
   getWalletSendCallsDigest,
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
+import {getBitcoinAccount} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
 import {
   applyWalletConnectFeeOverrides,
   validateWalletConnectFeeOverrides,
@@ -1825,15 +1826,22 @@ export const walletConnect = createAsyncThunk(
       // run on its EVM executor; everything else on the chain itself.
       const executor = getWalletConnectExecutor(nativeCoin.chain, chainId);
       const wcMethod = WalletConnectMethods[method];
-      const isSigningOnly = [
-        'signMessage',
-        'signRawTransaction',
-        'personalSign',
-        'signTypedData',
-        'signAllTransactions',
-        'signPsbt',
-        'getAccounts',
-      ].includes(wcMethod);
+      // A PSBT the site asks to broadcast is sent by the wallet itself.
+      const isBroadcastPsbt =
+        wcMethod === 'signPsbt' &&
+        !!(Array.isArray(signTypeData) ? signTypeData[0] : signTypeData)
+          ?.broadcast;
+      const isSigningOnly =
+        !isBroadcastPsbt &&
+        [
+          'signMessage',
+          'signRawTransaction',
+          'personalSign',
+          'signTypedData',
+          'signAllTransactions',
+          'signPsbt',
+          'getAccounts',
+        ].includes(wcMethod);
 
       toastId = showToast({
         type: 'progressToast',
@@ -1932,6 +1940,17 @@ export const walletConnect = createAsyncThunk(
           clearPending();
           return thunkAPI.rejectWithValue('review_mismatch');
         }
+        // Bitcoin: the other addresses of the same coin in the session's own
+        // wallet, the ones the request screen showed.
+        const bitcoinAccount = isPendingRequest
+          ? getBitcoinAccount({
+              coins: selectWalletConnectSignerCoins(pendingRequest.sessionId)(
+                thunkAPI.getState(),
+              ),
+              chain_name,
+              address: walletAddress,
+            })
+          : null;
         const signedTransactionData = canonicalTx || editedTronTx;
         tx = await executor[wcMethod]({
           payload: signedTransactionData
@@ -1944,6 +1963,7 @@ export const walletConnect = createAsyncThunk(
           requestOrigin,
           signTypeData: editedTronTx ?? editedSignTypeData ?? signTypeData,
           privateKey: privateKey,
+          ...(bitcoinAccount ? {bitcoinAccount} : {}),
         });
       }
 

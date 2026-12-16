@@ -7,10 +7,16 @@
  * approved at all (the chain's signer refuses it too).
  * The request is {method, chainId, signTypeData, walletAddress} plus, for the
  * reviews that use them, `verifyContext` and `peerUrl` (the site a signature
- * is bound to) and `decoded` (what fetchWalletConnectDecodedRequest read over
- * the network; undefined until it answers).
+ * is bound to), `decoded` (what fetchWalletConnectDecodedRequest read over
+ * the network; undefined until it answers) and `bitcoinAddresses` (bip122:
+ * getBitcoinAccountAddresses, the connected address first).
  */
 import {reviewEvmTypedData} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  reviewBitcoinAddressRequest,
+  reviewBitcoinSignMessage,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
+import {reviewBitcoinTransfer} from 'dok-wallet-blockchain-networks/helper/bitcoinTransfer';
 import {reviewPsbt} from 'dok-wallet-blockchain-networks/helper/psbtReview';
 import {reviewTronTransaction} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {reviewSolanaRequest} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
@@ -25,6 +31,14 @@ import {reviewTezosSend} from 'dok-wallet-blockchain-networks/helper/tezosTxRevi
 import {reviewAptosTransaction} from 'dok-wallet-blockchain-networks/helper/aptosTxReview';
 import {reviewPolkadotTransaction} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
 
+// The wallet's addresses a bip122 request can use.
+const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
+  bitcoinAddresses?.length
+    ? bitcoinAddresses
+    : walletAddress
+    ? [{address: walletAddress}]
+    : [];
+
 const REVIEWERS = {
   eth_signTypedData: ({signTypeData, chainId}) =>
     reviewEvmTypedData(signTypeData, {chainId}),
@@ -32,8 +46,20 @@ const REVIEWERS = {
     reviewEvmTypedData(signTypeData, {chainId}),
   eth_signTypedData_v4: ({signTypeData, chainId}) =>
     reviewEvmTypedData(signTypeData, {chainId}),
-  signPsbt: ({signTypeData, chainId, walletAddress}) =>
-    reviewPsbt(signTypeData, {chainId, walletAddress}),
+  signPsbt: request =>
+    reviewPsbt(request.signTypeData, {
+      chainId: request.chainId,
+      walletAddresses: bitcoinAddressesOf(request).map(item => item.address),
+    }),
+  sendTransfer: request =>
+    reviewBitcoinTransfer(request.signTypeData, {
+      chainId: request.chainId,
+      ownAddresses: bitcoinAddressesOf(request).map(item => item.address),
+    }),
+  getAccountAddresses: request =>
+    reviewBitcoinAddressRequest(bitcoinAddressesOf(request)),
+  signMessage: request =>
+    reviewBitcoinSignMessage(request.signTypeData, bitcoinAddressesOf(request)),
   tron_signTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
   tron_sendTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
   solana_signTransaction: ({signTypeData, walletAddress}) =>

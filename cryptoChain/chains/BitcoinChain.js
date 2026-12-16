@@ -13,6 +13,7 @@ import {
 import {
   CHANGE_CHAIN,
   buildAddressByChain,
+  derivePrivateKeyForPath,
   ensureEccInit,
   ensureStandardAddresses,
   extendByGapLimit,
@@ -28,7 +29,20 @@ import {
 } from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
 import {BIP32Factory} from 'bip32';
 import * as bip39 from 'bip39';
-import {getUnsafePsbtInput} from 'dok-wallet-blockchain-networks/helper/psbtReview';
+import {
+  formatBtc,
+  getUnsafePsbtInput,
+  resolvePsbtInputs,
+} from 'dok-wallet-blockchain-networks/helper/psbtReview';
+import {
+  isSameBitcoinAddress,
+  withBitcoinBalance,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
+import {
+  BITCOIN_TRANSFER_ERRORS,
+  readBitcoinTransfer,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinTransfer';
+import {computeBitcoinTransferFee} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
 import {
   fetchBitcoinAddressUsage,
   fetchBitcoinBalances,
@@ -110,7 +124,8 @@ const taggedHash = (tag, data) => {
 /**
  * BIP-322 "simple" signature for a P2TR address: the serialized witness of
  * to_sign, which spends the virtual to_spend output that commits to the
- * message. Returned base64-encoded, as wallets/verifiers exchange it.
+ * message. Returned as hex: the only caller is bip122 signMessage, whose
+ * signature is hex by spec (AppKit decodes it as hex).
  */
 const signMessageBip322Simple = ({message, keyPair, address, network}) => {
   const scriptPubKey = bitcoin.address.toOutputScript(address, network);
@@ -147,7 +162,7 @@ const signMessageBip322Simple = ({message, keyPair, address, network}) => {
   toSign.signInput(0, getTaprootSigner(keyPair));
   toSign.finalizeAllInputs();
   const [input] = toSign.extractTransaction().ins;
-  return encodeWitnessStack(input.witness).toString('base64');
+  return encodeWitnessStack(input.witness).toString('hex');
 };
 
 // dApp PSBT builders (AppKit Lab's createSignPSBTParams among them) attach
@@ -157,16 +172,9 @@ const signMessageBip322Simple = ({message, keyPair, address, network}) => {
 // P2TR inputs, so fill in what our own address type requires before signing.
 // The previous transactions come from the same source the send flow uses;
 // bitcoinjs then verifies each one hashes to the input's prevout.
-const completePsbtInputs = async ({
-  psbtObj,
-  inputs,
-  chain_name,
-  keyPair,
-  network,
-  address,
-}) => {
+const completePsbtInputs = async ({psbtObj, inputs, chain_name, network}) => {
   const missingPrevTx = [];
-  inputs.forEach(({index}) => {
+  inputs.forEach(({index, keyPair, address}) => {
     const input = psbtObj.data.inputs[index];
     if (!input) {
       return;
@@ -185,6 +193,7 @@ const completePsbtInputs = async ({
         // eslint-disable-next-line no-undef
         txid: Buffer.from(txInput.hash).reverse().toString('hex'),
         vout: txInput.index,
+        address,
       });
     }
   });
@@ -192,7 +201,7 @@ const completePsbtInputs = async ({
     return;
   }
   const resp = await fetchBitcoinTransactionDetails({
-    transaction_data: missingPrevTx.map(({txid, vout}) => ({
+    transaction_data: missingPrevTx.map(({txid, vout, address}) => ({
       txid,
       vout,
       fromAddress: address,
@@ -216,23 +225,6 @@ const completePsbtInputs = async ({
   });
 };
 
-// Indexes of PSBT inputs spendable by `address`: the input's witnessUtxo
-// script, or the referenced nonWitnessUtxo output's script, equals ours.
-const findOwnedInputs = (psbtObj, address, network) => {
-  const ownScript = bitcoin.address.toOutputScript(address, network);
-  return psbtObj.data.inputs.reduce((owned, input, index) => {
-    let script = input.witnessUtxo?.script;
-    if (!script && input.nonWitnessUtxo) {
-      const prevTx = bitcoin.Transaction.fromBuffer(input.nonWitnessUtxo);
-      script = prevTx.outs[psbtObj.txInputs[index].index]?.script;
-    }
-    if (script && script.equals(ownScript)) {
-      owned.push({index});
-    }
-    return owned;
-  }, []);
-};
-
 const getSimpleNetwork = () => config.BITCOIN_NETWORK_STRING;
 
 const getKeyPairAndAddress = (privateKey, chain_name) => {
@@ -243,6 +235,53 @@ const getKeyPairAndAddress = (privateKey, chain_name) => {
   const address = buildAddressByChain(chain_name, keyPair.publicKey, network);
   return {keyPair, address, network};
 };
+
+// The addresses a WalletConnect request may use: the connected one (the key
+// the approval carries) and, when the thunk passed `bitcoinAccount`
+// (helper/bitcoinAccount), the wallet's other addresses of the same type.
+// `keyOf` answers {address, derivePath, privateKey, keyPair} only for an
+// address the key really gives, else null.
+const openBitcoinAccount = ({privateKey, chain_name, bitcoinAccount}) => {
+  // The derive-path and network lookups have no fallback for an unknown name.
+  const chainName = isKnownBitcoinChain(chain_name) ? chain_name : 'bitcoin';
+  const {address, network} = getKeyPairAndAddress(privateKey, chainName);
+  const listed = bitcoinAccount?.addresses;
+  const entries =
+    listed?.[0]?.address === address
+      ? [{...listed[0], privateKey}, ...listed.slice(1)]
+      : [{address, privateKey}];
+  const keyOf = target => {
+    const entry = entries.find(item =>
+      isSameBitcoinAddress(item.address, target),
+    );
+    const wif =
+      entry?.privateKey ||
+      (entry &&
+        derivePrivateKeyForPath({
+          chain_name: chainName,
+          extendedPrivateKey: bitcoinAccount?.extendedPrivateKey,
+          derivePath: entry.derivePath,
+        }));
+    if (!wif) {
+      return null;
+    }
+    const own = getKeyPairAndAddress(wif, chainName);
+    return own.address === entry.address
+      ? {
+          address: entry.address,
+          derivePath: entry.derivePath || getDeriveAddressByChain(chainName),
+          privateKey: wif,
+          keyPair: own.keyPair,
+        }
+      : null;
+  };
+  return {address, chainName, network, entries, keyOf};
+};
+
+// The rate a sendTransfer pays: the network's rate times the "Recommended"
+// multiplier of the Send screen (buildUTXO).
+const WALLET_CONNECT_FEE_MULTIPLIER = 1.65;
+const DEFAULT_FEE_RATE = 20;
 
 // Sorting weight so UTXOs order by (chainIndex, addressIndex); no chain ever
 // holds this many addresses (bitcoinHdAddress caps chains at 500).
@@ -281,31 +320,46 @@ export const BitcoinChain = () => {
         return false;
       }
     },
-    getAccounts: ({privateKey, chain_name}) => {
+    getAccounts: ({privateKey, chain_name, bitcoinAccount}) => {
       try {
-        const {keyPair, address} = getKeyPairAndAddress(privateKey, chain_name);
-        return [
-          {
+        const {entries, keyOf} = openBitcoinAccount({
+          privateKey,
+          chain_name,
+          bitcoinAccount,
+        });
+        return withBitcoinBalance(entries)
+          .map(item => keyOf(item.address))
+          .filter(Boolean)
+          .map(({address, derivePath, keyPair}) => ({
             address,
             // eslint-disable-next-line no-undef
             publicKey: Buffer.from(keyPair.publicKey).toString('hex'),
-            path: getDeriveAddressByChain(chain_name),
+            path: derivePath,
             intention: 'payment',
-          },
-        ];
+          }));
       } catch (e) {
         console.error('Error in bitcoin getAccountAddresses', e);
         throw e;
       }
     },
-    signMessage: ({signTypeData, privateKey, chain_name}) => {
+    signMessage: ({signTypeData, privateKey, chain_name, bitcoinAccount}) => {
       try {
         const data = firstOf(signTypeData);
         const message = data?.message ?? data;
-        const {keyPair, address, network} = getKeyPairAndAddress(
+        const account = openBitcoinAccount({
           privateKey,
           chain_name,
-        );
+          bitcoinAccount,
+        });
+        const {network} = account;
+        // The site may name one of the wallet's other addresses.
+        const signer = account.keyOf(data?.address || account.address);
+        if (!signer) {
+          throw new Error(
+            'The address the site asked to sign with does not belong to this wallet',
+          );
+        }
+        const {keyPair, address} = signer;
         if (isTaprootChain(chain_name)) {
           return {
             address,
@@ -351,24 +405,43 @@ export const BitcoinChain = () => {
         throw e;
       }
     },
-    signPsbt: async ({signTypeData, privateKey, chain_name}) => {
+    signPsbt: async ({
+      signTypeData,
+      privateKey,
+      chain_name,
+      bitcoinAccount,
+    }) => {
       try {
         const data = firstOf(signTypeData);
         const {psbt, signInputs, broadcast} = data;
-        const {keyPair, address, network} = getKeyPairAndAddress(
+        const account = openBitcoinAccount({
           privateKey,
           chain_name,
-        );
+          bitcoinAccount,
+        });
+        const {network} = account;
         const psbtObj = bitcoin.Psbt.fromBase64(psbt, {network});
-        // bip122 spec lists signInputs as required, but dApps (AppKit Lab,
-        // Unisat/OKX-style connectors) send it empty to mean "sign every
-        // input you own", so fall back to matching inputs by our script.
-        const inputs = signInputs?.length
-          ? signInputs
-          : findOwnedInputs(psbtObj, address, network);
-        if (!inputs.length) {
+        // Which address signs which input: the same reading as the review on
+        // the request screen (an empty signInputs means every input we own).
+        const resolved = resolvePsbtInputs(psbtObj, signInputs, {
+          ownAddresses: account.entries.map(entry => entry.address),
+          network,
+        });
+        if (resolved.error) {
+          throw new Error(`${resolved.error} It was not signed.`);
+        }
+        if (!resolved.inputs.length) {
           throw new Error('No PSBT inputs belong to this wallet');
         }
+        const inputs = resolved.inputs.map(input => {
+          const key = account.keyOf(input.address);
+          if (!key) {
+            throw new Error(
+              `The key for input #${input.index} is not available. It was not signed.`,
+            );
+          }
+          return {...input, keyPair: key.keyPair};
+        });
         const unsafe = getUnsafePsbtInput(
           psbtObj,
           inputs.map(input => input.index),
@@ -376,17 +449,13 @@ export const BitcoinChain = () => {
         if (unsafe) {
           throw new Error(`${unsafe.reason} It was not signed.`);
         }
-        await completePsbtInputs({
-          psbtObj,
-          inputs,
-          chain_name,
-          keyPair,
-          network,
-          address,
-        });
-        const signer = getSignerForChain(chain_name, keyPair);
+        await completePsbtInputs({psbtObj, inputs, chain_name, network});
         inputs.forEach(input => {
-          psbtObj.signInput(input.index, signer, input.sighashTypes);
+          psbtObj.signInput(
+            input.index,
+            getSignerForChain(chain_name, input.keyPair),
+            input.sighashTypes,
+          );
           psbtObj.finalizeInput(input.index);
         });
         if (broadcast) {
@@ -406,51 +475,128 @@ export const BitcoinChain = () => {
         throw e;
       }
     },
-    sendRawTransaction: async ({signTypeData, privateKey, chain_name}) => {
+    // The coins and fee of a bip122 sendTransfer, for the request screen and
+    // for sendRawTransaction below. No keys. undefined when the request cannot
+    // be sent as asked; throws when the network did not answer.
+    estimateWalletConnectFee: async ({signTypeData, chain_name, addresses}) => {
+      const network = getSimpleNetwork();
+      const transfer = readBitcoinTransfer(signTypeData, {network});
+      if (transfer.error || !addresses?.length) {
+        return undefined;
+      }
+      const usable = withBitcoinBalance(addresses);
+      const [response, rate] = await Promise.all([
+        fetchBitcoinUTXO({
+          derive_addresses: usable.map(({address, derivePath}) => ({
+            address,
+            derivePath,
+          })),
+        }),
+        fetchBitcoinFeeRate(),
+      ]);
+      if (!Array.isArray(response?.data)) {
+        throw new Error('The Bitcoin network did not answer');
+      }
+      return (
+        computeBitcoinTransferFee({
+          utxos: usable.flatMap(({address}) =>
+            response.data
+              .filter(utxo => utxo?.address === address)
+              .map(utxo => ({
+                txid: utxo.transaction_hash,
+                vout: utxo.index,
+                value: utxo.value,
+                address,
+              })),
+          ),
+          amountSats: transfer.amountSats,
+          recipient: transfer.recipient,
+          memo: transfer.memo,
+          changeAddress: addresses[0].address,
+          feeRate: Math.max(
+            1,
+            Math.round(
+              (validateNumber(rate) || DEFAULT_FEE_RATE) *
+                WALLET_CONNECT_FEE_MULTIPLIER,
+            ),
+          ),
+          chain_name: isKnownBitcoinChain(chain_name) ? chain_name : 'bitcoin',
+          network,
+        }) ?? undefined
+      );
+    },
+    // bip122 sendTransfer. Sends what readBitcoinTransfer read (the request
+    // screen shows the same) with the coins and fee worked out above: the
+    // connected address first, the wallet's other addresses only when needed,
+    // change back to the connected address.
+    sendRawTransaction: async ({
+      signTypeData,
+      privateKey,
+      chain_name,
+      bitcoinAccount,
+    }) => {
       try {
-        // BitcoinChain's derive-path/network resolution has no fallback for
-        // an unrecognized chain_name, so normalize to a known value up front.
-        const resolvedChainName = isKnownBitcoinChain(chain_name)
-          ? chain_name
-          : 'bitcoin';
         const chain = BitcoinChain();
-        const [{address: fromAddress, path: derivePath}] = chain.getAccounts({
+        const account = openBitcoinAccount({
           privateKey,
-          chain_name: resolvedChainName,
+          chain_name,
+          bitcoinAccount,
         });
-        const data = firstOf(signTypeData);
-        // bip122 sendTransfer amount is denominated in satoshis; chain.send/
-        // getEstimateFee expect whole-coin (BTC) amounts, since they convert
-        // to satoshis internally.
-        const amount = new BigNumber(data?.amount).dividedBy(1e8).toString();
-        const balanceResp = await chain.getBalance({
-          address: fromAddress,
-          chain_name: resolvedChainName,
-          deriveAddresses: [{derivePath, address: fromAddress}],
+        const transfer = readBitcoinTransfer(signTypeData, {
+          network: account.network,
         });
-        const balance = balanceResp?.totalBalance || '0';
-        const deriveAddresses = [
-          {derivePath, address: fromAddress, balance, privateKey},
-        ];
-        const feeResp = await chain.getEstimateFee({
-          fromAddress,
-          toAddress: data?.recipientAddress,
-          amount,
-          privateKey,
-          chain_name: resolvedChainName,
-          deriveAddresses,
-          balance,
-          // extendedPrivateKey,
+        if (transfer.error) {
+          throw new Error(BITCOIN_TRANSFER_ERRORS[transfer.error]);
+        }
+        const fee = await chain.estimateWalletConnectFee({
+          signTypeData,
+          chain_name: account.chainName,
+          addresses: account.entries,
+        });
+        if (!fee) {
+          throw new Error('The network fee could not be worked out');
+        }
+        if (fee.problem) {
+          throw new Error(
+            `Not enough BTC: this payment needs ${formatBtc(
+              fee.totalSats,
+            )} BTC with its network fee, and this wallet has ${formatBtc(
+              fee.availableSats,
+            )} BTC.`,
+          );
+        }
+        const spending = [
+          ...new Set(fee.selected.map(utxo => utxo.address)),
+        ].map(address => {
+          const key = account.keyOf(address);
+          if (!key) {
+            throw new Error('The key of one of the addresses is not available');
+          }
+          return {
+            address,
+            derivePath: key.derivePath,
+            privateKey: key.privateKey,
+            balance: fee.selected
+              .filter(utxo => utxo.address === address)
+              .reduce((sum, utxo) => sum + Number(utxo.value), 0),
+          };
         });
         const txid = await chain.send({
-          to: data?.recipientAddress,
-          from: fromAddress,
-          amount,
-          privateKey,
-          chain_name: resolvedChainName,
-          deriveAddresses,
-          balance,
-          transactionFee: feeResp?.fee,
+          to: transfer.recipient,
+          from: spending[0].address,
+          amount: formatBtc(transfer.amountSats),
+          privateKey: spending[0].privateKey,
+          chain_name: account.chainName,
+          deriveAddresses: spending,
+          balance: spending[0].balance,
+          transactionFee: formatBtc(fee.feeSats),
+          selectedUTXOs: fee.selected.map(({txid: hash, vout, address}) => ({
+            txid: hash,
+            vout,
+            fromAddress: address,
+          })),
+          memo: transfer.memo,
+          changeAddress: account.address,
         });
         if (!txid) {
           throw new Error('Bitcoin transaction broadcast failed');
@@ -737,6 +883,7 @@ export const BitcoinChain = () => {
       extendedPrivateKey,
       selectedUTXOs,
       memo,
+      changeAddress,
     }) => {
       try {
         const amountToSend = new BigNumber(amount);
@@ -753,6 +900,7 @@ export const BitcoinChain = () => {
           fee: transactionFee,
           selectedUTXOs,
           memo,
+          changeAddress,
         });
         if (built) {
           return await broadcastBitcoinTransaction({
@@ -848,6 +996,9 @@ const buildUTXO = async ({
   feesType,
   selectedUTXOs,
   memo,
+  // WalletConnect only: one of the wallet's own addresses for the change.
+  // Without it the change address is picked below, as for every other send.
+  changeAddress: ownChangeAddress,
 }) => {
   ensureEccInit();
   // memo is a hex-encoded OP_RETURN payload (exchange providers like LI.FI
@@ -1052,11 +1203,13 @@ const buildUTXO = async ({
       });
     }
     if (change.gt(0)) {
-      const changeAddress = getChangeAddress(
-        usedDerivedAddress,
-        deriveAddresses,
-        extendedPrivateKey,
-      );
+      const changeAddress =
+        ownChangeAddress ||
+        getChangeAddress(
+          usedDerivedAddress,
+          deriveAddresses,
+          extendedPrivateKey,
+        );
       tx.addOutput({
         address: changeAddress,
         value: change.toNumber(),

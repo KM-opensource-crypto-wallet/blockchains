@@ -1,11 +1,12 @@
 /**
  * fetchWalletConnectNetworkFee: the exact network fee of a WalletConnect
  * transaction for the request screen (Tron, a single EVM transaction,
- * Solana). Never throws, never waits more than 8 s.
+ * Solana, a Bitcoin payment). Never throws, never waits more than 8 s.
  */
 const mockTron = {estimateWalletConnectFee: jest.fn()};
 const mockEvm = {estimateWalletConnectFee: jest.fn()};
 const mockSolana = {estimateWalletConnectFee: jest.fn()};
+const mockBitcoin = {estimateWalletConnectFee: jest.fn()};
 
 jest.mock(
   'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain',
@@ -20,6 +21,12 @@ jest.mock(
   'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain',
   () => ({
     SolanaChain: jest.fn(() => mockSolana),
+  }),
+);
+jest.mock(
+  'dok-wallet-blockchain-networks/cryptoChain/chains/BitcoinChain',
+  () => ({
+    BitcoinChain: jest.fn(() => mockBitcoin),
   }),
 );
 jest.mock('services/logger', () => ({logger: {info: jest.fn()}}));
@@ -193,6 +200,45 @@ describe('fetchWalletConnectNetworkFee', () => {
           account: 'Wallet1111',
         }),
       ).resolves.toEqual({requestId: 7, state: 'unavailable', fee: null});
+    });
+  });
+
+  describe('Bitcoin', () => {
+    const signTypeData = {recipientAddress: 'bc1q', amount: '1500'};
+    const bitcoinAddresses = [{address: 'own', balance: '9'}];
+    const read = extra =>
+      fetchWalletConnectNetworkFee({
+        requestId: 7,
+        method: 'sendTransfer',
+        chainName: 'bitcoin_taproot',
+        transaction: signTypeData,
+        account: 'own',
+        bitcoinAddresses,
+        ...extra,
+      });
+
+    it('reads the fee of a payment from the addresses of the account', async () => {
+      const bitcoinFee = {feeSats: '2420', problem: null};
+      mockBitcoin.estimateWalletConnectFee.mockResolvedValue(bitcoinFee);
+      await expect(read()).resolves.toEqual({
+        requestId: 7,
+        state: 'ready',
+        fee: bitcoinFee,
+      });
+      expect(mockBitcoin.estimateWalletConnectFee).toHaveBeenCalledWith({
+        signTypeData,
+        chain_name: 'bitcoin_taproot',
+        addresses: bitcoinAddresses,
+      });
+    });
+
+    it('has nothing to read for a PSBT: its review has the fee', async () => {
+      await expect(read({method: 'signPsbt'})).resolves.toEqual({
+        requestId: 7,
+        state: 'none',
+        fee: null,
+      });
+      expect(mockBitcoin.estimateWalletConnectFee).not.toHaveBeenCalled();
     });
   });
 

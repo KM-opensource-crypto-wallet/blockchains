@@ -1368,7 +1368,7 @@ describe('Tron network fee', () => {
       chainId: 'tron:0x2b6653dc',
       nativeCoin: tronCoin,
       coins: [],
-      method: 'tron_signTransaction',
+      method: 'tron_sendTransaction',
       signTypeData: {
         raw_data: {
           contract: [{type: 'TriggerSmartContract', parameter: {value: {}}}],
@@ -1706,7 +1706,7 @@ describe('Solana network fee', () => {
   const gateOf = networkFee =>
     getWalletConnectNetworkFeeGate({
       requestId: 7,
-      method: 'solana_signTransaction',
+      method: 'solana_signAndSendTransaction',
       networkFee,
     });
 
@@ -1761,6 +1761,134 @@ describe('Solana network fee', () => {
       note: 'Could not be worked out',
     });
     expect(solanaView(failed).warning.level).toBe('none');
+  });
+});
+
+// Requests the wallet only signs: the site decides whether to send them.
+describe('network fee of a request that is only signed', () => {
+  const NOTE = 'Charged only if the site sends it';
+  const FAILS = 'You can still sign it, but it fails if the site sends it now.';
+  const ready = fee => ({requestId: 7, state: 'ready', fee});
+  const sol = {
+    feeLamports: '5200',
+    sendsLamports: '0',
+    totalLamports: '5200',
+    balanceLamports: '4000',
+    paidBySite: false,
+    problem: null,
+  };
+  const viewOf = (method, networkFee, extra) =>
+    buildWalletConnectRequestView({
+      ...base,
+      chainId: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+      nativeCoin: {chain_name: 'solana', chain_symbol: 'SOL', decimal: 9},
+      coins: [],
+      method,
+      networkFee,
+      ...extra,
+    });
+  const gateOf = (method, networkFee, extra) =>
+    getWalletConnectNetworkFeeGate({
+      requestId: 7,
+      method,
+      networkFee,
+      ...extra,
+    });
+
+  it.each(['solana_signTransaction', 'solana_signAllTransactions'])(
+    'says so on %s, not when the wallet sends',
+    method => {
+      expect(viewOf(method, ready(sol)).networkFee.note).toBe(NOTE);
+      expect(
+        viewOf('solana_signAndSendTransaction', ready(sol)).networkFee.note,
+      ).toBeNull();
+    },
+  );
+
+  it('adds it to the note an EVM fee already has', () => {
+    const evmReview = reviewEvmWalletConnectTx(
+      {from: FROM, gas: '0x5208', to: TO, value: '0x0'},
+      {chainId: CHAIN},
+    );
+    const fee = {
+      gasNeeded: '21000',
+      gasPrice: '3000000000',
+      maxFeePerGas: '6000000000',
+      maxPriorityFeePerGas: '1000000000',
+      balanceWei: '1500000000000000000',
+    };
+    const noteOf = method =>
+      viewOf(method, ready(fee), {
+        chainId: CHAIN,
+        nativeCoin,
+        evmReview,
+      }).networkFee.note;
+    const sent = noteOf('eth_sendTransaction');
+    expect(sent).toMatch(/^Up to /);
+    expect(noteOf('eth_signTransaction')).toBe(`${sent} · ${NOTE}`);
+  });
+
+  it('adds nothing when there is no fee to charge', () => {
+    const note = fee =>
+      viewOf('tron_signTransaction', ready(fee), {
+        chainId: 'tron:0x2b6653dc',
+        nativeCoin: {chain_name: 'tron', chain_symbol: 'TRX', decimal: 6},
+      }).networkFee.note;
+    expect(note({feeSun: 0, problem: null})).toBe(
+      'Covered by your energy and bandwidth',
+    );
+    expect(note({feeSun: 345000, problem: null})).toBe(NOTE);
+    expect(
+      viewOf(
+        'solana_signTransaction',
+        ready({...sol, feeLamports: '0', paidBySite: true}),
+      ).networkFee.note,
+    ).toBe('Paid by the site');
+  });
+
+  it('asks for the tick instead of blocking when the balance is too low', () => {
+    const short = ready({...sol, problem: 'balance'});
+    expect(gateOf('solana_signTransaction', short)).toEqual({
+      pending: false,
+      blocked: false,
+      needsAcknowledgement: true,
+    });
+    expect(gateOf('solana_signAndSendTransaction', short)).toEqual({
+      pending: false,
+      blocked: true,
+    });
+    const reasonOf = method => viewOf(method, short).warning;
+    expect(reasonOf('solana_signTransaction').level).toBe('danger');
+    expect(reasonOf('solana_signTransaction').reasons[0]).toMatch(
+      /^Not enough SOL: .* You can still sign it, but it fails if the site sends it now\.$/,
+    );
+    expect(reasonOf('solana_signAndSendTransaction').reasons[0]).not.toContain(
+      FAILS,
+    );
+  });
+
+  it('still blocks a gas limit or fee limit that is too low', () => {
+    expect(
+      gateOf('tron_signTransaction', ready({problem: 'fee_limit'})),
+    ).toEqual({pending: false, blocked: true});
+    expect(
+      gateOf(
+        'eth_signTransaction',
+        ready({
+          gasNeeded: '50000',
+          gasPrice: '3000000000',
+          maxFeePerGas: null,
+          maxPriorityFeePerGas: null,
+          balanceWei: '1500000000000000000',
+        }),
+        {
+          evmReview: reviewEvmWalletConnectTx(
+            {from: FROM, gas: '0x5208', to: TO, value: '0x0'},
+            {chainId: CHAIN},
+          ),
+        },
+      ),
+    ).toEqual({pending: false, blocked: true});
   });
 });
 
