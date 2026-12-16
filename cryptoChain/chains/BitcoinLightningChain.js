@@ -52,8 +52,10 @@ export const BitcoinLightningChain = (_, phrase) => {
     getEstimateFee: async ({toAddress, amount}) => {
       return await prepareLightning(phrase, toAddress, amount);
     },
-    send: async ({}) => {
-      return await sendLightning(phrase);
+    // What is being paid is passed on, so the service sends the payment
+    // prepared for exactly this recipient and amount.
+    send: async ({to, amount} = {}) => {
+      return await sendLightning(phrase, to, amount);
     },
     waitForConfirmation: async txData => {
       return await waitForLightningConfirmation(phrase, txData);

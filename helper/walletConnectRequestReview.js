@@ -5,14 +5,39 @@
  *    rows: {label, value}[], blocked: boolean}
  * `danger` needs the "I understand" acknowledgement; `blocked` cannot be
  * approved at all (the chain's signer refuses it too).
+ * The request is {method, chainId, signTypeData, walletAddress} plus, for the
+ * reviews that use them, `verifyContext` and `peerUrl` (the site a signature
+ * is bound to), `decoded` (what fetchWalletConnectDecodedRequest read over
+ * the network; undefined until it answers) and `bitcoinAddresses` (bip122:
+ * getBitcoinAccountAddresses, the connected address first).
  */
 import {reviewEvmTypedData} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  reviewBitcoinAddressRequest,
+  reviewBitcoinSignMessage,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
+import {reviewBitcoinTransfer} from 'dok-wallet-blockchain-networks/helper/bitcoinTransfer';
 import {reviewPsbt} from 'dok-wallet-blockchain-networks/helper/psbtReview';
 import {reviewTronTransaction} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {reviewSolanaRequest} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
 import {reviewStellarTransaction} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
 import {reviewXrplRequest} from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 import {reviewHederaRequest} from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
+import {
+  reviewTonSignData,
+  reviewTonTransaction,
+} from 'dok-wallet-blockchain-networks/helper/tonTxReview';
+import {reviewTezosSend} from 'dok-wallet-blockchain-networks/helper/tezosTxReview';
+import {reviewAptosTransaction} from 'dok-wallet-blockchain-networks/helper/aptosTxReview';
+import {reviewPolkadotTransaction} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
+
+// The wallet's addresses a bip122 request can use.
+const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
+  bitcoinAddresses?.length
+    ? bitcoinAddresses
+    : walletAddress
+    ? [{address: walletAddress}]
+    : [];
 
 const REVIEWERS = {
   eth_signTypedData: ({signTypeData, chainId}) =>
@@ -21,8 +46,20 @@ const REVIEWERS = {
     reviewEvmTypedData(signTypeData, {chainId}),
   eth_signTypedData_v4: ({signTypeData, chainId}) =>
     reviewEvmTypedData(signTypeData, {chainId}),
-  signPsbt: ({signTypeData, chainId, walletAddress}) =>
-    reviewPsbt(signTypeData, {chainId, walletAddress}),
+  signPsbt: request =>
+    reviewPsbt(request.signTypeData, {
+      chainId: request.chainId,
+      walletAddresses: bitcoinAddressesOf(request).map(item => item.address),
+    }),
+  sendTransfer: request =>
+    reviewBitcoinTransfer(request.signTypeData, {
+      chainId: request.chainId,
+      ownAddresses: bitcoinAddressesOf(request).map(item => item.address),
+    }),
+  getAccountAddresses: request =>
+    reviewBitcoinAddressRequest(bitcoinAddressesOf(request)),
+  signMessage: request =>
+    reviewBitcoinSignMessage(request.signTypeData, bitcoinAddressesOf(request)),
   tron_signTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
   tron_sendTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
   solana_signTransaction: ({signTypeData, walletAddress}) =>
@@ -46,6 +83,16 @@ const REVIEWERS = {
   xrpl_submitTransaction: ({signTypeData}) => reviewXrplRequest(signTypeData),
   hedera_signAndExecuteTransaction: ({method, signTypeData}) =>
     reviewHederaRequest(method, signTypeData),
+  ton_sendMessage: ({signTypeData}) => reviewTonTransaction(signTypeData),
+  ton_signData: ({signTypeData, verifyContext, peerUrl}) =>
+    reviewTonSignData(signTypeData, {verifyContext, peerUrl}),
+  tezos_send: ({signTypeData}) => reviewTezosSend(signTypeData),
+  aptos_signTransaction: ({method, signTypeData}) =>
+    reviewAptosTransaction(method, signTypeData),
+  aptos_signAndSubmitTransaction: ({method, signTypeData}) =>
+    reviewAptosTransaction(method, signTypeData),
+  polkadot_signTransaction: ({signTypeData, decoded}) =>
+    reviewPolkadotTransaction(signTypeData, decoded),
 };
 
 export const reviewWalletConnectRequest = request => {

@@ -259,3 +259,125 @@ describe('onSessionRequest: unsupported WalletConnect methods', () => {
     );
   });
 });
+
+// Params the signer could not read the way the screen shows them are
+// answered with -32602 before any screen opens.
+describe('onSessionRequest: params that cannot be read', () => {
+  const ADDRESS = '0x3333333333333333333333333333333333333333';
+  const TYPED = JSON.stringify({
+    types: {EIP712Domain: [], Mail: [{name: 'contents', type: 'string'}]},
+    primaryType: 'Mail',
+    domain: {chainId: 1},
+    message: {contents: 'Hello'},
+  });
+
+  beforeAll(async () => {
+    await initWalletConnect({id: 'project', metadata: {}});
+    subscribeWalletConnectEvent();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it.each([
+    [
+      'personal_sign with a list of numbers',
+      'personal_sign',
+      [[1, 2, 3], ADDRESS],
+    ],
+    ['eth_sign with an object', 'eth_sign', [ADDRESS, {0: 1, length: 1}]],
+    [
+      'typed data wrapped in a list',
+      'eth_signTypedData_v4',
+      [ADDRESS, [TYPED]],
+    ],
+    ['typed data that is not JSON', 'eth_signTypedData', [ADDRESS, '{oops']],
+  ])(
+    'replies -32602 to %s and never opens the modal',
+    async (_l, method, params) => {
+      await handlers.session_request(
+        sessionRequest(method, params, 'eip155:11155111'),
+      );
+
+      expect(mockWalletKit.respondSessionRequest).toHaveBeenCalledTimes(1);
+      const {response} = mockWalletKit.respondSessionRequest.mock.calls[0][0];
+      expect(response.id).toBe(lastId);
+      expect(response.error.code).toBe(-32602);
+      expect(response.result).toBeUndefined();
+      expect(setWalletConnectTransactionData).not.toHaveBeenCalled();
+      expect(store.dispatch).not.toHaveBeenCalled();
+      expect(showToast).toHaveBeenCalledTimes(1);
+      expect(logWalletConnectEvent).toHaveBeenCalledWith(
+        'warn',
+        'session_request.invalid_params',
+        expect.objectContaining({method, requestId: lastId}),
+      );
+    },
+  );
+
+  it.each([
+    ['a text message', 'personal_sign', ['Hello', ADDRESS]],
+    ['typed data as JSON text', 'eth_signTypedData_v4', [ADDRESS, TYPED]],
+    [
+      'typed data as an object',
+      'eth_signTypedData_v4',
+      [ADDRESS, JSON.parse(TYPED)],
+    ],
+  ])('still opens the review for %s', async (_l, method, params) => {
+    await handlers.session_request(
+      sessionRequest(method, params, 'eip155:11155111'),
+    );
+
+    expect(mockWalletKit.respondSessionRequest).not.toHaveBeenCalled();
+    expect(setWalletConnectTransactionData).toHaveBeenCalledTimes(1);
+    expect(showToast).not.toHaveBeenCalled();
+  });
+});
+
+// A dApp chooses its own metadata; a session without icons, or with fields
+// of another type, must still reach the request screen in a shape it can show.
+describe('onSessionRequest: dApp metadata', () => {
+  beforeAll(async () => {
+    await initWalletConnect({id: 'project', metadata: {}});
+    subscribeWalletConnectEvent();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    console.error.mockRestore();
+    mockWalletKit.engine.signClient.session.get.mockImplementation(() => ({
+      pairingTopic: 'pairing-1',
+      peer: {metadata: {name: 'AppKit', url: 'https://lab.reown.com'}},
+    }));
+  });
+
+  it.each([
+    ['no icons field', {name: 'AppKit', url: 'https://lab.reown.com'}],
+    ['icons that are not a list', {name: 'X', url: 'https://x.test', icons: 7}],
+    ['no metadata at all', undefined],
+  ])('opens the review with a list of icons for %s', async (_l, metadata) => {
+    mockWalletKit.engine.signClient.session.get.mockImplementation(() => ({
+      pairingTopic: 'pairing-1',
+      peer: {metadata},
+    }));
+    await handlers.session_request(
+      sessionRequest('personal_sign', ['Hello', '0xabc'], 'eip155:11155111'),
+    );
+
+    expect(setWalletConnectTransactionData).toHaveBeenCalledTimes(1);
+    const {peerMeta} = setWalletConnectTransactionData.mock.calls[0][0];
+    expect(peerMeta.icons).toEqual([]);
+    expect(typeof peerMeta.name).toBe('string');
+    expect(typeof peerMeta.url).toBe('string');
+  });
+});

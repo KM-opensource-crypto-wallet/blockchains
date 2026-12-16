@@ -15,12 +15,22 @@ import {sha256} from 'ethers';
 import {TronScan} from 'dok-wallet-blockchain-networks/service/tronScan';
 import dayjs from 'dayjs';
 import trc20Abi from 'dok-wallet-blockchain-networks/abis/trc20.json';
-import {getTronTakeoverReason} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {
+  getTronHiddenCallReason,
+  getTronTakeoverReason,
+} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {
+  TRON_FEE_TYPES,
+  computeTronNetworkFee,
+  tronTxBandwidthBytes,
+} from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 
-// WalletConnect: a transaction that hands the account to other keys is never
-// signed, whatever the dApp sends.
-const refuseTronTakeover = transaction => {
-  const reason = getTronTakeoverReason(transaction);
+// WalletConnect: a transaction that hands the account to other keys, or whose
+// contract call the screen cannot show, is never signed, whatever the dApp
+// sends.
+const refuseUnsafeTron = transaction => {
+  const reason =
+    getTronTakeoverReason(transaction) || getTronHiddenCallReason(transaction);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
@@ -60,6 +70,27 @@ const encodeSignedTronTxHex = (rawDataHex, signatureHex) =>
   '12' +
   protoVarintHex(signatureHex.length / 2) +
   signatureHex;
+
+// The most a token call may burn in fees (its fee limit): three times what
+// the node's simulation says the call's energy costs, never below 30 TRX (a
+// call that turns out dearer than simulated still goes through) and never
+// above the 1,000 TRX that used to be the fixed limit. Without a usable
+// simulation the old limit applies, so a send is never blocked by this.
+export const TRON_MAX_FEE_LIMIT_SUN = 1000000000;
+export const TRON_MIN_FEE_LIMIT_SUN = 30000000;
+const TRON_FEE_LIMIT_MARGIN = 3;
+// supportsInterface(bytes4) with the ERC-721 interface id 0x80ac58cd.
+const SUPPORTS_ERC721_DATA = `01ffc9a780ac58cd${'0'.repeat(56)}`;
+export const getTronFeeLimit = (energyUsed, energyFee) => {
+  const cost = Number(energyUsed) * Number(energyFee);
+  if (!Number.isFinite(cost) || cost <= 0) {
+    return TRON_MAX_FEE_LIMIT_SUN;
+  }
+  return Math.min(
+    TRON_MAX_FEE_LIMIT_SUN,
+    Math.max(TRON_MIN_FEE_LIMIT_SUN, Math.ceil(cost * TRON_FEE_LIMIT_MARGIN)),
+  );
+};
 
 export const TronChain = () => {
   // Only `fullHost` is read: TronWeb derives solidityNode and eventServer
@@ -471,6 +502,32 @@ export const TronChain = () => {
     };
   };
 
+  // The fee limit for one token call, from a simulation of that same call.
+  // One call after the other, so a failure of either is caught here and
+  // leaves no pending promise behind.
+  const simulateFeeLimit = async (
+    tronWeb,
+    contract,
+    selector,
+    params,
+    from,
+  ) => {
+    try {
+      const simulated =
+        await tronWeb.transactionBuilder.triggerConstantContract(
+          contract,
+          selector,
+          {},
+          params,
+          from,
+        );
+      const {energyFee} = await getChainData(tronWeb);
+      return getTronFeeLimit(simulated?.energy_used, energyFee);
+    } catch (e) {
+      return TRON_MAX_FEE_LIMIT_SUN;
+    }
+  };
+
   return {
     getIconName: async () => {
       return 'TRX';
@@ -500,6 +557,198 @@ export const TronChain = () => {
         address: defaultTronWeb().address.fromHex(address),
       };
     },
+    // Read-only preview of a WalletConnect transaction (display only). A
+    // contract call runs through triggerconstantcontract, which answers its
+    // logs, the TRX contracts send back (internal_transactions) and the
+    // energy; a TRX or TRC-10 send needs no node ({}); other types answer
+    // null. An answer without a result counts as a node failure; throws when
+    // every node failed.
+    simulateWalletConnectTransaction: async ({transaction}) => {
+      const contracts = transaction?.raw_data?.contract;
+      const contract =
+        Array.isArray(contracts) && contracts.length === 1
+          ? contracts[0]
+          : null;
+      if (
+        contract?.type === 'TransferContract' ||
+        contract?.type === 'TransferAssetContract'
+      ) {
+        return {};
+      }
+      if (contract?.type !== 'TriggerSmartContract') {
+        return null;
+      }
+      const value = contract.parameter?.value || {};
+      return retryFunc(async tronWeb => {
+        const answer = await tronWeb.fullNode.request(
+          'wallet/triggerconstantcontract',
+          {
+            owner_address: value.owner_address,
+            contract_address: value.contract_address,
+            data: value.data,
+            call_value: value.call_value || 0,
+            // TRC-10 tokens the call carries: simulated with them, and the
+            // parser counts them leaving.
+            ...(value.call_token_value
+              ? {
+                  call_token_value: value.call_token_value,
+                  token_id: value.token_id,
+                }
+              : {}),
+            visible: transaction.visible === true,
+          },
+          'post',
+        );
+        if (!answer?.result) {
+          throw new Error(
+            answer?.Error || 'triggerconstantcontract answer without a result',
+          );
+        }
+        return answer;
+      });
+    },
+    // The exact TRX a WalletConnect transaction burns and whether the
+    // account can pay it (helper/tronNetworkFee has the rules). Reads the
+    // chain prices, the account's resources and balance, and for a contract
+    // call the node's energy for it and the contract's energy sharing (its
+    // creator's staked energy); for a TRX or TRC-10 send whether the
+    // receiver exists. Null for a transaction it cannot price (another type,
+    // no raw data); throws when every node failed.
+    estimateWalletConnectFee: async ({transaction}) => {
+      const contracts = transaction?.raw_data?.contract;
+      const contract =
+        Array.isArray(contracts) && contracts.length === 1
+          ? contracts[0]
+          : null;
+      const type = contract?.type;
+      const bytes = tronTxBandwidthBytes(transaction);
+      if (!TRON_FEE_TYPES.includes(type) || !bytes) {
+        return null;
+      }
+      const value = contract.parameter?.value || {};
+      const visible = transaction.visible === true;
+      const owner = value.owner_address;
+      return retryFunc(async tronWeb => {
+        const isCall = type === 'TriggerSmartContract';
+        const [params, resources, account] = await Promise.all([
+          getChainData(tronWeb),
+          tronWeb.trx.getAccountResources(owner),
+          getAccount({tronWeb, address: owner, fresh: true}),
+        ]);
+        const input = {
+          type,
+          bytes,
+          freeBandwidth:
+            (resources?.freeNetLimit || 0) - (resources?.freeNetUsed || 0),
+          stakedBandwidth:
+            (resources?.NetLimit || 0) - (resources?.NetUsed || 0),
+          bandwidthPriceSun: params.transactionFee,
+          balanceSun: account?.balance || 0,
+        };
+        if (isCall) {
+          const [answer, deployed] = await Promise.all([
+            tronWeb.fullNode.request(
+              'wallet/triggerconstantcontract',
+              {
+                owner_address: owner,
+                contract_address: value.contract_address,
+                data: value.data,
+                call_value: value.call_value || 0,
+                ...(value.call_token_value
+                  ? {
+                      call_token_value: value.call_token_value,
+                      token_id: value.token_id,
+                    }
+                  : {}),
+                visible,
+              },
+              'post',
+            ),
+            tronWeb.fullNode.request(
+              'wallet/getcontract',
+              {value: value.contract_address, visible},
+              'post',
+            ),
+          ]);
+          if (!answer?.result) {
+            throw new Error(
+              answer?.Error ||
+                'triggerconstantcontract answer without a result',
+            );
+          }
+          // The chain omits a zero percent: the creator then pays all it can.
+          const userPercent = Number(
+            deployed?.consume_user_resource_percent ?? 0,
+          );
+          const creator = deployed?.origin_address;
+          const sharesEnergy =
+            !!creator &&
+            userPercent < 100 &&
+            tronWeb.address.toHex(creator) !== tronWeb.address.toHex(owner);
+          let creatorEnergy = 0;
+          if (sharesEnergy) {
+            const creatorResources = await tronWeb.trx.getAccountResources(
+              creator,
+            );
+            creatorEnergy = Math.min(
+              (creatorResources?.EnergyLimit || 0) -
+                (creatorResources?.EnergyUsed || 0),
+              Number(deployed?.origin_energy_limit || 0),
+            );
+          }
+          Object.assign(input, {
+            energyUsed: answer.energy_used,
+            stakedEnergy:
+              (resources?.EnergyLimit || 0) - (resources?.EnergyUsed || 0),
+            energyPriceSun: params.energyFee,
+            userPercent: sharesEnergy ? userPercent : 100,
+            creatorEnergy,
+            sendsSun: value.call_value || 0,
+            feeLimitSun: transaction.raw_data.fee_limit || 0,
+          });
+        } else {
+          // The node answers {} for an address not on chain. Not
+          // checkNewAccount: a contract's account has no create_time, and
+          // it would add 1.1 TRX that is not charged.
+          const receiver = await tronWeb.trx.getUnconfirmedAccount(
+            value.to_address,
+          );
+          Object.assign(input, {
+            newAccount: !receiver?.address,
+            newAccountFeeSun: params.newAccountFee,
+            createAccountBandwidthFeeSun: params.accountCreationFee,
+            sendsSun: type === 'TransferContract' ? value.amount || 0 : 0,
+          });
+        }
+        const fee = computeTronNetworkFee(input);
+        return fee ? {type, ...fee} : null;
+      });
+    },
+    // ERC-165 supportsInterface(ERC-721), as on EVM chains: an approval
+    // amount is offered for editing only when this is false. A revert means
+    // "not an NFT"; when no node answers the contract counts as one.
+    isNftContract: async ({contractAddress}) =>
+      retryFunc(async tronWeb => {
+        const answer = await tronWeb.fullNode.request(
+          'wallet/triggerconstantcontract',
+          {
+            owner_address: contractAddress,
+            contract_address: contractAddress,
+            data: SUPPORTS_ERC721_DATA,
+            visible: true,
+          },
+          'post',
+        );
+        if (answer?.result?.result !== true) {
+          throw new Error(
+            answer?.result?.message || 'supportsInterface could not be read',
+          );
+        }
+        if (answer?.transaction?.ret?.[0]?.ret === 'REVERT') {
+          return false;
+        }
+        return /^0{63}1$/.test(String(answer?.constant_result?.[0]));
+      }, true),
     getContract: async ({contractAddress}) =>
       retryFunc(async tronWeb => {
         try {
@@ -675,6 +924,10 @@ export const TronChain = () => {
           totalFee += energyRequireTrx;
           return {
             fee: tronWeb.fromSun(totalFee?.toString()),
+            // The most the send may burn (its fee limit), shown as "Max Fee".
+            maxFee: tronWeb.fromSun(
+              getTronFeeLimit(energyUsed, energyFee).toString(),
+            ),
             gasFee: null,
             estimateGas: null,
           };
@@ -1317,25 +1570,33 @@ export const TronChain = () => {
       const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
       // Build via read-retry; nothing broadcast yet, so replays are harmless.
       const nexTxn = await retryFunc(async tronWeb => {
+        const params = [
+          {
+            type: 'address',
+            value: to,
+          },
+          {
+            type: 'uint256',
+            value: convertToSmallAmount(amount, decimal || 6),
+          },
+        ];
+        const fromHex = tronWeb.address.toHex(from);
         const options = {
-          feeLimit: 1000000000,
+          feeLimit: await simulateFeeLimit(
+            tronWeb,
+            contractAddress,
+            'transfer(address,uint256)',
+            params,
+            fromHex,
+          ),
           callValue: 0,
         };
         const tx = await tronWeb.transactionBuilder.triggerSmartContract(
           contractAddress,
           'transfer(address,uint256)',
           options,
-          [
-            {
-              type: 'address',
-              value: to,
-            },
-            {
-              type: 'uint256',
-              value: convertToSmallAmount(amount, decimal || 6),
-            },
-          ],
-          tronWeb.address.toHex(from),
+          params,
+          fromHex,
         );
         return await addUpdateData(tronWeb, tx.transaction, memo);
       });
@@ -1398,18 +1659,28 @@ export const TronChain = () => {
         return {confirmTransaction: null, alreadyApproved: true};
       }
       // Build via read-retry; nothing broadcast yet, so replays are harmless.
-      const tx = await retryFunc(async tronWeb =>
-        tronWeb.transactionBuilder.triggerSmartContract(
-          tronWeb.address.toHex(contractAddress),
+      const tx = await retryFunc(async tronWeb => {
+        const contractHex = tronWeb.address.toHex(contractAddress);
+        const params = [
+          {type: 'address', value: tronWeb.address.toHex(spenderAddress)},
+          {type: 'uint256', value: required.toString()},
+        ];
+        const fromHex = tronWeb.address.toHex(from);
+        const feeLimit = await simulateFeeLimit(
+          tronWeb,
+          contractHex,
           'approve(address,uint256)',
-          {feeLimit: 1000000000, callValue: 0},
-          [
-            {type: 'address', value: tronWeb.address.toHex(spenderAddress)},
-            {type: 'uint256', value: required.toString()},
-          ],
-          tronWeb.address.toHex(from),
-        ),
-      );
+          params,
+          fromHex,
+        );
+        return tronWeb.transactionBuilder.triggerSmartContract(
+          contractHex,
+          'approve(address,uint256)',
+          {feeLimit, callValue: 0},
+          params,
+          fromHex,
+        );
+      });
       // Sign ONCE (offline) — txID fixed; only the broadcast retries.
       const signer = new TronWeb(buildTronProviders()[0]);
       const signedTx = await signer.trx.sign(tx.transaction, updatePrivateKey);
@@ -1774,7 +2045,7 @@ export const TronChain = () => {
         }
       }),
     signRawTransaction: async ({payload, privateKey}) => {
-      refuseTronTakeover(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData);
       return retryFunc(async tronWeb => {
         try {
           const transactionData = await tronWeb.trx.sign(
@@ -1789,7 +2060,7 @@ export const TronChain = () => {
       });
     },
     sendRawTransaction: async ({payload, privateKey}) => {
-      refuseTronTakeover(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData);
       return retryFunc(async tronWeb => {
         try {
           const signedTransaction = await tronWeb.trx.sign(
@@ -1831,8 +2102,9 @@ export const TronChain = () => {
               // full node as the balance, on web and mobile alike. The
               // solidity node (trx.getTransactionInfo) only answers ~19
               // blocks later.
-              const response =
-                await tronWeb.trx.getUnconfirmedTransactionInfo(transactionID);
+              const response = await tronWeb.trx.getUnconfirmedTransactionInfo(
+                transactionID,
+              );
               const result = response?.receipt?.result;
               if (result && result !== 'SUCCESS') {
                 // In a block, but the contract call failed (REVERT,

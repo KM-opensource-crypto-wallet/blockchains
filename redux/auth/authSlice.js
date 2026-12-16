@@ -5,13 +5,13 @@ import {resetBatchTransactions} from '../batchTransaction/batchTransactionSlice'
 import {syncScheduledPaymentNotifications} from '../schedulePayment/schedulePaymentSlice';
 import {showToast} from 'utils/toast';
 
-export const ATTEMPT_WINDOW_MS = 30 * 60 * 1000;
-
-// A failure counts while it is inside the window. One stamped after `now`
-// (the device clock was set back) never counts: it would otherwise stay
-// "recent" until the clock caught up and could trigger the wipe.
-export const isRecentAttempt = (timestamp, now) =>
-  timestamp <= now && now - timestamp < ATTEMPT_WINDOW_MS;
+// Wrong passwords in a row since the last successful sign-in (logInSuccess
+// and resetAttempts empty the list). The count does not depend on the device
+// clock: a time window could be reopened by changing the clock, which would
+// allow any number of guesses. The stored values are the times of the
+// failures, kept as a record only.
+export const countFailedAttempts = attempts =>
+  Array.isArray(attempts) ? attempts.length : 0;
 
 export const handleAttempts = createAsyncThunk(
   'auth/handleAttempts',
@@ -22,13 +22,9 @@ export const handleAttempts = createAsyncThunk(
         auth: {attempts, maxAttempt},
       } = currentState;
       const threshold = maxAttempt - 1;
-      // Only failures inside the 30-minute window count (the same window
-      // recordFailureAttempts keeps). Counting stale ones let a single typo,
-      // days after earlier failures, wipe every wallet.
-      const now = Date.now();
-      const failureCount = attempts.filter(timestamp =>
-        isRecentAttempt(timestamp, now),
-      ).length;
+      // Every failure since the last successful sign-in counts, whenever it
+      // happened: a successful sign-in is what starts the count again.
+      const failureCount = countFailedAttempts(attempts);
       const attemptsLeft = threshold - failureCount;
 
       const navigation = payload?.navigation;
@@ -144,17 +140,11 @@ export const authSlice = createSlice({
       state.lastUpdateCheckTimestamp = payload;
     },
     recordFailureAttempts: state => {
-      const now = Date.now();
-
-      // Keep only recent attempts
-      state.attempts = state.attempts.filter(timestamp =>
-        isRecentAttempt(timestamp, now),
-      );
-
-      // Add new attempt
-      state.attempts.push(now);
-
-      // Lock if threshold reached
+      if (!Array.isArray(state.attempts)) {
+        state.attempts = [];
+      }
+      // One entry per failure; nothing is dropped by age.
+      state.attempts.push(Date.now());
     },
     resetAttempts: state => {
       state.attempts = [];

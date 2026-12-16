@@ -332,7 +332,6 @@ export const sparkProvider = {
         return true;
       }
 
-      console.log('Claiming rewards:', formatUnits(rewardsInWei, 6));
       const tx = await vault.redeem.populateTransaction(
         rewardShares,
         from,

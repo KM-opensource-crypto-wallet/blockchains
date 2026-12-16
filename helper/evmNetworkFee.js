@@ -1,0 +1,121 @@
+/*
+ * The network fee of one EVM WalletConnect transaction, priced the way the
+ * signer fills in what the site left out (ethers populateTransaction: the
+ * node's gas estimate and fee data), and whether the wallet can pay it (pure,
+ * never throws).
+ *
+ * Input: `tx` – the canonical tx (helper/evmTxReview), with any Advanced
+ * overrides applied; the network figures from
+ * EVMChain.estimateWalletConnectFee: `gasNeeded` (the node's gas estimate,
+ * null when it reverted), `gasPrice`, `maxFeePerGas`, `maxPriorityFeePerGas`
+ * (ethers getFeeData) and `balanceWei` (null when unknown). Numbers are
+ * decimal or 0x strings.
+ *
+ * Output (decimal strings), or null when no gas limit or price is known:
+ *   gasLimit    – the site's limit, else the node's estimate;
+ *   priceWei    – the likely price per gas: the gas price, or for EIP-1559
+ *                 base fee + tip, at most the max fee;
+ *   maxPriceWei – the most it can be charged per gas;
+ *   feeWei      – the likely fee: gas used (the estimate, at most the limit)
+ *                 x the likely price;
+ *   maxFeeWei   – gas limit x max price, the fee the node needs the balance
+ *                 to cover;
+ *   totalWei    – value + maxFeeWei;
+ *   problem     – GAS_LIMIT when the site's limit is below the estimate (it
+ *                 would run out of gas, fail and still pay), else BALANCE
+ *                 when the balance does not cover totalWei, else null.
+ */
+export const EVM_FEE_PROBLEMS = {GAS_LIMIT: 'gas_limit', BALANCE: 'balance'};
+
+class Unreadable extends Error {}
+
+// undefined / null → null; anything else must be an integer.
+const big = value => {
+  if (value == null || value === '') {
+    return null;
+  }
+  try {
+    return BigInt(value);
+  } catch (e) {
+    throw new Unreadable();
+  }
+};
+
+const isLegacy = (tx, networkMaxFee) =>
+  tx.gasPrice != null ||
+  tx.type === 0 ||
+  tx.type === 1 ||
+  (tx.maxFeePerGas == null &&
+    tx.maxPriorityFeePerGas == null &&
+    networkMaxFee == null);
+
+export const computeEvmNetworkFee = ({
+  tx,
+  gasNeeded,
+  gasPrice,
+  maxFeePerGas,
+  maxPriorityFeePerGas,
+  balanceWei,
+}) => {
+  try {
+    if (!tx) {
+      return null;
+    }
+    const siteLimit = big(tx.gasLimit);
+    const needed = big(gasNeeded);
+    const gasLimit = siteLimit ?? needed;
+    const networkPrice = big(gasPrice);
+    const networkMaxFee = big(maxFeePerGas);
+    const networkTip = big(maxPriorityFeePerGas);
+    let priceWei;
+    let maxPriceWei;
+    if (isLegacy(tx, networkMaxFee)) {
+      priceWei = big(tx.gasPrice) ?? networkPrice;
+      maxPriceWei = priceWei;
+    } else {
+      maxPriceWei = big(tx.maxFeePerGas) ?? networkMaxFee;
+      const tip = big(tx.maxPriorityFeePerGas) ?? networkTip;
+      // ethers reports maxFeePerGas as 2 x base fee + tip.
+      const baseFee =
+        networkMaxFee !== null &&
+        networkTip !== null &&
+        networkMaxFee > networkTip
+          ? (networkMaxFee - networkTip) / 2n
+          : null;
+      priceWei =
+        maxPriceWei !== null && baseFee !== null && tip !== null
+          ? baseFee + tip < maxPriceWei
+            ? baseFee + tip
+            : maxPriceWei
+          : maxPriceWei;
+    }
+    if (gasLimit === null || priceWei === null || maxPriceWei === null) {
+      return null;
+    }
+    const gasUsed = needed !== null && needed < gasLimit ? needed : gasLimit;
+    const valueWei = big(tx.value) ?? 0n;
+    const maxFeeWei = gasLimit * maxPriceWei;
+    const totalWei = valueWei + maxFeeWei;
+    const balance = big(balanceWei);
+    let problem = null;
+    if (siteLimit !== null && needed !== null && needed > siteLimit) {
+      problem = EVM_FEE_PROBLEMS.GAS_LIMIT;
+    } else if (balance !== null && totalWei > balance) {
+      problem = EVM_FEE_PROBLEMS.BALANCE;
+    }
+    return {
+      gasLimit: String(gasLimit),
+      gasNeeded: needed === null ? null : String(needed),
+      priceWei: String(priceWei),
+      maxPriceWei: String(maxPriceWei),
+      feeWei: String(gasUsed * priceWei),
+      maxFeeWei: String(maxFeeWei),
+      valueWei: String(valueWei),
+      totalWei: String(totalWei),
+      balanceWei: balance === null ? null : String(balance),
+      problem,
+    };
+  } catch (e) {
+    return null;
+  }
+};

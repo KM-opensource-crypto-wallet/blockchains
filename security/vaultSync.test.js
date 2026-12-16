@@ -5,6 +5,14 @@ import {
   createVaultSync,
 } from 'dok-wallet-blockchain-networks/security/vaultSync';
 import {extractVaultPayload} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
+import {
+  applyHiddenWalletsToPayload,
+  closeWallet,
+  loadSealedWallets,
+  openWallet,
+  resetHiddenWalletVault,
+  sealWallet,
+} from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import * as secureStore from 'security/secureStore';
 
 jest.mock('services/logger', () => ({
@@ -83,6 +91,10 @@ const walletsStub = createSlice({
     deleteWallet: (state, {payload}) => {
       state.allWallets = state.allWallets.filter(w => w.clientId !== payload);
     },
+    clearWalletHideSettings: (state, {payload}) => {
+      delete state.allWallets.find(w => w.clientId === payload.clientId)
+        .hideSettings;
+    },
     touchBalance: state => {
       // Changes allWallets reference without changing any secret.
       state.allWallets = state.allWallets.map(w => ({...w}));
@@ -135,6 +147,7 @@ describe('vaultSync', () => {
     });
     secureStore.__reset();
     vault.__resetForTests();
+    resetHiddenWalletVault();
     onError = jest.fn();
     sync = createVaultSync({debounceMs: 500, onError});
     store = configureStore({
@@ -393,6 +406,63 @@ describe('vaultSync', () => {
       expect(onError).not.toHaveBeenCalled();
     });
 
+    // The wallet list lost wallet b (its save failed) while the vault kept
+    // it. The unlock carries b forward instead of letting the guard refuse
+    // every later write.
+    it('carried-forward wallets stay in the vault and later writes go through', async () => {
+      await vault.createVault('pw');
+      const fullPayload = extractVaultPayload([walletA, walletB]);
+      await vault.saveSecrets(fullPayload);
+      store.dispatch(walletsStub.actions.setWallets([walletA]));
+      sync.reset();
+      sync.markSynced(fullPayload, {carryForward: {b: fullPayload.wallets.b}});
+
+      const walletC = {clientId: 'c', phrase: 'c '.repeat(11) + 'c', coins: []};
+      store.dispatch(createWalletFulfilled([walletA, walletC]));
+      await sync.flush();
+
+      expect(onError).not.toHaveBeenCalled();
+      expect(Object.keys((await vault.readSecrets()).wallets).sort()).toEqual([
+        'a',
+        'b',
+        'c',
+      ]);
+    });
+
+    it('once the list has the wallet again, deleting it removes its keys', async () => {
+      await vault.createVault('pw');
+      const fullPayload = extractVaultPayload([walletA, walletB]);
+      await vault.saveSecrets(fullPayload);
+      store.dispatch(walletsStub.actions.setWallets([walletA]));
+      sync.reset();
+      sync.markSynced(fullPayload, {carryForward: {b: fullPayload.wallets.b}});
+
+      // Rebuilt into the list, then deleted by the user.
+      store.dispatch(createWalletFulfilled([walletA, walletB]));
+      await sync.flush();
+      store.dispatch(walletsStub.actions.deleteWallet('b'));
+      await sync.flush();
+
+      expect(Object.keys((await vault.readSecrets()).wallets)).toEqual(['a']);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('a reset forgets carried-forward wallets', async () => {
+      await vault.createVault('pw');
+      const fullPayload = extractVaultPayload([walletA, walletB]);
+      store.dispatch(walletsStub.actions.setWallets([walletA]));
+      sync.markSynced(fullPayload, {carryForward: {b: fullPayload.wallets.b}});
+      sync.reset();
+      sync.markSynced(extractVaultPayload([walletA]));
+      const walletC = {clientId: 'c', phrase: 'c '.repeat(11) + 'c', coins: []};
+      store.dispatch(createWalletFulfilled([walletA, walletC]));
+      await sync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets)).toEqual([
+        'a',
+        'c',
+      ]);
+    });
+
     it('a lock that strips the secrets is not reported as a key drop', async () => {
       // Web lockSession / rollbackUnlock: markSynced, then clearWalletSecrets
       // (a debounced wallets/ change), then the vault locks before it fires.
@@ -455,6 +525,244 @@ describe('vaultSync', () => {
         }),
         expect.anything(),
       );
+    });
+  });
+
+  // Two tabs of the web wallet share one vault. A tab must never drop the
+  // keys of a wallet another tab added after it unlocked.
+  describe('keepUnknownWallets (web tabs)', () => {
+    const walletC = {clientId: 'c', phrase: 'c '.repeat(11) + 'c', coins: []};
+    let tabSync;
+    let tab;
+
+    beforeEach(() => {
+      tabSync = createVaultSync({
+        debounceMs: 500,
+        onError,
+        keepUnknownWallets: true,
+      });
+      tab = configureStore({
+        reducer: rootReducer,
+        middleware: gdm =>
+          gdm({serializableCheck: false}).prepend(tabSync.middleware),
+        preloadedState: {wallets: {allWallets: [walletA], balance: 0}},
+      });
+    });
+
+    it('keeps a wallet another tab added, in this write and later ones', async () => {
+      await vault.createVault('pw');
+      await vault.saveSecrets(extractVaultPayload([walletA]));
+      tabSync.markSynced(extractVaultPayload([walletA]));
+      // The other tab adds wallet B to the vault.
+      await vault.saveSecrets(extractVaultPayload([walletA, walletB]));
+
+      tab.dispatch(createWalletFulfilled([walletA, walletC]));
+      await tabSync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets).sort()).toEqual([
+        'a',
+        'b',
+        'c',
+      ]);
+
+      tab.dispatch(walletsStub.actions.deleteWallet('c'));
+      await tabSync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets).sort()).toEqual([
+        'a',
+        'b',
+      ]);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('still lets this tab delete its own wallet', async () => {
+      await vault.createVault('pw');
+      tab.dispatch(createWalletFulfilled([walletA, walletC]));
+      await tabSync.flush();
+      tab.dispatch(walletsStub.actions.deleteWallet('c'));
+      await tabSync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets)).toEqual(['a']);
+    });
+
+    it('keeps the hiding another tab set on a wallet this tab still shows', async () => {
+      const walletX = {clientId: 'x', privateKey: HEX(9), coins: []};
+      const checkValues = {
+        secretCodeHash: 'h',
+        secretCodeSalt: 's',
+        secretCodeIterations: 1000,
+      };
+      await vault.createVault('pw');
+      resetHiddenWalletVault();
+      await vault.saveSecrets(extractVaultPayload([walletA, walletX]));
+      tabSync.markSynced(extractVaultPayload([walletA, walletX]));
+      // The other tab hides X: its sealed copy and its code's check values,
+      // no plain keys. This tab never learns of it (it has no open key).
+      await sealWallet('x', extractVaultPayload([walletX]).wallets.x, 'abcde');
+      const hidden = await applyHiddenWalletsToPayload({
+        ...extractVaultPayload([walletA]),
+        wallets: {
+          ...extractVaultPayload([walletA]).wallets,
+          x: {hideSettings: checkValues},
+        },
+      });
+      resetHiddenWalletVault();
+      await vault.saveSecrets(hidden);
+
+      // This tab still shows X with its keys and writes.
+      tab.dispatch(createWalletFulfilled([walletA, walletX, walletC]));
+      await tabSync.flush();
+      const stored = await vault.readSecrets();
+      expect(stored.wallets.x).toEqual({hideSettings: checkValues});
+      expect(stored.sealed.x).toEqual(hidden.sealed.x);
+      expect(Object.keys(stored.wallets).sort()).toEqual(['a', 'c', 'x']);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    describe('a wallet whose code another tab changes', () => {
+      const walletX = {clientId: 'x', privateKey: HEX(9), coins: []};
+      const checks = name => ({
+        secretCodeHash: `hash-${name}`,
+        secretCodeSalt: 's',
+        secretCodeIterations: 1000,
+      });
+      // What the other tab leaves in the vault once X is hidden with `code`.
+      const hideInOtherTab = async code => {
+        await sealWallet('x', extractVaultPayload([walletX]).wallets.x, code);
+        closeWallet('x');
+        const payload = await applyHiddenWalletsToPayload({
+          v: 1,
+          wallets: {
+            ...extractVaultPayload([walletA]).wallets,
+            x: {hideSettings: checks(code)},
+          },
+        });
+        await vault.saveSecrets(payload);
+        return payload;
+      };
+      // This tab's own module state: what it knew before the other tab wrote.
+      const inThisTab = known => loadSealedWallets(known);
+      const codeOpening = async () => {
+        const stored = await vault.readSecrets();
+        loadSealedWallets(stored);
+        const opened = [];
+        for (const code of ['first', 'second']) {
+          await openWallet('x', code).then(
+            entry => opened.push([code, entry.privateKey]),
+            () => {},
+          );
+        }
+        return {checks: stored.wallets.x.hideSettings, opened};
+      };
+
+      beforeEach(async () => {
+        await vault.createVault('pw');
+        resetHiddenWalletVault();
+      });
+
+      it('while this tab shows it as not hidden, keeps the new code', async () => {
+        const first = await hideInOtherTab('first');
+        inThisTab(first);
+        tabSync.markSynced(first);
+        await hideInOtherTab('second');
+        inThisTab(first);
+
+        tab.dispatch(createWalletFulfilled([walletA, walletX, walletC]));
+        await tabSync.flush();
+        expect(await codeOpening()).toEqual({
+          checks: checks('second'),
+          opened: [['second', HEX(9)]],
+        });
+      });
+
+      it('while this tab lists it as hidden with the old code, keeps the new code', async () => {
+        const first = await hideInOtherTab('first');
+        inThisTab(first);
+        tabSync.markSynced(first);
+        await hideInOtherTab('second');
+        inThisTab(first);
+
+        const listed = {
+          clientId: 'x',
+          coins: [],
+          hideSettings: {isHidden: true, ...checks('first')},
+        };
+        tab.dispatch(createWalletFulfilled([walletA, listed, walletC]));
+        await tabSync.flush();
+        expect(await codeOpening()).toEqual({
+          checks: checks('second'),
+          opened: [['second', HEX(9)]],
+        });
+      });
+
+      it('a code this tab set and could not save yet is not replaced by the stored one', async () => {
+        const first = await hideInOtherTab('first');
+        inThisTab(first);
+        tabSync.markSynced(first);
+        // This tab sets the second code; nobody else wrote the vault since.
+        await sealWallet(
+          'x',
+          extractVaultPayload([walletX]).wallets.x,
+          'second',
+        );
+        closeWallet('x');
+        const listed = {
+          clientId: 'x',
+          coins: [],
+          hideSettings: {isHidden: true, ...checks('second')},
+        };
+        tab.dispatch(createWalletFulfilled([walletA, listed, walletC]));
+        await tabSync.flush();
+        expect(await codeOpening()).toEqual({
+          checks: checks('second'),
+          opened: [['second', HEX(9)]],
+        });
+      });
+    });
+
+    it('once this tab removed the hiding, new keys of the wallet are saved', async () => {
+      const revealed = {
+        clientId: 'x',
+        privateKey: HEX(9),
+        coins: [],
+        hideSettings: {
+          isHidden: false,
+          secretCodeHash: 'h',
+          secretCodeSalt: 's',
+        },
+      };
+      await vault.createVault('pw');
+      resetHiddenWalletVault();
+      await sealWallet('x', extractVaultPayload([revealed]).wallets.x, 'abcde');
+      tab.dispatch(createWalletFulfilled([walletA, revealed]));
+      await tabSync.flush();
+
+      tab.dispatch(
+        walletsStub.actions.clearWalletHideSettings({clientId: 'x'}),
+      );
+      const [, unhidden] = tab.getState().wallets.allWallets;
+      const withNewKey = {
+        ...unhidden,
+        coins: [{chain_name: 'tron', symbol: 'TRX', privateKey: HEX(8)}],
+      };
+      tab.dispatch(createWalletFulfilled([walletA, withNewKey]));
+      await tabSync.flush();
+
+      const stored = await vault.readSecrets();
+      expect(stored.wallets.x.coins.tron_TRX.privateKey).toBe(HEX(8));
+      expect(stored.wallets.x.hideSettings).toBeUndefined();
+      expect(stored.sealed).toBeUndefined();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('without the option, a stale write drops what it does not know (the old behaviour)', async () => {
+      await vault.createVault('pw');
+      await vault.saveSecrets(extractVaultPayload([walletA]));
+      sync.markSynced(extractVaultPayload([walletA]));
+      await vault.saveSecrets(extractVaultPayload([walletA, walletB]));
+      store.dispatch(createWalletFulfilled([walletA, walletC]));
+      await sync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets).sort()).toEqual([
+        'a',
+        'c',
+      ]);
     });
   });
 

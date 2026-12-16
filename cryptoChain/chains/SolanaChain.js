@@ -1,6 +1,7 @@
 import {config} from 'dok-wallet-blockchain-networks/config/config';
 import BigNumber from 'bignumber.js';
 import {
+  AddressLookupTableAccount,
   Authorized,
   ComputeBudgetProgram,
   Connection,
@@ -37,7 +38,11 @@ import bs58 from 'bs58';
 import {Buffer} from 'buffer';
 import nacl from 'tweetnacl';
 import {getSolanaContract} from 'dok-wallet-blockchain-networks/service/solflare';
-import {getSolanaTakeoverReason} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
+import {
+  getSolanaFeeFacts,
+  getSolanaTakeoverReason,
+} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
+import {computeSolanaNetworkFee} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
 import {nanoid} from 'nanoid';
 import {
   getFreeRPCUrl,
@@ -280,6 +285,60 @@ const isTransactionMessageSignedBy = (bytes, publicKey) => {
   } catch (e) {
     return false;
   }
+};
+
+// simulateTransaction returns at most this many accounts.
+const SIMULATE_MAX_ACCOUNTS = 100;
+
+// Raw JSON-RPC over one node (web3.js's typed client rejects the
+// `accounts: jsonParsed` option of simulateTransaction). Throws on a JSON-RPC
+// error or a missing result.
+const createRawSolanaRpc = url => {
+  const fetchRpc = withRpcSessionFetch(customFetchWithTimeout);
+  return async (method, params) => {
+    const response = await fetchRpc(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params}),
+    });
+    const json = await response.json();
+    if (json?.error || json?.result === undefined) {
+      throw new Error(json?.error?.message || `${method} failed`);
+    }
+    return json.result;
+  };
+};
+
+// The writable accounts of a message, lookup-table accounts included. A
+// lookup table that cannot be read throws: a preview without those accounts
+// would leave out their changes.
+const getWritableAddresses = async (message, rpc) => {
+  const lookups = message.addressTableLookups || [];
+  const tables = await Promise.all(
+    lookups.map(async lookup => {
+      const info = await rpc('getAccountInfo', [
+        lookup.accountKey.toBase58(),
+        {encoding: 'base64', commitment: 'finalized'},
+      ]);
+      if (!info?.value?.data?.[0]) {
+        throw new Error('Address lookup table not found');
+      }
+      return new AddressLookupTableAccount({
+        key: lookup.accountKey,
+        state: AddressLookupTableAccount.deserialize(
+          Buffer.from(info.value.data[0], 'base64'),
+        ),
+      });
+    }),
+  );
+  const keys = message.getAccountKeys({addressLookupTableAccounts: tables});
+  const addresses = [];
+  for (let i = 0; i < keys.length; i++) {
+    if (message.isAccountWritable(i)) {
+      addresses.push(keys.get(i).toBase58());
+    }
+  }
+  return addresses.slice(0, SIMULATE_MAX_ACCOUNTS);
 };
 
 export const SolanaChain = () => {
@@ -976,6 +1035,122 @@ export const SolanaChain = () => {
         console.error('Error in get solana getStakingInfo', e);
         return [];
       }
+    },
+    // Read-only preview of WalletConnect transactions: each transaction's
+    // writable accounts before and after, the fee and the fee payer (the
+    // shape parseSolanaSimulation reads). Display only, nothing is signed.
+    // Null for a transaction that cannot be read; throws when every node
+    // failed.
+    simulateWalletConnectTransactions: async ({transactions}) => {
+      let decoded;
+      try {
+        decoded = transactions.map(base64 => ({
+          base64,
+          tx: VersionedTransaction.deserialize(Buffer.from(base64, 'base64')),
+        }));
+      } catch (e) {
+        return null;
+      }
+      if (!decoded.length) {
+        return null;
+      }
+      const rpcs = [
+        getPremiumRPCUrl('solana'),
+        ...getFreeRPCUrl('solana'),
+      ].filter(Boolean);
+      let lastError = new Error('No Solana node to simulate on');
+      for (const url of rpcs) {
+        try {
+          const rpc = createRawSolanaRpc(url);
+          const items = [];
+          for (const {base64, tx} of decoded) {
+            const addresses = await getWritableAddresses(tx.message, rpc);
+            const before = await rpc('getMultipleAccounts', [
+              addresses,
+              {encoding: 'jsonParsed', commitment: 'finalized'},
+            ]);
+            const simulation = await rpc('simulateTransaction', [
+              base64,
+              {
+                encoding: 'base64',
+                sigVerify: false,
+                replaceRecentBlockhash: true,
+                commitment: 'finalized',
+                accounts: {encoding: 'jsonParsed', addresses},
+              },
+            ]);
+            const fee = await rpc('getFeeForMessage', [
+              Buffer.from(tx.message.serialize()).toString('base64'),
+              {commitment: 'finalized'},
+            ]).catch(() => null);
+            items.push({
+              addresses,
+              pre: before?.value ?? [],
+              post: simulation?.value?.accounts ?? [],
+              err: simulation?.value?.err ?? null,
+              feeLamports: fee?.value == null ? null : String(fee.value),
+              feePayer: tx.message.staticAccountKeys?.[0]?.toBase58() ?? null,
+            });
+          }
+          return items;
+        } catch (e) {
+          console.log('Error for solana simulation rpc', url, 'Errors:', e);
+          lastError = e;
+        }
+      }
+      throw lastError;
+    },
+    // The network fee of WalletConnect transactions for the request screen
+    // (helper/solanaNetworkFee): the node's fee for each message, else the
+    // one worked out from the transaction (the node has none for a blockhash
+    // it has not finalized), and the wallet's balance. Read-only. Null for a
+    // transaction that cannot be read; throws when every node failed.
+    estimateWalletConnectFee: async ({transactions, account}) => {
+      const facts = (Array.isArray(transactions) ? transactions : []).map(
+        base64 => ({base64, facts: getSolanaFeeFacts(base64, account)}),
+      );
+      if (!facts.length || facts.some(item => !item.facts)) {
+        return null;
+      }
+      const rpcs = [
+        getPremiumRPCUrl('solana'),
+        ...getFreeRPCUrl('solana'),
+      ].filter(Boolean);
+      let lastError = new Error('No Solana node to read the fee from');
+      for (const url of rpcs) {
+        try {
+          const rpc = createRawSolanaRpc(url);
+          const balance = await rpc('getBalance', [
+            account,
+            {commitment: 'finalized'},
+          ]);
+          const items = [];
+          for (const item of facts) {
+            const message = VersionedTransaction.deserialize(
+              Buffer.from(item.base64, 'base64'),
+            ).message;
+            const fee = await rpc('getFeeForMessage', [
+              Buffer.from(message.serialize()).toString('base64'),
+              {commitment: 'finalized'},
+            ]).catch(() => null);
+            items.push({
+              ...item.facts,
+              feeLamports:
+                fee?.value == null ? item.facts.feeLamports : String(fee.value),
+            });
+          }
+          return computeSolanaNetworkFee({
+            wallet: account,
+            balanceLamports:
+              balance?.value == null ? null : String(balance.value),
+            transactions: items,
+          });
+        } catch (e) {
+          console.log('Error for solana fee rpc', url, 'Errors:', e);
+          lastError = e;
+        }
+      }
+      throw lastError;
     },
     getContract: async ({contractAddress}) => {
       try {

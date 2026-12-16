@@ -7,10 +7,13 @@
 import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
 import {ensureEccInit} from 'dok-wallet-blockchain-networks/service/bitcoinEcc';
+import {isSameBitcoinAddress} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
 
 const MAINNET_GENESIS = '000000000019d6689c085ae165831e93';
 const SIGHASH_SINGLE = 0x03;
 const SIGHASH_BASE_MASK = 0x1f;
+// Base types that commit to every output: DEFAULT (taproot) and ALL.
+const ALL_OUTPUT_BASE_TYPES = [0x00, 0x01];
 // DEFAULT (taproot), ALL, ALL|ANYONECANPAY, SINGLE, SINGLE|ANYONECANPAY. The
 // last two cover the output at the input's own index (marketplace listings).
 const SAFE_SIGHASH_TYPES = [0x00, 0x01, 0x81, 0x03, 0x83];
@@ -21,7 +24,7 @@ const ALL_SIGHASH_TYPES = [0x00, 0x01];
 const HIGH_FEE_PERCENT = 10n;
 const HIGH_FEE_MIN_SATS = 10000n;
 
-const networkFor = chainId =>
+export const networkFor = chainId =>
   !chainId || String(chainId).split(':')[1] === MAINNET_GENESIS
     ? bitcoin.networks.bitcoin
     : bitcoin.networks.testnet;
@@ -69,7 +72,7 @@ const fixedOutputIndexes = (psbt, indexes) => {
   return new Set(onlySingle ? indexes : all);
 };
 
-const formatBtc = sats => {
+export const formatBtc = sats => {
   const value = BigInt(sats);
   const whole = value / 100000000n;
   const fraction = (value % 100000000n)
@@ -98,6 +101,50 @@ const inputScript = (psbt, index) => {
       ?.script;
   }
   return null;
+};
+
+/**
+ * Which of the wallet's addresses signs which input, read the same way by the
+ * review below and by the signer (BitcoinChain.signPsbt):
+ *   {inputs: [{index, address, sighashTypes}], error}
+ * Without `signInputs` (dApps leave it out to mean "every input you own") it
+ * is every input at one of `ownAddresses`. An input whose script is none of
+ * our addresses (a shared one, say) is signed with the address the site
+ * names, else the connected one (the first). `error` when the site names an
+ * address that is not ours, or another of ours than the input's.
+ */
+export const resolvePsbtInputs = (
+  psbt,
+  signInputs,
+  {ownAddresses, network},
+) => {
+  const ownerOf = index => {
+    const script = inputScript(psbt, index);
+    const address = script && addressOf(script, network);
+    return address && ownAddresses.includes(address) ? address : undefined;
+  };
+  if (!signInputs?.length) {
+    return {
+      inputs: psbt.txInputs
+        .map((_, index) => ({index, address: ownerOf(index)}))
+        .filter(input => input.address),
+      error: null,
+    };
+  }
+  let error = null;
+  const inputs = signInputs.map(({index, address, sighashTypes}) => {
+    const owner = ownerOf(index);
+    const named = address
+      ? ownAddresses.find(own => isSameBitcoinAddress(own, address))
+      : undefined;
+    if (!error && ownAddresses.length && address && !named) {
+      error = `The site asks to sign input #${index} with an address that does not belong to this wallet.`;
+    } else if (!error && owner && named && owner !== named) {
+      error = `Input #${index} belongs to another address of this wallet than the one the site names.`;
+    }
+    return {index, address: owner || named || ownAddresses[0], sighashTypes};
+  });
+  return {inputs, error};
 };
 
 const sighashOf = (psbt, index) =>
@@ -165,8 +212,10 @@ const reviewFee = (psbt, indexes, fixedOutputs, ownsScript) => {
   const missing = counted.find(
     index => !spent[index] || spent[index] === WRONG_PREVIOUS_TX,
   );
+  const unknownFee = {state: 'unknown', sats: null, verified: false};
   if (missing !== undefined) {
     return {
+      fee: unknownFee,
       row: {label, value: 'Unknown'},
       reason:
         spent[missing] === WRONG_PREVIOUS_TX
@@ -198,10 +247,18 @@ const reviewFee = (psbt, indexes, fixedOutputs, ownsScript) => {
   const left = total - paid;
   if (feeFixed && left < 0n) {
     return {
+      fee: unknownFee,
       row: {label, value: 'Unknown'},
       reason: 'This PSBT pays out more than its inputs hold.',
     };
   }
+  const fee = feeFixed
+    ? {
+        state: 'ready',
+        sats: String(left),
+        verified: unverified === undefined,
+      }
+    : {state: 'open', sats: null, verified: false};
   const row = {
     label,
     value: feeFixed
@@ -210,28 +267,105 @@ const reviewFee = (psbt, indexes, fixedOutputs, ownsScript) => {
         }`
       : 'Set by whoever completes the transaction',
   };
+  // With an open fee, an ALL-type signature (ALL|ANYONECANPAY) still fixes
+  // every output, so what the signed inputs leave can only become fee. With
+  // only SINGLE signatures more outputs can be added, and whoever completes
+  // the transaction can pay that amount to themselves.
+  const outputsFixed =
+    feeFixed ||
+    indexes.some(index =>
+      ALL_OUTPUT_BASE_TYPES.includes(
+        sighashOf(psbt, index) & SIGHASH_BASE_MASK,
+      ),
+    );
+  const extraRow =
+    !feeFixed && left > 0n
+      ? {
+          label: outputsFixed
+            ? 'Your inputs add to the fee'
+            : 'Not assigned to an output',
+          value: `${formatBtc(left)} BTC${
+            unverified === undefined ? '' : ' (not verified)'
+          }`,
+        }
+      : null;
   if (unverified !== undefined) {
     return {
+      fee,
       row,
+      extraRow,
       reason: `The wallet cannot verify the amount of input #${unverified}: the site states it without the previous transaction, so more can leave your wallet than shown.`,
     };
   }
-  if (left <= HIGH_FEE_MIN_SATS || left * 100n <= total * HIGH_FEE_PERCENT) {
-    return {row};
+  if (left <= HIGH_FEE_MIN_SATS) {
+    return {fee, row, extraRow};
+  }
+  if (!outputsFixed) {
+    return {
+      fee,
+      row,
+      extraRow,
+      reason: `Your signature leaves ${formatBtc(
+        left,
+      )} BTC of the inputs you sign without a fixed output. Whoever completes the transaction can take it.`,
+    };
+  }
+  if (left * 100n <= total * HIGH_FEE_PERCENT) {
+    return {fee, row, extraRow};
   }
   return {
+    fee,
     row,
+    extraRow,
     reason: feeFixed
       ? `The network fee is ${formatBtc(
           left,
         )} BTC, more than ${HIGH_FEE_PERCENT}% of the amount being spent.`
-      : `Your signature leaves ${formatBtc(
+      : `The inputs you sign hold ${formatBtc(
           left,
-        )} BTC of the inputs you sign without a fixed output, more than ${HIGH_FEE_PERCENT}% of them. Whoever completes the transaction can take it.`,
+        )} BTC more than the outputs, more than ${HIGH_FEE_PERCENT}% of them. That amount goes to the network fee.`,
   };
 };
 
-export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
+// What the PSBT takes from and gives to the wallet's own addresses, network
+// fee included. Not `complete` when the wallet signs an input whose amount is
+// left out or that is not at one of its addresses. An output that can still
+// be changed is not counted as received.
+const readMoves = (psbt, indexes, fixedOutputs, ownsScript) => {
+  let complete = true;
+  const out = psbt.txInputs.reduce((sum, txInput, index) => {
+    const spent = spentOutput(psbt.data.inputs[index], txInput);
+    const known = !!spent && spent !== WRONG_PREVIOUS_TX;
+    if (known && ownsScript(spent.script)) {
+      return sum + spent.value;
+    }
+    if (indexes.includes(index)) {
+      complete = false;
+    }
+    return sum;
+  }, 0n);
+  const received = psbt.txOutputs.reduce(
+    (sum, output, index) =>
+      fixedOutputs.has(index) && ownsScript(output.script)
+        ? sum + BigInt(output.value)
+        : sum,
+    0n,
+  );
+  return {outSats: String(out), inSats: String(received), complete};
+};
+
+/**
+ * `walletAddresses`: every address of the wallet the session can use
+ * (helper/bitcoinAccount), the connected one first; `walletAddress` alone when
+ * it is left out. Besides the review's usual fields the result has
+ *   moves – {outSats, inSats, complete} (readMoves);
+ *   fee   – {state: 'ready'|'unknown'|'open', sats, verified}; 'open' when the
+ *           signatures leave it to whoever completes the transaction.
+ */
+export const reviewPsbt = (
+  signTypeData,
+  {chainId, walletAddress, walletAddresses} = {},
+) => {
   const data = firstOf(signTypeData);
   const network = networkFor(chainId);
   let psbt;
@@ -251,21 +385,24 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
   } catch (e) {
     // The comparisons below then fail closed for taproot scripts.
   }
+  const ownAddresses = walletAddresses?.length
+    ? walletAddresses
+    : [walletAddress].filter(Boolean);
   const ownsScript = script =>
-    !!script && !!walletAddress && addressOf(script, network) === walletAddress;
-  const indexes = data?.signInputs?.length
-    ? data.signInputs.map(input => input.index)
-    : psbt.txInputs
-        .map((_, index) => index)
-        .filter(index => ownsScript(inputScript(psbt, index)));
+    !!script && ownAddresses.includes(addressOf(script, network));
+  const {inputs, error: inputError} = resolvePsbtInputs(
+    psbt,
+    data?.signInputs,
+    {ownAddresses, network},
+  );
+  const indexes = inputs.map(input => input.index);
   const unsafe = getUnsafePsbtInput(psbt, indexes);
   const fixed = unsafe
     ? new Set(psbt.txOutputs.map((_, i) => i))
     : fixedOutputIndexes(psbt, indexes);
   const rows = psbt.txOutputs.map((output, i) => {
     const address = addressOf(output.script, network);
-    const own = walletAddress && address === walletAddress;
-    let note = own ? ' (this wallet)' : '';
+    let note = ownAddresses.includes(address) ? ' (this wallet)' : '';
     if (!fixed.has(i)) {
       note = ' (can be changed after you sign)';
     }
@@ -275,16 +412,21 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
     };
   });
   const fee = reviewFee(psbt, indexes, fixed, ownsScript);
-  rows.push(fee.row, {
+  rows.push(fee.row, ...(fee.extraRow ? [fee.extraRow] : []), {
     label: 'Inputs you sign',
     value: `${indexes.length} (${indexes.map(i => `#${i}`).join(', ')})`,
   });
-  if (unsafe) {
+  const shown = {
+    rows,
+    moves: readMoves(psbt, indexes, fixed, ownsScript),
+    fee: fee.fee,
+  };
+  if (inputError || unsafe) {
     return {
       level: 'danger',
       blocked: true,
-      reasons: [`${unsafe.reason} It cannot be signed.`],
-      rows,
+      reasons: [`${inputError || unsafe.reason} It cannot be signed.`],
+      ...shown,
     };
   }
   if (fixed.size < psbt.txOutputs.length) {
@@ -299,11 +441,11 @@ export const reviewPsbt = (signTypeData, {chainId, walletAddress} = {}) => {
         `Your signature fixes only ${fixedList}. The other outputs can be changed after you sign.`,
         ...(fee.reason ? [fee.reason] : []),
       ],
-      rows,
+      ...shown,
     };
   }
   if (fee.reason) {
-    return {level: 'danger', blocked: false, reasons: [fee.reason], rows};
+    return {level: 'danger', blocked: false, reasons: [fee.reason], ...shown};
   }
-  return {level: 'none', blocked: false, reasons: [], rows};
+  return {level: 'none', blocked: false, reasons: [], ...shown};
 };

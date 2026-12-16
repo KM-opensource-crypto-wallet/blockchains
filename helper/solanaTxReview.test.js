@@ -6,6 +6,7 @@
  */
 import {
   AddressLookupTableAccount,
+  ComputeBudgetProgram,
   Keypair,
   PublicKey,
   SystemProgram,
@@ -16,15 +17,24 @@ import {
 import {
   AuthorityType,
   createApproveInstruction,
+  createAssociatedTokenAccountIdempotentInstruction,
+  createAssociatedTokenAccountInstruction,
   createBurnCheckedInstruction,
   createCloseAccountInstruction,
+  createFreezeAccountInstruction,
+  createMintToInstruction,
+  createRevokeInstruction,
   createSetAuthorityInstruction,
   createTransferCheckedInstruction,
+  createTransferCheckedWithFeeInstruction,
   createTransferInstruction,
+  createWithdrawWithheldTokensFromAccountsInstruction,
+  TOKEN_2022_PROGRAM_ID,
 } from '@solana/spl-token';
 import bs58 from 'bs58';
 import {Buffer} from 'buffer';
 import {
+  getSolanaFeeFacts,
   getSolanaTakeoverReason,
   reviewSolanaRequest,
 } from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
@@ -142,12 +152,8 @@ describe('reviewSolanaRequest', () => {
     expect(row(r, 'System instruction')).toBe('#5');
   });
 
-  it('leaves SOL sent to the wallet and nonce advances without a warning', () => {
+  it('leaves SOL sent to the wallet without a warning', () => {
     const r = review([
-      SystemProgram.nonceAdvance({
-        noncePubkey: tokenAccount,
-        authorizedPubkey: wallet.publicKey,
-      }),
       SystemProgram.transfer({
         fromPubkey: other,
         toPubkey: wallet.publicKey,
@@ -155,6 +161,50 @@ describe('reviewSolanaRequest', () => {
       }),
     ]);
     expect(r.level).toBe('none');
+  });
+
+  // A transaction that starts by advancing a nonce never expires.
+  it('flags a durable-nonce transaction, more strongly when the site keeps it', () => {
+    const tx = txBase64([
+      SystemProgram.nonceAdvance({
+        noncePubkey: tokenAccount,
+        authorizedPubkey: wallet.publicKey,
+      }),
+      SystemProgram.transfer({
+        fromPubkey: wallet.publicKey,
+        toPubkey: other,
+        lamports: 5,
+      }),
+    ]);
+    const sent = reviewSolanaRequest(
+      {transaction: tx},
+      WALLET,
+      'solana_signAndSendTransaction',
+    );
+    expect(sent.level).toBe('warn');
+    expect(row(sent, 'Expires')).toBe('Never (durable nonce)');
+    const kept = reviewSolanaRequest(
+      {transaction: tx},
+      WALLET,
+      'solana_signTransaction',
+    );
+    expect(kept.level).toBe('danger');
+    expect(kept.blocked).toBe(false);
+    expect(kept.reasons.join(' ')).toMatch(/never expires/);
+    // A nonce advance that is not the first instruction changes nothing.
+    const later = review([
+      SystemProgram.transfer({
+        fromPubkey: other,
+        toPubkey: wallet.publicKey,
+        lamports: 5,
+      }),
+      SystemProgram.nonceAdvance({
+        noncePubkey: tokenAccount,
+        authorizedPubkey: wallet.publicKey,
+      }),
+    ]);
+    expect(later.level).toBe('none');
+    expect(row(later, 'Expires')).toBeUndefined();
   });
 
   it('marks closing a token account to another address as danger', () => {
@@ -202,6 +252,50 @@ describe('reviewSolanaRequest', () => {
     expect(r.blocked).toBe(true);
     expect(r.level).toBe('danger');
     expect(getSolanaTakeoverReason(tx, WALLET)).toMatch(/assigns your wallet/);
+  });
+
+  // Creating an account on the wallet's own address makes another program its
+  // owner, the same as Assign. It works while the wallet holds no SOL;
+  // CreateAccountAllowPrefund (13: new account first) also when it does.
+  it('blocks creating an account on the wallet address', () => {
+    const create = SystemProgram.createAccount({
+      fromPubkey: other,
+      newAccountPubkey: wallet.publicKey,
+      lamports: 1,
+      space: 0,
+      programId: other,
+    });
+    const allowPrefund = new TransactionInstruction({
+      programId: SystemProgram.programId,
+      keys: [
+        {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+        {pubkey: other, isSigner: true, isWritable: true},
+      ],
+      data: Buffer.concat([Buffer.from([13]), create.data.subarray(1)]),
+    });
+    for (const instruction of [create, allowPrefund]) {
+      const tx = txBase64([instruction]);
+      const r = reviewSolanaRequest({transaction: tx}, WALLET);
+      expect(r.blocked).toBe(true);
+      expect(r.level).toBe('danger');
+      expect(getSolanaTakeoverReason(tx, WALLET)).toMatch(
+        /assigns your wallet/,
+      );
+    }
+  });
+
+  it('does not block creating an account on another address', () => {
+    const tx = txBase64([
+      new TransactionInstruction({
+        programId: SystemProgram.programId,
+        keys: [
+          {pubkey: other, isSigner: true, isWritable: true},
+          {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+        ],
+        data: Buffer.alloc(52, 0).fill(13, 0, 1),
+      }),
+    ]);
+    expect(getSolanaTakeoverReason(tx, WALLET)).toBeNull();
   });
 
   it.each([AuthorityType.AccountOwner, AuthorityType.CloseAccount])(
@@ -381,5 +475,271 @@ describe('reviewSolanaRequest', () => {
       'danger',
     );
     expect(getSolanaTakeoverReason('AAAA', WALLET)).toBeNull();
+  });
+});
+
+// The most the transaction can cost its fee payer is always shown when the
+// wallet pays: base fee plus unit limit x unit price.
+describe('reviewSolanaRequest network fee', () => {
+  const transfer = SystemProgram.transfer({
+    fromPubkey: wallet.publicKey,
+    toPubkey: other,
+    lamports: 1,
+  });
+
+  it('shows the base fee of a plain transfer', () => {
+    const r = review([transfer]);
+    expect(row(r, 'Network fee (max)')).toBe('0.000005 SOL');
+    expect(r.level).toBe('none');
+  });
+
+  it('adds the priority fee from the unit limit and unit price', () => {
+    const r = review([
+      ComputeBudgetProgram.setComputeUnitLimit({units: 200000}),
+      ComputeBudgetProgram.setComputeUnitPrice({microLamports: 10000}),
+      transfer,
+    ]);
+    // 200,000 x 10,000 / 1,000,000 = 2,000 lamports, plus 5,000 base.
+    expect(row(r, 'Network fee (max)')).toBe('0.000007 SOL');
+    expect(r.level).toBe('none');
+  });
+
+  it('uses the default unit limit when only a price is set', () => {
+    const r = review([
+      ComputeBudgetProgram.setComputeUnitPrice({microLamports: 1000000}),
+      transfer,
+    ]);
+    // One other instruction: 200,000 units x 1 lamport = 0.0002 SOL.
+    expect(row(r, 'Network fee (max)')).toBe('0.000205 SOL');
+  });
+
+  it('warns about a high fee and needs an acknowledgement for a very high one', () => {
+    const high = review([
+      ComputeBudgetProgram.setComputeUnitLimit({units: 1400000}),
+      ComputeBudgetProgram.setComputeUnitPrice({microLamports: 20000000}),
+      transfer,
+    ]);
+    expect(row(high, 'Network fee (max)')).toBe('0.028005 SOL');
+    expect(high.level).toBe('warn');
+
+    const drain = review([
+      ComputeBudgetProgram.setComputeUnitLimit({units: 1400000}),
+      ComputeBudgetProgram.setComputeUnitPrice({
+        microLamports: 3571428571428n,
+      }),
+      transfer,
+    ]);
+    expect(row(drain, 'Network fee (max)')).toBe('5000.000005 SOL');
+    expect(drain.level).toBe('danger');
+    expect(drain.blocked).toBe(false);
+    expect(drain.reasons.join(' ')).toMatch(/network fee of up to 5000/);
+  });
+
+  it('caps the unit limit at what the network allows', () => {
+    const r = review([
+      ComputeBudgetProgram.setComputeUnitLimit({units: 4000000000}),
+      ComputeBudgetProgram.setComputeUnitPrice({microLamports: 1000000}),
+      transfer,
+    ]);
+    // 1,400,000 units x 1 lamport, not 4,000,000,000 units.
+    expect(row(r, 'Network fee (max)')).toBe('0.001405 SOL');
+  });
+
+  it('shows no fee row when another account pays', () => {
+    const r = reviewSolanaRequest(
+      {
+        transaction: txBase64(
+          [
+            ComputeBudgetProgram.setComputeUnitPrice({
+              microLamports: 3571428571428n,
+            }),
+            transfer,
+          ],
+          other,
+        ),
+      },
+      WALLET,
+    );
+    expect(row(r, 'Network fee (max)')).toBeUndefined();
+    expect(r.level).toBe('none');
+  });
+});
+
+describe('reviewSolanaRequest token instructions', () => {
+  const mint = Keypair.fromSeed(
+    Uint8Array.from({length: 32}, () => 12),
+  ).publicKey;
+  const destination = Keypair.fromSeed(
+    Uint8Array.from({length: 32}, () => 13),
+  ).publicKey;
+
+  it('shows a Token-2022 transfer with fee: amount, destination and fee', () => {
+    const r = review([
+      createTransferCheckedWithFeeInstruction(
+        tokenAccount,
+        mint,
+        destination,
+        wallet.publicKey,
+        1500000n,
+        6,
+        15000n,
+        [],
+        TOKEN_2022_PROGRAM_ID,
+      ),
+    ]);
+    expect(row(r, 'Sends tokens')).toBe(
+      `1.5 of ${mint.toBase58()} to token account ${destination.toBase58()}`,
+    );
+    expect(row(r, 'Token transfer fee')).toBe(`0.015 of ${mint.toBase58()}`);
+    expect(r.level).toBe('none');
+  });
+
+  it('marks a token instruction for the wallet it cannot read as danger', () => {
+    const r = review([
+      createWithdrawWithheldTokensFromAccountsInstruction(
+        mint,
+        destination,
+        wallet.publicKey,
+        [],
+        [tokenAccount],
+        TOKEN_2022_PROGRAM_ID,
+      ),
+    ]);
+    expect(r.level).toBe('danger');
+    expect(r.blocked).toBe(false);
+    expect(row(r, 'Token instruction')).toBe('#26 (3)');
+  });
+
+  it('leaves the same instruction for another account without a warning', () => {
+    const r = review([
+      createWithdrawWithheldTokensFromAccountsInstruction(
+        mint,
+        destination,
+        other,
+        [],
+        [tokenAccount],
+        TOKEN_2022_PROGRAM_ID,
+      ),
+    ]);
+    expect(row(r, 'Token instruction')).toBeUndefined();
+    expect(r.level).toBe('none');
+  });
+
+  it('shows minting and freezing by the wallet as warnings', () => {
+    const minted = review([
+      createMintToInstruction(mint, destination, wallet.publicKey, 500n),
+    ]);
+    expect(minted.level).toBe('warn');
+    expect(row(minted, 'Mints tokens')).toMatch(/^500 \(smallest unit\)/);
+    const frozen = review([
+      createFreezeAccountInstruction(tokenAccount, mint, wallet.publicKey),
+    ]);
+    expect(frozen.level).toBe('warn');
+    expect(row(frozen, 'Freezes token account')).toBe(tokenAccount.toBase58());
+  });
+
+  it('leaves a revoke without a warning', () => {
+    const r = review([createRevokeInstruction(tokenAccount, wallet.publicKey)]);
+    expect(r.level).toBe('none');
+    expect(row(r, 'Token instruction')).toBeUndefined();
+  });
+
+  it('shows the rent the wallet pays for a new token account', () => {
+    const own = review([
+      createAssociatedTokenAccountInstruction(
+        wallet.publicKey,
+        tokenAccount,
+        wallet.publicKey,
+        mint,
+      ),
+    ]);
+    expect(row(own, 'Creates token account')).toBe(
+      'for this wallet; your wallet pays its rent, about 0.00203928 SOL',
+    );
+    expect(own.level).toBe('none');
+    const forOther = review([
+      createAssociatedTokenAccountIdempotentInstruction(
+        wallet.publicKey,
+        tokenAccount,
+        other,
+        mint,
+      ),
+    ]);
+    expect(row(forOther, 'Creates token account')).toMatch(
+      new RegExp(`^for ${other.toBase58()};`),
+    );
+    // Paid by someone else: nothing to show.
+    const notPaying = review([
+      createAssociatedTokenAccountInstruction(
+        other,
+        tokenAccount,
+        wallet.publicKey,
+        mint,
+      ),
+    ]);
+    expect(row(notPaying, 'Creates token account')).toBeUndefined();
+  });
+});
+
+describe('getSolanaFeeFacts', () => {
+  const ONE_SOL = 1000000000;
+
+  it('gives the fee payer, the fee and the SOL the wallet sends', () => {
+    const facts = getSolanaFeeFacts(
+      txBase64([
+        ComputeBudgetProgram.setComputeUnitLimit({units: 200000}),
+        ComputeBudgetProgram.setComputeUnitPrice({microLamports: 1000}),
+        SystemProgram.transfer({
+          fromPubkey: wallet.publicKey,
+          toPubkey: other,
+          lamports: ONE_SOL,
+        }),
+      ]),
+      WALLET,
+    );
+    // 5,000 per signature + 200,000 units x 1,000 micro-lamports.
+    expect(facts).toEqual({
+      feePayer: WALLET,
+      feeLamports: '5200',
+      sendsLamports: String(ONE_SOL),
+    });
+  });
+
+  it('counts a new account the wallet funds', () => {
+    const facts = getSolanaFeeFacts(
+      txBase64([
+        SystemProgram.createAccount({
+          fromPubkey: wallet.publicKey,
+          newAccountPubkey: tokenAccount,
+          lamports: 2039280,
+          space: 165,
+          programId: TOKEN_2022_PROGRAM_ID,
+        }),
+      ]),
+      WALLET,
+    );
+    expect(facts.sendsLamports).toBe('2039280');
+  });
+
+  it('does not count SOL another account sends, and names the other fee payer', () => {
+    const facts = getSolanaFeeFacts(
+      txBase64(
+        [
+          SystemProgram.transfer({
+            fromPubkey: other,
+            toPubkey: wallet.publicKey,
+            lamports: ONE_SOL,
+          }),
+        ],
+        other,
+      ),
+      WALLET,
+    );
+    expect(facts.feePayer).toBe(other.toBase58());
+    expect(facts.sendsLamports).toBe('0');
+  });
+
+  it('returns null for a transaction it cannot read', () => {
+    expect(getSolanaFeeFacts('not a transaction', WALLET)).toBeNull();
   });
 });

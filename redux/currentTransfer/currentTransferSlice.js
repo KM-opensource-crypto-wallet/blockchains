@@ -8,7 +8,9 @@ import {
   selectCurrentCoin,
   selectCurrentWallet,
   selectUserCoins,
+  getPendingTransactions,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import BigNumber from 'bignumber.js';
 import {showToast} from 'utils/toast';
 import {
@@ -225,6 +227,9 @@ export const calculateEstimateFee = createAsyncThunk(
         setEstimateFees({
           transactionFee: fee,
           estimatedFee,
+          // The most the network may charge, when the chain reports a cap
+          // above the estimate (Tron token sends: the fee limit).
+          maxNetworkFee: respData?.maxFee ?? null,
           baseFeePerGas,
           fiatEstimateFee: feeAmountBN.multipliedBy(currencyRateBN).toString(),
           gasFee,
@@ -395,7 +400,16 @@ export const fetchTransactionData = createAsyncThunk(
       if (!nativeCoin) {
         return null;
       }
-      const tx = await nativeCoin?.getTransactionForUpdate(payload);
+      // The app's own record of this payment, when it sent it and saved
+      // one: it is what gets shown and re-signed, not the node's copy.
+      const saved = findSavedPendingPayment(
+        getPendingTransactions(currentState),
+        payload?.txHash,
+      );
+      const tx = await nativeCoin?.getTransactionForUpdate({
+        ...payload,
+        saved,
+      });
       const txPayload = {
         fromAddress: tx?.extraPendingTransactionData?.from,
         toAddress: tx?.extraPendingTransactionData?.from,
@@ -487,6 +501,7 @@ export const currentTransferSlice = createSlice({
       state.transferData.estimatedFee =
         payload?.estimatedFee ?? payload?.transactionFee;
       state.transferData.baseFeePerGas = payload?.baseFeePerGas ?? null;
+      state.transferData.maxNetworkFee = payload?.maxNetworkFee ?? null;
       state.transferData.isLoading = false;
       state.transferData.fiatEstimateFee = payload?.fiatEstimateFee;
       state.transferData.estimateGas = payload?.estimateGas;

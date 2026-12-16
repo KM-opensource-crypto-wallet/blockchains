@@ -1,5 +1,5 @@
 import BigNumber from 'bignumber.js';
-import {Client} from 'xrpl';
+import {Client, hashes} from 'xrpl';
 import {sign, deriveAddress} from 'ripple-keypairs';
 import {encodeForSigning} from 'ripple-binary-codec';
 import {ec as EC, eddsa as EDDSA} from 'elliptic';
@@ -9,21 +9,43 @@ import {
   getExplorerTxUrl,
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
+import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
+import {
+  parseXrpDestinationTag,
+  XRP_TAG_ERROR,
+} from 'dok-wallet-blockchain-networks/helper/xrpTag';
 import {
   extractXrplTxJson as extractTxJson,
   getXrplTakeoverReason,
+  getXrplUnreadableTypeReason,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
-// WalletConnect: a transaction that lets another key sign for the account is
-// never signed. Returns the tx JSON to sign.
+// WalletConnect: a transaction that lets another key sign for the account, or
+// whose type cannot be read, is never signed. Returns the tx JSON to sign
+// (its type as a name, exactly as the review screen read it).
 const takeoverCheckedTxJson = data => {
   const txJson = extractTxJson(data);
-  const reason = getXrplTakeoverReason(txJson);
+  const reason =
+    getXrplUnreadableTypeReason(txJson) || getXrplTakeoverReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
   return txJson;
 };
+
+const XRPL_SUCCESS = 'tesSUCCESS';
+
+// The ledger's verdict on a transaction it included: only tesSUCCESS did
+// what it says; a tec code means it was included, charged the fee and failed.
+// A record without a result code is read as before (validated = done).
+const xrplResultCode = record => record?.meta?.TransactionResult;
+const isXrplSuccess = record =>
+  !!record?.validated &&
+  (xrplResultCode(record) ?? XRPL_SUCCESS) === XRPL_SUCCESS;
+
+// Payments signed but not yet known to have landed or expired, by what they
+// send. See helper/signedSendCache.
+const pendingPayments = createSignedSendCache();
 
 function hexToBytes(hex) {
   const bytes = [];
@@ -86,6 +108,27 @@ export const RippleChain = () => {
     console.error(`error creating RippleChain ${e}`);
     throw e;
   }
+  // The transaction with this hash if the ledger has included it, else null.
+  // Any other failure (the node cannot be asked) is thrown: without an
+  // answer nothing new may be signed.
+  const findValidatedTransaction = async hash => {
+    try {
+      const found = await rippleProvider.request({
+        command: 'tx',
+        transaction: hash,
+        binary: false,
+      });
+      return found?.result?.validated ? found : null;
+    } catch (e) {
+      if (
+        e?.data?.error === 'txnNotFound' ||
+        /txnNotFound|not found/i.test(e?.message || '')
+      ) {
+        return null;
+      }
+      throw e;
+    }
+  };
   return {
     isValidAddress: ({address}) => {
       return !(
@@ -157,7 +200,7 @@ export const RippleChain = () => {
               amount: bnValue?.toString(),
               link: txHash,
               url: getExplorerTxUrl('ripple', txHash),
-              status: item?.validated ? 'SUCCESS' : 'FAIL',
+              status: isXrplSuccess(item) ? 'SUCCESS' : 'FAIL',
               date: new Date(tx?.close_time_iso), //new Date(transaction.raw_data.timestamp),
               from: tx?.tx_json?.Account,
               to: tx?.tx_json?.Destination,
@@ -197,7 +240,7 @@ export const RippleChain = () => {
             amount: bnValue?.toString(),
             link: txHash,
             url: getExplorerTxUrl('ripple', txHash),
-            status: tx?.validated ? 'SUCCESS' : 'FAIL',
+            status: isXrplSuccess(tx) ? 'SUCCESS' : 'FAIL',
             date: new Date(tx?.close_time_iso),
             from: tx?.tx_json?.Account,
             to: tx?.tx_json?.Destination,
@@ -251,6 +294,12 @@ export const RippleChain = () => {
         const encoded = encodeForSigning(prepared);
         prepared.TxnSignature = sign(encoded, privateKey);
         const result = await rippleProvider.submitAndWait(prepared);
+        const code = xrplResultCode(result?.result);
+        if (typeof code === 'string' && code !== XRPL_SUCCESS) {
+          throw new Error(
+            `The XRP Ledger included this transaction but it failed (${code}).`,
+          );
+        }
         return {hash: result?.result?.hash ?? result?.hash};
       } catch (e) {
         console.error('Error in ripple signAndSubmitTransaction', e);
@@ -270,31 +319,73 @@ export const RippleChain = () => {
       }
     },
     send: async ({to, from, amount, privateKey, publicKey, gasFee, memo}) => {
+      // A memo that is not a destination tag is refused, never dropped: the
+      // payment would reach the address without saying whose deposit it is.
+      const tag = parseXrpDestinationTag(memo);
+      if (tag === undefined) {
+        throw Object.assign(new Error(XRP_TAG_ERROR), {
+          userTitle: 'Invalid destination tag',
+        });
+      }
+      const key = pendingPayments.keyOf([from, to, amount, tag]);
       try {
         await rippleProvider.connect();
-        const transaction = {
-          TransactionType: 'Payment',
-          Account: from,
-          Fee: convertToSmallAmount(gasFee, 6).toString(),
-          Amount: convertToSmallAmount(amount, 6).toString(),
-          Destination: to,
-        };
-        if (validateNumber(memo)) {
-          transaction.DestinationTag = Number(memo);
+        // An earlier attempt at this payment that ended without an answer:
+        // it may have landed, may still land, or can no longer land.
+        let pending = pendingPayments.get(key);
+        if (pending) {
+          const landed = await findValidatedTransaction(pending.hash);
+          if (landed) {
+            pendingPayments.delete(key);
+            return landed;
+          }
+          const ledgerIndex = await rippleProvider.getLedgerIndex();
+          if (ledgerIndex > pending.tx.LastLedgerSequence) {
+            // Past its last ledger: it can never be included any more.
+            pendingPayments.delete(key);
+            pending = undefined;
+          }
         }
-        const preparedTransaction = await rippleProvider.autofill(transaction);
-        preparedTransaction.SigningPubKey = publicKey; // HERE: move this up above the encoding
-        const preparedTransactionHex = encodeForSigning(preparedTransaction);
-        preparedTransaction.TxnSignature = sign(
-          preparedTransactionHex,
-          privateKey,
-        );
-        return await rippleProvider.submitAndWait(preparedTransaction);
+        if (!pending) {
+          const transaction = {
+            TransactionType: 'Payment',
+            Account: from,
+            Fee: convertToSmallAmount(gasFee, 6).toString(),
+            Amount: convertToSmallAmount(amount, 6).toString(),
+            Destination: to,
+          };
+          if (tag !== null) {
+            transaction.DestinationTag = tag;
+          }
+          const preparedTransaction = await rippleProvider.autofill(
+            transaction,
+          );
+          preparedTransaction.SigningPubKey = publicKey;
+          preparedTransaction.TxnSignature = sign(
+            encodeForSigning(preparedTransaction),
+            privateKey,
+          );
+          // Signed once. Every attempt from here on submits these bytes.
+          pending = {
+            tx: preparedTransaction,
+            hash: hashes.hashSignedTx(preparedTransaction),
+          };
+          pendingPayments.set(key, pending);
+        }
+        const result = await rippleProvider.submitAndWait(pending.tx);
+        pendingPayments.delete(key);
+        return result;
       } catch (e) {
         console.error('Error in send ripple transaction', e);
       }
     },
-    waitForConfirmation: async () => {
+    // The send above waits until the ledger has included the transaction, so
+    // what is left to say is whether it succeeded there.
+    waitForConfirmation: async ({transaction} = {}) => {
+      const code = xrplResultCode(transaction?.result);
+      if (typeof code === 'string' && code !== XRPL_SUCCESS) {
+        return {status: 'failed', hash: transaction?.result?.hash};
+      }
       return true;
     },
     isAccountExist: async address => {

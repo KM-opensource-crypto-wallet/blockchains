@@ -33,6 +33,7 @@ jest.mock('@polkadot/keyring', () => ({
 }));
 
 jest.mock('@polkadot/util', () => ({
+  isHex: jest.fn(() => true),
   u8aToHex: jest.fn(),
   u8aToU8a: jest.fn(),
   u8aWrapBytes: jest.fn(),
@@ -67,6 +68,9 @@ const {
 } = require('dok-wallet-blockchain-networks/rpcUrls/rpcUrls');
 
 const PRIVATE_KEY = 'ab'.repeat(32);
+// Genesis of the chain every fake api is connected to; a WalletConnect
+// payload must name it to be signed (see PolkadotChain.walletConnect.test.js).
+const GENESIS = `0x${'91'.repeat(32)}`;
 
 /**
  * An ApiPromise test double covering only what PolkadotChain touches.
@@ -94,10 +98,15 @@ const fakeApi = ({free = '5000000000', overrides = {}} = {}) => {
         submitExtrinsic: jest.fn().mockResolvedValue('0xhash'),
       },
     },
+    genesisHash: {toHex: () => GENESIS},
     registry: {
       signedExtensions: ['CheckNonce'],
       setSignedExtensions: jest.fn(),
-      createType: jest.fn(() => ({sign: () => ({signature: '0xsig'})})),
+      createType: jest.fn((type, value) =>
+        type === 'Hash' || type === 'Call'
+          ? {toHex: () => value}
+          : {sign: () => ({signature: '0xsig'})},
+      ),
     },
     disconnect: jest.fn().mockResolvedValue(undefined),
   };
@@ -344,7 +353,7 @@ describe('PolkadotChain RPC selection', () => {
     expect(PolkadotHttpProvider).toHaveBeenCalledWith(FREE_1);
   });
 
-  it('sendRawTransaction restores the registry signed extensions after signing', async () => {
+  it("sendRawTransaction never puts the dApp's signed extensions into the shared registry", async () => {
     const proxyApi = fakeApi();
     routeCreate({[PROXY_URL]: proxyApi});
     const chain = loadChain();
@@ -352,17 +361,16 @@ describe('PolkadotChain RPC selection', () => {
     await expect(
       chain.sendRawTransaction({
         signTypeData: {
-          transactionPayload: {signedExtensions: ['CheckMortality']},
+          transactionPayload: {
+            genesisHash: GENESIS,
+            method: '0x0503001234',
+            signedExtensions: ['CheckMortality'],
+          },
         },
         privateKey: PRIVATE_KEY,
       }),
     ).resolves.toEqual({id: 1, signature: '0xsig'});
 
-    expect(proxyApi.registry.setSignedExtensions).toHaveBeenNthCalledWith(1, [
-      'CheckMortality',
-    ]);
-    expect(proxyApi.registry.setSignedExtensions).toHaveBeenNthCalledWith(2, [
-      'CheckNonce',
-    ]);
+    expect(proxyApi.registry.setSignedExtensions).not.toHaveBeenCalled();
   });
 });

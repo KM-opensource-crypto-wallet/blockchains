@@ -11,8 +11,14 @@ export const EVM_MESSAGE_SIGN_METHODS = ['personal_sign', 'eth_sign'];
 
 const DIGEST_LENGTH = 32;
 
-export const getPersonalSignBytes = message =>
-  isHexString(message) ? getBytes(message) : toUtf8Bytes(String(message));
+// Only a string is a message: a list or an object is never turned into text
+// here, because the signer would not sign that text.
+export const getPersonalSignBytes = message => {
+  if (typeof message !== 'string') {
+    throw new TypeError('The message to sign must be text');
+  }
+  return isHexString(message) ? getBytes(message) : toUtf8Bytes(message);
+};
 
 // Invisible formatting characters that hide or reorder what the user reads:
 // soft hyphen, Arabic letter mark, Mongolian vowel separator, zero-width

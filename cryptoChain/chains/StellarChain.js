@@ -13,6 +13,33 @@ import {
   isValidStringWithValue,
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
+import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
+
+// A payment is valid for this long after it is built (its time bound).
+const SEND_TIMEOUT_SECONDS = 30;
+// After the time bound has passed, Horizon may still be a few ledgers behind
+// in reporting a transaction that made it in at the last moment. Only after
+// this margin is "not found" taken to mean "never landed".
+const SEND_LOOKUP_MARGIN_SECONDS = 30;
+// Payments signed but not yet known to have landed or expired, by what they
+// send. See helper/signedSendCache.
+const pendingPayments = createSignedSendCache();
+
+// The Horizon record of a transaction, or null when Horizon has none. Any
+// other failure is thrown: without an answer nothing new may be signed.
+const findSubmittedTransaction = async hash => {
+  try {
+    const resp = await axios.get(
+      `${getRPCUrl('stellar')}/transactions/${hash}`,
+    );
+    return resp?.data ?? null;
+  } catch (e) {
+    if (e?.response?.status === 404) {
+      return null;
+    }
+    throw e;
+  }
+};
 
 // WalletConnect: a transaction that changes who can sign for the account is
 // never signed.
@@ -287,47 +314,76 @@ export const StellarChain = () => {
       }
     },
     send: async ({to, from, amount, privateKey, memo}) => {
+      const key = pendingPayments.keyOf([from, to, amount, memo]);
       try {
-        const fee = await stellarProvider.fetchBaseFee();
-        const sourceKeypair = StellarSdk.Keypair.fromSecret(privateKey);
-        const sourceAccount = await stellarProvider.loadAccount(from);
-        const isExist = await StellarChain().checkUserExistOrNot(to);
-        const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
-          fee,
-          networkPassphrase: config.STELLAR_NETWORK,
-        })
-          // Add a payment operation to the transaction
-          .addOperation(
-            isExist
-              ? StellarSdk.Operation.payment({
-                  destination: to,
-                  asset: StellarSdk.Asset.native(),
-                  amount: amount?.toString(),
-                })
-              : StellarSdk.Operation.createAccount({
-                  destination: to,
-                  startingBalance: amount?.toString(),
-                }),
-          )
-          .addMemo(isValidStringWithValue(memo) ? Memo.text(memo) : Memo.none())
-          .setTimeout(30)
-          .build();
-        transaction.sign(sourceKeypair);
-        const bufferArray = transaction.toEnvelope().v1().toXDR('raw');
-        // here it was not return proper buffer it is return array
-        const uint8Array = new Uint8Array(bufferArray);
-        // eslint-disable-next-line no-undef
-        const finalBuffer = Buffer.from(uint8Array);
-        const base64Str = finalBuffer.toString('base64');
+        // An earlier attempt at this payment that ended without an answer:
+        // it may have landed, may still land, or can no longer land.
+        let pending = pendingPayments.get(key);
+        if (pending) {
+          const landed = await findSubmittedTransaction(pending.hash);
+          if (landed?.successful) {
+            pendingPayments.delete(key);
+            return landed.id ?? pending.hash;
+          }
+          const now = Math.floor(Date.now() / 1000);
+          if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
+            // It failed on the ledger, or its time bound is well past and the
+            // ledger never saw it: either way it is over.
+            pendingPayments.delete(key);
+            pending = undefined;
+          }
+        }
+        if (!pending) {
+          const fee = await stellarProvider.fetchBaseFee();
+          const sourceKeypair = StellarSdk.Keypair.fromSecret(privateKey);
+          const sourceAccount = await stellarProvider.loadAccount(from);
+          const isExist = await StellarChain().checkUserExistOrNot(to);
+          const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
+            fee,
+            networkPassphrase: config.STELLAR_NETWORK,
+          })
+            // Add a payment operation to the transaction
+            .addOperation(
+              isExist
+                ? StellarSdk.Operation.payment({
+                    destination: to,
+                    asset: StellarSdk.Asset.native(),
+                    amount: amount?.toString(),
+                  })
+                : StellarSdk.Operation.createAccount({
+                    destination: to,
+                    startingBalance: amount?.toString(),
+                  }),
+            )
+            .addMemo(
+              isValidStringWithValue(memo) ? Memo.text(memo) : Memo.none(),
+            )
+            .setTimeout(SEND_TIMEOUT_SECONDS)
+            .build();
+          transaction.sign(sourceKeypair);
+          const bufferArray = transaction.toEnvelope().v1().toXDR('raw');
+          // here it was not return proper buffer it is return array
+          const uint8Array = new Uint8Array(bufferArray);
+          // eslint-disable-next-line no-undef
+          const finalBuffer = Buffer.from(uint8Array);
+          // Signed once. Every attempt from here on submits these bytes.
+          pending = {
+            xdr: finalBuffer.toString('base64'),
+            hash: transaction.hash().toString('hex'),
+            maxTime: Number(transaction.timeBounds?.maxTime) || 0,
+          };
+          pendingPayments.set(key, pending);
+        }
         const transactionResult = await axios.post(
           `${getRPCUrl('stellar')}/transactions`,
-          qs.stringify({tx: base64Str}),
+          qs.stringify({tx: pending.xdr}),
           {
             headers: {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
           },
         );
+        pendingPayments.delete(key);
         return transactionResult?.data?.id;
       } catch (e) {
         console.error('Error in send stellar transaction', e);

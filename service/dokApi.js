@@ -1,4 +1,10 @@
 import {DokApi} from 'dok-wallet-blockchain-networks/config/dokApi';
+import {
+  sanitizeCatalogCoin,
+  sanitizeCatalogCoins,
+  sanitizeCatalogGroup,
+  sanitizeCatalogResponse,
+} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {v4} from 'uuid';
 import {IS_SANDBOX, isWeb} from 'dok-wallet-blockchain-networks/config/config';
 import {generateSHA256ForCoins} from 'utils/common';
@@ -73,7 +79,11 @@ export const fetchCurrenciesAPI = async ({
       payload.search = search;
     }
     const resp = await DokApi.post('/list-crypto', payload);
-    return {status: resp?.status, data: resp?.data};
+    // Entries only describe coins; anything else in them is dropped here.
+    return {
+      status: resp?.status,
+      data: sanitizeCatalogResponse(resp?.data, sanitizeCatalogCoin),
+    };
   } catch (e) {
     console.error('Error in listCurrencyAPI', JSON.stringify(e));
     throw e;
@@ -99,7 +109,10 @@ export const fetchCoinGroupAPI = async ({
       payload.search = search;
     }
     const resp = await DokApi.post('/list-crypto-group', payload);
-    return {status: resp?.status, data: resp?.data};
+    return {
+      status: resp?.status,
+      data: sanitizeCatalogResponse(resp?.data, sanitizeCatalogGroup),
+    };
   } catch (e) {
     console.error('Error in fetchCoinGroupAPI', JSON.stringify(e));
     throw e;
@@ -126,7 +139,7 @@ export const fetchCoinByChainAPI = async ({
       payload.search = search;
     }
     const resp = await DokApi.post('/list-crypto', payload);
-    const data = Array.isArray(resp?.data?.data) ? resp?.data?.data : [];
+    const data = sanitizeCatalogCoins(resp?.data?.data);
     const foundCoin = data.find(
       item => item.chain_name === chain_name && item?.type === 'coin',
     );
@@ -236,7 +249,13 @@ export const getBuyCryptoUrl = async payload => {
       is_sandbox: IS_SANDBOX,
       ...payload,
     });
-    return {status: resp?.status, data: resp?.data?.data};
+    return {
+      status: resp?.status,
+      data: resp?.data?.data,
+      // The delivery address the backend gave the provider, when it says so
+      // (for links that carry no address). Checked before the link opens.
+      deliveryAddress: resp?.data?.delivery_address,
+    };
   } catch (e) {
     console.error('Error in get Buy Crypto Url', JSON.stringify(e));
     throw e;

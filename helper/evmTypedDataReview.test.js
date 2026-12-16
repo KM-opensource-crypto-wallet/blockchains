@@ -1,12 +1,15 @@
 /**
  * eth_signTypedData review: permit-style signatures show spender, token,
  * amount and expiry; unlimited ones, marketplace orders and a domain chain
- * other than the session's need an acknowledgement. Other typed data is
- * left as it was (no level).
+ * other than the session's need an acknowledgement. Typed data of a kind the
+ * wallet does not know is a warning; a param that cannot be read is blocked.
  *
  *   npx jest dok-wallet-blockchain-networks/helper/evmTypedDataReview.test.js
  */
-import {reviewEvmTypedData} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  parseEvmTypedDataParam,
+  reviewEvmTypedData,
+} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 
 const TOKEN = '0x1111111111111111111111111111111111111111';
 const SPENDER = '0x2222222222222222222222222222222222222222';
@@ -33,13 +36,20 @@ const typed = (primaryType, message, domain = {}) =>
 const row = (review, label) => review.rows.find(r => r.label === label)?.value;
 
 describe('reviewEvmTypedData', () => {
-  it('leaves ordinary typed data (e.g. a login message) without a level', () => {
+  it('shows the type of typed data it does not know, as a warning only', () => {
     const review = reviewEvmTypedData(
-      typed('Login', {contents: 'Sign in'}, {name: 'Example'}),
+      typed(
+        'Login',
+        {contents: 'Sign in'},
+        {name: 'Example', verifyingContract: TOKEN},
+      ),
       {chainId: 'eip155:1'},
     );
-    expect(review.level).toBe('none');
-    expect(review.reasons).toEqual([]);
+    expect(review.level).toBe('warn');
+    expect(review.blocked).toBeUndefined();
+    expect(row(review, 'Type')).toBe('Login');
+    expect(row(review, 'For')).toBe(`Example (${TOKEN})`);
+    expect(review.reasons).toHaveLength(1);
   });
 
   it('flags a domain chain that differs from the session chain', () => {
@@ -61,7 +71,10 @@ describe('reviewEvmTypedData', () => {
       typed('Login', {contents: 'x'}, {chainId}),
       {chainId: 'eip155:1'},
     );
-    expect(review.level).toBe('none');
+    // No chain warning; only the "kind not known" warning of a Login type.
+    expect(review.level).toBe('warn');
+    expect(row(review, 'Signature chain')).toBeUndefined();
+    expect(review.reasons.join(' ')).not.toMatch(/chain/);
   });
 
   it('marks an unlimited EIP-2612 permit as danger with its details', () => {
@@ -421,11 +434,90 @@ describe('reviewEvmTypedData', () => {
     );
   });
 
-  it('never throws on unreadable input', () => {
-    expect(reviewEvmTypedData('{not json', {chainId: 'eip155:1'}).level).toBe(
-      'none',
+  it('blocks input it cannot read, without throwing', () => {
+    for (const input of ['{not json', undefined, null, 7, '"text"', '{}']) {
+      const review = reviewEvmTypedData(input, {chainId: 'eip155:1'});
+      expect(review.level).toBe('danger');
+      expect(review.blocked).toBe(true);
+      expect(review.rows).toEqual([]);
+    }
+  });
+
+  // The signer reads the param through the same parser, so a param wrapped
+  // in a list is refused by both instead of being read by only one of them.
+  it('blocks a permit wrapped in a list instead of leaving it unreviewed', () => {
+    const permit = typed(
+      'Permit',
+      {owner: OWNER, spender: SPENDER, value: MAX_UINT256, deadline: DEADLINE},
+      {name: 'Token', verifyingContract: TOKEN},
     );
-    expect(reviewEvmTypedData(undefined).level).toBe('none');
+    expect(reviewEvmTypedData(permit, {chainId: 'eip155:1'}).level).toBe(
+      'danger',
+    );
+    for (const wrapped of [[permit], [[permit]], [JSON.parse(permit)]]) {
+      const review = reviewEvmTypedData(wrapped, {chainId: 'eip155:1'});
+      expect(review.blocked).toBe(true);
+      expect(review.level).toBe('danger');
+      expect(parseEvmTypedDataParam(wrapped)).toBeNull();
+    }
+  });
+
+  it('reads a permit sent as an object exactly like the same JSON text', () => {
+    const permit = typed(
+      'Permit',
+      {owner: OWNER, spender: SPENDER, value: MAX_UINT256, deadline: DEADLINE},
+      {name: 'Token', verifyingContract: TOKEN},
+    );
+    expect(
+      reviewEvmTypedData(JSON.parse(permit), {chainId: 'eip155:1'}),
+    ).toEqual(reviewEvmTypedData(permit, {chainId: 'eip155:1'}));
+  });
+
+  it('shows the values of the older list format as a warning', () => {
+    const legacy = JSON.stringify([
+      {type: 'string', name: 'Message', value: 'Hi, Alice!'},
+      {type: 'uint32', name: 'A number', value: 1337},
+    ]);
+    const review = reviewEvmTypedData(legacy, {chainId: 'eip155:1'});
+    expect(review.level).toBe('warn');
+    expect(row(review, 'Message')).toBe('Hi, Alice!');
+    expect(row(review, 'A number')).toBe('1337');
+    expect(parseEvmTypedDataParam(legacy).version).toBe('V1');
+    // The list itself as the param, or a list of other things, is not read.
+    expect(parseEvmTypedDataParam(JSON.parse(legacy))).toBeNull();
+    expect(parseEvmTypedDataParam('[]')).toBeNull();
+    expect(parseEvmTypedDataParam('["a"]')).toBeNull();
+  });
+
+  it('reads an ERC-3009 transfer authorization like a one-time transfer', () => {
+    const message = {
+      from: OWNER,
+      to: SPENDER,
+      value: '5000000',
+      validAfter: 0,
+      validBefore: DEADLINE,
+      nonce: `0x${'ab'.repeat(32)}`,
+    };
+    const bounded = reviewEvmTypedData(
+      typed('TransferWithAuthorization', message, {
+        name: 'USD Coin',
+        verifyingContract: TOKEN,
+      }),
+      {chainId: 'eip155:1'},
+    );
+    expect(bounded.kind).toBe('permitTransfer');
+    expect(bounded.level).toBe('warn');
+    expect(row(bounded, 'To')).toBe(SPENDER);
+    expect(row(bounded, 'Amount')).toBe('5000000');
+    expect(row(bounded, 'Token')).toBe(`USD Coin (${TOKEN})`);
+    expect(row(bounded, 'Signature valid until')).toBe('2027-01-01 00:00 UTC');
+
+    const unlimited = reviewEvmTypedData(
+      typed('ReceiveWithAuthorization', {...message, value: MAX_UINT256}),
+      {chainId: 'eip155:1'},
+    );
+    expect(unlimited.level).toBe('danger');
+    expect(row(unlimited, 'Amount')).toBe('Unlimited');
   });
 
   // Payloads with real nested types: only what each struct declares is read.
@@ -507,5 +599,106 @@ describe('reviewEvmTypedData', () => {
         reviewEvmTypedData(typed('Permit', message), {chainId: 'eip155:1'}),
       ).not.toThrow();
     }
+  });
+});
+
+// The review (BigInt) and the signers read an integer written as "0b1" or
+// "12h" as different numbers, so only spellings both read the same are signed.
+describe('integers in typed data', () => {
+  const UINT = name => ({name, type: 'uint256'});
+  const ADDRESS = name => ({name, type: 'address'});
+  const permit = (message, domain) =>
+    JSON.stringify({
+      types: {
+        EIP712Domain: [UINT('chainId'), ADDRESS('verifyingContract')],
+        Permit: [
+          ADDRESS('owner'),
+          ADDRESS('spender'),
+          UINT('value'),
+          UINT('nonce'),
+          UINT('deadline'),
+        ],
+      },
+      primaryType: 'Permit',
+      domain: {chainId: 1, verifyingContract: TOKEN, ...domain},
+      message: {
+        owner: OWNER,
+        spender: SPENDER,
+        value: '5',
+        nonce: 0,
+        deadline: DEADLINE,
+        ...message,
+      },
+    });
+  const permit2 = amount =>
+    JSON.stringify({
+      types: {
+        EIP712Domain: [UINT('chainId')],
+        PermitBatch: [
+          {name: 'details', type: 'PermitDetails[]'},
+          ADDRESS('spender'),
+        ],
+        PermitDetails: [
+          ADDRESS('token'),
+          {name: 'amount', type: 'uint160'},
+          {name: 'expiration', type: 'uint48'},
+        ],
+      },
+      primaryType: 'PermitBatch',
+      domain: {chainId: 1},
+      message: {
+        details: [{token: TOKEN, amount, expiration: DEADLINE}],
+        spender: SPENDER,
+      },
+    });
+  const ODD = [
+    `0b${'0'.repeat(74)}1`,
+    '0o71',
+    '0X10',
+    '12h',
+    ' 12',
+    '1e3',
+    '+5',
+    '0x',
+    '',
+    1.5,
+    true,
+    ['5'],
+  ];
+
+  it.each(ODD)('refuses a permit amount written as %j', value => {
+    expect(parseEvmTypedDataParam(permit({value}))).toBeNull();
+    const review = reviewEvmTypedData(permit({value}), {chainId: 'eip155:1'});
+    expect(review.level).toBe('danger');
+    expect(review.blocked).toBe(true);
+  });
+
+  it.each(ODD)('refuses a domain chain written as %j', chainId => {
+    expect(parseEvmTypedDataParam(permit({}, {chainId}))).toBeNull();
+  });
+
+  it('refuses one inside a list of structs', () => {
+    expect(parseEvmTypedDataParam(permit2('0b1'))).toBeNull();
+    expect(parseEvmTypedDataParam(permit2('1'))).not.toBeNull();
+  });
+
+  it.each(['5', '0x5', '0xfF', '007', 5, 1e60, '-5'])(
+    'still reads an integer written as %j',
+    value => {
+      expect(parseEvmTypedDataParam(permit({value}))).not.toBeNull();
+    },
+  );
+
+  it('leaves text fields and missing values alone', () => {
+    const data = {
+      types: {
+        EIP712Domain: [],
+        Login: [{name: 'note', type: 'string'}, UINT('id')],
+      },
+      primaryType: 'Login',
+      domain: {},
+      message: {note: '0b1 12h'},
+    };
+    expect(parseEvmTypedDataParam(data)).not.toBeNull();
   });
 });

@@ -130,11 +130,14 @@ describe('EVMChain WalletConnect signers', () => {
   beforeEach(() => {
     walletCalls.populate.length = 0;
     walletCalls.sign.length = 0;
+    // Every ethers provider answers getTransactionCount.
     providers[PROXY_URL] = {
       broadcastTransaction: jest.fn(async () => ({hash: HASH})),
+      getTransactionCount: jest.fn(async () => 3),
     };
     providers[FREE_1] = {
       broadcastTransaction: jest.fn(async () => ({hash: HASH})),
+      getTransactionCount: jest.fn(async () => 3),
     };
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -238,6 +241,229 @@ describe('EVMChain WalletConnect signers', () => {
         privateKey: '0xkey',
       });
       expect(res).toBe(HASH);
+    });
+  });
+
+  // The signer reads the typed-data param through the review's parser, so it
+  // signs only what the review screen could read.
+  describe('signTypedData (eth_signTypedData)', () => {
+    const KEY = '0x' + '11'.repeat(32);
+    const typed = {
+      types: {EIP712Domain: [], Mail: [{name: 'contents', type: 'string'}]},
+      primaryType: 'Mail',
+      domain: {chainId: 1},
+      message: {contents: 'Hello'},
+    };
+    const {signTypedData: metamaskSign} = require('@metamask/eth-sig-util');
+
+    beforeEach(() => {
+      metamaskSign.mockReset();
+      metamaskSign.mockReturnValue('0xsigned');
+    });
+
+    it('signs JSON text and the same object identically, as V4', async () => {
+      const chain = loadChain();
+      await chain.signTypedData({
+        privateKey: KEY,
+        signTypeData: JSON.stringify(typed),
+      });
+      await chain.signTypedData({privateKey: KEY, signTypeData: typed});
+      expect(metamaskSign).toHaveBeenCalledTimes(2);
+      const [first, second] = metamaskSign.mock.calls.map(call => call[0]);
+      expect(first.version).toBe('V4');
+      expect(first.data).toEqual(typed);
+      expect(second.data).toEqual(first.data);
+      expect(second.version).toBe(first.version);
+    });
+
+    it('signs the older list format as V1', async () => {
+      const legacy = [{type: 'string', name: 'Message', value: 'Hi'}];
+      await loadChain().signTypedData({
+        privateKey: KEY,
+        signTypeData: JSON.stringify(legacy),
+      });
+      expect(metamaskSign.mock.calls[0][0]).toMatchObject({
+        data: legacy,
+        version: 'V1',
+      });
+    });
+
+    it('refuses a param wrapped in a list, or one it cannot read', async () => {
+      const chain = loadChain();
+      for (const signTypeData of [
+        [JSON.stringify(typed)],
+        [typed],
+        '{not json',
+        '{}',
+        7,
+        undefined,
+      ]) {
+        await expect(
+          chain.signTypedData({privateKey: KEY, signTypeData}),
+        ).rejects.toMatch(/could not be read/);
+      }
+      expect(metamaskSign).not.toHaveBeenCalled();
+    });
+  });
+
+  // Read-only figures for the review screen when the site set the gas price.
+  describe('estimateWalletConnectTx', () => {
+    const feeData = {
+      gasPrice: 30000000000n,
+      maxFeePerGas: 62000000000n,
+      maxPriorityFeePerGas: 2000000000n,
+    };
+    const {gasLimit: _siteLimit, ...withoutLimit} = canonicalTx;
+
+    it('returns the node gas estimate and fee data as text when the site gave no limit', async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => 46000n);
+      providers[PROXY_URL].getTransactionCount = jest.fn(async () => 7);
+      const estimate = await loadChain().estimateWalletConnectTx({
+        tx: withoutLimit,
+      });
+      expect(estimate).toEqual({
+        gasLimit: '46000',
+        gasPrice: '30000000000',
+        maxFeePerGas: '62000000000',
+        maxPriorityFeePerGas: '2000000000',
+        nonce: '7',
+      });
+      // The account's next nonce, counting its pending transactions.
+      expect(providers[PROXY_URL].getTransactionCount).toHaveBeenCalledWith(
+        FROM,
+        'pending',
+      );
+      expect(providers[PROXY_URL].estimateGas).toHaveBeenCalledWith({
+        from: FROM,
+        to: TO,
+        data: '0x095ea7b3',
+        value: '0x0',
+      });
+    });
+
+    it('does not estimate gas when the site gave a limit', async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => 46000n);
+      const estimate = await loadChain().estimateWalletConnectTx({
+        tx: canonicalTx,
+      });
+      expect(estimate.gasLimit).toBeNull();
+      expect(estimate.gasPrice).toBe('30000000000');
+      expect(providers[PROXY_URL].estimateGas).not.toHaveBeenCalled();
+    });
+
+    it('gives no nonce when the node cannot read it', async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => 46000n);
+      providers[PROXY_URL].getTransactionCount = jest.fn(async () => {
+        throw new Error('rate limited');
+      });
+      const estimate = await loadChain().estimateWalletConnectTx({
+        tx: withoutLimit,
+      });
+      expect(estimate.nonce).toBeNull();
+      expect(estimate.gasPrice).toBe('30000000000');
+    });
+
+    it('keeps the fee data when the gas estimate reverts', async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => {
+        throw new Error('execution reverted');
+      });
+      const estimate = await loadChain().estimateWalletConnectTx({
+        tx: withoutLimit,
+      });
+      expect(estimate.gasLimit).toBeNull();
+      expect(estimate.maxFeePerGas).toBe('62000000000');
+    });
+
+    it('asks the next node when one has no fee data, and returns null when none answers', async () => {
+      const down = jest.fn(async () => {
+        throw new Error('node down');
+      });
+      providers[PROXY_URL].getFeeData = down;
+      providers[FREE_1].getFeeData = jest.fn(async () => feeData);
+      providers[FREE_1].estimateGas = jest.fn(async () => 21000n);
+      const fromSecond = await loadChain().estimateWalletConnectTx({
+        tx: withoutLimit,
+      });
+      expect(fromSecond.gasLimit).toBe('21000');
+      providers[FREE_1].getFeeData = down;
+      await expect(
+        loadChain().estimateWalletConnectTx({tx: withoutLimit}),
+      ).resolves.toBeNull();
+    });
+  });
+
+  // The network figures behind the request screen's fee card.
+  describe('estimateWalletConnectFee', () => {
+    const feeData = {
+      gasPrice: 30000000000n,
+      maxFeePerGas: 62000000000n,
+      maxPriorityFeePerGas: 2000000000n,
+    };
+
+    it("returns the gas estimate, fee data and the sender's balance as text", async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => 46000n);
+      providers[PROXY_URL].getBalance = jest.fn(async () => 10n ** 18n);
+      const figures = await loadChain().estimateWalletConnectFee({
+        tx: canonicalTx,
+      });
+      expect(figures).toEqual({
+        gasNeeded: '46000',
+        gasPrice: '30000000000',
+        maxFeePerGas: '62000000000',
+        maxPriorityFeePerGas: '2000000000',
+        balanceWei: String(10n ** 18n),
+      });
+      // Estimated even though the site gave a limit: a lower limit fails.
+      expect(providers[PROXY_URL].estimateGas).toHaveBeenCalledWith({
+        from: FROM,
+        to: TO,
+        data: '0x095ea7b3',
+        value: '0x0',
+      });
+      expect(providers[PROXY_URL].getBalance).toHaveBeenCalledWith(FROM);
+    });
+
+    it('gives no estimate when it reverts and no balance when it cannot be read', async () => {
+      providers[PROXY_URL].getFeeData = jest.fn(async () => feeData);
+      providers[PROXY_URL].estimateGas = jest.fn(async () => {
+        throw new Error('execution reverted');
+      });
+      providers[PROXY_URL].getBalance = jest.fn(async () => {
+        throw new Error('rate limited');
+      });
+      const figures = await loadChain().estimateWalletConnectFee({
+        tx: canonicalTx,
+      });
+      expect(figures.gasNeeded).toBeNull();
+      expect(figures.balanceWei).toBeNull();
+      expect(figures.maxFeePerGas).toBe('62000000000');
+    });
+
+    it('returns null when no node has fee data', async () => {
+      const down = jest.fn(async () => {
+        throw new Error('node down');
+      });
+      providers[PROXY_URL].getFeeData = down;
+      providers[FREE_1].getFeeData = down;
+      await expect(
+        loadChain().estimateWalletConnectFee({tx: canonicalTx}),
+      ).resolves.toBeNull();
+    });
+  });
+
+  describe('personalSign (personal_sign / eth_sign)', () => {
+    it('refuses a message that is not text', async () => {
+      const chain = loadChain();
+      for (const signTypeData of [[1, 2, 3], {0: 1, length: 1}, 7, null]) {
+        await expect(
+          chain.personalSign({privateKey: '0xkey', signTypeData}),
+        ).rejects.toMatch(/must be text/);
+      }
     });
   });
 });

@@ -206,9 +206,11 @@ describe('BitcoinChain bitcoin_taproot', () => {
     });
     expect(address).toBe(p2tr.address);
 
-    // Simple signature = serialized witness stack of to_sign's only input.
+    // Simple signature = serialized witness stack of to_sign's only input, as
+    // hex: bip122 signMessage returns hex, and AppKit decodes it as hex.
+    expect(signature).toMatch(/^([0-9a-f]{2})+$/);
     // eslint-disable-next-line no-undef
-    const witnessBytes = Buffer.from(signature, 'base64');
+    const witnessBytes = Buffer.from(signature, 'hex');
     const count = varuint.decode(witnessBytes, 0);
     expect(count).toBe(1);
     const lenOffset = varuint.decode.bytes;

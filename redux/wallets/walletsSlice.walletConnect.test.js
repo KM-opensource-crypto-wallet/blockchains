@@ -37,6 +37,8 @@ import {
   recordIssuedBatch,
 } from 'dok-wallet-blockchain-networks/service/walletconnect';
 import {showToast} from 'utils/toast';
+import {checkWalletConnectApprovalToken} from 'dok-wallet-blockchain-networks/service/walletConnectApprovalToken';
+import {utils as tronUtils} from 'tronweb';
 
 jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
   getChain: jest.fn(),
@@ -62,6 +64,10 @@ jest.mock('dok-wallet-blockchain-networks/service/walletconnect', () => ({
   recordIssuedBatch: jest.fn(),
 }));
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
+jest.mock(
+  'dok-wallet-blockchain-networks/service/walletConnectApprovalToken',
+  () => ({checkWalletConnectApprovalToken: jest.fn()}),
+);
 // schedulePaymentSlice (repair test below) imports the notifee-backed reminders.
 jest.mock('utils/scheduledPaymentNotifications', () => ({
   requestLocalNotificationPermission: jest.fn(),
@@ -210,6 +216,96 @@ describe('walletConnect thunk: review binding for EVM transactions', () => {
     expect(store.getActions().map(a => a.type)).toContain(
       'walletConnect/clearWalletConnectTransactionData',
     );
+  });
+
+  it('signs with the fee and nonce the user set, the rest as the dApp asked', async () => {
+    const {tx, digest} = reviewed();
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides: {gasPrice: '2', gasLimit: '60000', nonce: '9'},
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).toHaveBeenCalledTimes(1);
+    const {payload} = executor.sendRawTransaction.mock.calls[0][0];
+    expect(payload.transactionData).toEqual({
+      ...tx,
+      gasPrice: '0x2',
+      gasLimit: '0xea60',
+      nonce: '0x9',
+    });
+  });
+
+  it.each([
+    ['another fee family', {maxFeePerGas: '5'}],
+    ['a field that is not a fee', {to: FROM}],
+    ['a negative value', {gasPrice: '-1'}],
+  ])('refuses with 5000 and signs nothing for %s', async (_, feeOverrides) => {
+    const {tx, digest} = reviewed();
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides,
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Fee settings not valid',
+    });
+    expect(store.getActions().map(a => a.type)).toContain(
+      'walletConnect/clearWalletConnectTransactionData',
+    );
+  });
+
+  it('still checks the dApp request first when fee settings are sent', async () => {
+    store = configureMockStore([thunk])(
+      makeState(pendingRequest({params: [{...params0, to: FROM}]})),
+    );
+    const {tx, digest} = reviewed();
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides: {gasPrice: '2'},
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
+  });
+
+  it('refuses fee settings sent with a message signature', async () => {
+    store = configureMockStore([thunk])(
+      makeState(pendingRequest({method: 'personal_sign'})),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          method: 'personal_sign',
+          signTypeData: '0x68656c6c6f',
+          feeOverrides: {gasPrice: '2'},
+        }),
+      ),
+    );
+    expect(executor.personalSign).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Fee settings not valid',
+    });
   });
 
   it('refuses when the pending request id is not the one that was reviewed', async () => {
@@ -430,6 +526,101 @@ describe('walletConnect thunk: verified origin for signing', () => {
   });
 });
 
+// ton_signData binds the signature to a site. The site named is the origin
+// WalletConnect Verify reported for the request on screen (also when Verify
+// flags it as a scam); when the store's pending request is another one,
+// nothing is signed rather than falling back to the URL the dApp claims.
+describe('walletConnect thunk: site of a ton_signData signature', () => {
+  const TON_CHAIN = 'ton:-239';
+  const TON_ADDRESS = 'UQ' + 'A'.repeat(46);
+  const REAL_ORIGIN = 'https://evil.example';
+  const tonCoin = {
+    _id: 'ton',
+    chain_name: 'ton',
+    type: 'coin',
+    address: TON_ADDRESS,
+    symbol: 'TON',
+  };
+  const tonExecutor = {signMessage: jest.fn(async () => ({signature: 's'}))};
+  const tonParams = {type: 'text', text: 'hello'};
+  const tonPending = (overrides = {}) => ({
+    id: REQUEST_ID,
+    topic: TOPIC,
+    chainId: TON_CHAIN,
+    method: 'ton_signData',
+    params: tonParams,
+    ...overrides,
+  });
+  const tonStore = pending => {
+    const state = makeState(pending);
+    state.wallets.allWallets = [
+      {...wallet, coins: [tonCoin], selectedCoin: 'ton'},
+    ];
+    return configureMockStore([thunk])(state);
+  };
+  const signTon = store =>
+    store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'ton',
+          chainId: TON_CHAIN,
+          method: 'ton_signData',
+          walletAddress: TON_ADDRESS,
+          signTypeData: tonParams,
+          domain: 'https://honest.example',
+        }),
+      ),
+    );
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getWalletConnect.mockReturnValue(connector);
+    getCoin.mockResolvedValue({chain: tonExecutor});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it('names the real origin of a site Verify flags as a scam', async () => {
+    await signTon(
+      tonStore(
+        tonPending({
+          verifyContext: {
+            verified: {
+              isScam: true,
+              validation: 'INVALID',
+              origin: REAL_ORIGIN,
+            },
+          },
+        }),
+      ),
+    );
+    expect(tonExecutor.signMessage).toHaveBeenCalledTimes(1);
+    expect(tonExecutor.signMessage.mock.calls[0][0].requestOrigin).toBe(
+      REAL_ORIGIN,
+    );
+  });
+
+  it.each([
+    ['another request', {id: REQUEST_ID + 1}],
+    ['the same id from another session', {topic: 'other-topic'}],
+  ])('signs nothing when the pending request is %s', async (_, overrides) => {
+    await signTon(tonStore(tonPending(overrides)));
+    expect(tonExecutor.signMessage).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
+  });
+
+  it('signs nothing when no request is pending', async () => {
+    await signTon(tonStore(null));
+    expect(tonExecutor.signMessage).not.toHaveBeenCalled();
+    expect(errorReply()).toMatchObject({code: 5000});
+  });
+});
+
 // wallet_getCallsStatus answers only for batch ids recorded here, so the
 // record has to exist before the dApp can receive the id.
 describe('walletConnect thunk: wallet_sendCalls batch record', () => {
@@ -525,6 +716,32 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
     });
   });
 
+  it('refuses fee settings for a batch', async () => {
+    getCoin.mockResolvedValue({
+      chain: executor,
+      waitForConfirmation: jest.fn(),
+    });
+    const store = configureMockStore([thunk])(makeState(pendingBatch()));
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          method: 'wallet_sendCalls',
+          transactionData: {},
+          reviewedTxDigest: reviewWalletSendCalls(batchParams0, {
+            chainId: CHAIN,
+          }).digest,
+          reviewedRequestId: REQUEST_ID,
+          feeOverrides: {gasPrice: '2'},
+        }),
+      ),
+    );
+    expect(executor.sendBatchTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Fee settings not valid',
+    });
+  });
+
   it('records nothing for other methods', async () => {
     getCoin.mockResolvedValue({
       chain: executor,
@@ -548,6 +765,133 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
 
     expect(executor.personalSign).toHaveBeenCalledTimes(1);
     expect(recordIssuedBatch).not.toHaveBeenCalled();
+  });
+});
+
+describe('walletConnect thunk: Bitcoin account of the session', () => {
+  const BTC_CHAIN = 'bip122:000000000019d6689c085ae165831e93';
+  const entry = (address, balance) => ({
+    address,
+    derivePath: "m/84'/0'/0'/0/0",
+    balance,
+    privateKey: `wif-${address}`,
+  });
+  const bitcoinCoin = (address, others) => ({
+    _id: `btc-${address}`,
+    chain_name: 'bitcoin',
+    type: 'coin',
+    symbol: 'BTC',
+    address,
+    privateKey: `wif-${address}`,
+    deriveAddresses: [entry(address, '1'), ...others],
+  });
+  // The session belongs to the second wallet; the first is open on screen.
+  const open = {
+    ...wallet,
+    coins: [coin, bitcoinCoin('open0', [entry('open1', '5')])],
+  };
+  const owner = {
+    clientId: 'client2',
+    phrase: 'y',
+    coins: [bitcoinCoin('own0', [entry('own1', '5')])],
+    walletData: {session1: []},
+  };
+  const btcExecutor = {
+    sendRawTransaction: jest.fn(async () => ({txid: 'tx1'})),
+    signPsbt: jest.fn(async () => ({psbt: 'signed'})),
+  };
+  const approve = async (method, params, pending = {}) => {
+    const store = configureMockStore([thunk])({
+      ...makeState(
+        pendingRequest({
+          chainId: BTC_CHAIN,
+          method,
+          params,
+          sessionId: 'session1',
+          ...pending,
+        }),
+      ),
+      wallets: {allWallets: [open, owner], currentWalletClientId: 'client1'},
+    });
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'bitcoin',
+          chainId: BTC_CHAIN,
+          method,
+          signTypeData: params,
+          walletAddress: 'own0',
+          privateKey: 'wif-own0',
+          reviewedRequestId: REQUEST_ID,
+        }),
+      ),
+    );
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getWalletConnect.mockReturnValue(connector);
+    getCoin.mockResolvedValue({chain: btcExecutor});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it('gives the signer the addresses of the wallet the session belongs to', async () => {
+    const params = {recipientAddress: 'bc1q', amount: '1500'};
+    await approve('sendTransfer', params);
+    const [call] = btcExecutor.sendRawTransaction.mock.calls[0];
+    expect(call).toMatchObject({
+      signTypeData: params,
+      privateKey: 'wif-own0',
+      chain_name: 'bitcoin',
+    });
+    expect(call.bitcoinAccount.addresses.map(item => item.address)).toEqual([
+      'own0',
+      'own1',
+    ]);
+    expect(connector.respondSessionRequest).toHaveBeenCalledWith({
+      topic: TOPIC,
+      response: {id: REQUEST_ID, result: {txid: 'tx1'}, jsonrpc: '2.0'},
+    });
+  });
+
+  it('leaves the signer with the connected address when the request is no longer the pending one', async () => {
+    await approve(
+      'sendTransfer',
+      {recipientAddress: 'bc1q', amount: '1500'},
+      {id: REQUEST_ID + 1},
+    );
+    const [call] = btcExecutor.sendRawTransaction.mock.calls[0];
+    expect(call.bitcoinAccount).toBeUndefined();
+  });
+
+  it('says "Sending" for a PSBT the wallet broadcasts, "Signing" otherwise', async () => {
+    const titleOf = async broadcast => {
+      showToast.mockClear();
+      await approve('signPsbt', {psbt: 'x', signInputs: [], broadcast});
+      return showToast.mock.calls[0][0].title;
+    };
+    await expect(titleOf(true)).resolves.toBe('Sending transaction');
+    await expect(titleOf(false)).resolves.toBe('Signing request');
+  });
+
+  it('passes no Bitcoin account on other chains', async () => {
+    getCoin.mockResolvedValue({chain: executor});
+    const store = configureMockStore([thunk])(
+      makeState(
+        pendingRequest({method: 'personal_sign', params: ['0xdead', FROM]}),
+      ),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({method: 'personal_sign', signTypeData: '0xdead'}),
+      ),
+    );
+    expect(executor.personalSign.mock.calls[0][0]).not.toHaveProperty(
+      'bitcoinAccount',
+    );
   });
 });
 
@@ -1037,5 +1381,403 @@ describe('refresh results captured before repairKnownBadContracts', () => {
     );
     expect(coinsOf(next)[0]).toMatchObject({contractAddress: USDT_ETH});
     expect(coinsOf(next)[1]).toMatchObject({balance: '3'});
+  });
+});
+
+// The approval amount the user set (approvalAmount): applied to the store's
+// copy of the request only after the review checks, only to an approval of a
+// fungible token; anything else is refused with 5000 and nothing is signed.
+describe('walletConnect thunk: approval amount', () => {
+  const TOKEN = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
+  const SPENDER = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
+  const SESSION = 'pairing-1';
+  const UNLIMITED = 2n ** 256n - 1n;
+  const word = amount => amount.toString(16).padStart(64, '0');
+  const approveData = amount =>
+    `0x095ea7b3${'0'.repeat(24)}${SPENDER.slice(2).toLowerCase()}${word(
+      amount,
+    )}`;
+  const approveParams = {
+    from: FROM,
+    to: TOKEN,
+    data: approveData(UNLIMITED),
+    value: '0x0',
+    gas: '0xea60',
+    gasPrice: '0x1',
+  };
+  const PERMIT = {
+    types: {
+      EIP712Domain: [
+        {name: 'name', type: 'string'},
+        {name: 'chainId', type: 'uint256'},
+        {name: 'verifyingContract', type: 'address'},
+      ],
+      Permit: [
+        {name: 'owner', type: 'address'},
+        {name: 'spender', type: 'address'},
+        {name: 'value', type: 'uint256'},
+        {name: 'nonce', type: 'uint256'},
+        {name: 'deadline', type: 'uint256'},
+      ],
+    },
+    primaryType: 'Permit',
+    domain: {name: 'USD Coin', chainId: 1, verifyingContract: TOKEN},
+    message: {
+      owner: FROM,
+      spender: SPENDER,
+      value: UNLIMITED.toString(),
+      nonce: 0,
+      deadline: 1900000000,
+    },
+  };
+  const TRON_CHAIN = 'tron:0x2b6653dc';
+  const TRON_OWNER = 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo';
+  const TRON_TOKEN = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const tronRaw = amount => ({
+    contract: [
+      {
+        type: 'TriggerSmartContract',
+        parameter: {
+          type_url: 'type.googleapis.com/protocol.TriggerSmartContract',
+          value: {
+            owner_address: TRON_OWNER,
+            contract_address: TRON_TOKEN,
+            data: `095ea7b3${'0'.repeat(24)}${'ad'.repeat(20)}${word(amount)}`,
+          },
+        },
+      },
+    ],
+    ref_block_bytes: '4a1b',
+    ref_block_hash: '0123456789abcdef',
+    expiration: 1900000060000,
+    fee_limit: 100000000,
+    timestamp: 1900000000000,
+  });
+  const tronTx = amount => {
+    const tx = {visible: true, raw_data: tronRaw(amount)};
+    const pb = tronUtils.transaction.txJsonToPb(tx);
+    return {
+      ...tx,
+      raw_data_hex: tronUtils.transaction.txPbToRawDataHex(pb),
+      txID: tronUtils.transaction.txPbToTxID(pb).replace(/^0x/, ''),
+    };
+  };
+  const tronCoin = {
+    _id: 'trx',
+    chain_name: 'tron',
+    type: 'coin',
+    address: TRON_OWNER,
+    symbol: 'TRX',
+  };
+  const signer = {
+    ...wallet,
+    coins: [coin, tronCoin],
+    walletData: {[SESSION]: {}},
+  };
+  const stateWith = pending => ({
+    ...makeState(pending),
+    wallets: {allWallets: [signer], currentWalletClientId: 'client1'},
+  });
+  const reviewedApprove = () => {
+    const tx = buildEvmWalletConnectTx(approveParams, {chainId: CHAIN});
+    return {tx, digest: getEvmWalletConnectTxDigest(tx)};
+  };
+  const tronExecutor = {signRawTransaction: jest.fn(async () => ({result: 1}))};
+
+  let store;
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getWalletConnect.mockReturnValue(connector);
+    getCoin.mockResolvedValue({
+      chain: executor,
+      waitForConfirmation: jest.fn(),
+    });
+    executor.signTypedData = jest.fn(async () => '0xtypedsig');
+    jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    checkWalletConnectApprovalToken.mockResolvedValue({
+      fungible: true,
+      known: true,
+      decimals: 6,
+      symbol: 'USDT',
+      balance: '1',
+    });
+    store = configureMockStore([thunk])(
+      stateWith(pendingRequest({sessionId: SESSION, params: [approveParams]})),
+    );
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+    logger.warn.mockRestore();
+  });
+
+  const approve = overrides =>
+    store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: reviewedApprove().tx,
+          reviewedTxDigest: reviewedApprove().digest,
+          reviewedRequestId: REQUEST_ID,
+          approvalAmount: '5000000',
+          ...overrides,
+        }),
+      ),
+    );
+
+  it('signs the approve with the amount the user set; the rest as the dApp asked', async () => {
+    await approve();
+    expect(executor.sendRawTransaction).toHaveBeenCalledTimes(1);
+    const {payload} = executor.sendRawTransaction.mock.calls[0][0];
+    expect(payload.transactionData).toEqual({
+      ...reviewedApprove().tx,
+      data: approveData(5000000n),
+    });
+    expect(checkWalletConnectApprovalToken).toHaveBeenCalledWith({
+      // The canonical tx carries addresses in lower case.
+      editable: expect.objectContaining({
+        kind: 'evmApprove',
+        token: TOKEN.toLowerCase(),
+      }),
+      chainName: 'ethereum',
+      coins: signer.coins,
+    });
+  });
+
+  it('applies the amount and the fee settings together', async () => {
+    await approve({feeOverrides: {gasPrice: '2'}});
+    const {payload} = executor.sendRawTransaction.mock.calls[0][0];
+    expect(payload.transactionData).toEqual({
+      ...reviewedApprove().tx,
+      data: approveData(5000000n),
+      gasPrice: '0x2',
+    });
+  });
+
+  it('still checks the dApp request first', async () => {
+    store = configureMockStore([thunk])(
+      stateWith(
+        pendingRequest({
+          sessionId: SESSION,
+          params: [{...approveParams, to: FROM}],
+        }),
+      ),
+    );
+    await approve();
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(checkWalletConnectApprovalToken).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
+  });
+
+  it('refuses when the token is not a fungible token (an NFT, or unreadable)', async () => {
+    checkWalletConnectApprovalToken.mockResolvedValue({fungible: false});
+    await approve();
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Approval amount not valid',
+    });
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({type: 'errorToast', title: 'Request not sent'}),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      'walletconnect.approval_edit_refused',
+      {method: 'eth_sendTransaction', chain_name: 'ethereum', reason: 'token'},
+    );
+    expect(store.getActions().map(a => a.type)).toContain(
+      'walletConnect/clearWalletConnectTransactionData',
+    );
+  });
+
+  it('refuses an amount on a request that is not an approve', async () => {
+    store = configureMockStore([thunk])(
+      stateWith(pendingRequest({sessionId: SESSION})),
+    );
+    const {tx, digest} = reviewed();
+    await approve({transactionData: tx, reviewedTxDigest: digest});
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Approval amount not valid',
+    });
+  });
+
+  it.each([
+    ['zero', '0'],
+    ['a negative', '-1'],
+    ['text', 'abc'],
+    ['a number', 5000000],
+    ['above uint256', (2n ** 256n).toString()],
+  ])('refuses %s and signs nothing', async (_, approvalAmount) => {
+    await approve({approvalAmount});
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Approval amount not valid',
+    });
+  });
+
+  const permitStore = (pendingOverrides = {}) =>
+    configureMockStore([thunk])(
+      stateWith(
+        pendingRequest({
+          sessionId: SESSION,
+          method: 'eth_signTypedData_v4',
+          params: [FROM, JSON.stringify(PERMIT)],
+          ...pendingOverrides,
+        }),
+      ),
+    );
+  const approvePermit = (reviewedPermit, overrides) =>
+    store.dispatch(
+      walletConnect(
+        basePayload({
+          method: 'eth_signTypedData_v4',
+          signTypeData: reviewedPermit,
+          reviewedRequestId: REQUEST_ID,
+          approvalAmount: '7',
+          ...overrides,
+        }),
+      ),
+    );
+
+  it('signs the stored Permit with the amount set when it is the one reviewed', async () => {
+    store = permitStore();
+    // The screen's copy may be an object while the store holds the text.
+    await approvePermit(PERMIT);
+    expect(executor.signTypedData).toHaveBeenCalledTimes(1);
+    const {signTypeData} = executor.signTypedData.mock.calls[0][0];
+    expect(JSON.parse(signTypeData)).toEqual({
+      ...PERMIT,
+      message: {...PERMIT.message, value: '7'},
+    });
+  });
+
+  it('refuses a Permit amount when the stored request is not the one reviewed', async () => {
+    store = permitStore();
+    const reviewedOther = {
+      ...PERMIT,
+      message: {...PERMIT.message, spender: FROM},
+    };
+    await approvePermit(JSON.stringify(reviewedOther));
+    expect(executor.signTypedData).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      'walletconnect.approval_edit_refused',
+      {
+        method: 'eth_signTypedData_v4',
+        chain_name: 'ethereum',
+        reason: 'changed',
+      },
+    );
+  });
+
+  it('refuses a Permit amount for a request of another session', async () => {
+    store = permitStore({topic: 'topic-2'});
+    await approvePermit(JSON.stringify(PERMIT));
+    expect(executor.signTypedData).not.toHaveBeenCalled();
+    expect(errorReply()?.code).toBe(5000);
+  });
+
+  it('refuses a Permit amount when the reviewed request is not the pending one', async () => {
+    store = configureMockStore([thunk])(
+      stateWith(
+        pendingRequest({
+          sessionId: SESSION,
+          method: 'eth_signTypedData_v4',
+          params: [FROM, JSON.stringify(PERMIT)],
+        }),
+      ),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          method: 'eth_signTypedData_v4',
+          signTypeData: JSON.stringify(PERMIT),
+          reviewedRequestId: REQUEST_ID + 1,
+          approvalAmount: '7',
+        }),
+      ),
+    );
+    expect(executor.signTypedData).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Approval amount not valid',
+    });
+  });
+
+  it('signs the Tron approve with the amount set and a matching hex and txID', async () => {
+    getCoin.mockResolvedValue({chain: tronExecutor});
+    const original = tronTx(2n ** 256n - 1n);
+    store = configureMockStore([thunk])(
+      stateWith(
+        pendingRequest({
+          sessionId: SESSION,
+          chainId: TRON_CHAIN,
+          method: 'tron_signTransaction',
+          params: {address: TRON_OWNER, transaction: {transaction: original}},
+        }),
+      ),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'tron',
+          chainId: TRON_CHAIN,
+          method: 'tron_signTransaction',
+          walletAddress: TRON_OWNER,
+          transactionData: original,
+          signTypeData: original,
+          reviewedRequestId: REQUEST_ID,
+          approvalAmount: '5000000',
+        }),
+      ),
+    );
+    expect(tronExecutor.signRawTransaction).toHaveBeenCalledTimes(1);
+    const {payload} = tronExecutor.signRawTransaction.mock.calls[0][0];
+    expect(payload.transactionData).toEqual(tronTx(5000000n));
+    expect(tronUtils.transaction.txCheck(payload.transactionData)).toBe(true);
+  });
+
+  it('refuses a Tron amount when the stored transaction is not the one reviewed', async () => {
+    getCoin.mockResolvedValue({chain: tronExecutor});
+    const reviewedTx = tronTx(1000000n);
+    store = configureMockStore([thunk])(
+      stateWith(
+        pendingRequest({
+          sessionId: SESSION,
+          chainId: TRON_CHAIN,
+          method: 'tron_signTransaction',
+          params: {
+            address: TRON_OWNER,
+            transaction: {transaction: tronTx(2n ** 256n - 1n)},
+          },
+        }),
+      ),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'tron',
+          chainId: TRON_CHAIN,
+          method: 'tron_signTransaction',
+          walletAddress: TRON_OWNER,
+          transactionData: reviewedTx,
+          signTypeData: reviewedTx,
+          reviewedRequestId: REQUEST_ID,
+          approvalAmount: '5000000',
+        }),
+      ),
+    );
+    expect(tronExecutor.signRawTransaction).not.toHaveBeenCalled();
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: 'Request changed after review',
+    });
   });
 });

@@ -16,6 +16,18 @@
 //
 // Both apps add `middleware` to their store and call `flush()` when going to
 // background / on pagehide, next to `persistor.flush()`.
+import {
+  adoptSealedWallets,
+  applyHiddenWalletsToPayload,
+  closeWallet,
+  entryHasKeys,
+  forgetWallet,
+  holdsStoredCopy,
+  isWalletKeyOpen,
+  isWalletSealed,
+  resealWallet,
+  resetHiddenWalletVault,
+} from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import {createListenerMiddleware} from '@reduxjs/toolkit';
 import {captureError} from 'services/logger';
 import * as vault from './vault';
@@ -32,6 +44,9 @@ export const VAULT_SYNC_DEBOUNCE_MS = 500;
 export const VAULT_SYNC_MAX_RETRY_MS = 30000;
 
 export const IMMEDIATE_VAULT_WRITE_ACTIONS = Object.freeze([
+  // A delete reaches the vault at once, so a restart right after it cannot
+  // leave the deleted wallet's keys behind.
+  'wallets/deleteWallet',
   'wallets/createWallet/fulfilled',
   'wallets/createWalletsBatch/fulfilled',
   'wallets/addToken/fulfilled',
@@ -44,6 +59,21 @@ export const IMMEDIATE_VAULT_WRITE_ACTIONS = Object.freeze([
 ]);
 
 const RESET_ACTION = 'wallets/resetWallet';
+// Actions after which a wallet may be hidden again.
+const HIDING_ACTIONS = Object.freeze([
+  'wallets/setWalletHideSettings',
+  'wallets/setWalletRevealed',
+  'wallets/setCurrentWalletClientId',
+  'wallets/rehideWalletsOnBackground',
+  'wallets/reassignCurrentWalletIfHidden',
+]);
+const FORGET_ACTIONS = Object.freeze([
+  'wallets/clearWalletHideSettings',
+  'wallets/deleteWallet',
+]);
+// walletsSlice.clearWalletKeys (by type: this module does not import the
+// slice).
+const CLEAR_KEYS_ACTION = 'wallets/clearWalletKeys';
 const LOGOUT_ACTION = 'auth/logOutSuccess';
 
 // The only actions that may make a wallet's keys disappear from the vault:
@@ -70,10 +100,15 @@ const walletHasKeys = entry =>
     family => family && Object.keys(family).length > 0,
   );
 
-const keyedWalletIds = payload =>
-  Object.entries(payload?.wallets || {})
-    .filter(([, entry]) => walletHasKeys(entry))
-    .map(([id]) => id);
+// A hidden wallet's keys are in its sealed copy: it still counts as keyed.
+const keyedWalletIds = payload => [
+  ...new Set([
+    ...Object.entries(payload?.wallets || {})
+      .filter(([, entry]) => walletHasKeys(entry))
+      .map(([id]) => id),
+    ...Object.keys(payload?.sealed || {}),
+  ]),
+];
 
 /** Wallets that had keys in `previous` and have none (or are gone) in `next`. */
 export const droppedKeyedWallets = (previous, next) => {
@@ -81,12 +116,26 @@ export const droppedKeyedWallets = (previous, next) => {
   return keyedWalletIds(previous).filter(id => !stillKeyed.has(id));
 };
 
+/**
+ * `keepUnknownWallets`: read the vault before every write and keep wallets
+ * this store has never seen (written by another tab of the same browser
+ * profile) instead of dropping their keys. For stores that can run more than
+ * once against one vault (the web wallet in several tabs).
+ */
 export const createVaultSync = ({
   debounceMs = VAULT_SYNC_DEBOUNCE_MS,
   onError = captureError,
+  keepUnknownWallets = false,
 } = {}) => {
   const listener = createListenerMiddleware();
+  // What the vault last held (with hidden wallets' sealed copies), for the
+  // key-drop guard; and the plain payload it came from, to skip a write
+  // when nothing changed.
   let lastWritten = null;
+  let lastPlain = null;
+  // Wallets the vault holds but the wallet list does not (vaultOnlyWallets):
+  // added to every write until the list has them again.
+  let carried = {};
   let timer = null;
   // The newest snapshot waiting for the debounce / retry timer, or null.
   let pending = null;
@@ -130,9 +179,18 @@ export const createVaultSync = ({
   };
 
   const writeNow = snapshot => async () => {
-    const payload = extractVaultPayload(snapshot.wallets);
-    const serialized = JSON.stringify(payload);
-    if (serialized === lastWritten) {
+    let payload = extractVaultPayload(snapshot.wallets);
+    for (const [id, entry] of Object.entries(carried)) {
+      if (payload.wallets[id]) {
+        // The list has it again: the list's copy is the one kept from now
+        // on, so a later delete of that wallet really removes its keys.
+        delete carried[id];
+      } else {
+        payload.wallets[id] = entry;
+      }
+    }
+    const plainSerialized = JSON.stringify(payload);
+    if (plainSerialized === lastPlain) {
       return;
     }
     if (!vault.isUnlocked()) {
@@ -170,6 +228,47 @@ export const createVaultSync = ({
         return;
       }
     }
+    if (keepUnknownWallets) {
+      // Another tab may have written since: wallets it added (in the vault,
+      // never in this store) are kept, now and in every later write.
+      let stored = previous;
+      if (lastWritten) {
+        try {
+          stored = await vault.readSecrets();
+        } catch (error) {
+          onError(error, {
+            tags: {area: 'vault', op: 'read_current'},
+            extra: {retryInMs: retryDelayMs},
+          });
+          keepDirty(snapshot);
+          return;
+        }
+      }
+      for (const [id, entry] of Object.entries(stored?.wallets || {})) {
+        if (!payload.wallets[id] && !previous?.wallets?.[id]) {
+          carried[id] = entry;
+          payload.wallets[id] = entry;
+        }
+      }
+      // Sealed copies another tab wrote are kept as well.
+      adoptSealedWallets(stored, lastWritten ? previous : null);
+      // A sealed copy opens only with its own code, so it is written with
+      // the check values stored next to it: this tab may still show the
+      // wallet as not hidden, or know only the code from before. Its keys
+      // are in the sealed copy.
+      for (const [id, entry] of Object.entries(stored?.wallets || {})) {
+        if (
+          payload.wallets[id] &&
+          entry?.hideSettings &&
+          holdsStoredCopy(id, stored)
+        ) {
+          payload.wallets[id] = {hideSettings: entry.hideSettings};
+        }
+      }
+    }
+    // Hidden wallets: re-seal the revealed ones, keep only the sealed copy
+    // of the hidden ones (security/hiddenWalletVault).
+    payload = await applyHiddenWalletsToPayload(payload);
     const dropped = previous ? droppedKeyedWallets(previous, payload) : [];
     if (dropped.length && !dropsKeysByDesign(snapshot.action)) {
       onError(new Error('Vault write would drop wallet keys'), {
@@ -184,7 +283,8 @@ export const createVaultSync = ({
     }
     try {
       await vault.saveSecrets(payload);
-      lastWritten = serialized;
+      lastWritten = JSON.stringify(payload);
+      lastPlain = plainSerialized;
       retryDelayMs = debounceMs;
     } catch (error) {
       onError(error, {
@@ -235,12 +335,85 @@ export const createVaultSync = ({
     },
   });
 
+  // Write whatever is pending and wait for every write in flight.
+  const settle = async () => {
+    if (pending) {
+      cancelTimer();
+      await enqueue(writeNow(takePending()));
+    }
+    await chain;
+  };
+
+  // A revealed wallet hid itself again (or was hidden): its latest keys are
+  // sealed, the writes holding them settle while its wallet key is still
+  // open (so they re-seal instead of dropping the sealed copy), and only then
+  // do its keys and its wallet key leave memory, in one step: a wallet key
+  // left open without the keys would let the next hiding seal nothing.
+  listener.startListening({
+    predicate: action => HIDING_ACTIONS.includes(action?.type),
+    effect: async (action, api) => {
+      const wallets = api.getState().wallets?.allWallets || [];
+      const closing = wallets.filter(wallet => {
+        if (!wallet?.hideSettings?.isHidden) {
+          return false;
+        }
+        if (isWalletKeyOpen(wallet.clientId)) {
+          return true;
+        }
+        // Sealed, with keys in memory but no open wallet key (another tab
+        // revealed it): its keys leave memory too; its sealed copy stays.
+        return (
+          isWalletSealed(wallet.clientId) &&
+          entryHasKeys(extractVaultPayload([wallet]).wallets[wallet.clientId])
+        );
+      });
+      if (!closing.length) {
+        return;
+      }
+      const ids = closing.map(wallet => wallet.clientId);
+      try {
+        for (const wallet of closing) {
+          // Without an open key this is a no-op.
+          await resealWallet(
+            wallet.clientId,
+            extractVaultPayload([wallet]).wallets[wallet.clientId],
+          );
+        }
+        await settle();
+        api.dispatch({type: CLEAR_KEYS_ACTION, payload: {clientIds: ids}});
+      } finally {
+        ids.forEach(closeWallet);
+      }
+      await settle();
+    },
+  });
+
+  // No longer hidden (hiding removed) or deleted: its sealed copy goes.
+  listener.startListening({
+    predicate: action => FORGET_ACTIONS.includes(action?.type),
+    effect: (action, api) => {
+      const clientId =
+        action.type === 'wallets/deleteWallet'
+          ? action.payload
+          : action.payload?.clientId;
+      const wallet = (api.getState().wallets?.allWallets || []).find(
+        item => item?.clientId === clientId,
+      );
+      if (clientId && (!wallet || !wallet.hideSettings)) {
+        forgetWallet(clientId);
+      }
+    },
+  });
+
   listener.startListening({
     type: RESET_ACTION,
     effect: async () => {
       cancelTimer();
       pending = null;
       lastWritten = null;
+      lastPlain = null;
+      carried = {};
+      resetHiddenWalletVault();
       // The empty payload goes through the same path as any other write so a
       // failure is reported, kept dirty and retried (timer / flush) instead of
       // leaving the old wallets' keys in the blob. Locked → nothing to do,
@@ -255,6 +428,9 @@ export const createVaultSync = ({
       cancelTimer();
       pending = null;
       lastWritten = null;
+      lastPlain = null;
+      carried = {};
+      resetHiddenWalletVault();
       revision += 1; // an in-flight write that fails now has nothing to retry
       await enqueue(async () => {
         try {
@@ -285,15 +461,27 @@ export const createVaultSync = ({
       await chain;
       return pending === null;
     },
-    /** After unlock+hydrate: the vault already holds this payload. */
-    markSynced: payload => {
+    /**
+     * After unlock+hydrate: the vault already holds this payload.
+     * `carryForward`: vault entries missing from the wallet list
+     * ({clientId: entry}), kept in every write until the list has them.
+     */
+    markSynced: (payload, {carryForward} = {}) => {
       lastWritten = JSON.stringify(payload);
+      // The plain part only: when memory differs from it (a hidden wallet's
+      // plain keys left from a write made while it was shown), the next
+      // write runs and drops them; otherwise it is skipped as before.
+      const {sealed: _sealed, openKeys: _openKeys, ...plain} = payload || {};
+      lastPlain = JSON.stringify(plain);
+      carried = {...(carryForward || {})};
     },
     /** Force the next write regardless of the last one (tests, migration). */
     reset: () => {
       cancelTimer();
       pending = null;
       lastWritten = null;
+      lastPlain = null;
+      carried = {};
       revision += 1;
     },
   };

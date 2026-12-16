@@ -1,0 +1,199 @@
+/**
+ * Restoring wallets from a Drive backup: wallets from a backup without a
+ * backup password get their addresses and keys worked out again from their
+ * own phrase; wallets from a password-protected backup are taken as they are.
+ *
+ *   npx jest dok-wallet-blockchain-networks/redux/wallets/walletsSlice.restoreBatch.test.js
+ */
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
+jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
+  getChain: jest.fn(),
+  getCoin: jest.fn(async (phrase, coin) => ({
+    address: `${coin.chain_name}-from-phrase`,
+    privateKey: `pk-${coin.chain_name}-from-phrase`,
+  })),
+  getHashString: jest.fn(),
+}));
+jest.mock('myWallet/wallet.service', () => ({
+  addCustomDeriveAddressToWallet: jest.fn(),
+  addDeriveAddresses: jest.fn(),
+  generateMnemonics: jest.fn(),
+}));
+jest.mock('dok-wallet-blockchain-networks/service/dokApi', () => ({
+  fetchCoinByChainAPI: jest.fn(),
+  fetchCurrenciesAPI: jest.fn(),
+  registerUserAPI: jest.fn(() => Promise.resolve()),
+  reportExchangeTransactionHash: jest.fn(),
+}));
+jest.mock('dok-wallet-blockchain-networks/service/coinMarketCap', () => ({
+  getPrice: jest.fn(() => Promise.resolve({})),
+}));
+jest.mock('utils/scheduledPaymentNotifications', () => ({
+  SCHEDULED_PAYMENT_NOTIFICATION_TYPE: 'scheduledPayment',
+  MAX_PENDING_TRIGGER_NOTIFICATIONS: 50,
+  requestLocalNotificationPermission: jest.fn(),
+  collectPaymentsForReminders: jest.fn(() => []),
+  getReminderSlotUsage: jest.fn(() => ({})),
+  getPaymentIdsWithDisplayedReminders: jest.fn(async () => []),
+  cancelDisplayedRemindersForPayment: jest.fn(),
+  reconcileScheduledPaymentNotifications: jest.fn(),
+  createScheduledPaymentNotification: jest.fn(),
+}));
+
+import {
+  clearWalletHideSettings,
+  createWallet,
+  createWalletsBatch,
+  deleteWallet,
+  setWalletHideSettings,
+  updateWalletName,
+  walletsSlice,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+
+const walletsReducer = walletsSlice.reducer;
+import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+
+const OTHER = '0x9999999999999999999999999999999999999999';
+const state = {wallets: {allWallets: [], maxWallet: 100}};
+
+const run = async wallets => {
+  const dispatch = jest.fn();
+  const action = await createWalletsBatch(wallets)(
+    dispatch,
+    () => state,
+    undefined,
+  );
+  return action.payload;
+};
+
+const backupWallet = (clientId, extra = {}) => ({
+  clientId,
+  walletName: `Wallet ${clientId}`,
+  phrase: 'test phrase',
+  coins: [
+    {_id: 'eth', chain_name: 'ethereum', address: OTHER, privateKey: 'pk-x'},
+  ],
+  ...extra,
+});
+
+describe('createWalletsBatch', () => {
+  beforeEach(() => getCoin.mockClear());
+
+  it('rebuilds wallets from a backup without a password', async () => {
+    const {newWallets, failedWallets} = await run([
+      backupWallet('w1', {fromLegacyBackup: true}),
+    ]);
+    expect(failedWallets).toEqual([]);
+    expect(newWallets[0].coins[0]).toMatchObject({
+      address: 'ethereum-from-phrase',
+      privateKey: 'pk-ethereum-from-phrase',
+    });
+    expect(JSON.stringify(newWallets)).not.toContain(OTHER);
+    expect(newWallets[0].fromLegacyBackup).toBeUndefined();
+  });
+
+  it('takes wallets from a password-protected backup as they are', async () => {
+    const {newWallets} = await run([backupWallet('w2')]);
+    expect(newWallets[0].coins[0].address).toBe(OTHER);
+    expect(getCoin).not.toHaveBeenCalled();
+  });
+
+  it('reports a wallet without a phrase or key from such a backup as failed', async () => {
+    const {newWallets, failedWallets} = await run([
+      backupWallet('w3', {fromLegacyBackup: true, phrase: undefined}),
+      backupWallet('w4', {fromLegacyBackup: true}),
+    ]);
+    expect(failedWallets).toEqual([{clientId: 'w3'}]);
+    expect(newWallets.map(wallet => wallet.clientId)).toEqual(['w4']);
+  });
+});
+
+// A deleted wallet leaves its id behind, so a copy of its keys still in the
+// vault is never turned back into a wallet (security/vaultOnlyWallets).
+describe('deleted wallet ids', () => {
+  const start = walletsReducer(undefined, {type: '@@init'});
+
+  it('remembers the id of a deleted wallet', () => {
+    const state = {
+      ...start,
+      allWallets: [{clientId: 'a'}, {clientId: 'b'}],
+      currentWalletClientId: 'a',
+    };
+    const next = walletsReducer(state, deleteWallet('b'));
+    expect(next.allWallets.map(w => w.clientId)).toEqual(['a']);
+    expect(next.deletedWalletIds).toEqual(['b']);
+  });
+
+  it('a wallet rebuilt in the background keeps its id and the current wallet', () => {
+    const state = {
+      ...start,
+      allWallets: [{clientId: 'a'}],
+      currentWalletClientId: 'a',
+    };
+    const fulfilled = (keepCurrentWallet, clientId) => ({
+      type: createWallet.fulfilled.type,
+      payload: {
+        newStoreWallet: {clientId, walletName: 'Recovered wallet', coins: []},
+        keepCurrentWallet,
+      },
+    });
+    const kept = walletsReducer(state, fulfilled(true, 'lost'));
+    expect(kept.allWallets.map(w => w.clientId)).toEqual(['a', 'lost']);
+    expect(kept.currentWalletClientId).toBe('a');
+    // A wallet the user creates is still selected, as before.
+    const created = walletsReducer(state, fulfilled(false, 'new'));
+    expect(created.currentWalletClientId).toBe('new');
+  });
+});
+
+// A wallet that hid itself again is changed only after it is revealed with
+// its code, and hidden wallets never show through names.
+describe('hidden wallets', () => {
+  const start = walletsReducer(undefined, {type: '@@init'});
+  const hidden = {
+    clientId: 'h',
+    walletName: 'Secret',
+    hideSettings: {
+      isHidden: true,
+      secretCodeSalt: 's',
+      secretCodeHash: 'x',
+      relockOption: 'RELAUNCH',
+    },
+  };
+  const state = {
+    ...start,
+    allWallets: [{clientId: 'a', walletName: 'Main Wallet'}, hidden],
+    currentWalletClientId: 'a',
+  };
+
+  beforeEach(() => jest.spyOn(console, 'warn').mockImplementation(() => {}));
+  afterEach(() => console.warn.mockRestore());
+
+  it('refuses rename, new hide settings and un-hiding while hidden', () => {
+    let next = walletsReducer(
+      state,
+      updateWalletName({clientId: 'h', walletName: 'Renamed'}),
+    );
+    next = walletsReducer(
+      next,
+      setWalletHideSettings({
+        clientId: 'h',
+        secretCodeSalt: 'new',
+        secretCodeHash: 'new',
+      }),
+    );
+    next = walletsReducer(next, clearWalletHideSettings({clientId: 'h'}));
+    expect(next.allWallets[1]).toEqual(hidden);
+  });
+
+  it('a restored wallet may take a hidden wallet name, and is not renamed for it', async () => {
+    const action = await createWalletsBatch([
+      {clientId: 'r', walletName: 'Secret', phrase: 'p', coins: []},
+      {clientId: 's', walletName: 'Main Wallet', phrase: 'q', coins: []},
+    ])(jest.fn(), () => ({wallets: state}), undefined);
+    expect(action.payload.newWallets.map(w => w.walletName)).toEqual([
+      'Secret',
+      'Backup Main Wallet',
+    ]);
+  });
+});

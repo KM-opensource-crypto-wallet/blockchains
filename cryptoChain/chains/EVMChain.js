@@ -15,6 +15,12 @@ import gasOracleAbi from 'dok-wallet-blockchain-networks/abis/opbnb_gas_oracle.j
 import BigNumber from 'bignumber.js';
 import erc1155Abi from 'dok-wallet-blockchain-networks/abis/erc1155.json';
 import {EvmServices} from 'dok-wallet-blockchain-networks/service/evmServices';
+import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  isPendingPaymentRecord,
+  isSamePendingPayment,
+  rememberLocallySignedEvmTransaction,
+} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {
   getFreeRPCUrl,
   getPremiumRPCUrl,
@@ -280,10 +286,26 @@ const FEES_BY_RPC_CHAINS = Object.keys(CHAIN_CONFIG).filter(
   name => CHAIN_CONFIG[name].fees_by_rpc,
 );
 const TIMEOUT = 45000;
+// supportsInterface(bytes4) with the ERC-721 interface id 0x80ac58cd.
+const SUPPORTS_ERC721_CALL =
+  '0x01ffc9a780ac58cd00000000000000000000000000000000000000000000000000000000';
 // Confirmation budget when a caller passes no retries/interval.
 const DEFAULT_WAIT_MS = 60000;
 // Poll step when a caller passes a non-positive interval.
 const DEFAULT_WAIT_INTERVAL_MS = 5000;
+
+// RPC URLs (per chain) that answered eth_simulateV1 with "method not
+// available": skipped for the rest of the session.
+const SIMULATE_UNSUPPORTED_URLS = new Set();
+const SIMULATE_UNSUPPORTED_MESSAGE =
+  /not (available|supported|found)|does not exist|method .*not/i;
+
+const isSimulateUnsupported = e => {
+  const rpcError = e?.error ?? e?.info?.error;
+  const code = rpcError?.code ?? e?.code;
+  const message = String(rpcError?.message ?? e?.message ?? '');
+  return code === -32601 || SIMULATE_UNSUPPORTED_MESSAGE.test(message);
+};
 
 export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   const premiumRpcUrl = customRpcUrl ? '' : getPremiumRPCUrl(chain_name);
@@ -713,12 +735,38 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const finalPendingTransactionData = [];
         for (let i = 0; i < transactionResp.length; i++) {
           const item = transactionResp[i];
-          const transactionData = transactionDataArray[i];
+          // The node answers were sorted by nonce above, so the stored entry
+          // of a transaction is found by its hash, not by its position.
+          const storedByHash = transactionDataArray.find(
+            stored =>
+              typeof stored?.hash === 'string' &&
+              stored.hash.toLowerCase() === item?.hash?.toLowerCase?.(),
+          );
+          const transactionData = storedByHash ?? transactionDataArray[i];
           if (item) {
             const txHash = item.hash;
-            const decodeTx = parseTransaction(item.data);
-            const amount = decodeTx?.value || item?.value?.toString();
-            const toAddress = decodeTx?.toAddress || item?.to;
+            // The app's own record of what it signed, when it has one, is
+            // what is shown and what "Speed up" re-signs; the node's copy is
+            // only used for a transaction saved without one.
+            const saved = isPendingPaymentRecord(storedByHash?.sent)
+              ? storedByHash.sent
+              : null;
+            const fromNode = {
+              nonce: item?.nonce,
+              data: item?.data,
+              value: item?.value?.toString(),
+              from: item?.from,
+              to: item?.to,
+            };
+            if (saved && !isSamePendingPayment(saved, fromNode)) {
+              console.warn(
+                'Pending transaction: the node copy differs from the saved one',
+              );
+            }
+            const source = saved ?? fromNode;
+            const decodeTx = parseTransaction(source.data);
+            const amount = decodeTx?.value || source.value?.toString();
+            const toAddress = decodeTx?.toAddress || source.to;
 
             const tempItem = {
               amount: amount,
@@ -726,15 +774,16 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               url: getExplorerTxUrl(chain_name, txHash),
               status: i === 0 ? 'PENDING' : 'QUEUE',
               date: transactionData.date, //new Date(transaction.raw_data.timestamp),
-              from: item?.from,
+              from: source.from,
               to: toAddress,
               extraPendingTransactionData: {
                 txHash: txHash,
-                nonce: item?.nonce,
-                data: item?.data,
-                value: item?.value?.toString(),
-                from: item?.from,
-                to: item?.to,
+                nonce: source.nonce,
+                data: source.data,
+                value: source.value?.toString(),
+                from: source.from,
+                to: source.to,
+                isLocallyVerified: !!saved,
               },
             };
             finalPendingTransactionData.push(tempItem);
@@ -833,6 +882,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     );
     const signedRaw = await wallet.signTransaction(populated);
     const canonicalHash = Transaction.from(signedRaw).hash;
+    // Kept so the send flow can store, with the pending transaction, what
+    // was signed (read from the signed bytes, never from a node).
+    try {
+      rememberLocallySignedEvmTransaction(Transaction.from(signedRaw));
+    } catch (e) {
+      // A transaction that cannot be read back simply has no local record.
+    }
 
     const broadcastToAll = async rpcUrls => {
       const allResp = await Promise.allSettled(
@@ -1200,6 +1256,25 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           throw e;
         }
       }, {}),
+    // ERC-165 supportsInterface(ERC-721). ERC-20 and ERC-721 share the
+    // approve selector, so an approval amount is offered for editing only
+    // when this is false. A revert means "not an NFT"; when no node answers
+    // the contract counts as one.
+    isNftContract: async ({contractAddress}) =>
+      retryFunc(async evmProvider => {
+        try {
+          const answer = await evmProvider.call({
+            to: contractAddress,
+            data: SUPPORTS_ERC721_CALL,
+          });
+          return /^0x0{63}1$/.test(String(answer));
+        } catch (e) {
+          if (e?.code === 'CALL_EXCEPTION') {
+            return false;
+          }
+          throw e;
+        }
+      }, true),
     getBalance: async ({address}) =>
       retryFunc(async evmProvider => {
         try {
@@ -1751,14 +1826,36 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return {data: null};
       }
     },
-    getTransactionForUpdate: async ({from, txHash, decimals}) => {
+    // `saved`: the app's own record of this payment (helper/pendingPayment),
+    // when it has one. It then replaces the node's copy for everything that
+    // is shown and re-signed; the node is only asked whether the transaction
+    // is still pending.
+    getTransactionForUpdate: async ({from, txHash, decimals, saved}) => {
       const foundTransactions = await safeGetTransactionStatus(txHash);
       if (foundTransactions) {
         throw new Error('Transaction is already succeed');
       }
-      const tr = await safeGetTransactionData(txHash);
-      if (!tr) {
+      const nodeCopy = await safeGetTransactionData(txHash);
+      if (!nodeCopy) {
         throw new Error('Transaction not found');
+      }
+      const savedRecord = isPendingPaymentRecord(saved) ? saved : null;
+      const tr = savedRecord
+        ? {
+            hash: nodeCopy.hash,
+            nonce: savedRecord.nonce,
+            data: savedRecord.data,
+            value: savedRecord.value,
+            from: savedRecord.from,
+            to: savedRecord.to,
+          }
+        : nodeCopy;
+      // Only the wallet's own pending payment can be sped up or cancelled.
+      if (
+        typeof from === 'string' &&
+        tr?.from?.toLowerCase?.() !== from.toLowerCase()
+      ) {
+        throw new Error('This transaction was not sent from this wallet');
       }
 
       const pendingNonce = await EVMChain(
@@ -1811,6 +1908,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           value: tr?.value?.toString(),
           from: tr?.from,
           to: tr?.to,
+          isLocallyVerified: !!savedRecord,
         },
       };
     },
@@ -1952,10 +2050,136 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         throw e;
       }
     },
+    // Read-only figures for the WalletConnect review screen: the network's
+    // current fee data, and the gas the node estimates for the canonical tx
+    // when the site gave no limit. Each value is a decimal string, or null
+    // when the node could not provide it; null when no node answered at all.
+    // Nothing here is signed.
+    // Read-only preview of a WalletConnect request (eth_simulateV1 with
+    // traced coin transfers, no nonce or fee checks). Display only. Answers
+    // null when no node of the chain has the method, throws when nodes
+    // failed for other reasons (rate limit, timeout, an answer without calls),
+    // never shows a toast.
+    simulateWalletConnectCalls: async ({from, calls}) => {
+      const params = [
+        {
+          blockStateCalls: [
+            {
+              calls: calls.map(call => ({
+                from,
+                to: call.to,
+                data: call.data,
+                value: call.value,
+              })),
+            },
+          ],
+          traceTransfers: true,
+          validation: false,
+        },
+        'latest',
+      ];
+      let lastError = null;
+      for (const url of allRpcUrls) {
+        const key = `${chain_name}|${url}`;
+        if (SIMULATE_UNSUPPORTED_URLS.has(key)) {
+          continue;
+        }
+        try {
+          const answer = await createRpcProvider(url).send(
+            'eth_simulateV1',
+            params,
+          );
+          if (
+            Array.isArray(answer) &&
+            answer.length &&
+            answer.every(block => Array.isArray(block?.calls))
+          ) {
+            return answer;
+          }
+          lastError = new Error('eth_simulateV1 answer without calls');
+        } catch (e) {
+          if (isSimulateUnsupported(e)) {
+            SIMULATE_UNSUPPORTED_URLS.add(key);
+          } else {
+            lastError = e;
+          }
+        }
+      }
+      if (lastError) {
+        throw lastError;
+      }
+      return null;
+    },
+    estimateWalletConnectTx: async ({tx}) =>
+      retryFunc(async evmProvider => {
+        const request = toEthersTransactionRequest(tx);
+        // A node that cannot give fee data is skipped for the next one.
+        const feeData = await evmProvider.getFeeData();
+        // An estimate that reverts is an answer, not a node failure.
+        const gasLimit =
+          request.gasLimit == null
+            ? await evmProvider
+                .estimateGas({
+                  from: request.from,
+                  to: request.to,
+                  data: request.data,
+                  value: request.value,
+                })
+                .catch(() => null)
+            : null;
+        // The account's next nonce, counting its pending transactions
+        // (what Advanced starts from); null when the node cannot read it.
+        const nonce = request.from
+          ? await evmProvider
+              .getTransactionCount(request.from, 'pending')
+              .catch(() => null)
+          : null;
+        const text = value => (value == null ? null : value.toString());
+        return {
+          gasLimit: text(gasLimit),
+          gasPrice: text(feeData?.gasPrice),
+          maxFeePerGas: text(feeData?.maxFeePerGas),
+          maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          nonce: text(nonce),
+        };
+      }, null),
+    // Read-only figures behind the request screen's network fee
+    // (helper/evmNetworkFee): the node's gas estimate (always, so a site
+    // limit below it shows), its fee data and the sender's balance. Each a
+    // decimal string or null; null when no node gave fee data.
+    estimateWalletConnectFee: async ({tx}) =>
+      retryFunc(async evmProvider => {
+        const request = toEthersTransactionRequest(tx);
+        const feeData = await evmProvider.getFeeData();
+        const gasNeeded = await evmProvider
+          .estimateGas({
+            from: request.from,
+            to: request.to,
+            data: request.data,
+            value: request.value,
+          })
+          .catch(() => null);
+        const balance = request.from
+          ? await evmProvider.getBalance(request.from).catch(() => null)
+          : null;
+        const text = value => (value == null ? null : value.toString());
+        return {
+          gasNeeded: text(gasNeeded),
+          gasPrice: text(feeData?.gasPrice),
+          maxFeePerGas: text(feeData?.maxFeePerGas),
+          maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          balanceWei: text(balance),
+        };
+      }, null),
     personalSign: async ({signTypeData, privateKey}) =>
       retryFunc(async evmProvider => {
         try {
           const message = signTypeData;
+          // Only text is signed: a hex string as raw bytes, any other string
+          // as UTF-8 (the same reading as evmSignReview on the screen).
+          if (typeof message !== 'string') {
+            throw new Error('The message to sign must be text');
+          }
           const walletSigner = new ethers.Wallet(privateKey).connect(
             evmProvider,
           );
@@ -1981,18 +2205,16 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         if (buffer.length !== 32) {
           throw new Error('Invalid private key length for sign typed data');
         }
-        const parseData = JSON.parse(signTypeData);
-        let version = 'v1';
-        if (
-          typeof parseData === 'object' &&
-          (parseData.types || parseData.primaryType || parseData.domain)
-        ) {
-          version = 'v4';
+        // The same reading as the review screen (evmTypedDataReview), so
+        // what is signed is what was shown.
+        const parsed = parseEvmTypedDataParam(signTypeData);
+        if (!parsed) {
+          throw new Error('Typed data could not be read');
         }
         return metamaskSignTypedData({
           privateKey: buffer,
-          data: parseData,
-          version: version.toUpperCase(),
+          data: parsed.data,
+          version: parsed.version,
         });
       } catch (e) {
         const {reason} = await errorDecoder.decode(e);
@@ -2597,7 +2819,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         // Bare hash: either already confirmed internally (e.g. AAVE staking)
         // or just broadcast and only known via "already known" (see
         // createSendTransaction) — so the receipt has to be polled for.
-        console.log('wait for transaction by hash', transaction);
+        console.log('wait for transaction by hash');
         while (remaining() > 0) {
           try {
             const receipt = await lookupReceipt(transaction);
@@ -2617,7 +2839,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       }
 
       if (Array.isArray(transaction)) {
-        console.log('wait multiples transaction', transaction);
+        console.log('wait multiples transaction');
         // Handle transactions that were already in the mempool
         const candidates = transaction.filter(isValidEVMTransactionHash);
         while (remaining() > 0) {
@@ -3242,7 +3464,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             retries: 15,
           });
 
-          console.log('Approved first confirmed', trx1);
+          console.log('Approved first confirmed');
         }
 
         const approveHash = await createSendTransaction(
@@ -3263,7 +3485,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           retries: 15,
         });
 
-        console.log('Approved second confirmed', trx2);
+        console.log('Approved second confirmed');
         return {
           confirmTransaction: trx2,
           transaction1: trx1,

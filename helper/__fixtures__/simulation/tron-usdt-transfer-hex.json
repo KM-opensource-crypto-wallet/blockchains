@@ -1,0 +1,57 @@
+{
+  "request": {
+    "owner_address": "415a52e96bacdabb82fd05763e25335261b270efcb",
+    "contract_address": "41a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+    "data": "a9059cbb000000000000000000000000ad0d8b54b3b8a1b6c3f3d0b9e0e7c0f1a2b3c4d500000000000000000000000000000000000000000000000000000000000f4240",
+    "call_value": 0,
+    "visible": false
+  },
+  "answer": {
+    "transaction": {
+      "raw_data": {
+        "ref_block_bytes": "307d",
+        "ref_block_hash": "ca14f64e6328ac16",
+        "expiration": 1797312552000,
+        "contract": [
+          {
+            "parameter": {
+              "value": {
+                "owner_address": "415a52e96bacdabb82fd05763e25335261b270efcb",
+                "contract_address": "41a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+                "data": "a9059cbb000000000000000000000000ad0d8b54b3b8a1b6c3f3d0b9e0e7c0f1a2b3c4d500000000000000000000000000000000000000000000000000000000000f4240"
+              },
+              "type_url": "type.googleapis.com/protocol.TriggerSmartContract"
+            },
+            "type": "TriggerSmartContract"
+          }
+        ],
+        "timestamp": 1797312492844
+      },
+      "ret": [
+        {}
+      ],
+      "raw_data_hex": "0a02307d2208ca14f64e6328ac1640c0b8b4c1a7345aae01081f12a9010a31747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e54726967676572536d617274436f6e747261637412740a15415a52e96bacdabb82fd05763e25335261b270efcb121541a614f803b6fd780986a42c78ec9c7f77e6ded13c2244a9059cbb000000000000000000000000ad0d8b54b3b8a1b6c3f3d0b9e0e7c0f1a2b3c4d500000000000000000000000000000000000000000000000000000000000f424070aceab0c1a734",
+      "txID": "6626d84fa4066001c05791e9a9295871ad692f9129580db93eb1a419a20531a9",
+      "visible": false
+    },
+    "constant_result": [
+      "0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "result": {
+      "result": true
+    },
+    "energy_used": 130285,
+    "logs": [
+      {
+        "address": "a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+        "topics": [
+          "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+          "0000000000000000000000005a52e96bacdabb82fd05763e25335261b270efcb",
+          "000000000000000000000000ad0d8b54b3b8a1b6c3f3d0b9e0e7c0f1a2b3c4d5"
+        ],
+        "data": "00000000000000000000000000000000000000000000000000000000000f4240"
+      }
+    ],
+    "energy_penalty": 100635
+  }
+}

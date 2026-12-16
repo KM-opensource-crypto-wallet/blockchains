@@ -41,6 +41,9 @@ export const AAD = Object.freeze({
   dek: 'dok.dek.password.v1',
   vault: 'dok.vault.v1',
   state: 'dok.state.v1',
+  // A hidden wallet's keys, sealed under its own wallet key
+  // (security/hiddenWalletVault).
+  hiddenWallet: 'dok.hidden-wallet.v1',
 });
 
 // HKDF context for the Tier 1 state key. Salt is a fixed public string: the
@@ -219,6 +222,30 @@ export const encryptBlob = async (dek, payload) => {
   const plaintext = utf8Encode(JSON.stringify(payload));
   try {
     return await sealBytes(dek, plaintext, AAD.vault);
+  } finally {
+    zeroBytes(plaintext);
+  }
+};
+
+/** A hidden wallet's vault entry under its own wallet key. */
+export const encryptHiddenWalletEntry = async (walletKey, entry) => {
+  const plaintext = utf8Encode(JSON.stringify(entry));
+  try {
+    return await sealBytes(walletKey, plaintext, AAD.hiddenWallet);
+  } finally {
+    zeroBytes(plaintext);
+  }
+};
+
+export const decryptHiddenWalletEntry = async (walletKey, envelope) => {
+  const plaintext = await openBytes(
+    walletKey,
+    envelope,
+    AAD.hiddenWallet,
+    VAULT_ERROR_CODES.CORRUPT_ENVELOPE,
+  );
+  try {
+    return JSON.parse(utf8Decode(plaintext));
   } finally {
     zeroBytes(plaintext);
   }

@@ -63,7 +63,6 @@ export const BlockCypher = {
   },
   fetchTransactionDetails: async ({chain, transactionData}) => {
     try {
-      console.log('tddd', transactionData);
       const resp = await Promise.all(
         transactionData.map(item =>
           BlockCypherAPI.get(

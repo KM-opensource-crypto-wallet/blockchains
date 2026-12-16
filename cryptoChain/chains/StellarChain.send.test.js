@@ -1,0 +1,143 @@
+/**
+ * StellarChain.send: a payment is signed once, and a retry after an attempt
+ * that got no answer submits the same signed transaction instead of a second
+ * payment.
+ *
+ * Runner: node-env jest config (image moduleNameMapper).
+ */
+import axios from 'axios';
+import * as StellarSdk from '@stellar/stellar-sdk';
+import {Buffer} from 'buffer';
+import {StellarChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/StellarChain';
+
+jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
+  config: {
+    get STELLAR_NETWORK() {
+      return require('@stellar/stellar-sdk').Networks.TESTNET;
+    },
+  },
+}));
+jest.mock('stellar-hd-wallet', () => ({}));
+jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
+  getRPCUrl: jest.fn(() => 'https://horizon.test'),
+}));
+jest.mock('dok-wallet-blockchain-networks/helper', () => ({
+  getExplorerTxUrl: jest.fn(),
+  isValidStringWithValue: jest.fn(
+    value => typeof value === 'string' && !!value,
+  ),
+}));
+
+const wallet = StellarSdk.Keypair.fromRawEd25519Seed(Buffer.alloc(32, 7));
+const other = StellarSdk.Keypair.fromRawEd25519Seed(
+  Buffer.alloc(32, 8),
+).publicKey();
+// Each test sends its own amount: unfinished sends are remembered by what
+// they send.
+let nextAmount = 1;
+const payment = (extra = {}) => ({
+  to: other,
+  from: wallet.publicKey(),
+  amount: String(nextAmount++),
+  privateKey: wallet.secret(),
+  ...extra,
+});
+const notFound = () =>
+  Object.assign(new Error('404'), {response: {status: 404}});
+const submitted = () => axios.post.mock.calls.map(call => call[1]);
+
+describe('StellarChain.send', () => {
+  let sequence;
+  beforeEach(() => {
+    jest.useFakeTimers({now: new Date('2026-12-14T10:00:00Z')});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    sequence = 100;
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
+      .mockResolvedValue(100);
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
+      .mockImplementation(
+        async id => new StellarSdk.Account(id, String(sequence++)),
+      );
+    jest.spyOn(axios, 'post').mockResolvedValue({data: {id: 'TXID'}});
+    jest.spyOn(axios, 'get').mockRejectedValue(notFound());
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('sends a payment and returns its id', async () => {
+    await expect(StellarChain().send(payment())).resolves.toBe('TXID');
+    expect(axios.post).toHaveBeenCalledTimes(1);
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+
+  it('submits the same signed transaction again after an attempt with no answer', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('network error'));
+    await expect(StellarChain().send(args)).resolves.toBeUndefined();
+    await expect(StellarChain().send(args)).resolves.toBe('TXID');
+    const [first, second] = submitted();
+    expect(second).toBe(first);
+    // Asked Horizon about the first attempt before submitting again.
+    expect(axios.get).toHaveBeenCalledTimes(1);
+    expect(axios.get.mock.calls[0][0]).toMatch(
+      /^https:\/\/horizon\.test\/transactions\/[0-9a-f]{64}$/,
+    );
+  });
+
+  it('reports the first attempt when it has landed, without submitting again', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain().send(args);
+    axios.get.mockResolvedValueOnce({data: {id: 'LANDED', successful: true}});
+    await expect(StellarChain().send(args)).resolves.toBe('LANDED');
+    expect(axios.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs a new transaction only once the first can no longer land', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain().send(args);
+    // Still inside its time bound plus the reporting margin: same bytes.
+    jest.advanceTimersByTime(45 * 1000);
+    axios.post.mockRejectedValueOnce(new Error('tx_too_late'));
+    await StellarChain().send(args);
+    // Well past it, and Horizon never saw it: a new transaction.
+    jest.advanceTimersByTime(30 * 1000);
+    await expect(StellarChain().send(args)).resolves.toBe('TXID');
+    const [first, second, third] = submitted();
+    expect(second).toBe(first);
+    expect(third).not.toBe(first);
+  });
+
+  it('signs a new transaction when the first one failed on the ledger', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain().send(args);
+    axios.get.mockResolvedValueOnce({data: {id: 'X', successful: false}});
+    await StellarChain().send(args);
+    const [first, second] = submitted();
+    expect(second).not.toBe(first);
+  });
+
+  it('signs nothing while Horizon cannot be asked about the first attempt', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain().send(args);
+    axios.get.mockRejectedValueOnce(new Error('network error'));
+    await expect(StellarChain().send(args)).resolves.toBeUndefined();
+    expect(axios.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs a fresh transaction for the same payment after a clear success', async () => {
+    const args = payment();
+    await StellarChain().send(args);
+    await StellarChain().send(args);
+    const [first, second] = submitted();
+    expect(second).not.toBe(first);
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+});

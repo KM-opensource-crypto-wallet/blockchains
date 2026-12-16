@@ -332,7 +332,11 @@ const buildUTXO = async ({
         value: change.toNumber(),
       });
     }
-    tx.setMaximumFeeRate(fees ? fees.toNumber() : 10000);
+    // Estimating (no fee yet): the library's default-style limit. For a real
+    // send the limit is set below, once the size is known.
+    if (!fees) {
+      tx.setMaximumFeeRate(10000);
+    }
 
     // Sign inputs
     await tx.signAllInputsAsync(keyPair);
@@ -343,6 +347,19 @@ const buildUTXO = async ({
       throw new Error(`Error in validation of ${chain_name} transaction`);
     }
     tx.finalizeAllInputs();
+    if (fees) {
+      // What a transaction pays is fixed by its inputs and outputs. It must
+      // not be more than the fee the user was shown, and the library's own
+      // rate check gets that fee's rate as its limit.
+      const shownFee = fees.toNumber();
+      if (tx.getFee() > shownFee) {
+        throw new Error(
+          `This ${chain_name} transaction would pay a higher fee than shown, so it was not sent.`,
+        );
+      }
+      const size = tx.extractTransaction(true).virtualSize();
+      tx.setMaximumFeeRate(Math.floor(shownFee / size) + 1);
+    }
     createdTx = tx.extractTransaction();
   }
   if (isGenerateFee) {

@@ -133,6 +133,38 @@ describe('TonChain.signMessage (ton_signData)', () => {
     expect(Address.parse(result.address).equals(wallet.address)).toBe(true);
   });
 
+  // The signature names a site. When WalletConnect Verify reports where the
+  // request came from, that origin is signed, not the URL the site claims.
+  it('binds the origin Verify reports instead of the claimed URL', async () => {
+    const result = await TonChain().signMessage({
+      signTypeData: {type: 'text', text: 'Confirm action'},
+      privateKey,
+      domain: 'https://claimed.example',
+      requestOrigin: 'https://real.example/app',
+    });
+    expect(result.domain).toBe('real.example');
+    const expectedHash = createTextBinaryHash({
+      type: 'text',
+      content: 'Confirm action',
+      workChain: wallet.address.workChain,
+      addressHash: wallet.address.hash,
+      domain: 'real.example',
+      timestamp: result.timestamp,
+    });
+    expect(
+      signVerify(
+        B.from(expectedHash),
+        B.from(result.signature, 'base64'),
+        keyPair.publicKey,
+      ),
+    ).toBe(true);
+  });
+
+  it('falls back to the claimed URL when Verify reports no origin', async () => {
+    const result = await signData({type: 'text', text: 'hello'});
+    expect(result.domain).toBe('lab.reown.com');
+  });
+
   it('still rejects unknown payload types', async () => {
     await expect(signData({type: 'json', data: {}})).rejects.toThrow(
       'Unsupported ton_signData type',

@@ -1,5 +1,9 @@
 import {
   clearWalletConnectTransactionData,
+  closeWalletConnectRequestForTopic,
+  setReduxStoreLoaded,
+  setWalletConnectRequestData,
+  setWalletConnectRequestModal,
   setWalletConnectTransactionData,
   setWalletConnectTransactionModal,
   walletConnectSlice,
@@ -36,5 +40,38 @@ describe('walletConnectSlice.clearWalletConnectTransactionData', () => {
     expect(state.transactionRequestData.id).toBe(7);
     state = reducer(state, clearWalletConnectTransactionData({id: 7}));
     expect(state.transactionModalVisible).toBe(false);
+  });
+});
+
+// A session that ends takes only its own request with it.
+describe('walletConnectSlice.closeWalletConnectRequestForTopic', () => {
+  const onScreen = topic =>
+    [
+      setReduxStoreLoaded(true),
+      setWalletConnectRequestModal(true),
+      setWalletConnectRequestData({id: 3, name: 'Other site'}),
+      setWalletConnectTransactionData({...request(7), topic}),
+    ].reduce(reducer, undefined);
+
+  it('closes the request of the session that ended', () => {
+    const state = reducer(
+      onScreen('topic-a'),
+      closeWalletConnectRequestForTopic('topic-a'),
+    );
+    expect(state.transactionRequestData).toBeNull();
+    expect(state.transactionModalVisible).toBe(false);
+  });
+
+  it('leaves another session’s request, the connection prompt and the app flags alone', () => {
+    const before = onScreen('topic-b');
+    for (const topic of ['topic-a', undefined, null]) {
+      expect(reducer(before, closeWalletConnectRequestForTopic(topic))).toEqual(
+        before,
+      );
+    }
+    const state = reducer(before, closeWalletConnectRequestForTopic('topic-b'));
+    expect(state.requestedModalVisible).toBe(true);
+    expect(state.requestData).toEqual({id: 3, name: 'Other site'});
+    expect(state.isReduxStoreLoaded).toBe(true);
   });
 });

@@ -29,6 +29,14 @@ export const selectVisibleWallets = createSelector(
     (allWallets || []).filter(wallet => !isWalletHiddenAndLocked(wallet)),
 );
 
+// Names of the wallets the user can see. Name checks and default names use
+// these only, so a hidden wallet's name never shows up in a message and a
+// hidden wallet is never counted.
+export const selectVisibleWalletNames = createSelector(
+  [selectVisibleWallets],
+  wallets => wallets.map(wallet => wallet?.walletName).filter(Boolean),
+);
+
 // Extra EVM/Tron/Solana addresses are derived from the recovery phrase, so a
 // wallet imported with a private key has none to offer.
 export const canDeriveAddresses = wallet =>
@@ -337,6 +345,27 @@ export const selectWalletConnectData = createSelector(
   },
 );
 
+// The wallet a WalletConnect session belongs to (the one whose per-session
+// data holds `sessionId`). A request is signed with that wallet's key,
+// whichever wallet is open on screen.
+const findWalletConnectOwner = (state, sessionId) =>
+  sessionId
+    ? (state?.wallets?.allWallets || []).find(
+        wallet =>
+          wallet?.walletData &&
+          Object.prototype.hasOwnProperty.call(wallet.walletData, sessionId),
+      )
+    : undefined;
+
+// That wallet's name, or null.
+export const selectWalletConnectSignerName = sessionId => state =>
+  findWalletConnectOwner(state, sessionId)?.walletName ?? null;
+
+// That wallet's coins (same array, so a screen re-renders only when they
+// change), or one shared empty list.
+export const selectWalletConnectSignerCoins = sessionId => state =>
+  findWalletConnectOwner(state, sessionId)?.coins || EMPTY_ARRAY;
+
 export const selectIsBackedUp = state => {
   const currentWallet = selectCurrentWallet(state);
   return !!currentWallet?.isBackedup;
@@ -464,6 +493,10 @@ export const selectLivePrivateKey = (
     ...allWallets.filter(w => w?.clientId !== preferred),
   ];
   for (const wallet of ordered) {
+    // A hidden wallet signs nothing, dApp requests included.
+    if (wallet?.hideSettings?.isHidden) {
+      continue;
+    }
     for (const coin of wallet?.coins || []) {
       if (coin?.chain_name?.toLowerCase?.() !== chain) {
         continue;

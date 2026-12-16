@@ -39,6 +39,14 @@ export const walletConnectSlice = createSlice({
         state.transactionRequestData = null;
       }
     },
+    // A session ended: close its request when that is the one on screen.
+    // Requests and prompts of other sessions, and the app-wide flags, stay.
+    closeWalletConnectRequestForTopic(state, {payload}) {
+      if (payload && state.transactionRequestData?.topic === payload) {
+        state.transactionRequestData = null;
+        state.transactionModalVisible = false;
+      }
+    },
     setReduxStoreLoaded(state, {payload}) {
       state.isReduxStoreLoaded = payload;
     },
@@ -56,6 +64,7 @@ export const {
   setWalletConnectRequestData,
   setWalletConnectTransactionData,
   clearWalletConnectTransactionData,
+  closeWalletConnectRequestForTopic,
   setWalletConnectTransactionSubmit,
   setWalletConnectRequestModal,
   setReduxStoreLoaded,

@@ -313,6 +313,57 @@ describe('vault', () => {
       expect(vault.isUnlocked()).toBe(true);
     });
 
+    it('verifyBiometric proves the biometric copy opens the vault and never unlocks it', async () => {
+      await vault.createVault('pw');
+      await vault.saveSecrets(payload);
+      await vault.enableBiometric({title: 'x'});
+
+      // Unlocked: stays unlocked with the same key.
+      const prompts = secureStore.__state.prompts;
+      await expect(vault.verifyBiometric({title: 'Show'})).resolves.toBe(true);
+      expect(secureStore.__state.prompts).toBe(prompts + 1);
+      expect(vault.isUnlocked()).toBe(true);
+      expect(await vault.readSecrets()).toEqual(payload);
+
+      // Locked: stays locked.
+      vault.lock();
+      await expect(vault.verifyBiometric({title: 'Show'})).resolves.toBe(true);
+      expect(vault.isUnlocked()).toBe(false);
+    });
+
+    it('verifyBiometric fails when there is no biometric copy, or it was cancelled or changed', async () => {
+      await vault.createVault('pw');
+      await expect(vault.verifyBiometric({title: 'x'})).rejects.toMatchObject({
+        code: VAULT_ERROR_CODES.BIOMETRIC_NOT_ENROLLED,
+      });
+
+      await vault.enableBiometric({title: 'x'});
+      secureStore.__state.cancelNext = true;
+      await expect(vault.verifyBiometric({title: 'x'})).rejects.toMatchObject({
+        code: VAULT_ERROR_CODES.BIOMETRIC_CANCELLED,
+      });
+
+      secureStore.__state.invalidated = true;
+      await expect(vault.verifyBiometric({title: 'x'})).rejects.toMatchObject({
+        code: VAULT_ERROR_CODES.BIOMETRIC_INVALIDATED,
+      });
+      expect(await vault.hasBiometric()).toBe(false);
+      expect(vault.isUnlocked()).toBe(true);
+    });
+
+    it('verifyBiometric refuses a biometric copy that does not open this vault', async () => {
+      await vault.createVault('pw');
+      await vault.saveSecrets(payload);
+      await vault.enableBiometric({title: 'x'});
+      // A copy of some other key put in its place.
+      secureStore.__items.set(
+        'vault.dek.biometric',
+        base64Encode(new Uint8Array(32).fill(7)),
+      );
+      await expect(vault.verifyBiometric({title: 'x'})).rejects.toBeDefined();
+      expect(await vault.readSecrets()).toEqual(payload);
+    });
+
     it('enableBiometric requires an unlocked vault', async () => {
       await vault.createVault('pw');
       vault.lock();

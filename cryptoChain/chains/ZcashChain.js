@@ -574,7 +574,7 @@ export const ZcashChain = () => {
           chain: CHAIN_CODE,
           address: from,
         });
-        console.log('Zcash UTXOs:', JSON.stringify(utxos, null, 2));
+        console.log('Zcash UTXOs found:', utxos?.length ?? 0);
         if (!utxos?.length) {
           throw new Error('Insufficient balance to broadcast transaction');
         }
@@ -600,7 +600,6 @@ export const ZcashChain = () => {
         if (change > 0n) {
           outputs.push({address: from, value: change});
         }
-        console.log('selected:', selected);
         const rawTransaction = buildAndSignZcashTransaction({
           inputs: selected.map(utxo => ({
             txid: utxo.hash,
@@ -618,7 +617,6 @@ export const ZcashChain = () => {
         // hex here (not sensitive -- it's the public, about-to-be-broadcast
         // transaction, no private key material) so it can be decoded/
         // verified independently.
-        console.log('Zcash rawTransaction about to broadcast:', rawTransaction);
         return await BitcoinFork.createTransaction({
           chain: CHAIN_CODE,
           txHex: rawTransaction,

@@ -173,6 +173,44 @@ describe('reviewPsbt', () => {
       'Set by whoever completes the transaction',
     );
     expect(review.reasons.join(' ')).toMatch(/leaves 0\.005 BTC/);
+    expect(
+      review.rows.find(r => r.label === 'Not assigned to an output').value,
+    ).toBe('0.005 BTC');
+  });
+
+  // With only SINGLE signatures more outputs can still be added, so even a
+  // small share of the input left open can be taken, not just spent as fee.
+  it('flags a SINGLE signature that leaves a small share of its input open', () => {
+    // 60,000 of 1,060,000 sats (under 10%) have no fixed output.
+    const review = twoInputReview([segwit], [1060000], {sighashType: 0x83});
+    expect(review.level).toBe('danger');
+    expect(review.reasons.join(' ')).toMatch(
+      /leaves 0\.0006 BTC of the inputs you sign without a fixed output/,
+    );
+    expect(
+      review.rows.find(r => r.label === 'Not assigned to an output').value,
+    ).toBe('0.0006 BTC');
+  });
+
+  it('leaves a SINGLE signature that keeps only dust open without a warning', () => {
+    const review = twoInputReview([segwit], [1005000], {sighashType: 0x83});
+    expect(review.level).toBe('none');
+    expect(
+      review.rows.find(r => r.label === 'Not assigned to an output').value,
+    ).toBe('0.00005 BTC');
+  });
+
+  // ALL|ANYONECANPAY fixes every output, so what its inputs leave can only
+  // become fee: the 10% rule of a fixed fee applies.
+  it('treats what an ALL|ANYONECANPAY signature leaves as fee', () => {
+    const small = twoInputReview([segwit], [1060000], {sighashType: 0x81});
+    expect(small.level).toBe('none');
+    expect(
+      small.rows.find(r => r.label === 'Your inputs add to the fee').value,
+    ).toBe('0.0006 BTC');
+    const large = twoInputReview([segwit], [1500000], {sighashType: 0x81});
+    expect(large.level).toBe('danger');
+    expect(large.reasons.join(' ')).toMatch(/goes to the network fee/);
   });
 
   it('treats a previous transaction that does not match the input as missing', () => {
@@ -316,6 +354,175 @@ describe('reviewPsbt', () => {
     const review = reviewPsbt({psbt: 'not-a-psbt'}, {chainId: TESTNET});
     expect(review.level).toBe('danger');
     expect(review.blocked).toBe(false);
+  });
+});
+
+describe('reviewPsbt with the wallet’s other addresses', () => {
+  const secondKey = ECPair.fromPrivateKey(Buffer.alloc(32, 3), {network});
+  const second = p2wpkh(secondKey).address;
+  const stranger = p2wpkh(otherKey).address;
+  const own = [walletAddress, second];
+  const build = (inputs, outputs) => {
+    const psbt = new bitcoin.Psbt({network});
+    inputs.forEach(([key, value, extra], i) =>
+      psbt.addInput({
+        hash: `${i + 1}`.repeat(64),
+        index: 0,
+        ...(value === null
+          ? {}
+          : {witnessUtxo: {script: p2wpkh(key).output, value}}),
+        ...extra,
+      }),
+    );
+    outputs.forEach(([address, value]) => psbt.addOutput({address, value}));
+    return psbt.toBase64();
+  };
+  const review = (psbt, signInputs, walletAddresses = own) =>
+    reviewPsbt(
+      {psbt, signInputs},
+      {chainId: TESTNET, walletAddress, walletAddresses},
+    );
+  const rowsOf = result =>
+    Object.fromEntries(result.rows.map(row => [row.label, row.value]));
+
+  it('marks change to another address of the wallet as its own', () => {
+    const result = review(
+      build(
+        [[walletKey, 200000]],
+        [
+          [stranger, 150000],
+          [second, 40000],
+        ],
+      ),
+      [{index: 0, address: walletAddress}],
+    );
+    expect(result.level).toBe('none');
+    expect(rowsOf(result)['Output 2']).toBe(
+      `${second}: 0.0004 BTC (this wallet)`,
+    );
+  });
+
+  it('signs inputs of every address when the site lists none', () => {
+    const result = review(
+      build(
+        [
+          [walletKey, 100000],
+          [secondKey, 100000],
+        ],
+        [[stranger, 190000]],
+      ),
+      [],
+    );
+    expect(rowsOf(result)['Inputs you sign']).toBe('2 (#0, #1)');
+    expect(result.level).toBe('none');
+  });
+
+  it('blocks an input the site wants signed with an address that is not ours', () => {
+    const result = review(build([[walletKey, 200000]], [[stranger, 190000]]), [
+      {index: 0, address: stranger},
+    ]);
+    expect(result).toMatchObject({level: 'danger', blocked: true});
+    expect(result.reasons).toEqual([
+      'The site asks to sign input #0 with an address that does not belong to this wallet. It cannot be signed.',
+    ]);
+  });
+
+  it('blocks an input that belongs to another of our addresses than the one named', () => {
+    const result = review(build([[walletKey, 200000]], [[stranger, 190000]]), [
+      {index: 0, address: second},
+    ]);
+    expect(result).toMatchObject({level: 'danger', blocked: true});
+    expect(result.reasons[0]).toMatch(/input #0 belongs to another address/i);
+  });
+
+  it('keeps an input with a script that is not an address of ours (a shared one)', () => {
+    const result = review(build([[otherKey, 200000]], [[stranger, 190000]]), [
+      {index: 0, address: walletAddress},
+    ]);
+    expect(result.blocked).toBe(false);
+  });
+
+  describe('what moves in and out of the wallet', () => {
+    it('counts every input and output of the wallet', () => {
+      const result = review(
+        build(
+          [
+            [walletKey, 100000],
+            [secondKey, 50000],
+            [otherKey, 70000],
+          ],
+          [
+            [stranger, 120000],
+            [second, 80000],
+          ],
+        ),
+        [{index: 0}, {index: 1}],
+      );
+      expect(result.moves).toEqual({
+        outSats: '150000',
+        inSats: '80000',
+        complete: true,
+      });
+      expect(result.fee).toEqual({
+        state: 'ready',
+        sats: '20000',
+        verified: false,
+      });
+    });
+
+    it('is not complete when the amount of an input it signs is missing', () => {
+      const result = review(
+        build(
+          [
+            [walletKey, 100000],
+            [secondKey, null],
+          ],
+          [[stranger, 90000]],
+        ),
+        [{index: 0}, {index: 1, address: second}],
+      );
+      expect(result.moves.complete).toBe(false);
+      expect(result.fee).toEqual({
+        state: 'unknown',
+        sats: null,
+        verified: false,
+      });
+    });
+
+    it('is not complete when it signs an input that is not at its own address', () => {
+      const result = review(build([[otherKey, 100000]], [[stranger, 90000]]), [
+        {index: 0, address: walletAddress},
+      ]);
+      expect(result.moves.complete).toBe(false);
+    });
+
+    it('does not count an output that can still be changed', () => {
+      const psbt = build(
+        [[walletKey, 100000, {sighashType: 0x83}]],
+        [
+          [walletAddress, 90000],
+          [second, 500000],
+        ],
+      );
+      const result = review(psbt, [{index: 0}]);
+      expect(result.moves).toEqual({
+        outSats: '100000',
+        inSats: '90000',
+        complete: true,
+      });
+      expect(result.fee.state).toBe('open');
+    });
+
+    it('gives the fee and that it is verified', () => {
+      const result = review(build([[walletKey, 100000]], [[stranger, 99000]]), [
+        {index: 0},
+      ]);
+      expect(result.fee).toEqual({
+        state: 'ready',
+        sats: '1000',
+        verified: true,
+      });
+    });
   });
 });
 

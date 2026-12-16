@@ -56,9 +56,12 @@ export const createCustomAlert = createAsyncThunk(
  */
 export const updateAlertThunk = createAsyncThunk(
   'notificationAlerts/updateAlert',
-  async ({payload, oneSignalPlayerId}) => {
+  async ({payload, oneSignalPlayerId}, {getState}) => {
     if (payload.backendId) {
       await updateSubscription(payload.backendId, {
+        // The owner's id: the backend needs it to change where an alert is
+        // delivered.
+        userId: getMasterClientId(getState()),
         direction: toDirection(payload.notifyOnReceive, payload.notifyOnSend),
         minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
         ...(oneSignalPlayerId ? {oneSignalPlayerId} : {}),

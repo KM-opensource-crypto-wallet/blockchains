@@ -1,4 +1,9 @@
-import {TronChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain';
+import {
+  getTronFeeLimit,
+  TRON_MAX_FEE_LIMIT_SUN,
+  TRON_MIN_FEE_LIMIT_SUN,
+  TronChain,
+} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain';
 import {TronWeb} from 'tronweb';
 import {TronScan} from 'dok-wallet-blockchain-networks/service/tronScan';
 
@@ -327,6 +332,42 @@ describe('TronChain', () => {
       },
     );
 
+    it.each(['signRawTransaction', 'sendRawTransaction'])(
+      '%s refuses a contract call given without its data',
+      async method => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        const error = await instance[method]({
+          payload: {
+            transactionData: {
+              ...permissionUpdate,
+              raw_data: {
+                contract: [
+                  {
+                    type: 'TriggerSmartContract',
+                    parameter: {
+                      value: {
+                        owner_address: '41' + '11'.repeat(20),
+                        contract_address: '41' + '33'.repeat(20),
+                        function_selector: 'transfer(address,uint256)',
+                        parameter: '0'.repeat(128),
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+          privateKey: 'aa'.repeat(32),
+        }).then(
+          () => null,
+          e => e,
+        );
+        expect(String(error?.message ?? error)).toMatch(/cannot show/);
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        console.error.mockRestore();
+      },
+    );
+
     it('still signs an ordinary transfer', async () => {
       const result = await instance.signRawTransaction({
         payload: {transactionData: transfer},
@@ -429,6 +470,67 @@ describe('TronChain', () => {
           decimal: 6,
         }),
       ).rejects.toThrow(error);
+    });
+
+    // The fee limit is what the call may burn at most. It follows a
+    // simulation of the same call instead of a fixed 1,000 TRX.
+    const feeLimitOfSend = async () => {
+      await instance.sendToken({
+        contractAddress: 'contractAddress',
+        to: 'to',
+        from: 'from',
+        amount: '1.0',
+        privateKey: 'privateKey',
+        decimal: 6,
+      });
+      return tronWeb.transactionBuilder.triggerSmartContract.mock.calls[0][2]
+        .feeLimit;
+    };
+
+    it('sets the fee limit from a simulation of the transfer', async () => {
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockResolvedValue({energy_used: 131000});
+      tronWeb.trx.getChainParameters = jest.fn().mockResolvedValue([
+        {key: 'getEnergyFee', value: 420},
+        {key: 'getTransactionFee', value: 1000},
+        {key: 'getMemoFee', value: 1000000},
+      ]);
+      // 131,000 energy x 420 sun = 55.02 TRX; three times that.
+      await expect(feeLimitOfSend()).resolves.toBe(165060000);
+      expect(
+        tronWeb.transactionBuilder.triggerConstantContract.mock.calls[0][1],
+      ).toBe('transfer(address,uint256)');
+    });
+
+    it('keeps the old limit when the transfer cannot be simulated', async () => {
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockRejectedValue(new Error('node busy'));
+      await expect(feeLimitOfSend()).resolves.toBe(1000000000);
+    });
+  });
+
+  describe('getTronFeeLimit', () => {
+    it('is three times the simulated energy cost', () => {
+      expect(getTronFeeLimit(131000, 420)).toBe(165060000);
+    });
+
+    it('never goes below 30 TRX or above 1,000 TRX', () => {
+      expect(getTronFeeLimit(65000, 100)).toBe(TRON_MIN_FEE_LIMIT_SUN);
+      expect(getTronFeeLimit(50000000, 420)).toBe(TRON_MAX_FEE_LIMIT_SUN);
+    });
+
+    it('is the old 1,000 TRX limit when there is nothing to go by', () => {
+      for (const [used, fee] of [
+        [undefined, 420],
+        [131000, undefined],
+        [0, 420],
+        [-5, 420],
+        ['x', 420],
+      ]) {
+        expect(getTronFeeLimit(used, fee)).toBe(TRON_MAX_FEE_LIMIT_SUN);
+      }
     });
   });
 
@@ -606,6 +708,374 @@ describe('TronChain', () => {
           transaction: {},
           interval: 1,
           retries: 1,
+        }),
+      ).resolves.toBeNull();
+    });
+  });
+});
+
+describe('simulateWalletConnectTransaction', () => {
+  const OWNER = 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo';
+  const USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const ANSWER = {result: {result: true}, logs: [], energy_used: 1};
+  const trigger = {
+    visible: true,
+    raw_data: {
+      contract: [
+        {
+          type: 'TriggerSmartContract',
+          parameter: {
+            value: {
+              owner_address: OWNER,
+              contract_address: USDT,
+              data: 'a9059cbb00',
+              call_value: 5,
+            },
+          },
+        },
+      ],
+    },
+  };
+  // fakeTronWeb spreads `overrides` last, so fullNode is patched afterwards.
+  const tronAnswering = request => {
+    const tron = fakeTronWeb();
+    tron.fullNode.request = request;
+    return tron;
+  };
+  const ofType = type => ({
+    visible: true,
+    raw_data: {contract: [{type, parameter: {value: {owner_address: OWNER}}}]},
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getPremiumRPCUrl.mockReturnValue('');
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('runs a contract call with triggerconstantcontract', async () => {
+    const tron = tronAnswering(jest.fn().mockResolvedValue(ANSWER));
+    useTronWeb(tron);
+    await expect(
+      TronChain().simulateWalletConnectTransaction({transaction: trigger}),
+    ).resolves.toEqual(ANSWER);
+    expect(tron.fullNode.request).toHaveBeenCalledWith(
+      'wallet/triggerconstantcontract',
+      {
+        owner_address: OWNER,
+        contract_address: USDT,
+        data: 'a9059cbb00',
+        call_value: 5,
+        visible: true,
+      },
+      'post',
+    );
+  });
+
+  it('simulates a call with the TRC-10 tokens it carries', async () => {
+    const request = jest.fn(async () => ({result: {result: true}}));
+    useTronWeb(tronAnswering(request));
+    const withToken = JSON.parse(JSON.stringify(trigger));
+    Object.assign(withToken.raw_data.contract[0].parameter.value, {
+      call_token_value: 500,
+      token_id: 1002000,
+    });
+    await TronChain().simulateWalletConnectTransaction({
+      transaction: withToken,
+    });
+    expect(request.mock.calls[0][1]).toMatchObject({
+      call_token_value: 500,
+      token_id: 1002000,
+    });
+  });
+
+  it('needs no node for a TRX or TRC-10 send', async () => {
+    const tron = fakeTronWeb();
+    useTronWeb(tron);
+    const chain = TronChain();
+    await expect(
+      chain.simulateWalletConnectTransaction({
+        transaction: ofType('TransferContract'),
+      }),
+    ).resolves.toEqual({});
+    await expect(
+      chain.simulateWalletConnectTransaction({
+        transaction: ofType('TransferAssetContract'),
+      }),
+    ).resolves.toEqual({});
+    expect(tron.fullNode.request).not.toHaveBeenCalled();
+  });
+
+  it('answers null for other transaction types', async () => {
+    useTronWeb(fakeTronWeb());
+    await expect(
+      TronChain().simulateWalletConnectTransaction({
+        transaction: ofType('FreezeBalanceV2Contract'),
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it('treats an answer without a result as a node failure and moves on', async () => {
+    getPremiumRPCUrl.mockReturnValue('http://premium.test');
+    const bad = tronAnswering(jest.fn().mockResolvedValue({Error: 'busy'}));
+    const good = tronAnswering(jest.fn().mockResolvedValue(ANSWER));
+    TronWeb.mockImplementationOnce(() => bad).mockImplementationOnce(
+      () => good,
+    );
+    await expect(
+      TronChain().simulateWalletConnectTransaction({transaction: trigger}),
+    ).resolves.toEqual(ANSWER);
+  });
+
+  it('throws when every node fails', async () => {
+    useTronWeb(tronAnswering(jest.fn().mockRejectedValue(new Error('down'))));
+    await expect(
+      TronChain().simulateWalletConnectTransaction({transaction: trigger}),
+    ).rejects.toThrow('down');
+  });
+});
+
+// ERC-165 supportsInterface(ERC-721): an approval amount is offered for
+// editing only for a contract that is not an NFT. A revert means "not one";
+// when no node answers the contract counts as one.
+describe('isNftContract', () => {
+  const USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const word = bit => `${'0'.repeat(63)}${bit}`;
+  const answering = request => {
+    const tron = fakeTronWeb();
+    tron.fullNode.request = request;
+    return tron;
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getPremiumRPCUrl.mockReturnValue('');
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('asks supportsInterface(0x80ac58cd) and reads true as an NFT', async () => {
+    const tron = answering(
+      jest.fn(async () => ({
+        result: {result: true},
+        constant_result: [word(1)],
+      })),
+    );
+    useTronWeb(tron);
+    await expect(
+      TronChain().isNftContract({contractAddress: USDT}),
+    ).resolves.toBe(true);
+    expect(tron.fullNode.request).toHaveBeenCalledWith(
+      'wallet/triggerconstantcontract',
+      {
+        owner_address: USDT,
+        contract_address: USDT,
+        data: `01ffc9a780ac58cd${'0'.repeat(56)}`,
+        visible: true,
+      },
+      'post',
+    );
+  });
+
+  it.each([
+    ['false', {result: {result: true}, constant_result: [word(0)]}],
+    [
+      'a revert',
+      {
+        result: {result: true},
+        constant_result: [''],
+        transaction: {ret: [{ret: 'REVERT'}]},
+      },
+    ],
+  ])('is not an NFT for %s', async (_, answer) => {
+    useTronWeb(answering(jest.fn(async () => answer)));
+    await expect(
+      TronChain().isNftContract({contractAddress: USDT}),
+    ).resolves.toBe(false);
+  });
+
+  it('counts the contract as an NFT when no node answers', async () => {
+    useTronWeb(
+      answering(
+        jest.fn(async () => ({
+          result: {code: 'CONTRACT_VALIDATE_ERROR', message: 'no contract'},
+        })),
+      ),
+    );
+    await expect(
+      TronChain().isNftContract({contractAddress: USDT}),
+    ).resolves.toBe(true);
+  });
+  // The exact fee of a WalletConnect transaction and whether it can be paid
+  // (helper/tronNetworkFee has the rules; this reads the numbers).
+  describe('estimateWalletConnectFee', () => {
+    const OWNER = '41aaaa';
+    const CREATOR = '41cccc';
+    const chainParameters = [
+      {key: 'getEnergyFee', value: 100},
+      {key: 'getTransactionFee', value: 1000},
+      {key: 'getCreateAccountFee', value: 100000},
+      {key: 'getCreateNewAccountFeeInSystemContract', value: 1000000},
+      {key: 'getMemoFee', value: 1000000},
+    ];
+    const approve = {
+      visible: false,
+      raw_data_hex: 'ab'.repeat(211),
+      raw_data: {
+        fee_limit: 150000000,
+        contract: [
+          {
+            type: 'TriggerSmartContract',
+            parameter: {
+              value: {
+                owner_address: OWNER,
+                contract_address: '41usdt',
+                data: '095ea7b3',
+              },
+            },
+          },
+        ],
+      },
+    };
+    const useChain = ({
+      balance = 7183500,
+      creatorEnergy = 0,
+      accounts = {},
+    } = {}) => {
+      const requests = [];
+      const instanceWeb = fakeTronWeb({
+        trx: {
+          getChainParameters: jest.fn().mockResolvedValue(chainParameters),
+          getAccountResources: jest.fn(async address =>
+            address === CREATOR
+              ? {EnergyLimit: creatorEnergy}
+              : {freeNetLimit: 600, freeNetUsed: 0},
+          ),
+          getUnconfirmedAccount: jest.fn(async address =>
+            address === OWNER ? {balance} : accounts[address] || {},
+          ),
+        },
+        fullNode: {
+          instance: {defaults: {}},
+          request: jest.fn(async (path, body) => {
+            requests.push({path, body});
+            if (path === 'wallet/triggerconstantcontract') {
+              return {result: {result: true}, energy_used: 99764};
+            }
+            if (path === 'wallet/getcontract') {
+              return {
+                consume_user_resource_percent: 30,
+                origin_energy_limit: 10000000,
+                origin_address: CREATOR,
+              };
+            }
+            return {};
+          }),
+        },
+        address: {toHex: jest.fn(address => String(address))},
+      });
+      useTronWeb(instanceWeb);
+      return {chain: TronChain(), requests};
+    };
+
+    it('works out the approve that burned the balance, and refuses it', async () => {
+      const {chain, requests} = useChain();
+      const fee = await chain.estimateWalletConnectFee({transaction: approve});
+      expect(fee).toMatchObject({
+        type: 'TriggerSmartContract',
+        feeSun: 9976400,
+        balanceSun: 7183500,
+        problem: 'balance',
+        energy: {needed: 99764, byContract: 0, burned: 99764},
+        bandwidth: {bytes: 345, burnedSun: 0},
+      });
+      expect(requests.map(request => request.path)).toEqual(
+        expect.arrayContaining([
+          'wallet/triggerconstantcontract',
+          'wallet/getcontract',
+        ]),
+      );
+    });
+
+    it('lets the contract creator pay its share from its energy', async () => {
+      const {chain} = useChain({balance: 20000000, creatorEnergy: 1000000});
+      const fee = await chain.estimateWalletConnectFee({transaction: approve});
+      expect(fee.energy.byContract).toBe(69834);
+      expect(fee.feeSun).toBe(2993000);
+      expect(fee.problem).toBeNull();
+    });
+
+    it('charges a TRX send to an address not on chain the new-account fees', async () => {
+      const {chain} = useChain({balance: 1500000});
+      const fee = await chain.estimateWalletConnectFee({
+        transaction: {
+          raw_data_hex: 'ab'.repeat(136),
+          raw_data: {
+            contract: [
+              {
+                type: 'TransferContract',
+                parameter: {
+                  value: {
+                    owner_address: OWNER,
+                    to_address: '41new',
+                    amount: 500000,
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      expect(fee).toMatchObject({
+        activationSun: 1100000,
+        totalSun: 1600000,
+        problem: 'balance',
+      });
+    });
+
+    it('treats a contract account as on chain, though the node gives it no create time', async () => {
+      const {chain} = useChain({
+        balance: 1500000,
+        accounts: {'41contract': {address: '41contract', type: 'Contract'}},
+      });
+      const fee = await chain.estimateWalletConnectFee({
+        transaction: {
+          raw_data_hex: 'ab'.repeat(136),
+          raw_data: {
+            contract: [
+              {
+                type: 'TransferContract',
+                parameter: {
+                  value: {
+                    owner_address: OWNER,
+                    to_address: '41contract',
+                    amount: 500000,
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      expect(fee).toMatchObject({activationSun: 0, feeSun: 0, problem: null});
+    });
+
+    it('gives null for a transaction it cannot price', async () => {
+      const {chain} = useChain();
+      await expect(
+        chain.estimateWalletConnectFee({
+          transaction: {
+            raw_data_hex: 'abab',
+            raw_data: {
+              contract: [{type: 'VoteWitnessContract', parameter: {value: {}}}],
+            },
+          },
+        }),
+      ).resolves.toBeNull();
+      await expect(
+        chain.estimateWalletConnectFee({
+          transaction: {raw_data: approve.raw_data},
         }),
       ).resolves.toBeNull();
     });

@@ -34,6 +34,7 @@ describe('vaultCore', () => {
         dek: 'dok.dek.password.v1',
         vault: 'dok.vault.v1',
         state: 'dok.state.v1',
+        hiddenWallet: 'dok.hidden-wallet.v1',
       });
     });
   });
