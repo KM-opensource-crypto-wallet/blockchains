@@ -17,6 +17,7 @@ import dayjs from 'dayjs';
 import trc20Abi from 'dok-wallet-blockchain-networks/abis/trc20.json';
 import {
   getTronHiddenCallReason,
+  getTronOtherOwnerReason,
   getTronTakeoverReason,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {
@@ -25,12 +26,14 @@ import {
   tronTxBandwidthBytes,
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 
-// WalletConnect: a transaction that hands the account to other keys, or whose
-// contract call the screen cannot show, is never signed, whatever the dApp
-// sends.
-const refuseUnsafeTron = transaction => {
+// WalletConnect: a transaction of another account, one that hands the account
+// to other keys, or whose contract call the screen cannot show, is never
+// signed, whatever the dApp sends.
+const refuseUnsafeTron = (transaction, walletAddress) => {
   const reason =
-    getTronTakeoverReason(transaction) || getTronHiddenCallReason(transaction);
+    getTronTakeoverReason(transaction) ||
+    getTronHiddenCallReason(transaction) ||
+    getTronOtherOwnerReason(transaction, walletAddress || 'unknown');
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
@@ -119,6 +122,11 @@ export const TronChain = () => {
     }
     return defaultTronWebInstance;
   };
+
+  const ownAddressOf = privateKey =>
+    defaultTronWeb().address.fromPrivateKey(
+      removeSubstringFromPrivateKey(privateKey),
+    );
 
   const retryFunc = async (cb, defaultResponse) => {
     const providers = buildTronProviders();
@@ -2045,7 +2053,7 @@ export const TronChain = () => {
         }
       }),
     signRawTransaction: async ({payload, privateKey}) => {
-      refuseUnsafeTron(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData, ownAddressOf(privateKey));
       return retryFunc(async tronWeb => {
         try {
           const transactionData = await tronWeb.trx.sign(
@@ -2060,7 +2068,7 @@ export const TronChain = () => {
       });
     },
     sendRawTransaction: async ({payload, privateKey}) => {
-      refuseUnsafeTron(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData, ownAddressOf(privateKey));
       return retryFunc(async tronWeb => {
         try {
           const signedTransaction = await tronWeb.trx.sign(

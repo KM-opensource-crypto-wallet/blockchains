@@ -2,8 +2,8 @@
  * Review of a Tron WalletConnect transaction (pure, never throws). TronWeb's
  * trx.sign rejects a transaction whose raw_data does not match raw_data_hex and
  * txID, so the JSON read here is what gets signed. AccountPermissionUpdate
- * (hands the account to other keys) and a contract call given without its data
- * are refused; approvals are graded like EVM approvals; contract calls, types
+ * (hands the account to other keys), a contract call given without its data
+ * and a transaction of another account are refused; approvals are graded like EVM approvals; contract calls, types
  * and amounts the wallet cannot read are danger.
  */
 import bs58 from 'bs58';
@@ -95,6 +95,20 @@ export const toTronAddress = value => {
   }
 };
 
+// The wallet signs for its own account only. Without `walletAddress` (the
+// screen before it knows the signer) nothing is compared.
+export const getTronOtherOwnerReason = (tx, walletAddress) => {
+  if (!walletAddress) {
+    return null;
+  }
+  const other = (contractsOf(tx) || [])
+    .map(contract => toTronAddress(contract?.parameter?.value?.owner_address))
+    .find(owner => owner !== walletAddress);
+  return other
+    ? `This request acts for another Tron account (${other}), not for yours.`
+    : null;
+};
+
 // Call data is read only when it is plain hex in whole bytes: that is the one
 // form every reader (this review, TronWeb, the node) turns into the same
 // bytes. Returns the lower-case hex without a prefix, or null.
@@ -177,7 +191,7 @@ const resourceRows = (type, value) => {
   return rows;
 };
 
-export const reviewTronTransaction = tx => {
+export const reviewTronTransaction = (tx, walletAddress) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -191,6 +205,11 @@ export const reviewTronTransaction = tx => {
   if (!contracts?.length) {
     raise('danger', 'This Tron transaction could not be read.');
     return result;
+  }
+  const otherOwner = getTronOtherOwnerReason(tx, walletAddress);
+  if (otherOwner) {
+    result.blocked = true;
+    raise('danger', `${otherOwner} It cannot be signed.`);
   }
   const takeover = getTronTakeoverReason(tx);
   if (takeover) {
@@ -232,6 +251,19 @@ export const reviewTronTransaction = tx => {
       const type = contract?.type;
       const value = contract?.parameter?.value || {};
       result.rows.push({label: 'Type', value: String(type)});
+      if (value.owner_address !== undefined) {
+        result.rows.push({
+          label: 'Account',
+          value: toTronAddress(value.owner_address),
+        });
+      }
+      // 0 is the owner's own right; another number is a shared one.
+      if (contract.Permission_id) {
+        result.rows.push({
+          label: 'Signs with permission',
+          value: `#${contract.Permission_id}`,
+        });
+      }
       if (TAKEOVER_TYPES.includes(type)) {
         return;
       }
@@ -336,6 +368,12 @@ export const reviewTronTransaction = tx => {
           raise(
             'warn',
             `Lets ${spender} spend this amount of the token on your behalf.`,
+          );
+        } else {
+          // The same call on an NFT contract gives access to NFT number 0.
+          raise(
+            'warn',
+            `For a normal token this removes the access of ${spender}. For an NFT it gives access to the NFT with number 0.`,
           );
         }
       } else {

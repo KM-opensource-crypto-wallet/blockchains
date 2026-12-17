@@ -16,21 +16,25 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/xrpTag';
 import {
   extractXrplTxJson as extractTxJson,
+  getXrplOtherAccountReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
-// WalletConnect: a transaction that lets another key sign for the account, or
-// whose type cannot be read, is never signed. Returns the tx JSON to sign
-// (its type as a name, exactly as the review screen read it).
-const takeoverCheckedTxJson = data => {
+// WalletConnect: a transaction for another account, one that hands over or
+// switches off the account's key, or one whose type cannot be read, is never
+// signed. Returns the tx JSON to sign (its type as a name, exactly as the
+// review screen read it, and the wallet's own account).
+const checkedTxJson = (data, walletAddress) => {
   const txJson = extractTxJson(data);
   const reason =
-    getXrplUnreadableTypeReason(txJson) || getXrplTakeoverReason(txJson);
+    getXrplUnreadableTypeReason(txJson) ||
+    getXrplOtherAccountReason(txJson, walletAddress) ||
+    getXrplTakeoverReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
-  return txJson;
+  return {...txJson, Account: walletAddress};
 };
 
 const XRPL_SUCCESS = 'tesSUCCESS';
@@ -257,13 +261,9 @@ export const RippleChain = () => {
     signRawTransaction: async ({payload, privateKey}) => {
       try {
         const finalPayload = payload?.signTypeData?.transaction;
-        const txJson = takeoverCheckedTxJson(finalPayload);
-        await rippleProvider.connect();
         const publicKey = derivePublicKey(privateKey);
-        const tx = {
-          ...txJson,
-          Account: txJson.Account ?? deriveAddress(publicKey),
-        };
+        const tx = checkedTxJson(finalPayload, deriveAddress(publicKey));
+        await rippleProvider.connect();
         // Drop any LastLedgerSequence the dApp pre-computed — by the time
         // the user reviews and approves in the WC modal it may already
         // have expired, so let autofill recompute it fresh relative to now.
@@ -281,13 +281,9 @@ export const RippleChain = () => {
     sendRawTransaction: async ({payload, privateKey}) => {
       try {
         const finalPayload = payload?.signTypeData?.transaction;
-        const txJson = takeoverCheckedTxJson(finalPayload);
-        await rippleProvider.connect();
         const publicKey = derivePublicKey(privateKey);
-        const tx = {
-          ...txJson,
-          Account: txJson.Account ?? deriveAddress(publicKey),
-        };
+        const tx = checkedTxJson(finalPayload, deriveAddress(publicKey));
+        await rippleProvider.connect();
         delete tx.LastLedgerSequence;
         const prepared = await rippleProvider.autofill(tx);
         prepared.SigningPubKey = publicKey;

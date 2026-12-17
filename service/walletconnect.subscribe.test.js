@@ -57,6 +57,9 @@ jest.mock('redux/store', () => ({
   store: {dispatch: jest.fn(), getState: jest.fn(() => ({}))},
 }));
 jest.mock('@walletconnect/core', () => ({Core: jest.fn()}));
+jest.mock('security/walletConnectStorage', () => ({
+  openWalletConnectStorage: jest.fn(async () => undefined),
+}));
 jest.mock('@reown/walletkit', () => ({
   WalletKit: {init: jest.fn()},
 }));

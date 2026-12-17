@@ -55,6 +55,43 @@ describe('reviewEvmSignMessage', () => {
     });
   });
 
+  it('treats characters that show nothing where they stand as unreadable', () => {
+    [
+      'Pay 1\u{FE0F}00 USDC', // emoji style behind a plain digit
+      'example\u{FE0F}.com', // ... behind a letter
+      'exa\u{200D}mple.com', // zero-width joiner in a Latin word
+      'exa\u{200C}mple.com', // zero-width non-joiner in a Latin word
+      '\u{200D}Sign in', // ... at the start
+      'Sign \u{200C}in', // ... behind a space
+      'Sign in \u{3164}', // Hangul filler
+      'Sign\u{2800}in', // blank Braille pattern
+      'Sign\u{34F}in', // combining grapheme joiner
+      'Sign\u{E0100}in', // supplementary variation selector
+      'Sign\u{2028}in', // line separator
+    ].forEach(text => {
+      expect([text, reviewEvmSignMessage(text).readable]).toEqual([
+        text,
+        false,
+      ]);
+      expect(reviewEvmSignMessage(hexOf(text)).readable).toBe(false);
+    });
+  });
+
+  it('keeps emoji with a style, a skin tone or a keycap readable', () => {
+    [
+      'I \u{2764}\u{FE0F} this', // red heart
+      '\u{2714}\u{FE0F} Verified', // check mark
+      '\u{A9}\u{FE0F} 2026', // copyright
+      'Step 1\u{FE0F}\u{20E3}', // keycap
+      '\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}', // rainbow flag
+      '\u{1F9D1}\u{1F3FD}\u{200D}\u{1F4BB}', // technologist, skin tone
+      '\u{1F1EC}\u{1F1E7}', // country flag
+      '\u{915}\u{94D}\u{200D}\u{937}', // Devanagari with a joiner
+    ].forEach(text => {
+      expect([text, reviewEvmSignMessage(text).readable]).toEqual([text, true]);
+    });
+  });
+
   it('keeps non-ASCII text, emoji ZWJ sequences and ZWNJ readable', () => {
     [
       'Connexion à example.com',

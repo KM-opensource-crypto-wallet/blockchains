@@ -5,11 +5,18 @@
  * can sell items from the wallet, so they are summarised and graded like the
  * approvals in evmTxReview: unlimited → danger, bounded → warn (an amount that
  * cannot be read counts as unlimited). A domain chain other than the session
- * chain is danger too. Typed data of a kind the wallet does not know is warn,
- * with its type and contract shown. A param that cannot be read is blocked:
+ * chain is danger too. A Safe transaction and a 1inch / CoW order are read and
+ * danger, like a marketplace order. Typed data of a kind the wallet does not
+ * know is danger, with every signed field listed. A row with `asset`
+ * ({contract, amount}) is a token amount in its smallest unit, which the
+ * screen shows in whole units for a token of the wallet. A param that cannot
+ * be read is blocked:
  * parseEvmTypedDataParam is the one reading shared with EVMChain.signTypedData,
  * so the screen and the signature always come from the same data.
  */
+import BigNumber from 'bignumber.js';
+import {decodeEvmCalldata} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+import {classifyEvmTxRisk} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const UNLIMITED = 2n ** 128n;
@@ -29,6 +36,14 @@ const TRANSFER_AUTHORIZATION_TYPES = [
 ];
 const V1_ROW_LIMIT = 20;
 const V1_VALUE_LIMIT = 200;
+const FIELD_ROW_LIMIT = 40;
+const ZERO_ADDRESS = /^0x0{40}$/i;
+// How CoW writes "the chain's own coin" as the token to receive.
+const NATIVE_COIN_ADDRESS = /^0xe{40}$/i;
+const DELEGATE_CALL = 1n;
+// The fields of a Permit2 transfer every version has; any other one is the
+// witness: the order the signature is bound to.
+const PERMIT2_TRANSFER_FIELDS = ['permitted', 'spender', 'nonce', 'deadline'];
 
 // A JSON number is converted directly: String(1e60) is "1e+60", which BigInt
 // rejects, but the signer encodes the number as 10^60.
@@ -238,7 +253,202 @@ const describeOrderItem = item => {
   }
 };
 
-export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
+const describeValue = value => {
+  if (typeof value === 'string') {
+    return clip(value);
+  }
+  return clip(JSON.stringify(value) ?? String(value));
+};
+
+// Every signed value as a row, nested structs and lists under their path
+// ("order.maker", "items 1.token"). More than the limit: the last row says how
+// many are left (all of them are in the raw view).
+const fieldRows = (fields, path = '') => {
+  const rows = [];
+  const add = (value, label) => {
+    if (Array.isArray(value) && value.some(item => Object(item) === item)) {
+      value.forEach((item, i) => add(item, `${label} ${i + 1}`));
+    } else if (isPlainObject(value)) {
+      Object.keys(value).forEach(key =>
+        add(value[key], label ? `${label}.${key}` : key),
+      );
+    } else {
+      rows.push({label: clip(label), value: describeValue(value)});
+    }
+  };
+  add(fields, path);
+  const left = rows.length - FIELD_ROW_LIMIT;
+  return left > 0
+    ? [
+        ...rows.slice(0, FIELD_ROW_LIMIT),
+        {label: 'More fields', value: `${left} more, see the raw data`},
+      ]
+    : rows;
+};
+
+const describeNative = value => {
+  const amount = readAmount(value);
+  return amount === null
+    ? `${String(value)} (could not be read)`
+    : `${new BigNumber(amount.toString())
+        .shiftedBy(-18)
+        .toFixed()} of the network's coin`;
+};
+
+const tokenAmountRow = (label, token, value) => {
+  if (NATIVE_COIN_ADDRESS.test(String(token))) {
+    return {label, value: describeNative(value)};
+  }
+  const amount = readAmount(value);
+  return {
+    label,
+    value: `${describeAmount(value)} of ${token}`,
+    ...(amount !== null && amount < UNLIMITED
+      ? {asset: {contract: String(token), amount: amount.toString()}}
+      : {}),
+  };
+};
+
+// A swap order another service fills later: {maker, receiver, sellToken,
+// sellAmount, buyToken, buyAmount, validTo}, or null when it is not one.
+const readSwapOrder = (primaryType, message) => {
+  if (primaryType !== 'Order') {
+    return null;
+  }
+  // 1inch limit orders (every version).
+  if (hasOwn(message, 'makerAsset') && hasOwn(message, 'takerAsset')) {
+    return {
+      maker: message.maker,
+      receiver: message.receiver,
+      sellToken: message.makerAsset,
+      sellAmount: message.makingAmount ?? message.makerAmount,
+      buyToken: message.takerAsset,
+      buyAmount: message.takingAmount ?? message.takerAmount,
+    };
+  }
+  // CoW Protocol, and others with the same fields.
+  if (hasOwn(message, 'sellToken') && hasOwn(message, 'buyToken')) {
+    const sell = readAmount(message.sellAmount);
+    const fee = readAmount(message.feeAmount ?? 0);
+    return {
+      receiver: message.receiver,
+      sellToken: message.sellToken,
+      // The fee is taken from the sold token on top of the amount.
+      sellAmount:
+        sell === null || fee === null
+          ? message.sellAmount
+          : (sell + fee).toString(),
+      buyToken: message.buyToken,
+      buyAmount: message.buyAmount,
+      validTo: message.validTo,
+    };
+  }
+  return null;
+};
+
+const reviewSwapOrder = (order, walletAddress, {result, raise}) => {
+  result.kind = 'order';
+  const isOwnOrder = !order.maker || sameAddress(order.maker, walletAddress);
+  const isPaidToMaker =
+    !order.receiver || ZERO_ADDRESS.test(String(order.receiver));
+  const isPaidToWallet = isPaidToMaker
+    ? isOwnOrder
+    : sameAddress(order.receiver, walletAddress);
+  if (!isOwnOrder) {
+    result.rows.push({label: 'Order of', value: String(order.maker)});
+  }
+  result.rows.push(
+    tokenAmountRow('You give', order.sellToken, order.sellAmount),
+    tokenAmountRow('You get at least', order.buyToken, order.buyAmount),
+    {
+      label: 'Paid to',
+      value: isPaidToWallet
+        ? 'This wallet'
+        : String(isPaidToMaker ? order.maker : order.receiver),
+    },
+  );
+  if (order.validTo !== undefined) {
+    result.rows.push({
+      label: 'Valid until',
+      value: describeTime(order.validTo),
+    });
+  }
+  raise(
+    'danger',
+    'This signature lets a swap service take what you give from your wallet. Check what you give, what you get and who is paid.',
+  );
+  if (!isPaidToWallet) {
+    raise('danger', 'What you get is not paid to this wallet.');
+  }
+  if (isUnlimited(order.sellAmount)) {
+    raise('danger', 'It can take all of this token from your wallet.');
+  }
+};
+
+const reviewSafeTransaction = (message, domain, {result, raise}) => {
+  result.kind = 'safeTransaction';
+  const safe = String(domain.verifyingContract);
+  const data = message.data === undefined ? '0x' : String(message.data);
+  const isDelegateCall = toBigInt(message.operation) !== 0n;
+  const decoded = decodeEvmCalldata(data);
+  result.rows.push(
+    {label: 'Safe account', value: safe},
+    {label: 'To', value: String(message.to)},
+    {label: 'Amount', value: describeNative(message.value)},
+  );
+  if (isDelegateCall) {
+    result.rows.push({
+      label: 'Type',
+      value:
+        toBigInt(message.operation) === DELEGATE_CALL
+          ? 'Delegate call'
+          : `Unknown (${String(message.operation)})`,
+    });
+  }
+  // What the Safe itself does, read like a transaction sent from it.
+  const call = classifyEvmTxRisk({
+    tx: {from: safe, to: String(message.to), data, value: '0x0'},
+    decoded,
+  });
+  if (decoded.kind === 'decoded') {
+    result.rows.push(
+      {label: 'Call', value: decoded.signature},
+      ...call.rows
+        .filter(row => row.label !== 'Function')
+        .map(row => ({label: `Call: ${row.label}`, value: row.value})),
+    );
+  } else if (decoded.kind === 'unknown') {
+    result.rows.push({label: 'Call data', value: clip(data)});
+  }
+  const gasPrice = readAmount(message.gasPrice ?? 0);
+  if (gasPrice !== 0n) {
+    result.rows.push(
+      {label: 'Gas refund price', value: describeAmount(message.gasPrice)},
+      {label: 'Gas refund token', value: String(message.gasToken)},
+      {label: 'Gas refund to', value: String(message.refundReceiver)},
+    );
+  }
+  result.rows.push({label: 'Safe nonce', value: String(message.nonce)});
+  raise(
+    'danger',
+    `Approves a transaction of the Safe account ${safe}. With enough approvals, anyone can send it.`,
+  );
+  if (isDelegateCall) {
+    raise(
+      'danger',
+      "It runs another contract's code with full control over the Safe account.",
+    );
+  }
+  if (gasPrice !== 0n) {
+    raise('danger', 'It also pays a gas refund out of the Safe account.');
+  }
+  call.reasons.forEach(reason => raise('danger', `In the Safe: ${reason}`));
+};
+
+export const reviewEvmTypedData = (
+  signTypeData,
+  {chainId, walletAddress} = {},
+) => {
   const result = {level: 'none', kind: 'typedData', reasons: [], rows: []};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -295,6 +505,7 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
     );
   }
 
+  const swapOrder = readSwapOrder(primaryType, message);
   const tokenLabel = domain.name
     ? `${domain.name} (${domain.verifyingContract})`
     : domain.verifyingContract;
@@ -394,6 +605,14 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
       label: 'Signature valid until',
       value: describeTime(message.deadline),
     });
+    // The order behind the transfer (UniswapX and others): what is paid back,
+    // and to whom, is only in here.
+    const witness = Object.keys(message).filter(
+      name => !PERMIT2_TRANSFER_FIELDS.includes(name),
+    );
+    witness.forEach(name =>
+      result.rows.push(...fieldRows(message[name], name)),
+    );
     if (permitted.some(item => isUnlimited(item?.amount))) {
       raise(
         'danger',
@@ -466,14 +685,19 @@ export const reviewEvmTypedData = (signTypeData, {chainId} = {}) => {
         `Moves this amount of the token from your wallet to ${receiver} once, without another approval.`,
       );
     }
+  } else if (primaryType === 'SafeTx') {
+    reviewSafeTransaction(message, domain, {result, raise});
+  } else if (swapOrder) {
+    reviewSwapOrder(swapOrder, walletAddress, {result, raise});
   } else {
     result.rows.push({label: 'Type', value: String(primaryType)});
     if (domain.verifyingContract || domain.name) {
       result.rows.push({label: 'For', value: String(tokenLabel)});
     }
+    result.rows.push(...fieldRows(message));
     raise(
-      'warn',
-      'The wallet does not recognise this kind of signature. Sign it only if you trust this site.',
+      'danger',
+      'The wallet does not know this kind of signature, so it cannot tell you what it allows. It could let someone move your funds. Check every value, and sign only if you trust this site.',
     );
   }
   return result;

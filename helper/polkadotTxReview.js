@@ -28,6 +28,31 @@ const clip = text =>
 export const getPolkadotTxPayload = signTypeData =>
   signTypeData?.transactionPayload ?? signTypeData;
 
+/**
+ * The tip of a payload in the smallest unit, read the same way by the screen
+ * and the signer: 0n when there is none, null when it is not a plain whole
+ * number (the chain's codec would still find a number in an object or a list,
+ * so such a tip is never signed).
+ */
+export const readPolkadotTip = payload => {
+  const tip = payload?.tip;
+  if (tip === undefined || tip === null || tip === '') {
+    return 0n;
+  }
+  if (typeof tip === 'number') {
+    return Number.isSafeInteger(tip) && tip >= 0 ? BigInt(tip) : null;
+  }
+  if (typeof tip !== 'string') {
+    return null;
+  }
+  if (tip === '0x') {
+    return 0n;
+  }
+  return /^(\d+|0x[0-9a-f]+)$/i.test(tip) && !tip.startsWith('0X')
+    ? BigInt(tip)
+    : null;
+};
+
 const toBigIntOrNull = value => {
   try {
     return value === undefined || value === null || value === ''
@@ -67,8 +92,16 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
       raise('danger', 'This Polkadot transaction could not be read.');
       return result;
     }
-    const tip = toBigIntOrNull(payload.tip);
-    if (tip !== null && tip > 0n) {
+    const tip = readPolkadotTip(payload);
+    if (tip === null) {
+      raise(
+        'danger',
+        'The wallet could not read the tip of this transaction, so it cannot be signed.',
+      );
+      result.blocked = true;
+      return result;
+    }
+    if (tip > 0n) {
       result.rows.push({
         label: 'Tip',
         value: formatUnits(tip, decoded?.decimals, decoded?.symbol),

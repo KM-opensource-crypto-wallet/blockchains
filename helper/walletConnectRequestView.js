@@ -40,6 +40,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {trc10Id} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+import {AMOUNT_OR_TOKEN_ID} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {
   computeEvmNetworkFee,
@@ -533,7 +534,9 @@ const readAssets = (input, chain) => {
     };
   }
   let fallback = [];
-  if (EVM_TX_METHODS.includes(method) && evmReview?.tx) {
+  if (evmReview?.calls) {
+    fallback = evmReview.calls.flatMap(evmCallChanges);
+  } else if (EVM_TX_METHODS.includes(method) && evmReview?.tx) {
     fallback = evmCallChanges(evmReview);
   } else if (method === 'wallet_sendCalls' && batchReview?.calls) {
     fallback = batchReview.calls.flatMap(evmCallChanges);
@@ -614,6 +617,20 @@ const amountRow = (raw, info) => {
   };
 };
 
+// The number of an approve / transfer. ERC-20 and ERC-721 share both calls, so
+// for a contract that is not known to be a token it can be an NFT's ID.
+const tokenAmountRow = (raw, info) => {
+  const row = amountRow(raw, info);
+  if (info.verified || Number.isInteger(info.decimals)) {
+    return row;
+  }
+  return {
+    ...row,
+    label: AMOUNT_OR_TOKEN_ID,
+    value: row.danger ? row.value : String(toBigInt(raw)),
+  };
+};
+
 const balanceRow = info =>
   info?.verified && info.balance != null && info.balance !== ''
     ? {
@@ -662,9 +679,9 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     rows.push(addressRow('spender', 'Spender', arg(args, '_spender', 'to')));
     rows.push(tokenRow(tx.to, chain));
     if (kind === 'approve') {
-      rows.push(amountRow(arg(args, '_value', 'tokenId'), info));
+      rows.push(tokenAmountRow(arg(args, '_value', 'tokenId'), info));
     }
-    consumed.add('Spender').add('Amount / Token ID');
+    consumed.add('Spender').add('Amount').add(AMOUNT_OR_TOKEN_ID);
     balanceOf = info;
   } else if (kind === 'approveForAll' || kind === 'revoke') {
     rows.push(addressRow('operator', 'Operator', arg(args, 'operator')));
@@ -674,8 +691,8 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     const info = chain.tokenInfo(tx.to);
     rows.push(addressRow('to', 'To', arg(args, '_to', 'to')));
     rows.push(tokenRow(tx.to, chain));
-    rows.push(amountRow(arg(args, '_value'), info));
-    consumed.add('To').add('Amount');
+    rows.push(tokenAmountRow(arg(args, '_value'), info));
+    consumed.add('To').add('Amount').add(AMOUNT_OR_TOKEN_ID);
     balanceOf = info;
   } else if (kind === 'tokenTransfer') {
     // transferFrom / safeTransferFrom (ERC-20, 721, 1155): the review's
@@ -695,7 +712,10 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
       });
     }
     if (amount !== undefined) {
-      const label = id !== undefined ? 'Amount' : 'Amount / Token ID';
+      const label =
+        id !== undefined || chain.tokenInfo(tx.to).verified
+          ? 'Amount'
+          : AMOUNT_OR_TOKEN_ID;
       rows.push({key: 'amount', label, kind: 'text', value: String(amount)});
     }
     // Moving tokens out of another account that approved this one.
@@ -705,7 +725,7 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     ) {
       rows.push(addressRow('owner', 'Token owner', owner));
     }
-    ['From', 'To', 'Token ID', 'Amount', 'Amount / Token ID'].forEach(label =>
+    ['From', 'To', 'Token ID', 'Amount', AMOUNT_OR_TOKEN_ID].forEach(label =>
       consumed.add(label),
     );
   } else if (kind === 'nativeTransfer') {
@@ -831,7 +851,15 @@ const reviewRowsDetails = (input, chain) => {
         ? amountRow(value, info)
         : {key: 'amount', label: 'Amount', kind: 'amount', value, danger: true};
     }
-    return genericRow(row, index, chain);
+    // A token amount in its smallest unit: whole units for our own tokens.
+    const asset = row.asset ? chain.tokenInfo(row.asset.contract) : null;
+    return asset?.verified
+      ? {
+          ...amountRow(row.asset.amount, asset),
+          key: `row-${index}`,
+          label: row.label,
+        }
+      : genericRow(row, index, chain);
   });
   // A Bitcoin payment spends the coin itself.
   return {
@@ -904,6 +932,8 @@ const titleOf = ({method, evmReview, signReview, requestReview}) => {
       case 'nativeTransfer':
       case 'erc20Transfer':
         return 'Send';
+      case 'ownBatch':
+        return 'Batch transaction';
       default:
         return 'Transaction';
     }
@@ -920,6 +950,8 @@ const titleOf = ({method, evmReview, signReview, requestReview}) => {
         return 'Remove approval';
       case 'order':
         return 'Sign order';
+      case 'safeTransaction':
+        return 'Approve Safe transaction';
       default:
         return 'Sign';
     }
@@ -1372,22 +1404,29 @@ export const buildWalletConnectRequestView = input => {
       networkRow(nativeCoin),
     ].filter(Boolean);
 
-  let details;
-  let calls = [];
-  if (evmReview?.tx) {
-    const call = evmCallDetails(evmReview, chain);
-    details = {
-      first: [site, ...call.rows, ...tail(call.balanceOf)],
-      more: call.more,
-    };
-  } else if (method === 'wallet_sendCalls') {
-    calls = (batchReview?.calls || []).map((call, index) => {
+  const callViews = reviewedCalls =>
+    (reviewedCalls || []).map((call, index) => {
       const callDetails = evmCallDetails(call, chain);
       return {
         title: `Call ${index + 1}`,
         details: {first: callDetails.rows, more: callDetails.more},
       };
     });
+
+  let details;
+  let calls = [];
+  if (evmReview?.tx && evmReview.calls) {
+    calls = callViews(evmReview.calls);
+    const call = evmCallDetails(evmReview, chain);
+    details = {first: [site, ...tail(null)], more: call.more};
+  } else if (evmReview?.tx) {
+    const call = evmCallDetails(evmReview, chain);
+    details = {
+      first: [site, ...call.rows, ...tail(call.balanceOf)],
+      more: call.more,
+    };
+  } else if (method === 'wallet_sendCalls') {
+    calls = callViews(batchReview?.calls);
     details = {
       first: [site, ...tail(null)],
       more: [methodRow(method)],

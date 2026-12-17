@@ -40,12 +40,12 @@ const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
     : [];
 
 const REVIEWERS = {
-  eth_signTypedData: ({signTypeData, chainId}) =>
-    reviewEvmTypedData(signTypeData, {chainId}),
-  eth_signTypedData_v3: ({signTypeData, chainId}) =>
-    reviewEvmTypedData(signTypeData, {chainId}),
-  eth_signTypedData_v4: ({signTypeData, chainId}) =>
-    reviewEvmTypedData(signTypeData, {chainId}),
+  eth_signTypedData: ({signTypeData, chainId, walletAddress}) =>
+    reviewEvmTypedData(signTypeData, {chainId, walletAddress}),
+  eth_signTypedData_v3: ({signTypeData, chainId, walletAddress}) =>
+    reviewEvmTypedData(signTypeData, {chainId, walletAddress}),
+  eth_signTypedData_v4: ({signTypeData, chainId, walletAddress}) =>
+    reviewEvmTypedData(signTypeData, {chainId, walletAddress}),
   signPsbt: request =>
     reviewPsbt(request.signTypeData, {
       chainId: request.chainId,
@@ -60,8 +60,10 @@ const REVIEWERS = {
     reviewBitcoinAddressRequest(bitcoinAddressesOf(request)),
   signMessage: request =>
     reviewBitcoinSignMessage(request.signTypeData, bitcoinAddressesOf(request)),
-  tron_signTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
-  tron_sendTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
+  tron_signTransaction: ({signTypeData, walletAddress}) =>
+    reviewTronTransaction(signTypeData, walletAddress),
+  tron_sendTransaction: ({signTypeData, walletAddress}) =>
+    reviewTronTransaction(signTypeData, walletAddress),
   solana_signTransaction: ({signTypeData, walletAddress}) =>
     reviewSolanaRequest(signTypeData, walletAddress, 'solana_signTransaction'),
   solana_signAndSendTransaction: ({signTypeData, walletAddress}) =>
@@ -76,11 +78,14 @@ const REVIEWERS = {
       walletAddress,
       'solana_signAllTransactions',
     ),
-  stellar_signXDR: ({signTypeData}) => reviewStellarTransaction(signTypeData),
-  stellar_signAndSubmitXDR: ({signTypeData}) =>
-    reviewStellarTransaction(signTypeData),
-  xrpl_signTransaction: ({signTypeData}) => reviewXrplRequest(signTypeData),
-  xrpl_submitTransaction: ({signTypeData}) => reviewXrplRequest(signTypeData),
+  stellar_signXDR: ({signTypeData, walletAddress}) =>
+    reviewStellarTransaction(signTypeData, walletAddress),
+  stellar_signAndSubmitXDR: ({signTypeData, walletAddress}) =>
+    reviewStellarTransaction(signTypeData, walletAddress),
+  xrpl_signTransaction: ({signTypeData, walletAddress}) =>
+    reviewXrplRequest(signTypeData, walletAddress),
+  xrpl_submitTransaction: ({signTypeData, walletAddress}) =>
+    reviewXrplRequest(signTypeData, walletAddress),
   hedera_signAndExecuteTransaction: ({method, signTypeData}) =>
     reviewHederaRequest(method, signTypeData),
   ton_sendMessage: ({signTypeData}) => reviewTonTransaction(signTypeData),

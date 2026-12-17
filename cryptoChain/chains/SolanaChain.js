@@ -1231,8 +1231,6 @@ export const SolanaChain = () => {
       contractAddress,
       amount,
       decimals,
-      tokenAmount,
-      mint,
       privateKey,
       memo,
     }) =>
@@ -1244,8 +1242,6 @@ export const SolanaChain = () => {
               contractAddress,
               amount,
               decimals,
-              tokenAmount,
-              mint,
               memo,
               privateKey,
               solanaProvider: solanaProvider,
@@ -1267,9 +1263,6 @@ export const SolanaChain = () => {
           throw e;
         }
       }),
-    getEstimateFeeForNFT: async props => {
-      return await SolanaChain().getEstimateFeeForToken(props);
-    },
     getEstimateFee: async ({fromAddress, toAddress, amount, memo}) =>
       retryFunc(async solanaProvider => {
         try {
@@ -1806,11 +1799,9 @@ export const SolanaChain = () => {
     sendToken: async ({
       to,
       amount,
-      tokenAmount,
       privateKey,
       contractAddress,
       decimal,
-      mint,
       memo,
       gasFee,
       estimateGas,
@@ -1822,8 +1813,6 @@ export const SolanaChain = () => {
             contractAddress,
             amount,
             decimals: decimal,
-            tokenAmount,
-            mint,
             memo,
             solanaProvider: solanaProvider,
             privateKey,
@@ -1836,9 +1825,6 @@ export const SolanaChain = () => {
         console.error('Error in send solana token transaction', e);
         throw e;
       }
-    },
-    sendNFT: async props => {
-      return await SolanaChain().sendToken(props);
     },
 
     waitForConfirmation: async ({transaction, interval = 3000, retries = 5}) =>
@@ -2148,10 +2134,8 @@ const getComputePrice = price => {
 
 const prepareTokenTransferMessage = async ({
   toAddress,
-  mint,
   solanaProvider,
   contractAddress,
-  tokenAmount,
   amount,
   memo,
   decimals,
@@ -2164,30 +2148,21 @@ const prepareTokenTransferMessage = async ({
     skipValidation: true,
   });
   const recipient = new PublicKey(toAddress);
-  let finalMint;
-  if (!mint) {
-    finalMint = await getMint(solanaProvider, new PublicKey(contractAddress));
-  } else {
-    finalMint = {
-      address: new PublicKey(mint),
-    };
-  }
+  const mint = await getMint(solanaProvider, new PublicKey(contractAddress));
   // Get the token account of the from address, and if it does not exist, create it
   const {tokenAddress: fromTokenAccount} = await getTokenAccount(
     solanaProvider,
-    finalMint.address,
+    mint.address,
     fromKeypair.publicKey,
   );
   // Get the token account of the recipient address, and if it does not exist, create it
   const {tokenAddress: recipientTokenAccount, needATA} = await getTokenAccount(
     solanaProvider,
-    finalMint.address,
+    mint.address,
     recipient,
     true,
   );
-  const finalAmount = tokenAmount
-    ? Number(tokenAmount)
-    : convertToSmallAmount(amount, decimals);
+  const finalAmount = convertToSmallAmount(amount, decimals);
   const instructions = [
     createTransferInstruction(
       fromTokenAccount,
@@ -2202,7 +2177,7 @@ const prepareTokenTransferMessage = async ({
         fromKeypair.publicKey, // payer
         recipientTokenAccount,
         recipient,
-        finalMint.address,
+        mint.address,
       ),
     );
   }

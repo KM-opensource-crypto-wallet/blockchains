@@ -1,8 +1,9 @@
 /**
  * eth_signTypedData review: permit-style signatures show spender, token,
  * amount and expiry; unlimited ones, marketplace orders and a domain chain
- * other than the session's need an acknowledgement. Typed data of a kind the
- * wallet does not know is a warning; a param that cannot be read is blocked.
+ * other than the session's need an acknowledgement. So do Safe transactions,
+ * 1inch / CoW orders and typed data of a kind the wallet does not know, whose
+ * signed fields are all listed; a param that cannot be read is blocked.
  *
  *   npx jest dok-wallet-blockchain-networks/helper/evmTypedDataReview.test.js
  */
@@ -36,7 +37,7 @@ const typed = (primaryType, message, domain = {}) =>
 const row = (review, label) => review.rows.find(r => r.label === label)?.value;
 
 describe('reviewEvmTypedData', () => {
-  it('shows the type of typed data it does not know, as a warning only', () => {
+  it('lists every signed field of typed data it does not know, as danger', () => {
     const review = reviewEvmTypedData(
       typed(
         'Login',
@@ -45,11 +46,236 @@ describe('reviewEvmTypedData', () => {
       ),
       {chainId: 'eip155:1'},
     );
-    expect(review.level).toBe('warn');
+    expect(review.level).toBe('danger');
     expect(review.blocked).toBeUndefined();
     expect(row(review, 'Type')).toBe('Login');
     expect(row(review, 'For')).toBe(`Example (${TOKEN})`);
+    expect(row(review, 'contents')).toBe('Sign in');
     expect(review.reasons).toHaveLength(1);
+  });
+
+  it('lists nested fields by path, and only what is really signed', () => {
+    const data = {
+      types: {
+        EIP712Domain: [],
+        Item: [
+          {name: 'token', type: 'address'},
+          {name: 'ids', type: 'uint256[]'},
+        ],
+        Deal: [
+          {name: 'maker', type: 'address'},
+          {name: 'items', type: 'Item[]'},
+        ],
+      },
+      primaryType: 'Deal',
+      domain: {chainId: 1},
+      message: {
+        maker: OWNER,
+        items: [
+          {token: TOKEN, ids: ['1', '2'], note: 'not signed'},
+          {token: SPENDER, ids: ['3']},
+        ],
+        extra: 'not signed',
+      },
+    };
+    const review = reviewEvmTypedData(JSON.stringify(data), {
+      chainId: 'eip155:1',
+    });
+    expect(review.level).toBe('danger');
+    expect(review.rows).toEqual([
+      {label: 'Type', value: 'Deal'},
+      {label: 'maker', value: OWNER},
+      {label: 'items 1.token', value: TOKEN},
+      {label: 'items 1.ids', value: '["1","2"]'},
+      {label: 'items 2.token', value: SPENDER},
+      {label: 'items 2.ids', value: '["3"]'},
+    ]);
+  });
+
+  it('says how many fields are left when there are too many to list', () => {
+    const message = Object.fromEntries(
+      Array.from({length: 45}, (_, i) => [`f${i}`, String(i)]),
+    );
+    const review = reviewEvmTypedData(typed('Big', message), {
+      chainId: 'eip155:1',
+    });
+    expect(row(review, 'f39')).toBe('39');
+    expect(row(review, 'f40')).toBeUndefined();
+    expect(row(review, 'More fields')).toMatch(/^5 more/);
+  });
+
+  describe('Safe transaction', () => {
+    const SAFE = '0x4444444444444444444444444444444444444444';
+    const safeTx = overrides =>
+      reviewEvmTypedData(
+        typed(
+          'SafeTx',
+          {
+            to: TOKEN,
+            value: '10000000000000000000',
+            data: '0x',
+            operation: 0,
+            safeTxGas: '0',
+            baseGas: '0',
+            gasPrice: '0',
+            gasToken: '0x0000000000000000000000000000000000000000',
+            refundReceiver: '0x0000000000000000000000000000000000000000',
+            nonce: 7,
+            ...overrides,
+          },
+          {verifyingContract: SAFE},
+        ),
+        {chainId: 'eip155:1', walletAddress: OWNER},
+      );
+
+    it('shows the account, receiver and amount, as danger', () => {
+      const review = safeTx();
+      expect(review.kind).toBe('safeTransaction');
+      expect(review.level).toBe('danger');
+      expect(review.rows).toEqual([
+        {label: 'Safe account', value: SAFE},
+        {label: 'To', value: TOKEN},
+        {label: 'Amount', value: "10 of the network's coin"},
+        {label: 'Safe nonce', value: '7'},
+      ]);
+    });
+
+    it('reads the call the Safe makes', () => {
+      const review = safeTx({
+        value: '0',
+        data: `0x095ea7b3${SPENDER.slice(2).padStart(64, '0')}${'f'.repeat(
+          64,
+        )}`,
+      });
+      expect(row(review, 'Call')).toMatch(/^approve\(/);
+      expect(row(review, 'Call: Spender')).toBe(SPENDER);
+      expect(row(review, 'Call: Amount / Token ID')).toBe('Unlimited');
+      expect(review.reasons.join(' ')).toMatch(/In the Safe: Gives 0x2222/);
+    });
+
+    it('names a delegate call, a gas refund and data it cannot read', () => {
+      const review = safeTx({
+        operation: 1,
+        data: '0xdeadbeef',
+        gasPrice: '5',
+        refundReceiver: SPENDER,
+      });
+      expect(row(review, 'Type')).toBe('Delegate call');
+      expect(row(review, 'Call data')).toBe('0xdeadbeef');
+      expect(row(review, 'Gas refund to')).toBe(SPENDER);
+      const text = review.reasons.join(' ');
+      expect(text).toMatch(/full control over the Safe/);
+      expect(text).toMatch(/gas refund out of the Safe/);
+      expect(text).toMatch(/could not be decoded/);
+    });
+  });
+
+  describe('swap orders', () => {
+    const ZERO = '0x0000000000000000000000000000000000000000';
+    const review = (message, walletAddress = OWNER) =>
+      reviewEvmTypedData(typed('Order', message, {name: 'Order book'}), {
+        chainId: 'eip155:1',
+        walletAddress,
+      });
+    const oneInch = {
+      salt: '1',
+      maker: OWNER,
+      receiver: ZERO,
+      makerAsset: TOKEN,
+      takerAsset: SPENDER,
+      makingAmount: '1000',
+      takingAmount: '2000',
+      makerTraits: '0',
+    };
+    const cow = {
+      sellToken: TOKEN,
+      buyToken: SPENDER,
+      receiver: OWNER,
+      sellAmount: '1000',
+      buyAmount: '2000',
+      validTo: DEADLINE,
+      appData: '0x00',
+      feeAmount: '5',
+      kind: 'sell',
+      partiallyFillable: false,
+      sellTokenBalance: 'erc20',
+      buyTokenBalance: 'erc20',
+    };
+
+    it('shows a 1inch order: what is given, received and who is paid', () => {
+      const result = review(oneInch);
+      expect(result.kind).toBe('order');
+      expect(result.level).toBe('danger');
+      expect(result.rows).toEqual([
+        {
+          label: 'You give',
+          value: `1000 of ${TOKEN}`,
+          asset: {contract: TOKEN, amount: '1000'},
+        },
+        {
+          label: 'You get at least',
+          value: `2000 of ${SPENDER}`,
+          asset: {contract: SPENDER, amount: '2000'},
+        },
+        {label: 'Paid to', value: 'This wallet'},
+      ]);
+    });
+
+    it('shows a CoW order with its fee and end time', () => {
+      const result = review(cow);
+      expect(row(result, 'You give')).toBe(`1005 of ${TOKEN}`);
+      expect(row(result, 'Paid to')).toBe('This wallet');
+      expect(row(result, 'Valid until')).toMatch(/^2027-01-01/);
+    });
+
+    it('says so when someone else is paid or all can be taken', () => {
+      const paid = review({...cow, receiver: SPENDER});
+      expect(row(paid, 'Paid to')).toBe(SPENDER);
+      expect(paid.reasons.join(' ')).toMatch(/not paid to this wallet/);
+      const all = review({...oneInch, makingAmount: MAX_UINT256});
+      expect(row(all, 'You give')).toBe(`Unlimited of ${TOKEN}`);
+      expect(all.reasons.join(' ')).toMatch(/can take all of this token/);
+    });
+
+    it('shows an order of another account as that', () => {
+      const result = review({...oneInch, maker: SPENDER});
+      expect(row(result, 'Order of')).toBe(SPENDER);
+      expect(row(result, 'Paid to')).toBe(SPENDER);
+      expect(result.reasons.join(' ')).toMatch(/not paid to this wallet/);
+    });
+  });
+
+  it('lists the order behind a Permit2 witness transfer', () => {
+    const data = {
+      types: {
+        EIP712Domain: [],
+        TokenPermissions: [
+          {name: 'token', type: 'address'},
+          {name: 'amount', type: 'uint256'},
+        ],
+        Witness: [{name: 'recipient', type: 'address'}],
+        PermitWitnessTransferFrom: [
+          {name: 'permitted', type: 'TokenPermissions'},
+          {name: 'spender', type: 'address'},
+          {name: 'nonce', type: 'uint256'},
+          {name: 'deadline', type: 'uint256'},
+          {name: 'witness', type: 'Witness'},
+        ],
+      },
+      primaryType: 'PermitWitnessTransferFrom',
+      domain: {chainId: 1, name: 'Permit2', verifyingContract: PERMIT2},
+      message: {
+        permitted: {token: TOKEN, amount: '5'},
+        spender: SPENDER,
+        nonce: '0',
+        deadline: DEADLINE,
+        witness: {recipient: SPENDER},
+      },
+    };
+    const review = reviewEvmTypedData(JSON.stringify(data), {
+      chainId: 'eip155:1',
+    });
+    expect(row(review, 'witness.recipient')).toBe(SPENDER);
   });
 
   it('flags a domain chain that differs from the session chain', () => {
@@ -71,8 +297,8 @@ describe('reviewEvmTypedData', () => {
       typed('Login', {contents: 'x'}, {chainId}),
       {chainId: 'eip155:1'},
     );
-    // No chain warning; only the "kind not known" warning of a Login type.
-    expect(review.level).toBe('warn');
+    // No chain warning; only the "kind not known" one of a Login type.
+    expect(review.reasons).toHaveLength(1);
     expect(row(review, 'Signature chain')).toBeUndefined();
     expect(review.reasons.join(' ')).not.toMatch(/chain/);
   });

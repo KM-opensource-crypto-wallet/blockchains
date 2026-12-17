@@ -442,6 +442,12 @@ const fetchTransactionDetails = async (client, {transaction_data}) => {
         `Electrum tx details: undecodable raw transaction for ${at}: ${e?.message}`,
       );
     }
+    // The id is the hash of the bytes: anything else is another transaction.
+    if (tx.getId() !== utxo.txid) {
+      throw new Error(
+        `Electrum tx details: wrong raw transaction returned for ${at}`,
+      );
+    }
     const output = tx.outs[utxo.vout];
     if (!output?.script) {
       throw new Error(
@@ -460,6 +466,8 @@ const fetchTransactionDetails = async (client, {transaction_data}) => {
       ...utxo,
       value: Number(output.value),
       scriptpubkey: script.toString('hex'),
+      // Proves the value (helper/bitcoinPrevouts).
+      prevtx: rawHex,
     };
   });
   return {status: 200, data};

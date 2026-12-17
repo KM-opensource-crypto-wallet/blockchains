@@ -307,7 +307,13 @@ describe('TronChain', () => {
         contract: [
           {
             type: 'TransferContract',
-            parameter: {value: {amount: 1, to_address: '41' + '22'.repeat(20)}},
+            parameter: {
+              value: {
+                owner_address: 'addressFromPrivateKey',
+                amount: 1,
+                to_address: '41' + '22'.repeat(20),
+              },
+            },
           },
         ],
       },
@@ -365,6 +371,37 @@ describe('TronChain', () => {
         expect(String(error?.message ?? error)).toMatch(/cannot show/);
         expect(tronWeb.trx.sign).not.toHaveBeenCalled();
         console.error.mockRestore();
+      },
+    );
+
+    it.each(['signRawTransaction', 'sendRawTransaction'])(
+      '%s refuses a transaction of another account',
+      async method => {
+        const [contract] = transfer.raw_data.contract;
+        const other = {
+          ...contract,
+          parameter: {
+            value: {
+              ...contract.parameter.value,
+              owner_address: '41' + '11'.repeat(20),
+            },
+          },
+        };
+        for (const contracts of [[other], [contract, other]]) {
+          const error = await instance[method]({
+            payload: {
+              transactionData: {...transfer, raw_data: {contract: contracts}},
+            },
+            privateKey: 'aa'.repeat(32),
+          }).then(
+            () => null,
+            e => e,
+          );
+          expect(String(error?.message ?? error)).toMatch(
+            /another Tron account/,
+          );
+        }
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
       },
     );
 

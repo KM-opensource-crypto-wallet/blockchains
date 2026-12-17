@@ -10,6 +10,7 @@ import {
   broadcastBitcoinTransaction,
   fetchBitcoinBalances,
   fetchBitcoinFeeRate,
+  fetchBitcoinRawTransaction,
   fetchBitcoinTransactionDetails,
   fetchBitcoinUTXO,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
@@ -45,6 +46,7 @@ jest.mock('dok-wallet-blockchain-networks/service/bitcoinDataSource', () => ({
   fetchBitcoinUTXO: jest.fn(),
   fetchBitcoinTransactions: jest.fn(),
   fetchBitcoinTransaction: jest.fn(),
+  fetchBitcoinRawTransaction: jest.fn(async () => undefined),
   broadcastBitcoinTransaction: jest.fn(),
   fetchBitcoinFeeRate: jest.fn(),
 }));
@@ -152,6 +154,7 @@ beforeEach(() => {
   jest.spyOn(console, 'error').mockImplementation(() => {});
   broadcastBitcoinTransaction.mockResolvedValue('txid-1');
   fetchBitcoinFeeRate.mockResolvedValue(10);
+  fetchBitcoinRawTransaction.mockResolvedValue(undefined);
 });
 afterEach(() => {
   console.error.mockRestore();
@@ -313,6 +316,41 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
     ).rejects.toThrow(/not enough BTC/i);
     expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
   });
+
+  it.each(CHAIN_NAMES)(
+    'sends nothing when a coin is worth more than the server says (%s)',
+    async chain_name => {
+      const address = addressOf(walletKey, chain_name);
+      // Really 5,000,000 sats; every server answer says 100,000.
+      setCoins({[address]: [5000000]});
+      const [[txid, tx]] = [...prevTxs];
+      const listed = {value: 100000};
+      fetchBitcoinUTXO.mockResolvedValue({
+        data: [{transaction_hash: txid, index: 0, address, ...listed}],
+      });
+      const isLegacy = chain_name === 'bitcoin_legacy';
+      fetchBitcoinTransactionDetails.mockResolvedValue({
+        data: [
+          {
+            txid,
+            vout: 0,
+            ...listed,
+            ...(isLegacy
+              ? {txhash: tx.toHex()}
+              : {scriptpubkey: tx.outs[0].script.toString('hex')}),
+          },
+        ],
+      });
+      fetchBitcoinRawTransaction.mockResolvedValue(tx.toHex());
+      await expect(
+        sendTransfer(
+          {recipientAddress: recipient, amount: '20000'},
+          {chain_name},
+        ),
+      ).rejects.toThrow(/does not match the blockchain/);
+      expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     [{recipientAddress: 'nope', amount: '20000'}, /receiver/i],

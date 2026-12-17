@@ -11,9 +11,12 @@ jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
   config: {},
 }));
 
-jest.mock('dok-wallet-blockchain-networks/service/bitcoinFork/blockChair', () => ({
-  parseBlockchainTransactions: jest.fn(() => []),
-}));
+jest.mock(
+  'dok-wallet-blockchain-networks/service/bitcoinFork/blockChair',
+  () => ({
+    parseBlockchainTransactions: jest.fn(() => []),
+  }),
+);
 
 // Wraps an in-memory socket in a real ElectrumClient. Every query takes its
 // client explicitly, so no module-registry gymnastics are needed to inject one.
@@ -364,8 +367,18 @@ describe('electrumFetchBitcoinTransactionDetails validation', () => {
       derivePath: 'm/0/1',
       value: 2000,
       scriptpubkey: P2WPKH_SCRIPT.toString('hex'),
+      prevtx: hex,
     });
     expect(server.batches).toBe(1);
+  });
+
+  it('rejects the bytes of another transaction', async () => {
+    const {hex} = buildRawTx();
+    const other = 'ab'.repeat(32);
+    const {fetchDetails} = loadSharedClient({[other]: hex});
+    await expect(
+      fetchDetails({transaction_data: [{txid: other, vout: 0}]}),
+    ).rejects.toThrow('wrong raw transaction');
   });
 
   it('rejects an entry with no txid before issuing any request', async () => {

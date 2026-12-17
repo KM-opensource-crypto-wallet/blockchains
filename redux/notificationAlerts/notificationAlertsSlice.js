@@ -1,4 +1,5 @@
 import {createSlice, createAsyncThunk} from '@reduxjs/toolkit';
+import {v4} from 'uuid';
 import {
   createSubscription,
   updateSubscription,
@@ -13,15 +14,80 @@ import {
 } from '../wallets/walletsSelector';
 import {toDirection} from 'dok-wallet-blockchain-networks/helper';
 
+/*
+ * Who owns the alerts on the backend. It used to be the install id
+ * (masterClientId), which older versions showed as the Support ID. Now it is
+ * an id of its own that is made here, kept on this device and never shown.
+ * The alerts an install already has are moved to it once; the new id is used
+ * only after the backend confirmed the move, so a failed move changes nothing
+ * and is tried again at the next start or alert action.
+ */
+let moveInFlight = null;
+
+const moveAlerts = async (dispatch, getState) => {
+  const installId = getMasterClientId(getState());
+  if (!installId) {
+    return;
+  }
+  // Saved before the backend hears of it: if the answer is lost, the next try
+  // uses the same id.
+  if (!getState().notificationAlerts?.alertOwnerId) {
+    dispatch(setAlertOwnerId(v4()));
+  }
+  const alertOwnerId = getState().notificationAlerts?.alertOwnerId;
+  const subs = (await getSubscriptionsByUser(installId))?.data;
+  if (!Array.isArray(subs)) {
+    throw new Error('The alerts could not be read');
+  }
+  if (subs.length) {
+    // One call moves every alert of this install.
+    const moved = await updateSubscription(subs[0]._id, {
+      userId: installId,
+      newUserId: alertOwnerId,
+    });
+    if (moved?.data?.userId !== alertOwnerId) {
+      throw new Error('The backend did not confirm the move');
+    }
+  }
+  dispatch(setAlertOwnerReady());
+};
+
+/** @returns the id to use for an alert call; never throws. */
+const resolveAlertUserId = async ({dispatch, getState}) => {
+  if (!getState().notificationAlerts?.isAlertOwnerReady) {
+    moveInFlight =
+      moveInFlight ||
+      moveAlerts(dispatch, getState)
+        .catch(err => console.warn('moveAlerts failed:', err?.message))
+        .finally(() => {
+          moveInFlight = null;
+        });
+    await moveInFlight;
+  }
+  const {alertOwnerId, isAlertOwnerReady} = getState().notificationAlerts || {};
+  return isAlertOwnerReady && alertOwnerId
+    ? alertOwnerId
+    : getMasterClientId(getState());
+};
+
+/** Run at app start, so installs that never open the alerts move too. */
+export const ensureAlertOwner = createAsyncThunk(
+  'notificationAlerts/ensureAlertOwner',
+  async (_, thunkAPI) => {
+    await resolveAlertUserId(thunkAPI);
+  },
+);
+
 /**
  * Create a custom subscription for a single coin/wallet.
  * Payload must include all fields for the alert + backend subscription.
  */
 export const createCustomAlert = createAsyncThunk(
   'notificationAlerts/createCustomAlert',
-  async ({payload, oneSignalPlayerId}, {getState, rejectWithValue}) => {
+  async ({payload, oneSignalPlayerId}, thunkAPI) => {
+    const {rejectWithValue} = thunkAPI;
     try {
-      const userId = getMasterClientId(getState());
+      const userId = await resolveAlertUserId(thunkAPI);
       const result = await createSubscription({
         userId,
         walletId: payload.walletId,
@@ -56,12 +122,12 @@ export const createCustomAlert = createAsyncThunk(
  */
 export const updateAlertThunk = createAsyncThunk(
   'notificationAlerts/updateAlert',
-  async ({payload, oneSignalPlayerId}, {getState}) => {
+  async ({payload, oneSignalPlayerId}, thunkAPI) => {
     if (payload.backendId) {
       await updateSubscription(payload.backendId, {
         // The owner's id: the backend needs it to change where an alert is
         // delivered.
-        userId: getMasterClientId(getState()),
+        userId: await resolveAlertUserId(thunkAPI),
         direction: toDirection(payload.notifyOnReceive, payload.notifyOnSend),
         minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
         ...(oneSignalPlayerId ? {oneSignalPlayerId} : {}),
@@ -76,10 +142,11 @@ export const updateAlertThunk = createAsyncThunk(
  */
 export const fetchSubscriptionsThunk = createAsyncThunk(
   'notificationAlerts/fetchSubscriptions',
-  async (_, {getState, rejectWithValue}) => {
+  async (_, thunkAPI) => {
+    const {getState, rejectWithValue} = thunkAPI;
     try {
+      const userId = await resolveAlertUserId(thunkAPI);
       const state = getState();
-      const userId = getMasterClientId(state);
       const result = await getSubscriptionsByUser(userId);
       const subs = Array.isArray(result?.data) ? result.data : [];
 
@@ -142,10 +209,13 @@ export const fetchSubscriptionsThunk = createAsyncThunk(
  */
 export const deleteAlertThunk = createAsyncThunk(
   'notificationAlerts/deleteAlert',
-  async ({item}, {rejectWithValue}) => {
+  async ({item}, thunkAPI) => {
+    const {rejectWithValue} = thunkAPI;
     if (item.backendId) {
       try {
-        await deleteSubscription(item.backendId);
+        await deleteSubscription(item.backendId, {
+          userId: await resolveAlertUserId(thunkAPI),
+        });
       } catch (err) {
         const message =
           err?.response?.data?.message ||
@@ -187,20 +257,29 @@ export const deleteAlertsForWalletThunk = createAsyncThunk(
 );
 
 /**
- * Delete ALL of the user's subscriptions in one backend call (by master
- * client id) and clear local alerts. Used when the whole account/wallet
- * set is reset.
+ * Delete ALL of the user's subscriptions and clear local alerts. Used when
+ * the whole account/wallet set is reset. Until the move to the private owner
+ * id is confirmed, they can be under either id, so both are cleared.
  */
 export const deleteAlertsForUserThunk = createAsyncThunk(
   'notificationAlerts/deleteAlertsForUser',
   async (_, {getState, rejectWithValue}) => {
-    const userId = getMasterClientId(getState());
-    if (!userId) {
-      return {deletedCount: 0};
-    }
+    const {alertOwnerId, isAlertOwnerReady} =
+      getState().notificationAlerts || {};
+    const userIds = [
+      alertOwnerId,
+      isAlertOwnerReady ? null : getMasterClientId(getState()),
+    ].filter(Boolean);
     try {
-      const result = await deleteSubscriptionsBulk({userId});
-      return {deletedCount: result?.data?.deletedCount ?? 0};
+      const results = await Promise.all(
+        userIds.map(userId => deleteSubscriptionsBulk({userId})),
+      );
+      return {
+        deletedCount: results.reduce(
+          (sum, result) => sum + (result?.data?.deletedCount ?? 0),
+          0,
+        ),
+      };
     } catch (err) {
       const message =
         err?.response?.data?.message ||
@@ -213,12 +292,22 @@ export const deleteAlertsForUserThunk = createAsyncThunk(
 
 const initialState = {
   notificationAlerts: [],
+  // See resolveAlertUserId. Never shown or logged.
+  alertOwnerId: null,
+  isAlertOwnerReady: false,
 };
 
 export const notificationAlertsSlice = createSlice({
   name: 'notificationAlerts',
   initialState,
   reducers: {
+    setAlertOwnerId(state, {payload}) {
+      state.alertOwnerId = payload;
+      state.isAlertOwnerReady = false;
+    },
+    setAlertOwnerReady(state) {
+      state.isAlertOwnerReady = true;
+    },
     addNotificationAlert(state, {payload}) {
       state.notificationAlerts.push(payload);
     },
@@ -271,6 +360,8 @@ export const notificationAlertsSlice = createSlice({
 });
 
 export const {
+  setAlertOwnerId,
+  setAlertOwnerReady,
   addNotificationAlert,
   updateNotificationAlert,
   deleteNotificationAlert,

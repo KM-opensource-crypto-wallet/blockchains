@@ -36,6 +36,146 @@ const build = (...operations) => buildWith({}, ...operations);
 const xdrOf = (...operations) => build(...operations).toXDR();
 const row = (r, label) => r.rows.find(x => x.label === label)?.value;
 
+const BALANCE_ID = `00000000${'ab'.repeat(32)}`;
+
+// Every operation the wallet signs says what it does.
+describe('operations with a row of their own', () => {
+  const asset = new Asset('USD', wallet.publicKey());
+  const own = r =>
+    r.rows.filter(
+      item => !['Operations', 'Network fee (max)'].includes(item.label),
+    );
+  it.each([
+    [
+      'allowTrust',
+      Operation.allowTrust({trustor: other, assetCode: 'USD', authorize: 0}),
+      other,
+      'none',
+    ],
+    [
+      'setTrustLineFlags',
+      Operation.setTrustLineFlags({
+        trustor: other,
+        asset,
+        flags: {authorized: false},
+      }),
+      'may not hold or send it',
+      'none',
+    ],
+    [
+      'manageData',
+      Operation.manageData({name: 'key', value: 'hello'}),
+      'key = hello',
+      'none',
+    ],
+    [
+      'manageData (bytes)',
+      Operation.manageData({name: 'key', value: Buffer.from([1, 255])}),
+      'key = 0x01ff',
+      'none',
+    ],
+    [
+      'manageData (removal)',
+      Operation.manageData({name: 'key', value: null}),
+      'key',
+      'none',
+    ],
+    ['bumpSequence', Operation.bumpSequence({bumpTo: '99'}), '99', 'warn'],
+    [
+      'bumpSequence (to the end)',
+      Operation.bumpSequence({bumpTo: '9223372036854775807'}),
+      '9223372036854775807',
+      'danger',
+    ],
+    [
+      'setOptions (home domain)',
+      Operation.setOptions({homeDomain: 'example.com'}),
+      'example.com',
+      'none',
+    ],
+    [
+      'setOptions (flags)',
+      Operation.setOptions({setFlags: 5}),
+      'can never change again',
+      'warn',
+    ],
+    [
+      'revokeAccountSponsorship',
+      Operation.revokeAccountSponsorship({account: other}),
+      other,
+      'none',
+    ],
+    [
+      'revokeClaimableBalanceSponsorship',
+      Operation.revokeClaimableBalanceSponsorship({balanceId: BALANCE_ID}),
+      BALANCE_ID,
+      'none',
+    ],
+    [
+      'extendFootprintTtl',
+      Operation.extendFootprintTtl({extendTo: 100}),
+      '100',
+      'none',
+    ],
+    [
+      'restoreFootprint',
+      Operation.restoreFootprint({}),
+      'Restores archived',
+      'none',
+    ],
+    [
+      'endSponsoringFutureReserves',
+      Operation.endSponsoringFutureReserves({}),
+      'Ends here',
+      'none',
+    ],
+    [
+      'accountMerge',
+      Operation.accountMerge({destination: other}),
+      `everything in the account to ${other}`,
+      'danger',
+    ],
+  ])('%s', (_, operation, text, level) => {
+    const r = reviewStellarTransaction(xdrOf(operation), wallet.publicKey());
+    expect(
+      own(r)
+        .map(item => item.value)
+        .join(' '),
+    ).toContain(text);
+    expect(own(r).some(item => item.label === 'Acts for')).toBe(false);
+    expect(r.level).toBe(level);
+    expect(r.blocked).toBe(false);
+  });
+
+  it('names the other account an operation acts for', () => {
+    const payment = Operation.payment({
+      destination: wallet.publicKey(),
+      asset: Asset.native(),
+      amount: '1',
+      source: other,
+    });
+    const r = reviewStellarTransaction(xdrOf(payment), wallet.publicKey());
+    expect(row(r, 'Acts for')).toBe(other);
+    expect(r.level).toBe('warn');
+  });
+
+  it('shows but does not warn about the second account of a sign-in challenge', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.manageData({name: 'example.com auth', value: 'abc'}),
+        Operation.manageData({
+          name: 'web_auth_domain',
+          value: 'example.com',
+          source: other,
+        }),
+      ),
+      wallet.publicKey(),
+    );
+    expect(row(r, 'Acts for')).toBe(other);
+    expect(r.level).toBe('none');
+  });
+});
+
 describe('reviewStellarTransaction', () => {
   it('shows a payment without a warning', () => {
     const r = reviewStellarTransaction(

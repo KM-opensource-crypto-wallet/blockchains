@@ -86,6 +86,27 @@ const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const scheduledTransactionOf = transaction =>
   transaction?._scheduledTransaction || null;
 
+const toHex = bytes =>
+  // eslint-disable-next-line no-undef
+  `0x${Buffer.from(bytes ?? []).toString('hex')}`;
+
+// The account change as it stands in the bytes that get signed, or null. The
+// SDK does not read every field of it (hooks, a delegation address), so those
+// are only visible here. An empty object when nothing was decoded from bytes.
+const rawAccountUpdateOf = transaction => {
+  const bodyBytes = transaction?._signedTransactions?.list?.[0]?.bodyBytes;
+  if (!bodyBytes?.length) {
+    return {};
+  }
+  const {proto} = require('@hiero-ledger/proto');
+  const body = proto.TransactionBody.decode(bodyBytes);
+  return (
+    body.cryptoUpdateAccount ||
+    body.scheduleCreate?.scheduledTransactionBody?.cryptoUpdateAccount ||
+    null
+  );
+};
+
 // On a decoded Transaction, as HederaChain signs it. Classes are matched with
 // instanceof: release builds may minify constructor names. A ScheduleCreate is
 // checked through the transaction it schedules, because the signatures on the
@@ -99,9 +120,118 @@ export const getHederaTakeoverReason = transaction => {
     transaction instanceof ScheduleCreateTransaction
       ? scheduledTransactionOf(transaction)
       : transaction;
-  return target instanceof AccountUpdateTransaction && target.key != null
-    ? 'This request changes the key that controls a Hedera account.'
+  if (!(target instanceof AccountUpdateTransaction)) {
+    return null;
+  }
+  if (target.key != null) {
+    return 'This request changes the key that controls a Hedera account.';
+  }
+  const raw = rawAccountUpdateOf(transaction);
+  return raw?.hookCreationDetails?.length ||
+    /[1-9a-f]/.test(toHex(raw?.delegationAddress).slice(2))
+    ? 'This request lets a smart contract act for a Hedera account.'
     : null;
+};
+
+// What an AccountUpdate can change besides the key: its field in the signed
+// bytes, the row's label and the SDK's reading of it.
+const ACCOUNT_UPDATE_FIELDS = [
+  ['stakedAccountId', 'Staked to account', tx => tx.stakedAccountId],
+  ['stakedNodeId', 'Staked to node', tx => tx.stakedNodeId],
+  ['declineReward', 'Refuse staking rewards', tx => tx.declineStakingRewards],
+  [
+    'receiverSigRequiredWrapper',
+    'Your signature needed to receive',
+    tx => tx.receiverSignatureRequired,
+  ],
+  [
+    'maxAutomaticTokenAssociations',
+    'Tokens added without asking (max)',
+    tx => tx.maxAutomaticTokenAssociations,
+  ],
+  ['memo', 'Account memo', tx => tx.accountMemo],
+  ['autoRenewPeriod', 'Renewal period (seconds)', tx => tx.autoRenewPeriod],
+  ['expirationTime', 'Account expires', tx => tx.expirationTime],
+  ['proxyAccountID', 'Proxy account', tx => tx.proxyAccountId],
+];
+
+const reviewAccountUpdate = (tx, raw, result, raise) => {
+  result.rows.push({label: 'Account', value: String(tx.accountId)});
+  const shown = ['accountIDToUpdate'];
+  ACCOUNT_UPDATE_FIELDS.forEach(([field, label, read]) => {
+    const value = read(tx);
+    if (value !== null && value !== undefined) {
+      shown.push(field);
+      const text =
+        typeof value.toDate === 'function'
+          ? value.toDate().toISOString()
+          : value._seconds ?? value.seconds ?? value;
+      result.rows.push({label, value: String(text) || '(empty)'});
+    }
+  });
+  // Anything else in the signed bytes.
+  const others = Object.keys(raw || {}).filter(
+    field =>
+      !shown.includes(field) && raw[field] != null && raw[field].length !== 0,
+  );
+  raise('warn', 'This changes the settings of your Hedera account.');
+  if (tx.stakedAccountId != null || tx.stakedNodeId != null) {
+    raise('warn', 'It changes who your HBAR is staked to.');
+  }
+  if (others.length) {
+    result.rows.push({label: 'Also changes', value: others.join(', ')});
+    raise('danger', 'It also changes settings the wallet cannot explain.');
+  }
+};
+
+const MESSAGE_LIMIT = 500;
+const clip = text =>
+  text.length > MESSAGE_LIMIT
+    ? `${text.slice(0, MESSAGE_LIMIT)}… (${text.length} characters)`
+    : text;
+
+// A topic message: text as text, anything else as hex.
+const describeTopicMessage = message => {
+  // eslint-disable-next-line no-undef
+  const bytes = Buffer.from(message ?? []);
+  const text = bytes.toString('utf8');
+  const isText =
+    // eslint-disable-next-line no-undef
+    Buffer.from(text, 'utf8').equals(bytes) &&
+    !/[^\P{Cc}\n\t]|\p{Cf}/u.test(text);
+  return clip(isText ? text : toHex(bytes));
+};
+
+const reviewTopicMessage = (tx, result, raise) => {
+  result.rows.push(
+    {label: 'Topic', value: String(tx.topicId)},
+    {label: 'Message', value: describeTopicMessage(tx.message) || '(empty)'},
+  );
+  // A topic can charge for each message. The protocol: with no limit set, the
+  // sender accepts any fee.
+  const limits = tx.getCustomFeeLimits() || [];
+  if (!limits.length) {
+    result.rows.push({label: 'Topic fee limit', value: 'None'});
+    raise(
+      'danger',
+      'The topic can charge you a fee for this message, and this request sets no limit for it. The fee can be your whole balance.',
+    );
+    return;
+  }
+  limits.forEach(limit => {
+    (limit.getFees() || []).forEach(fee =>
+      result.rows.push({
+        label: 'Topic fee limit',
+        value: fee.denominatingTokenId
+          ? `${fee.amount} of token ${fee.denominatingTokenId}`
+          : String(fee.hbarAmount),
+      }),
+    );
+  });
+  raise(
+    'warn',
+    'The topic can charge you a fee for this message, up to the limit shown.',
+  );
 };
 
 // Types reviewed without a warning beyond their rows (AccountUpdate gets here
@@ -114,7 +244,7 @@ const KNOWN_TRANSACTION_TYPES = [
   'AccountUpdateTransaction',
 ];
 
-const reviewTransaction = (sdk, tx, result, raise) => {
+const reviewTransaction = (sdk, tx, result, raise, raw) => {
   const takeover = getHederaTakeoverReason(tx);
   if (takeover) {
     result.blocked = true;
@@ -163,7 +293,7 @@ const reviewTransaction = (sdk, tx, result, raise) => {
   } else if (tx instanceof sdk.ScheduleCreateTransaction) {
     const scheduled = scheduledTransactionOf(tx);
     if (scheduled && !(scheduled instanceof sdk.ScheduleCreateTransaction)) {
-      reviewTransaction(sdk, scheduled, result, raise);
+      reviewTransaction(sdk, scheduled, result, raise, raw);
     }
     raise(
       'danger',
@@ -215,6 +345,22 @@ const reviewTransaction = (sdk, tx, result, raise) => {
           .join(', '),
       });
     }
+  } else if (tx instanceof sdk.TopicMessageSubmitTransaction) {
+    reviewTopicMessage(tx, result, raise);
+  } else if (tx instanceof sdk.AccountUpdateTransaction) {
+    reviewAccountUpdate(tx, raw, result, raise);
+  } else {
+    // Token associate / dissociate.
+    result.rows.push(
+      {label: 'Account', value: String(tx.accountId)},
+      {
+        label:
+          tx instanceof sdk.TokenAssociateTransaction
+            ? 'Adds tokens to the account'
+            : 'Removes tokens from the account',
+        value: (tx.tokenIds || []).join(', '),
+      },
+    );
   }
 };
 
@@ -236,7 +382,16 @@ export const reviewHederaRequest = (method, params) => {
   try {
     const sdk = require('@hiero-ledger/sdk');
     const tx = sdk.Transaction.fromBytes(fromBase64(params.transactionList));
-    reviewTransaction(sdk, tx, result, raise);
+    reviewTransaction(sdk, tx, result, raise, rawAccountUpdateOf(tx));
+    if (tx.transactionMemo) {
+      result.rows.push({label: 'Memo', value: clip(tx.transactionMemo)});
+    }
+    if (tx.maxTransactionFee) {
+      result.rows.push({
+        label: 'Network fee (max)',
+        value: String(tx.maxTransactionFee),
+      });
+    }
   } catch (e) {
     raise('danger', 'This Hedera transaction could not be read.');
   }

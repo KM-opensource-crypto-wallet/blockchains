@@ -227,6 +227,111 @@ describe('reviewXrplRequest', () => {
   it('flags a request without a transaction type as danger', () => {
     expect(reviewXrplRequest({}).level).toBe('danger');
   });
+
+  it.each([4, '4', '4x', ['4'], null])(
+    'refuses an AccountSet that can switch off the main key (SetFlag %p)',
+    SetFlag => {
+      const r = reviewXrplRequest(
+        request({TransactionType: 'AccountSet', SetFlag}),
+      );
+      expect(r.blocked).toBe(true);
+      expect(r.level).toBe('danger');
+    },
+  );
+
+  it('names the account settings a request changes, with a warning', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'AccountSet',
+        SetFlag: 10,
+        NFTokenMinter: OTHER,
+        ClearFlag: 9,
+        Domain: '6578',
+        Flags: 0,
+      }),
+    );
+    expect(r.blocked).toBe(false);
+    expect(r.level).toBe('warn');
+    expect(row(r, 'Turns on')).toMatch(/create NFTs in your name/);
+    expect(row(r, 'Turns off')).toMatch(/Only payments you approved/);
+    expect(row(r, 'May create NFTs in your name')).toBe(OTHER);
+    expect(row(r, 'Domain (hex)')).toBe('6578');
+    expect(row(r, 'Flags')).toBeUndefined();
+  });
+
+  it.each(['Payment', 'AccountDelete', 'OfferCancel'])(
+    'refuses a %s for another account',
+    TransactionType => {
+      const tx = request({
+        TransactionType,
+        Account: OTHER,
+        Destination: ACCOUNT,
+        Amount: '1',
+      });
+      const r = reviewXrplRequest(tx, ACCOUNT);
+      expect(r.blocked).toBe(true);
+      expect(r.reasons.join(' ')).toContain(OTHER);
+      expect(reviewXrplRequest(tx, OTHER).blocked).toBe(false);
+    },
+  );
+
+  it('accepts a request that names no account', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'Payment',
+        Account: undefined,
+        Destination: OTHER,
+        Amount: '1',
+      }),
+      ACCOUNT,
+    );
+    expect(r.blocked).toBe(false);
+  });
+
+  it.each([
+    ['OfferCancel', {OfferSequence: 5}],
+    ['SetRegularKey', {}],
+    ['SignerListSet', {SignerQuorum: 0}],
+    ['CheckCash', {CheckID: 'AA', Amount: '1000000'}],
+    ['CheckCancel', {CheckID: 'AA'}],
+    ['EscrowFinish', {Owner: OTHER, OfferSequence: 1}],
+    ['EscrowCancel', {Owner: OTHER, OfferSequence: 1}],
+    ['NFTokenMint', {NFTokenTaxon: 0, URI: '6578'}],
+    ['NFTokenCancelOffer', {NFTokenOffers: ['AA', 'BB']}],
+    [
+      'AMMWithdraw',
+      {
+        Asset: {currency: 'XRP'},
+        Asset2: {currency: 'USD', issuer: OTHER},
+        Amount: '1000000',
+      },
+    ],
+    ['TicketCreate', {TicketCount: 3}],
+    ['DepositPreauth', {Authorize: OTHER}],
+  ])('says what a %s does, not only its type', (TransactionType, fields) => {
+    const r = reviewXrplRequest(request({TransactionType, ...fields}));
+    const own = r.rows.filter(
+      item => !['Type', 'Network fee'].includes(item.label),
+    );
+    expect(own.length).toBeGreaterThan(0);
+    expect(r.level).toBe('none');
+    expect(own.map(item => item.value).join(' ')).not.toMatch(/undefined/);
+  });
+
+  it('shows the amount and the pool of an AMM withdrawal', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'AMMWithdraw',
+        Asset: {currency: 'XRP'},
+        Asset2: {currency: 'USD', issuer: OTHER},
+        Amount: '1000000',
+        Flags: 524288,
+      }),
+    );
+    expect(row(r, 'Pool')).toBe(`XRP / USD (issuer ${OTHER})`);
+    expect(row(r, 'Amount')).toBe('1 XRP');
+    expect(row(r, 'Flags')).toBe('524288');
+  });
 });
 
 // The ledger format takes a transaction type as its code as well as its name;

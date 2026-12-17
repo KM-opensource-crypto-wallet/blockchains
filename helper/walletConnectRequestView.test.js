@@ -11,6 +11,7 @@ import {
   getWalletConnectNetworkFeeGate,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectRequestView';
 import {
+  getKnownTokenContracts,
   reviewEvmWalletConnectTx,
   reviewWalletSendCalls,
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
@@ -84,7 +85,10 @@ const base = {
 const txView = (params, extra = {}) => {
   const evmReview = reviewEvmWalletConnectTx(
     {from: FROM, gas: '0x5208', ...params},
-    {chainId: CHAIN},
+    {
+      chainId: CHAIN,
+      knownTokens: getKnownTokenContracts(coins, nativeCoin.chain_name),
+    },
   );
   return buildWalletConnectRequestView({
     ...base,
@@ -152,6 +156,32 @@ describe('title', () => {
     ['unknown call', {to: TO, data: '0x3593564c00'}, 'Transaction'],
   ])('names a %s', (_name, params, title) => {
     expect(txView(params).title).toBe(title);
+  });
+
+  it("shows a swap order's amounts in whole units for our own tokens only", () => {
+    const message = {
+      maker: FROM,
+      makerAsset: USDT,
+      takerAsset: FAKE,
+      makingAmount: (5n * 10n ** 18n).toString(),
+      takingAmount: '700',
+    };
+    const view = typedView(
+      JSON.stringify({
+        types: {
+          EIP712Domain: [],
+          Order: Object.keys(message).map(name => ({name, type: 'string'})),
+        },
+        primaryType: 'Order',
+        domain: {chainId: 56},
+        message,
+      }),
+    );
+    expect(view.title).toBe('Sign order');
+    expect(find(view.details.first, 'You give').value).toBe('5 USDT');
+    expect(find(view.details.first, 'You get at least').value).toBe(
+      `700 of ${FAKE}`,
+    );
   });
 
   it('names typed data, messages and batches', () => {
@@ -285,8 +315,47 @@ describe('details', () => {
       verified: false,
       icon: null,
     });
-    expect(find(view.details.first, 'Amount').value).toBe('123 (raw)');
+    // ERC-721 transfer: the number can be the ID of an NFT.
+    expect(find(view.details.first, 'Amount / Token ID').value).toBe('123');
     expect(find(view.details.first, 'Your balance')).toBeUndefined();
+    expect(view.warning.level).toBe('warn');
+    expect(view.warning.reasons.join(' ')).toMatch(/ID of an NFT/);
+  });
+
+  it('never shows a zero approval of an unknown contract as a removal', () => {
+    const view = txView({
+      to: FAKE,
+      data: erc20.encodeFunctionData('approve', [SPENDER, 0n]),
+    });
+    expect(view.title).toBe('Approve');
+    expect(find(view.details.first, 'Amount / Token ID').value).toBe('0');
+    expect(view.warning.level).toBe('warn');
+  });
+
+  it("opens up a batch on the wallet's own account", () => {
+    const batch = new ethers.Interface([
+      'function execute((address to, uint256 value, bytes data)[] calls)',
+    ]);
+    const view = txView({
+      to: FROM,
+      data: batch.encodeFunctionData('execute', [
+        [
+          [TO, 10n ** 18n, '0x'],
+          [
+            USDT,
+            0n,
+            erc20.encodeFunctionData('transfer', [TO, 5n * 10n ** 18n]),
+          ],
+        ],
+      ]),
+    });
+    expect(view.title).toBe('Batch transaction');
+    expect(view.warning.level).toBe('danger');
+    expect(view.calls.map(call => call.title)).toEqual(['Call 1', 'Call 2']);
+    expect(find(view.calls[0].details.first, 'Amount').value).toBe('1 BNB');
+    expect(find(view.calls[1].details.first, 'Amount').value).toBe('5 USDT');
+    // Before the preview answers, Assets lists what the calls send.
+    expect(view.assets.items).toHaveLength(2);
   });
 
   it('shows an NFT transfer with its receiver and id up front', () => {

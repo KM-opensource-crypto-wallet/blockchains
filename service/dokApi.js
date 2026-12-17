@@ -489,9 +489,11 @@ export const updateSubscription = async (id, payload) => {
   }
 };
 
-export const deleteSubscription = async id => {
+export const deleteSubscription = async (id, {userId} = {}) => {
   try {
-    const resp = await DokApi.delete(`/notification-subscriptions/${id}`);
+    const resp = await DokApi.delete(`/notification-subscriptions/${id}`, {
+      params: userId ? {userId} : {},
+    });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
     console.error('Error in deleteSubscription', JSON.stringify(e));
@@ -500,7 +502,7 @@ export const deleteSubscription = async id => {
 };
 
 /**
- * Bulk soft-delete of subscriptions by userId (master client id) and/or
+ * Bulk soft-delete of subscriptions by userId (the alerts' owner) and/or
  * walletId (wallet client id) in a single call. A 404 means the filter
  * matched nothing on an older backend - treated as "nothing to delete".
  */

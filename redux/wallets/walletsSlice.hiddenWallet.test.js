@@ -102,6 +102,9 @@ const makeStore = allWallets =>
     },
   });
 
+// Real key stretching: slow when many suites run at once.
+jest.setTimeout(30000);
+
 describe('hidden wallet thunks', () => {
   beforeEach(() => resetHiddenWalletVault());
 

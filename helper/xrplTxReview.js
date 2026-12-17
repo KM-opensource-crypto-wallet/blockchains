@@ -1,10 +1,13 @@
 /*
  * Review of an XRPL WalletConnect transaction (pure, never throws). Refused:
  * SetRegularKey that sets a key and SignerListSet that adds signers, both of
- * which let another key sign for the account. AccountDelete (sends the whole
- * balance away), NFT offers (the price is not checked) and any type outside
- * KNOWN_TYPES are danger. Payments, DEX offers and trust lines are summarised;
- * AMM deposits and burning an NFT are summarised with a warning.
+ * which let another key sign for the account; AccountSet that switches off the
+ * account's own key; and a transaction that names another account as its
+ * sender. AccountDelete (sends the whole balance away), NFT offers (the price
+ * is not checked) and any type outside KNOWN_TYPES are danger. Payments, DEX
+ * offers and trust lines are summarised; AMM deposits, burning an NFT and
+ * changing account settings are summarised with a warning. Every other known
+ * type lists its own fields (FIELD_LABELS), so none is shown by name only.
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -33,6 +36,63 @@ const KNOWN_TYPES = [
 ];
 const NFT_OFFER_TYPES = ['NFTokenCreateOffer', 'NFTokenAcceptOffer'];
 const TF_SELL_NFTOKEN = 1;
+
+const ASF_DISABLE_MASTER = 4;
+// AccountSet switches (SetFlag / ClearFlag) in plain words.
+const ACCOUNT_FLAG_NAMES = Object.freeze({
+  1: 'A destination tag is needed for every payment to you',
+  2: 'Your approval is needed for every trust line to you',
+  3: 'Asks others not to send you XRP',
+  4: "The account's main key cannot sign",
+  5: 'Keeps the ID of your last transaction',
+  6: 'You can never freeze trust lines again (permanent)',
+  7: 'Freezes every token you issued',
+  8: 'Tokens can move through your trust lines',
+  9: 'Only payments you approved can reach you',
+  10: 'Another account can create NFTs in your name',
+  12: 'Blocks NFT offers to you',
+  13: 'Blocks checks to you',
+  14: 'Blocks payment channels to you',
+  15: 'Blocks new trust lines to you',
+  16: 'You can take back tokens you issued (permanent)',
+  17: 'Tokens you issued can be locked in escrow',
+});
+
+// The fields of the types without a summary of their own.
+const FIELD_LABELS = Object.freeze({
+  Amount: 'Amount',
+  Amount2: 'Second amount',
+  Authorize: 'Accepts payments from',
+  CheckID: 'Check',
+  DeliverMin: 'At least',
+  Destination: 'Only to',
+  Domain: 'Domain (hex)',
+  EPrice: 'Price limit',
+  Flags: 'Flags',
+  Issuer: 'Issued by',
+  LPTokenIn: 'Gives back pool tokens',
+  NFTokenMinter: 'May create NFTs in your name',
+  NFTokenOffers: 'NFT offers',
+  NFTokenTaxon: 'Collection number',
+  OfferSequence: 'Number',
+  Owner: 'Created by',
+  TicketCount: 'Transaction numbers set aside',
+  TransferFee: 'Resale fee (1 = 0.001%)',
+  TransferRate: 'Transfer fee rate (1000000000 = none)',
+  URI: 'Link (hex)',
+  Unauthorize: 'No longer accepts payments from',
+});
+// Shown elsewhere on the screen, or set by the wallet when signing.
+const COMMON_FIELDS = [
+  'Account',
+  'Fee',
+  'LastLedgerSequence',
+  'NetworkID',
+  'Sequence',
+  'SigningPubKey',
+  'TransactionType',
+  'TxnSignature',
+];
 
 // XRPL transaction type codes (ripple-binary-codec definitions). The ledger
 // format accepts a type as its code as well as its name, and both encode to
@@ -169,8 +229,42 @@ export const getXrplUnreadableTypeReason = tx => {
     : 'This request does not name its XRP Ledger transaction type.';
 };
 
+// A whole number as the ledger format reads it; undefined when the field is
+// not there, null when it is not a plain number (the format would read '4x' as
+// 4, so such a value is not trusted).
+const uintOf = value => {
+  if (value === undefined) {
+    return undefined;
+  }
+  return Number.isSafeInteger(value) ||
+    (typeof value === 'string' && /^\d+$/.test(value))
+    ? Number(value)
+    : null;
+};
+
+// The wallet signs for its own account only. Without `walletAddress` (the
+// screen before it knows the signer) nothing is compared.
+export const getXrplOtherAccountReason = (tx, walletAddress) =>
+  walletAddress &&
+  tx?.Account !== undefined &&
+  tx.Account !== null &&
+  tx.Account !== walletAddress
+    ? `This request acts for another XRP account (${
+        typeof tx.Account === 'string' ? tx.Account : 'unreadable'
+      }), not for yours.`
+    : null;
+
 export const getXrplTakeoverReason = tx => {
   const type = tx?.TransactionType;
+  if (type === 'AccountSet') {
+    const flag = uintOf(tx.SetFlag);
+    if (flag === null) {
+      return 'This request (AccountSet) changes a setting of your XRP account that the wallet cannot read.';
+    }
+    if (flag === ASF_DISABLE_MASTER) {
+      return 'This request (AccountSet) switches off the key of your XRP account, so this wallet could no longer sign for it.';
+    }
+  }
   const addsRegularKey = type === 'SetRegularKey' && !!tx.RegularKey;
   const addsSigners =
     type === 'SignerListSet' &&
@@ -213,7 +307,45 @@ const describeAmount = amount => {
   return `${amount?.value} ${describeAsset(amount)}`;
 };
 
-export const reviewXrplRequest = signTypeData => {
+const isAmountLike = value =>
+  !!value && typeof value === 'object' && 'value' in value;
+
+const describeField = (name, value) => {
+  if (/^(Amount2?|DeliverMin|EPrice|LPTokenIn)$/.test(name)) {
+    return describeAmount(value);
+  }
+  if (isAmountLike(value)) {
+    return describeAmount(value);
+  }
+  if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
+    return value.join(', ');
+  }
+  return value && typeof value === 'object'
+    ? JSON.stringify(value)
+    : String(value);
+};
+
+// One row per field of a type that has no summary of its own.
+const fieldRows = (tx, skip = []) =>
+  Object.keys(tx)
+    .filter(
+      name =>
+        !COMMON_FIELDS.includes(name) &&
+        !skip.includes(name) &&
+        tx[name] !== undefined &&
+        !(name === 'Flags' && Number(tx[name]) === 0),
+    )
+    .map(name => ({
+      label: hasOwn(FIELD_LABELS, name) ? FIELD_LABELS[name] : name,
+      value: describeField(name, tx[name]),
+    }));
+
+const describeAccountFlag = flag =>
+  hasOwn(ACCOUNT_FLAG_NAMES, String(flag))
+    ? ACCOUNT_FLAG_NAMES[String(flag)]
+    : `Setting ${flag}`;
+
+export const reviewXrplRequest = (signTypeData, walletAddress) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -267,7 +399,8 @@ export const reviewXrplRequest = signTypeData => {
         );
       }
     }
-    const takeover = getXrplTakeoverReason(tx);
+    const takeover =
+      getXrplOtherAccountReason(tx, walletAddress) || getXrplTakeoverReason(tx);
     if (takeover) {
       result.blocked = true;
       raise('danger', `${takeover} It cannot be signed.`);
@@ -367,11 +500,38 @@ export const reviewXrplRequest = signTypeData => {
         'danger',
         'The wallet cannot check the price of this NFT offer. Only continue if you trust this site.',
       );
+    } else if (type === 'AccountSet') {
+      const set = uintOf(tx.SetFlag);
+      const clear = uintOf(tx.ClearFlag);
+      if (set) {
+        result.rows.push({label: 'Turns on', value: describeAccountFlag(set)});
+      }
+      if (clear !== undefined && clear !== 0) {
+        result.rows.push({
+          label: 'Turns off',
+          value:
+            clear === null ? String(tx.ClearFlag) : describeAccountFlag(clear),
+        });
+      }
+      result.rows.push(...fieldRows(tx, ['SetFlag', 'ClearFlag']));
+      raise('warn', 'This changes the settings of your XRP account.');
+    } else if (type === 'AMMWithdraw') {
+      result.rows.push({
+        label: 'Pool',
+        value: `${describeAsset(tx.Asset)} / ${describeAsset(tx.Asset2)}`,
+      });
+      result.rows.push(...fieldRows(tx, ['Asset', 'Asset2']));
+    } else if (type === 'SetRegularKey') {
+      result.rows.push({label: 'Change', value: 'Removes the second key'});
+    } else if (type === 'SignerListSet') {
+      result.rows.push({label: 'Change', value: 'Removes the list of signers'});
     } else if (!KNOWN_TYPES.includes(type)) {
       raise(
         'danger',
         `This XRP Ledger transaction type (${type}) is not checked by the wallet.`,
       );
+    } else {
+      result.rows.push(...fieldRows(tx));
     }
   } catch (e) {
     raise('danger', 'This XRP Ledger transaction could not be read.');

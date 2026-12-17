@@ -11,7 +11,11 @@
  *    throwing so the modal can always render something and refuse approval.
  */
 import {ethers} from 'ethers';
-import {decodeEvmCalldata, UNDECODABLE_CALLDATA_WARNING} from './evmCalldata';
+import {
+  decodeBatchExecuteCalls,
+  decodeEvmCalldata,
+  UNDECODABLE_CALLDATA_WARNING,
+} from './evmCalldata';
 
 export class EvmWalletConnectTxError extends Error {
   constructor(message, field, code = -32602) {
@@ -260,10 +264,43 @@ const describeAllowance = value => {
   return value.toString();
 };
 
+// ERC-20 and ERC-721 share approve, transfer and transferFrom, so for a
+// contract the wallet does not know the number is an amount or an NFT's ID.
+export const AMOUNT_OR_TOKEN_ID = 'Amount / Token ID';
+
 /**
+ * The contracts of the wallet's own tokens on one chain, lower case: the only
+ * ones whose approve / transfer number is known to be an amount. `coins` are
+ * the signing wallet's coins.
+ */
+export const getKnownTokenContracts = (coins, chainName) =>
+  (Array.isArray(coins) ? coins : [])
+    .filter(
+      coin =>
+        coin &&
+        coin.type !== 'coin' &&
+        coin.chain_name === chainName &&
+        !!coin.contractAddress,
+    )
+    .map(coin => String(coin.contractAddress).toLowerCase());
+
+const MAY_BE_NFT_REASON =
+  'This contract is not a token of this wallet. If it is an NFT collection, the number is the ID of an NFT, and that NFT is moved.';
+const MAX_ARG_ROWS = 12;
+const MAX_ARG_LENGTH = 200;
+const describeArg = value => {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return text.length > MAX_ARG_LENGTH
+    ? `${text.slice(0, MAX_ARG_LENGTH)}…`
+    : text;
+};
+
+/**
+ * `knownTokens`: getKnownTokenContracts of the signing wallet; a contract not
+ * in it may be an NFT collection.
  * @returns {{level:'none'|'warn'|'danger', kind:string, reasons:string[], rows:{label:string,value:string}[]}}
  */
-export const classifyEvmTxRisk = ({tx, decoded}) => {
+export const classifyEvmTxRisk = ({tx, decoded, knownTokens}) => {
   const result = {level: 'none', kind: 'contractCall', reasons: [], rows: []};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -274,6 +311,8 @@ export const classifyEvmTxRisk = ({tx, decoded}) => {
     }
   };
   const args = decoded?.args || {};
+  const isKnownToken =
+    tx?.to != null && (knownTokens || []).includes(String(tx.to).toLowerCase());
 
   if (tx?.to == null) {
     result.kind = 'contractCreation';
@@ -290,14 +329,13 @@ export const classifyEvmTxRisk = ({tx, decoded}) => {
     // ERC-20 and ERC-721 share this selector; the decoder labels it ERC-20.
     const spender = arg(args, '_spender', 'to');
     const amount = BigInt(arg(args, '_value', 'tokenId') ?? 0);
-    if (amount === 0n) {
+    result.rows.push({label: 'Spender', value: String(spender)});
+    if (amount === 0n && isKnownToken) {
       result.kind = 'revoke';
-      result.rows.push({label: 'Spender', value: String(spender)});
     } else {
       result.kind = 'approve';
-      result.rows.push({label: 'Spender', value: String(spender)});
       result.rows.push({
-        label: 'Amount / Token ID',
+        label: isKnownToken ? 'Amount' : AMOUNT_OR_TOKEN_ID,
         value: describeAllowance(amount),
       });
       if (amount >= VERY_LARGE_ALLOWANCE) {
@@ -305,10 +343,17 @@ export const classifyEvmTxRisk = ({tx, decoded}) => {
           'danger',
           `Gives ${spender} unlimited access to this token. It can move your entire balance at any time.`,
         );
+      } else if (amount === 0n) {
+        raise(
+          'warn',
+          `This contract is not a token of this wallet. If it is a normal token, this removes ${spender}'s approval. If it is an NFT collection, this lets ${spender} take your NFT number 0.`,
+        );
       } else {
         raise(
           'warn',
-          `Lets ${spender} spend this amount of the token, or transfer this NFT, on your behalf.`,
+          isKnownToken
+            ? `Lets ${spender} spend this amount of the token on your behalf.`
+            : `Lets ${spender} spend this amount of the token, or transfer this NFT, on your behalf.`,
         );
       }
     }
@@ -338,15 +383,37 @@ export const classifyEvmTxRisk = ({tx, decoded}) => {
     }
     if (amount !== undefined) {
       result.rows.push({
-        label: id !== undefined ? 'Amount' : 'Amount / Token ID',
+        label: id !== undefined || isKnownToken ? 'Amount' : AMOUNT_OR_TOKEN_ID,
         value: String(amount),
       });
     }
     raise('warn', 'Moves tokens out of an account using an existing approval.');
+    if (id === undefined && !isKnownToken) {
+      raise('warn', MAY_BE_NFT_REASON);
+    }
   } else if (decoded.method === 'transfer') {
     result.kind = 'erc20Transfer';
     result.rows.push({label: 'To', value: String(arg(args, '_to', 'to'))});
-    result.rows.push({label: 'Amount', value: String(arg(args, '_value'))});
+    result.rows.push({
+      label: isKnownToken ? 'Amount' : AMOUNT_OR_TOKEN_ID,
+      value: String(arg(args, '_value')),
+    });
+    if (!isKnownToken) {
+      raise('warn', MAY_BE_NFT_REASON);
+    }
+  } else {
+    // A function the wallet can name but does not know the effect of: the
+    // contract decides what it does, whatever it is called.
+    result.rows.push({label: 'Function', value: String(decoded.method)});
+    Object.entries(args)
+      .slice(0, MAX_ARG_ROWS)
+      .forEach(([name, value]) =>
+        result.rows.push({label: name, value: describeArg(value)}),
+      );
+    raise(
+      'danger',
+      `This calls "${decoded.method}" on the contract. The wallet cannot tell what the contract does with it. Only continue if you trust this site.`,
+    );
   }
 
   let value = 0n;
@@ -366,9 +433,46 @@ const toReviewError = e =>
     ? e
     : new EvmWalletConnectTxError(e?.message || 'Invalid transaction');
 
-const reviewCall = tx => {
+const reviewCall = (tx, knownTokens) => {
   const decoded = decodeEvmCalldata(tx.data);
-  return {decoded, risk: classifyEvmTxRisk({tx, decoded})};
+  return {decoded, risk: classifyEvmTxRisk({tx, decoded, knownTokens})};
+};
+
+/**
+ * The calls of a transaction to the wallet's own account that runs the batch
+ * contract's `execute` (the account can be delegated to it, EIP-7702), each
+ * reviewed like a single transaction; null for any other transaction.
+ */
+const reviewOwnBatch = (tx, knownTokens) => {
+  if (tx.to === null || tx.to !== tx.from) {
+    return null;
+  }
+  const calls = decodeBatchExecuteCalls(tx.data).map(call => {
+    const inner = {
+      from: tx.from,
+      to: toAddress(call.to, 'to'),
+      value: toQuantity(call.value, 'value') ?? '0x0',
+      data: toData(call.data),
+    };
+    return {tx: inner, ...reviewCall(inner, knownTokens)};
+  });
+  if (!calls.length) {
+    return null;
+  }
+  return {
+    calls,
+    risk: {
+      level: 'danger',
+      kind: 'ownBatch',
+      reasons: [
+        calls.length === 1
+          ? 'This runs 1 action from your account in one transaction. Check it before you approve.'
+          : `This runs ${calls.length} actions from your account in one transaction. Check each one before you approve.`,
+        ...new Set(calls.flatMap(call => call.risk.reasons)),
+      ],
+      rows: [],
+    },
+  };
 };
 
 export const FEE_SET_WHEN_SIGNING = 'Set by the wallet when signing';
@@ -566,17 +670,23 @@ export const withEvmFeeEstimate = (review, estimate) => {
 /**
  * Everything the approval modal needs. Never throws: a malformed request comes
  * back as {tx:null, error, risk:{level:'danger', kind:'malformed'}} so the UI
- * can show why and keep Approve disabled.
+ * can show why and keep Approve disabled. `calls` (kind 'ownBatch' only) are
+ * the calls a batch on the wallet's own account runs.
  */
-export const reviewEvmWalletConnectTx = (params0, {chainId} = {}) => {
+export const reviewEvmWalletConnectTx = (
+  params0,
+  {chainId, knownTokens} = {},
+) => {
   try {
     const tx = buildEvmWalletConnectTx(params0, {chainId});
-    const {decoded, risk} = reviewCall(tx);
+    const ownBatch = reviewOwnBatch(tx, knownTokens);
+    const {decoded, risk} = reviewCall(tx, knownTokens);
     return {
       tx,
       digest: getEvmWalletConnectTxDigest(tx),
       decoded,
-      risk: withFeeReview(risk, tx),
+      ...(ownBatch ? {calls: ownBatch.calls} : {}),
+      risk: withFeeReview(ownBatch?.risk ?? risk, tx),
       error: null,
     };
   } catch (e) {
@@ -657,12 +767,15 @@ export const getWalletSendCallsDigest = batch =>
   );
 
 /** reviewEvmWalletConnectTx per call; `level` is the highest call level. */
-export const reviewWalletSendCalls = (params0, {chainId, account} = {}) => {
+export const reviewWalletSendCalls = (
+  params0,
+  {chainId, account, knownTokens} = {},
+) => {
   try {
     const batch = buildWalletSendCallsBatch(params0, {chainId, account});
     const calls = batch.calls.map(call => {
       const tx = {...call, from: batch.from};
-      return {tx, ...reviewCall(tx)};
+      return {tx, ...reviewCall(tx, knownTokens)};
     });
     const level = calls.reduce(
       (max, call) =>

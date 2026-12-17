@@ -4,38 +4,43 @@
  * weight or a threshold (that is how an account is handed to another key).
  * An account merge (sends the whole balance away and closes the account) and
  * Soroban contract calls are danger; classic payment, DEX and trustline
- * operations are shown with their amounts, without a warning. The most the
- * transaction can pay in network fees is always shown.
+ * operations are shown with their amounts, without a warning. Every operation
+ * has a row of its own, also the account it acts for when that is not the
+ * wallet's. The most the transaction can pay in network fees is always shown.
  */
-import {Networks, TransactionBuilder} from '@stellar/stellar-sdk';
+import {MuxedAccount, Networks, TransactionBuilder} from '@stellar/stellar-sdk';
 import {Buffer} from 'buffer';
+import {isPrintable} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
-const KNOWN_OPERATIONS = [
-  'createAccount',
-  'payment',
-  'pathPaymentStrictReceive',
-  'pathPaymentStrictSend',
-  'manageSellOffer',
-  'manageBuyOffer',
-  'createPassiveSellOffer',
-  'setOptions',
-  'changeTrust',
-  'allowTrust',
-  'accountMerge',
-  'manageData',
-  'bumpSequence',
-  'createClaimableBalance',
-  'claimClaimableBalance',
-  'beginSponsoringFutureReserves',
-  'endSponsoringFutureReserves',
-  'revokeSponsorship',
-  'setTrustLineFlags',
-  'liquidityPoolDeposit',
-  'liquidityPoolWithdraw',
-  'extendFootprintTtl',
-  'restoreFootprint',
+// revokeSponsorship as the SDK names it, with what it is about.
+const REVOKED_SPONSORSHIPS = Object.freeze({
+  revokeAccountSponsorship: 'an account',
+  revokeTrustlineSponsorship: 'a trust line',
+  revokeOfferSponsorship: 'an offer',
+  revokeDataSponsorship: 'a data entry',
+  revokeClaimableBalanceSponsorship: 'a claimable balance',
+  revokeLiquidityPoolSponsorship: 'pool shares',
+  revokeSignerSponsorship: 'a signer',
+});
+
+// setOptions account flags.
+const ACCOUNT_FLAGS = [
+  [1, 'your approval is needed to hold your assets'],
+  [2, 'you can freeze the assets you issued'],
+  [4, 'these settings can never change again'],
+  [8, 'you can take back the assets you issued'],
 ];
+const describeAccountFlags = flags =>
+  // eslint-disable-next-line no-bitwise
+  ACCOUNT_FLAGS.filter(([bit]) => Number(flags) & bit)
+    .map(([, name]) => name)
+    .join(', ') || String(flags);
+
+// Account sequence numbers grow by one per transaction (they start at ledger
+// number x 2^32). A jump into the upper half of what the network can count
+// leaves an account that can never send again.
+const FINAL_SEQUENCE = 2n ** 62n;
 
 const STROOPS_PER_XLM = 10000000n;
 // A normal fee is a few hundred stroops; Soroban calls can need a fraction of
@@ -94,6 +99,40 @@ const receiverOf = (op, transaction) => {
   return op.destination === (op.source ?? source) ? 'You get' : 'Receiver gets';
 };
 
+// The plain account behind a muxed (M…) address.
+const baseAccount = address => {
+  if (typeof address !== 'string' || !address.startsWith('M')) {
+    return address;
+  }
+  try {
+    return MuxedAccount.fromAddress(address, '0').baseAccount().accountId();
+  } catch (e) {
+    return address;
+  }
+};
+
+const textOf = value => {
+  const bytes = Buffer.from(value);
+  const text = bytes.toString('utf8');
+  return Buffer.from(text, 'utf8').equals(bytes) && isPrintable(text)
+    ? text
+    : `0x${bytes.toString('hex')}`;
+};
+
+const describeTrustLineFlags = flags =>
+  [
+    ['authorized', 'may hold and send it', 'may not hold or send it'],
+    [
+      'authorizedToMaintainLiabilities',
+      'may keep its open offers',
+      'may not keep its open offers',
+    ],
+    ['clawbackEnabled', 'can be taken back', 'can no longer be taken back'],
+  ]
+    .filter(([name]) => typeof flags?.[name] === 'boolean')
+    .map(([name, on, off]) => (flags[name] ? on : off))
+    .join(', ') || 'no change';
+
 const shortId = id => {
   const text = String(id ?? '');
   return text.length > 16 ? `${text.slice(0, 8)}…${text.slice(-8)}` : text;
@@ -111,7 +150,7 @@ const memoOf = transaction => {
   return `${value} (${memo.type})`;
 };
 
-export const reviewStellarTransaction = xdr => {
+export const reviewStellarTransaction = (xdr, walletAddress) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -165,7 +204,19 @@ export const reviewStellarTransaction = xdr => {
     result.blocked = true;
     raise('danger', `${takeover} It cannot be signed.`);
   }
+  const outerSource = (transaction?.innerTransaction ?? transaction)?.source;
   operations.forEach(op => {
+    const actsFor = baseAccount(op.source ?? outerSource);
+    if (walletAddress && actsFor && actsFor !== walletAddress) {
+      result.rows.push({label: 'Acts for', value: actsFor});
+      // A sign-in challenge (SEP-10) stores data for the site's own account.
+      if (op.type !== 'manageData') {
+        raise(
+          'warn',
+          `This transaction also acts for another account (${actsFor}).`,
+        );
+      }
+    }
     switch (op.type) {
       case 'payment':
         result.rows.push({
@@ -213,6 +264,85 @@ export const reviewStellarTransaction = xdr => {
           });
           raise('danger', 'This removes a signer from your Stellar account.');
         }
+        if (op.homeDomain !== undefined) {
+          result.rows.push({
+            label: 'Home domain',
+            value: String(op.homeDomain) || 'removed',
+          });
+        }
+        if (op.inflationDest !== undefined) {
+          result.rows.push({
+            label: 'Inflation receiver',
+            value: String(op.inflationDest),
+          });
+        }
+        [
+          ['Turns on', op.setFlags],
+          ['Turns off', op.clearFlags],
+        ].forEach(([label, flags]) => {
+          if (flags) {
+            result.rows.push({label, value: describeAccountFlags(flags)});
+            raise('warn', 'This changes the settings of your Stellar account.');
+          }
+        });
+        break;
+      case 'allowTrust':
+        result.rows.push({
+          label: 'Changes trust line',
+          value: `${op.trustor} ${
+            op.authorize ? 'may hold' : 'may not hold or send'
+          } your ${op.assetCode}`,
+        });
+        break;
+      case 'setTrustLineFlags':
+        result.rows.push({
+          label: 'Changes trust line',
+          value: `${assetName(op.asset)} of ${
+            op.trustor
+          }: ${describeTrustLineFlags(op.flags)}`,
+        });
+        break;
+      case 'manageData':
+        result.rows.push(
+          op.value === undefined || op.value === null
+            ? {label: 'Removes data', value: String(op.name)}
+            : {label: 'Stores data', value: `${op.name} = ${textOf(op.value)}`},
+        );
+        break;
+      case 'bumpSequence':
+        result.rows.push({
+          label: 'Sequence number jumps to',
+          value: String(op.bumpTo),
+        });
+        if (BigInt(op.bumpTo) >= FINAL_SEQUENCE) {
+          raise(
+            'danger',
+            'This can make your Stellar account unable to send anything ever again.',
+          );
+        } else {
+          raise(
+            'warn',
+            'This skips sequence numbers of your Stellar account. Transactions you signed before stop working.',
+          );
+        }
+        break;
+      case 'endSponsoringFutureReserves':
+        result.rows.push({
+          label: 'Sponsoring',
+          value: 'Ends here; later entries pay their own reserves',
+        });
+        break;
+      case 'extendFootprintTtl':
+        result.rows.push({
+          label: 'Keeps contract data for',
+          value: `${op.extendTo} more ledgers`,
+        });
+        break;
+      case 'restoreFootprint':
+        result.rows.push({
+          label: 'Contract data',
+          value: 'Restores archived contract data',
+        });
         break;
       case 'createClaimableBalance':
         // The amount leaves the account now and waits for its claimants.
@@ -287,6 +417,10 @@ export const reviewStellarTransaction = xdr => {
         );
         break;
       case 'accountMerge':
+        result.rows.push({
+          label: 'Sends',
+          value: `everything in the account to ${op.destination}`,
+        });
         raise(
           'danger',
           `This closes your Stellar account and sends all of its XLM to ${op.destination}.`,
@@ -299,12 +433,19 @@ export const reviewStellarTransaction = xdr => {
         );
         break;
       default:
-        if (!KNOWN_OPERATIONS.includes(op.type)) {
-          raise(
-            'danger',
-            `This Stellar operation (${op.type}) is not checked by the wallet.`,
-          );
+        if (REVOKED_SPONSORSHIPS[op.type]) {
+          const subject =
+            op.account ?? op.seller ?? op.balanceId ?? op.liquidityPoolId;
+          result.rows.push({
+            label: 'Stops paying reserves for',
+            value: `${REVOKED_SPONSORSHIPS[op.type]} (${subject})`,
+          });
+          break;
         }
+        raise(
+          'danger',
+          `This Stellar operation (${op.type}) is not checked by the wallet.`,
+        );
     }
   });
   return result;

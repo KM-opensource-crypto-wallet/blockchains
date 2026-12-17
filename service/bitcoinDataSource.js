@@ -5,6 +5,7 @@ import {
   fetchBitcoinTransactionDetails as dokFetchBitcoinTransactionDetails,
 } from 'dok-wallet-blockchain-networks/service/dokApi';
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
+import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
 import {
   isElectrumQueryAvailable,
   runElectrumQuery,
@@ -65,6 +66,11 @@ export const fetchBitcoinTransaction = withFallback(
       derive_addresses,
     }),
 );
+
+// The bytes of a transaction, from a source other than the ones above, to
+// check what they say about a coin (helper/bitcoinPrevouts).
+export const fetchBitcoinRawTransaction = async txid =>
+  (await Mempool.fetchTransactionHex({chain: 'btc', txid}))?.data;
 
 // A retry can race a broadcast that actually landed (timeout after the
 // server accepted). Both attempts push the SAME signed bytes, so an

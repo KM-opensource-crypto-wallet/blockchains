@@ -10,6 +10,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/walletConnect/walletConnectSlice';
 import {removeWalletConnectSession} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
+import {openWalletConnectStorage} from 'security/walletConnectStorage';
 import {getSdkError} from '@walletconnect/utils';
 import {
   CHAIN_CONFIG,
@@ -52,8 +53,11 @@ export const WALLETCONNECT_EVENT = {
 let walletConnect;
 
 export const initWalletConnect = async walletConnectData => {
+  // Encrypted; undefined = the library's own place (see walletConnectStore).
+  const storage = await openWalletConnectStorage();
   const core = new Core({
     projectId: walletConnectData?.id,
+    ...(storage ? {storage} : {}),
   });
   walletConnect = await WalletKit.init({
     core,

@@ -13,8 +13,6 @@ import {
   selectWalletConnectSessions,
   getEthereumCoin,
   getPendingTransactions,
-  getSelectedNft,
-  getSelectedNftData,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 
 // react-redux's dev stabilityCheck calls a selector twice with the same state
@@ -51,9 +49,6 @@ const unlockedState = {
         coins: [eth, btc],
         session: {t1: {topic: 't1'}},
         walletData: {t1: {address: '0x1'}},
-        selectedNftChain: 'Ethereum',
-        nft: {Ethereum_data: [{id: 'n1'}]},
-        selectedNft: {id: 'n1'},
       },
       {
         clientId: 'w2',
@@ -81,8 +76,6 @@ const selectors = {
   selectWalletConnectData,
   getEthereumCoin,
   getPendingTransactions,
-  getSelectedNft,
-  getSelectedNftData,
 };
 
 describe('wallets selectors return stable references', () => {
@@ -111,8 +104,6 @@ describe('wallets selectors keep their values', () => {
     expect(selectWalletConnectData(lockedState)).toEqual({});
     expect(getEthereumCoin(lockedState)).toEqual({});
     expect(getPendingTransactions(lockedState)).toEqual({});
-    expect(getSelectedNft(lockedState)).toEqual({});
-    expect(getSelectedNftData(lockedState)).toEqual([]);
   });
 
   it('unlocked state derives the same data as before', () => {
@@ -139,8 +130,6 @@ describe('wallets selectors keep their values', () => {
     });
     expect(getEthereumCoin(s)).toBe(eth);
     expect(getPendingTransactions(s)).toEqual({k: []});
-    expect(getSelectedNft(s)).toEqual({id: 'n1'});
-    expect(getSelectedNftData(s)).toEqual([{id: 'n1'}]);
   });
 
   it('recomputes when the wallets change', () => {

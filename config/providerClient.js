@@ -16,8 +16,6 @@ import {
  *   - config/dokApi.js          mints the rpc sessions; adding the adapter
  *                               would create an import cycle through
  *                               rpcSession.js → service/dokApi
- *   - config/moralis.js         Moralis SDK owns its axios; hooked via
- *                               installRpcSessionForMoralis()
  *   - config/electrumServers.js host/port data, not an HTTP client
  *   - Koios, TronWeb, ethers FetchRequest, TonClient, Solana fetch —
  *     see their adapter hooks in cryptoChain/chains/*

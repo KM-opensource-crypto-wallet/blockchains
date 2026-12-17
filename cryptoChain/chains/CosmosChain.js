@@ -2,7 +2,6 @@ import BigNumber from 'bignumber.js';
 import {
   convertToSmallAmount,
   fetchRequest,
-  getCosmosRequiredFeeAmount,
   getExplorerTxUrl,
   isValidStringWithValue,
   parseBalance,
@@ -16,6 +15,27 @@ import {DirectSecp256k1Wallet} from '@cosmjs/proto-signing';
 import {fromBech32} from '@cosmjs/encoding';
 import {CosmosScan} from 'dok-wallet-blockchain-networks/service/mintscan';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
+
+// Price of one unit of gas in uatom, used when the node does not say its own.
+const DEFAULT_GAS_PRICE = '0.005';
+const GAS_MARGIN = 1.4;
+
+// The lowest gas price the node accepts ("0.005000000000000000uatom").
+const getMinimumGasPrice = async () => {
+  try {
+    const config = await fetchRequest(
+      `${getRPCUrl('cosmos_rest')}/cosmos/base/node/v1beta1/config`,
+    );
+    const price = String(config?.minimum_gas_price ?? '')
+      .split(',')
+      .map(item => /^(\d+(?:\.\d+)?)uatom$/.exec(item.trim())?.[1])
+      .find(Boolean);
+    return Number(price) > 0 ? price : DEFAULT_GAS_PRICE;
+  } catch (e) {
+    console.error('error in get cosmos gas price', e);
+    return DEFAULT_GAS_PRICE;
+  }
+};
 
 export const CosmosChain = () => {
   return {
@@ -65,8 +85,8 @@ export const CosmosChain = () => {
         return '0';
       }
     },
-    getEstimateFee: async ({toAddress, amount, privateKey}) => {
-      let finalEstimateGas = new BigNumber(0);
+    // Only measures: the payment is simulated, never signed or sent.
+    getEstimateFee: async ({toAddress, privateKey}) => {
       try {
         const wallet = await DirectSecp256k1Wallet.fromKey(
           // eslint-disable-next-line no-undef
@@ -88,46 +108,22 @@ export const CosmosChain = () => {
           typeUrl: '/cosmos.bank.v1beta1.MsgSend',
           value: msgSend,
         };
-        const estimateGas = await client.simulate(
-          firstAccount.address,
-          [msgAny],
-          null,
-        );
-        // noinspection JSUnusedAssignment
-        finalEstimateGas = new BigNumber(estimateGas).multipliedBy(
-          new BigNumber(1.4),
-        );
-        const parseAmont = {
-          denom: 'uatom',
-          amount: convertToSmallAmount(amount, 6),
-        };
-        await client.sendTokens(firstAccount.address, toAddress, [parseAmont], {
-          amount: [{amount: '1', denom: 'uatom'}],
-          gas: estimateGas.toString(),
-        });
+        const [estimateGas, gasPrice] = await Promise.all([
+          client.simulate(firstAccount.address, [msgAny], null),
+          getMinimumGasPrice(),
+        ]);
+        const gas = new BigNumber(estimateGas)
+          .multipliedBy(GAS_MARGIN)
+          .toFixed(0, BigNumber.ROUND_CEIL);
+        const fee = new BigNumber(gas)
+          .multipliedBy(gasPrice)
+          .toFixed(0, BigNumber.ROUND_CEIL);
         return {
-          fee: '0',
-          estimateGas: '',
-          gasFee: '',
+          fee: parseBalance(fee, 6) || '0',
+          estimateGas: gas,
+          gasFee: {amount: [{amount: fee, denom: 'uatom'}], gas},
         };
       } catch (e) {
-        const requireAmount = getCosmosRequiredFeeAmount(e?.message);
-        if (requireAmount) {
-          const finalFee = Math.round(Number(requireAmount * 1.4))?.toString();
-          return {
-            fee: parseBalance(finalFee, 6) || '0',
-            estimateGas: finalEstimateGas?.toFixed(0),
-            gasFee: {
-              amount: [
-                {
-                  amount: finalFee,
-                  denom: 'uatom',
-                },
-              ],
-              gas: finalEstimateGas?.toFixed(0),
-            },
-          };
-        }
         console.error('Error in cosmos gas fee', e.stack);
         throw e;
       }

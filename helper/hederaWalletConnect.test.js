@@ -8,6 +8,8 @@ import {
   AccountDeleteTransaction,
   AccountUpdateTransaction,
   ContractExecuteTransaction,
+  CustomFeeLimit,
+  CustomFixedFee,
   Hbar,
   PrivateKey,
   ScheduleCreateTransaction,
@@ -20,6 +22,7 @@ import {
   TransactionId,
   TransferTransaction,
 } from '@hiero-ledger/sdk';
+import {proto} from '@hiero-ledger/proto';
 import {Buffer} from 'buffer';
 import {
   describeHederaRequest,
@@ -119,6 +122,76 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
         .setAccountMemo('hi'),
     );
     expect(r.blocked).toBe(false);
+    expect(r.level).toBe('warn');
+    expect(row(r, 'Account')).toBe('0.0.1234');
+    expect(row(r, 'Account memo')).toBe('hi');
+  });
+
+  it('lists every other setting an AccountUpdate changes', () => {
+    const r = review(
+      new AccountUpdateTransaction()
+        .setAccountId('0.0.1234')
+        .setStakedAccountId('0.0.666')
+        .setDeclineStakingReward(true)
+        .setReceiverSignatureRequired(false)
+        .setMaxAutomaticTokenAssociations(-1)
+        .setAutoRenewPeriod(7776000),
+    );
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/staked to/);
+    expect(r.rows).toEqual([
+      {label: 'Account', value: '0.0.1234'},
+      {label: 'Staked to account', value: '0.0.666'},
+      {label: 'Refuse staking rewards', value: 'true'},
+      {label: 'Your signature needed to receive', value: 'false'},
+      {label: 'Tokens added without asking (max)', value: '-1'},
+      {label: 'Renewal period (seconds)', value: '7776000'},
+    ]);
+  });
+
+  describe('account changes the SDK does not report', () => {
+    // Adds fields to the signed bytes of an otherwise harmless update.
+    const withFields = fields => {
+      const tx = withId(
+        new AccountUpdateTransaction()
+          .setAccountId('0.0.1234')
+          .setAccountMemo('hi'),
+      );
+      const {bodyBytes} = proto.TransactionList.decode(tx.toBytes())
+        .transactionList[0];
+      const body = proto.TransactionBody.decode(bodyBytes);
+      Object.assign(body.cryptoUpdateAccount, fields);
+      return Buffer.from(
+        proto.Transaction.encode({
+          signedTransactionBytes: proto.SignedTransaction.encode({
+            bodyBytes: proto.TransactionBody.encode(body).finish(),
+          }).finish(),
+        }).finish(),
+      );
+    };
+    const reviewBytes = bytes =>
+      reviewHederaRequest('hedera_signAndExecuteTransaction', {
+        signerAccountId: SIGNER,
+        transactionList: b64(bytes),
+      });
+
+    it('blocks a contract that would act for the account', () => {
+      const bytes = withFields({delegationAddress: Buffer.alloc(20, 7)});
+      const r = reviewBytes(bytes);
+      expect(r.blocked).toBe(true);
+      expect(r.reasons.join(' ')).toMatch(/smart contract act for/);
+      // As the signer sees it.
+      expect(getHederaTakeoverReason(Transaction.fromBytes(bytes))).toMatch(
+        /smart contract act for/,
+      );
+    });
+
+    it('names any other field and needs the tick', () => {
+      const r = reviewBytes(withFields({receiverSigRequired: true}));
+      expect(r.blocked).toBe(false);
+      expect(r.level).toBe('danger');
+      expect(row(r, 'Also changes')).toBe('receiverSigRequired');
+    });
   });
 
   it('marks an allowance approval as danger and lists it', () => {
@@ -161,14 +234,24 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
     expect(row(r, 'Token 0.0.777')).toBe('0.0.1234: -10, 0.0.3: 10');
   });
 
-  it('leaves token association without a warning', () => {
-    expect(
-      review(
-        new TokenAssociateTransaction()
-          .setAccountId('0.0.1234')
-          .setTokenIds(['0.0.777']),
-      ).level,
-    ).toBe('none');
+  it('shows the tokens an account adds or removes, without a warning', () => {
+    const added = review(
+      new TokenAssociateTransaction()
+        .setAccountId('0.0.1234')
+        .setTokenIds(['0.0.777', '0.0.778']),
+    );
+    expect(added.level).toBe('none');
+    expect(added.rows).toEqual([
+      {label: 'Account', value: '0.0.1234'},
+      {label: 'Adds tokens to the account', value: '0.0.777, 0.0.778'},
+    ]);
+    const removed = review(
+      new TokenDissociateTransaction()
+        .setAccountId('0.0.1234')
+        .setTokenIds(['0.0.777']),
+    );
+    expect(removed.level).toBe('none');
+    expect(row(removed, 'Removes tokens from the account')).toBe('0.0.777');
   });
 
   it('blocks a scheduled AccountUpdate that sets a new key', () => {
@@ -240,21 +323,49 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
     expect(r.reasons.join(' ')).toMatch(/not checked by the wallet/);
   });
 
-  it('leaves token dissociation and topic messages without a warning', () => {
-    expect(
-      review(
-        new TokenDissociateTransaction()
+  it('shows a topic message and asks for the tick when its fee has no limit', () => {
+    const message = () =>
+      new TopicMessageSubmitTransaction()
+        .setTopicId('0.0.42')
+        .setMessage('hello\n')
+        .setTransactionMemo('claim')
+        .setMaxTransactionFee(new Hbar(2));
+    const open = review(message());
+    expect(open.level).toBe('danger');
+    expect(open.reasons.join(' ')).toMatch(/sets no limit/);
+    expect(open.rows).toEqual([
+      {label: 'Topic', value: '0.0.42'},
+      {label: 'Message', value: 'hello\n'},
+      {label: 'Topic fee limit', value: 'None'},
+      {label: 'Memo', value: 'claim'},
+      {label: 'Network fee (max)', value: '2 ℏ'},
+    ]);
+
+    const limited = review(
+      message().addCustomFeeLimit(
+        new CustomFeeLimit()
           .setAccountId('0.0.1234')
-          .setTokenIds(['0.0.777']),
-      ).level,
-    ).toBe('none');
+          .setFees([
+            new CustomFixedFee().setHbarAmount(new Hbar(3)),
+            new CustomFixedFee().setAmount(5).setDenominatingTokenId('0.0.9'),
+          ]),
+      ),
+    );
+    expect(limited.level).toBe('warn');
     expect(
-      review(
-        new TopicMessageSubmitTransaction()
-          .setTopicId('0.0.42')
-          .setMessage('hello'),
-      ).level,
-    ).toBe('none');
+      limited.rows
+        .filter(item => item.label === 'Topic fee limit')
+        .map(item => item.value),
+    ).toEqual(['3 ℏ', '5 of token 0.0.9']);
+  });
+
+  it('shows a topic message that is not text as hex', () => {
+    const r = review(
+      new TopicMessageSubmitTransaction()
+        .setTopicId('0.0.42')
+        .setMessage(Uint8Array.from([0xff, 0x00, 0x01])),
+    );
+    expect(row(r, 'Message')).toBe('0xff0001');
   });
 
   it('returns null for methods it does not review, danger for bad bytes', () => {

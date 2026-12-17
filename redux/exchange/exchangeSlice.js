@@ -17,6 +17,7 @@ import {
   getHederaLedgerAddress,
   HEDERA_UNACTIVATED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper';
+import {requireShownSpender} from 'dok-wallet-blockchain-networks/helper/approvalSpender';
 import {applyApproveGasPrice} from 'dok-wallet-blockchain-networks/helper/approveFees';
 import {
   buildExchangePairKey,
@@ -542,6 +543,8 @@ export const fetchExchangeAllowance = createAsyncThunk(
         isApproved: result.isApproved,
         needsReset: result.needsReset,
         decimal: selectedFromAsset?.decimal,
+        // Shown on the approval sheet; approveSwapAllowance approves only this.
+        spender,
       };
       dispatch(
         setExchangeFields({
@@ -629,6 +632,7 @@ export const approveSwapAllowance = createAsyncThunk(
       if (!spender) {
         throw new Error('No spender to approve for this exchange provider');
       }
+      requireShownSpender(allowanceData?.spender, spender);
       const allowance = BigInt(
         convertToSmallAmount(allowanceFormatted, decimals) || '0',
       );
@@ -714,6 +718,8 @@ export const fetchExchangePermitAllowance = createAsyncThunk(
         decimal: selectedFromAsset?.decimal,
         permit2Amount: result.permit2Amount,
         permit2Expiration: result.permit2Expiration,
+        // The router that gets access through Permit2 (as `spender` above).
+        spender: swapData?.to,
       };
       dispatch(
         setExchangeFields({
@@ -811,6 +817,10 @@ export const approveExchangePermit2 = createAsyncThunk(
       if (!isEVMChain(chain_name)) {
         throw new Error('approveExchangePermit2 only supports EVM chains');
       }
+      requireShownSpender(
+        currentState?.exchange?.permitAllowanceData?.spender,
+        to,
+      );
       const nativeCoin = await getNativeCoinOrThrow(
         currentState,
         selectedFromAsset,

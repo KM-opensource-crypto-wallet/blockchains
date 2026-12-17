@@ -328,16 +328,6 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
         ...payload,
       }),
     isValidAddress: ({address}) => chain?.isValidAddress({address}),
-    getNFTEstimateFee: async payload =>
-      await chain.getEstimateFeeForNFT({
-        ...payload,
-        privateKey: wallet.privateKey,
-      }),
-    sendNFT: async payload =>
-      await chain.sendNFT({
-        ...payload,
-        privateKey: wallet.privateKey,
-      }),
     createCall: async payload =>
       await chain.createCall({
         ...payload,
@@ -581,25 +571,10 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
         ...payload,
       }),
     isValidAddress: ({address}) => chain?.isValidAddress({address}),
-    getNFTEstimateFee: async payload =>
-      await chain.getEstimateFeeForNFT({
-        ...payload,
-        privateKey: wallet.privateKey,
-      }),
     createTokenCall: async payload =>
       await chain.createTokenCall({
         ...payload,
         fromAddress: wallet.address,
-      }),
-    createNFTCall: async payload =>
-      await chain.createNFTCall({
-        ...payload,
-        fromAddress: wallet.address,
-      }),
-    sendNFT: async payload =>
-      await chain.sendNFT({
-        ...payload,
-        privateKey: wallet.privateKey,
       }),
     createStaking: async payload =>
       await chain.createStaking({

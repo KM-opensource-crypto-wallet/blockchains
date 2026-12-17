@@ -64,37 +64,6 @@ export const selectCurrentWallet = state => {
   );
 };
 
-export const getSelectedNftChain = state => {
-  const selectedWallet = selectCurrentWallet(state);
-  return selectedWallet?.selectedNftChain || 'Ethereum';
-};
-
-export const getSelectedNftData = state => {
-  const selectedWallet = selectCurrentWallet(state);
-  const selectedNftChain = selectedWallet?.selectedNftChain || 'Ethereum';
-  const nft = selectedWallet?.nft || {};
-  return nft[`${selectedNftChain}_data`] || EMPTY_ARRAY;
-};
-
-export const getSelectedNftLoading = state => {
-  const selectedWallet = selectCurrentWallet(state);
-  const selectedNftChain = selectedWallet?.selectedNftChain || 'Ethereum';
-  const nft = selectedWallet?.nft || {};
-  return nft[`${selectedNftChain}_loading`] || false;
-};
-
-export const getSelectedNftAvailable = state => {
-  const selectedWallet = selectCurrentWallet(state);
-  const selectedNftChain = selectedWallet?.selectedNftChain || 'Ethereum';
-  const nft = selectedWallet?.nft || {};
-  return nft[`${selectedNftChain}_available`] || false;
-};
-
-export const getSelectedNft = state => {
-  const selectedWallet = selectCurrentWallet(state);
-  return selectedWallet?.selectedNft || EMPTY_OBJECT;
-};
-
 export const isImportWalletWithPrivateKey = state => {
   const currentWallet = selectCurrentWallet(state);
   return !!currentWallet?.isImportWalletWithPrivateKey;
@@ -332,6 +301,12 @@ export const selectWalletConnectSessions = state => {
   const currentWallet = selectCurrentWallet(state);
   return currentWallet?.session || EMPTY_OBJECT;
 };
+
+/** True when any wallet, not only the current one, has a connected site. */
+export const hasWalletConnectSessions = state =>
+  (state.wallets.allWallets || []).some(
+    wallet => Object.keys(wallet?.session || {}).length > 0,
+  );
 
 export const selectWalletConnectData = createSelector(
   [state => state.wallets.allWallets],

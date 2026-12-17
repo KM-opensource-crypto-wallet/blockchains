@@ -110,26 +110,6 @@ export const withRpcSessionFetch =
       : response;
   };
 
-// attaches the axios interceptor for moralis
-let moralisInterceptorInstalled = false;
-export const installRpcSessionForMoralis = () => {
-  if (moralisInterceptorInstalled) {
-    return;
-  }
-  moralisInterceptorInstalled = true;
-  const moralisBases = [
-    buildScanProxyUrl('moralis'),
-    buildScanProxyUrl('moralis_solana'),
-  ].filter(Boolean);
-  axios.interceptors.request.use(requestConfig => {
-    const url = `${requestConfig.baseURL ?? ''}${requestConfig.url ?? ''}`;
-    if (moralisBases.some(base => url.startsWith(base))) {
-      requestConfig.adapter = rpcSessionAdapter;
-    }
-    return requestConfig;
-  });
-};
-
 const isScanProxyUrl = url =>
   SCAN_ONLY_CHAINS.some(chain =>
     url.startsWith(`${getProxyBaseUrl()}/rpc/${chain}`),

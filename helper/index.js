@@ -629,11 +629,6 @@ export const isValidObject = data => {
   return typeof data === 'object' && !Array.isArray(data) && data !== null;
 };
 
-export function getCosmosRequiredFeeAmount(errorString) {
-  const match = errorString.match(/required: (\d+)uatom/);
-  return match ? match[1] : null;
-}
-
 export const GAS_CURRENCY = Object.fromEntries(
   chainEntries
     .filter(([, chainConfig]) => chainConfig.gas_currency)
@@ -664,12 +659,6 @@ export const CustomRPCList = chainEntries
     value,
   }));
 
-export const MORALIS_CHAIN_TO_CHAIN = Object.fromEntries(
-  chainEntries
-    .filter(([, chainConfig]) => chainConfig.moralis)
-    .map(([chain_name, chainConfig]) => [chainConfig.moralis.key, chain_name]),
-);
-
 export const allDerivePath = Object.fromEntries(
   chainEntries
     .filter(([, chainConfig]) => chainConfig.derivation_paths)
@@ -693,12 +682,6 @@ export const resourcesData = Object.fromEntries(
       chainConfig.staking_resources,
     ]),
 );
-
-// NFTs are fetched via Moralis, so the supported chains are exactly the ones
-// with a moralis entry (the display keys the Moralis map uses)
-export const NFT_SUPPORTED_CHAIN = chainEntries
-  .filter(([, chainConfig]) => chainConfig.moralis)
-  .map(([, chainConfig]) => chainConfig.moralis.key);
 
 // Custom-derivation path templates and chain logos — both apps consume these
 // (each app's 'assets' alias resolves the logo files to its own bundle).
