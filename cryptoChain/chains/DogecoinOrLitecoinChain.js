@@ -294,12 +294,13 @@ const buildUTXO = async ({
       requested: fetchTransactionData,
       rows: resp?.data,
       fetchRawTx:
-        chain_name === 'litecoin' && !isGenerateFee
+        chain_name === 'litecoin'
           ? async txid =>
               (
                 await Mempool.fetchTransactionHex({chain: 'ltc', txid})
               )?.data
           : null,
+      isEstimate: isGenerateFee,
     });
     const isBitcoincash = chain_name === 'bitcoin_cash';
     let extraInput = {};

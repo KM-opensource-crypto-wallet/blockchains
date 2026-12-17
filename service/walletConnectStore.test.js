@@ -140,4 +140,16 @@ describe('openWalletConnectStore', () => {
     await storage.removeItem('wc@2:a');
     expect(await storage.getKeys()).toEqual(['wc@2:b']);
   });
+
+  it('reads back an entry whose text holds a very large number', async () => {
+    const history = [
+      {id: 1, params: ['0xabc', '{"value":1000000000000000000}']},
+      {id: 2, params: ['0xabc', '[9007199254740993]']},
+    ];
+    const legacy = kv({[SESSION_KEY]: JSON.stringify(history)});
+    const storage = await openWalletConnectStore({store: kv(), legacy});
+    expect(await storage.getItem(SESSION_KEY)).toEqual(history);
+    await storage.setItem('wc@2:core:0.3//history', history);
+    expect(await storage.getItem('wc@2:core:0.3//history')).toEqual(history);
+  });
 });

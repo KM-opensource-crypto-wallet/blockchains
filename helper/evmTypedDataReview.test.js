@@ -106,7 +106,7 @@ describe('reviewEvmTypedData', () => {
 
   describe('Safe transaction', () => {
     const SAFE = '0x4444444444444444444444444444444444444444';
-    const safeTx = overrides =>
+    const safeTx = (overrides, context) =>
       reviewEvmTypedData(
         typed(
           'SafeTx',
@@ -125,8 +125,23 @@ describe('reviewEvmTypedData', () => {
           },
           {verifyingContract: SAFE},
         ),
-        {chainId: 'eip155:1', walletAddress: OWNER},
+        {chainId: 'eip155:1', walletAddress: OWNER, ...context},
       );
+
+    it('does not call a token of this wallet unknown', () => {
+      const transfer = {
+        value: '0',
+        data: `0xa9059cbb${SPENDER.slice(2).padStart(64, '0')}${'5'.padStart(
+          64,
+          '0',
+        )}`,
+      };
+      const about = context => safeTx(transfer, context).reasons.join(' ');
+      expect(about()).toMatch(/not a token of this wallet/);
+      expect(about({knownTokens: [TOKEN.toLowerCase()]})).not.toMatch(
+        /not a token of this wallet/,
+      );
+    });
 
     it('shows the account, receiver and amount, as danger', () => {
       const review = safeTx();
@@ -226,6 +241,8 @@ describe('reviewEvmTypedData', () => {
       const parts = message => row(review(message), 'Can be filled in parts');
       expect(parts(cow)).toBeUndefined();
       expect(parts({...cow, partiallyFillable: true})).toBe('Yes');
+      // The signer reads any text here as yes.
+      expect(parts({...cow, partiallyFillable: 'false'})).toBe('Yes');
       expect(parts(oneInch)).toBeUndefined();
       expect(parts({...oneInch, makerTraits: '0'})).toBe('Yes');
     });

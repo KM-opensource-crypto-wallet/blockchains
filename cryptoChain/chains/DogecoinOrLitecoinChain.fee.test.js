@@ -144,6 +144,41 @@ describe('DogecoinOrLitecoinChain send fee', () => {
     });
   });
 
+  it('estimates and sends when two coins come from one transaction', async () => {
+    const previous = new bitcoin.Transaction();
+    // eslint-disable-next-line no-undef
+    previous.addInput(Buffer.alloc(32, 1), 0);
+    previous.addOutput(wallet.output, 600000);
+    previous.addOutput(wallet.output, 700000);
+    const txid = previous.getId();
+    BitcoinFork.getUTXO.mockResolvedValue([
+      {hash: txid, vout: 0, value: 600000},
+      {hash: txid, vout: 1, value: 700000},
+    ]);
+    // The server answers once per transaction.
+    BitcoinFork.fetchTransactionDetails.mockResolvedValue({
+      data: [
+        {
+          txid,
+          vout: 0,
+          value: 600000,
+          scriptpubkey: wallet.output.toString('hex'),
+        },
+      ],
+    });
+    BitcoinFork.getTransactionFees = jest.fn(async () => 10);
+    Mempool.fetchTransactionHex.mockResolvedValue({data: previous.toHex()});
+    const estimate = await DogecoinOrLitecoinChain('litecoin').getEstimateFee({
+      toAddress: recipient,
+      fromAddress: wallet.address,
+      amount: '0.01',
+      privateKey: key.toWIF(),
+    });
+    expect(Number(estimate.estimateGas)).toBeGreaterThan(0);
+    const tx = bitcoin.Transaction.fromHex(await send());
+    expect(tx.ins).toHaveLength(2);
+  });
+
   it('still estimates the size of a transaction when no fee is set yet', async () => {
     withCoin(2000000);
     BitcoinFork.getTransactionFees = jest.fn(async () => 10);

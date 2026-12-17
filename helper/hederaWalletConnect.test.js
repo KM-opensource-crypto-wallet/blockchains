@@ -6,6 +6,7 @@ import {
   AccountAllowanceApproveTransaction,
   AccountBalanceQuery,
   AccountDeleteTransaction,
+  AccountId,
   AccountUpdateTransaction,
   ContractExecuteTransaction,
   CustomFeeLimit,
@@ -496,6 +497,108 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
         .filter(item => item.label === 'Topic fee limit')
         .map(item => item.value),
     ).toEqual(['3 ℏ', '5 of token 0.0.9']);
+  });
+
+  it.each([
+    [
+      'belongs to another account',
+      '0.0.9999',
+      [new CustomFixedFee().setHbarAmount(new Hbar(3))],
+    ],
+    ['names no amount', '0.0.1234', []],
+  ])('counts a topic fee limit that %s as no limit', (_name, account, fees) => {
+    const r = review(
+      new TopicMessageSubmitTransaction()
+        .setTopicId('0.0.42')
+        .setMessage('hello')
+        .addCustomFeeLimit(
+          new CustomFeeLimit().setAccountId(account).setFees(fees),
+        ),
+    );
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/sets no limit/);
+    expect(r.rows).toContainEqual({label: 'Topic fee limit', value: 'None'});
+  });
+
+  describe('a message sent in parts', () => {
+    const long = () =>
+      new TopicMessageSubmitTransaction()
+        .setTopicId('0.0.42')
+        .setMessage('A'.repeat(1024 * 3))
+        .setMaxTransactionFee(new Hbar(2))
+        .addCustomFeeLimit(
+          new CustomFeeLimit()
+            .setAccountId('0.0.1234')
+            .setFees([
+              new CustomFixedFee().setHbarAmount(new Hbar(5)),
+              new CustomFixedFee().setAmount(7).setDenominatingTokenId('0.0.9'),
+            ]),
+        );
+    const value = (r, label) =>
+      r.rows.filter(item => item.label === label).map(item => item.value);
+    const expectParts = r => {
+      expect(r.level).toBe('danger');
+      expect(r.reasons.join(' ')).toMatch(/sent as 3 transactions/);
+      expect(value(r, 'Sent in')).toEqual(['3 parts']);
+      expect(value(r, 'Topic fee limit')).toEqual([
+        '15 ℏ (5 ℏ for each part)',
+        '21 of token 0.0.9 (7 for each part)',
+      ]);
+      expect(value(r, 'Network fee (max)')).toEqual([
+        '6 ℏ (2 ℏ for each part)',
+      ]);
+    };
+
+    it('counts the fees of every part, and says that one is shown', () => {
+      const tx = long()
+        .setTransactionId(TransactionId.generate('0.0.1234'))
+        .setNodeAccountIds([new AccountId(3)])
+        .freeze();
+      const r = reviewHederaRequest('hedera_signAndExecuteTransaction', {
+        signerAccountId: SIGNER,
+        transactionList: b64(tx.toBytes()),
+      });
+      expectParts(r);
+      expect(r.reasons.join(' ')).toMatch(/Only the first part is shown/);
+      expect(value(r, 'Message (part 1 of 3)')).toHaveLength(1);
+    });
+
+    it('also before it is split, when the signer still has to do that', () => {
+      const r = review(long());
+      expectParts(r);
+      expect(r.reasons.join(' ')).not.toMatch(/Only the first part/);
+      expect(value(r, 'Message')[0]).toMatch(/3072 characters/);
+    });
+
+    it('is blocked when its parts are paid by different accounts', () => {
+      const part = payer =>
+        new TopicMessageSubmitTransaction()
+          .setTopicId('0.0.42')
+          .setMessage('hi')
+          .setTransactionId(TransactionId.generate(payer))
+          .setNodeAccountIds([new AccountId(3)])
+          .freeze();
+      const list = [part('0.0.1234'), part('0.0.77')].flatMap(
+        tx => proto.TransactionList.decode(tx.toBytes()).transactionList,
+      );
+      const r = reviewHederaRequest('hedera_signAndExecuteTransaction', {
+        signerAccountId: SIGNER,
+        transactionList: b64(
+          proto.TransactionList.encode({transactionList: list}).finish(),
+        ),
+      });
+      expect(r.blocked).toBe(true);
+      expect(r.reasons.join(' ')).toMatch(/paid by different accounts/);
+    });
+
+    it('takes the signer as the payer when the request names none', () => {
+      const r = reviewHederaRequest('hedera_signAndExecuteTransaction', {
+        signerAccountId: SIGNER,
+        transactionList: b64(long().setMessage('hi').toBytes()),
+      });
+      expect(r.level).toBe('warn');
+      expect(value(r, 'Topic fee limit')).toEqual(['5 ℏ', '7 of token 0.0.9']);
+    });
   });
 
   it('shows a topic message that is not text as hex', () => {

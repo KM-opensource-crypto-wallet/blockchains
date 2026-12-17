@@ -202,14 +202,54 @@ const describeTopicMessage = message => {
   return clip(isText ? text : toHex(bytes));
 };
 
-const reviewTopicMessage = (tx, result, raise) => {
+// How many transactions one approval sends: the SDK splits a long message (or
+// file content), and signs and sends every part. A final (frozen) transaction
+// holds its parts already, any other is split when it is signed.
+const partsOf = tx =>
+  Math.max(
+    tx._transactionIds?.list?.length || 1,
+    typeof tx.getRequiredChunks === 'function' ? tx.getRequiredChunks() : 1,
+  );
+/**
+ * The parts of one transaction are paid by one account. The SDK compares the
+ * parts in every other field; the payer is read from the first one only.
+ */
+export const getHederaMixedPayersReason = tx =>
+  new Set((tx._transactionIds?.list || []).map(id => String(id?.accountId)))
+    .size > 1
+    ? 'The parts of this request are paid by different accounts.'
+    : null;
+
+// Of a final transaction the SDK gives the text of the first part only.
+const isFirstPartOnly = (tx, parts) => parts > 1 && tx.isFrozen();
+
+// An amount that counts for each part, as what it can add up to.
+const perPart = (amount, parts, describe) =>
+  parts > 1
+    ? `${describe(BigInt(String(amount)) * BigInt(parts))} (${describe(
+        amount,
+        true,
+      )} for each part)`
+    : describe(amount);
+
+const describeHbar = sdk => tinybars =>
+  String(sdk.Hbar.fromTinybars(String(tinybars)));
+
+const reviewTopicMessage = (sdk, tx, result, raise, {parts, payer}) => {
   result.rows.push(
     {label: 'Topic', value: String(tx.topicId)},
-    {label: 'Message', value: describeTopicMessage(tx.message) || '(empty)'},
+    {
+      label: isFirstPartOnly(tx, parts)
+        ? `Message (part 1 of ${parts})`
+        : 'Message',
+      value: describeTopicMessage(tx.message) || '(empty)',
+    },
   );
   // A topic can charge for each message. The protocol: with no limit set, the
-  // sender accepts any fee.
-  const limits = tx.getCustomFeeLimits() || [];
+  // sender accepts any fee. A limit counts only for the account it names.
+  const limits = (tx.getCustomFeeLimits() || [])
+    .filter(limit => String(limit.getAccountId()) === payer)
+    .flatMap(limit => limit.getFees() || []);
   if (!limits.length) {
     result.rows.push({label: 'Topic fee limit', value: 'None'});
     raise(
@@ -218,16 +258,16 @@ const reviewTopicMessage = (tx, result, raise) => {
     );
     return;
   }
-  limits.forEach(limit => {
-    (limit.getFees() || []).forEach(fee =>
-      result.rows.push({
-        label: 'Topic fee limit',
-        value: fee.denominatingTokenId
-          ? `${fee.amount} of token ${fee.denominatingTokenId}`
-          : String(fee.hbarAmount),
-      }),
-    );
-  });
+  limits.forEach(fee =>
+    result.rows.push({
+      label: 'Topic fee limit',
+      value: fee.denominatingTokenId
+        ? perPart(fee.amount, parts, (amount, isShort) =>
+            isShort ? amount : `${amount} of token ${fee.denominatingTokenId}`,
+          )
+        : perPart(fee.hbarAmount.toTinybars(), parts, describeHbar(sdk)),
+    }),
+  );
   raise(
     'warn',
     'The topic can charge you a fee for this message, up to the limit shown.',
@@ -343,7 +383,13 @@ const KNOWN_TRANSACTION_TYPES = [
   'AccountUpdateTransaction',
 ];
 
-const reviewTransaction = (sdk, tx, result, raise, raw, tokenFees) => {
+const reviewTransaction = (
+  sdk,
+  tx,
+  result,
+  raise,
+  {raw, tokenFees, parts, payer},
+) => {
   const takeover = getHederaTakeoverReason(tx);
   if (takeover) {
     result.blocked = true;
@@ -392,7 +438,13 @@ const reviewTransaction = (sdk, tx, result, raise, raw, tokenFees) => {
   } else if (tx instanceof sdk.ScheduleCreateTransaction) {
     const scheduled = scheduledTransactionOf(tx);
     if (scheduled && !(scheduled instanceof sdk.ScheduleCreateTransaction)) {
-      reviewTransaction(sdk, scheduled, result, raise, raw, tokenFees);
+      reviewTransaction(sdk, scheduled, result, raise, {
+        raw,
+        tokenFees,
+        parts: 1,
+        // Pays when it runs: the account named for it, or else the creator.
+        payer: tx.payerAccountId ? String(tx.payerAccountId) : payer,
+      });
     }
     raise(
       'danger',
@@ -446,7 +498,7 @@ const reviewTransaction = (sdk, tx, result, raise, raw, tokenFees) => {
     }
     reviewTokenFees(sdk, movedTokensOf(tx), tokenFees, {result, raise});
   } else if (tx instanceof sdk.TopicMessageSubmitTransaction) {
-    reviewTopicMessage(tx, result, raise);
+    reviewTopicMessage(sdk, tx, result, raise, {parts, payer});
   } else if (tx instanceof sdk.AccountUpdateTransaction) {
     reviewAccountUpdate(tx, raw, result, raise);
   } else {
@@ -483,21 +535,39 @@ export const reviewHederaRequest = (method, params, decoded) => {
   try {
     const sdk = require('@hiero-ledger/sdk');
     const tx = sdk.Transaction.fromBytes(fromBase64(params.transactionList));
-    reviewTransaction(
-      sdk,
-      tx,
-      result,
-      raise,
-      rawAccountUpdateOf(tx),
-      decoded?.tokenFees,
-    );
+    const mixedPayers = getHederaMixedPayersReason(tx);
+    if (mixedPayers) {
+      result.blocked = true;
+      raise('danger', mixedPayers);
+    }
+    const parts = partsOf(tx);
+    if (parts > 1) {
+      result.rows.push({label: 'Sent in', value: `${parts} parts`});
+      raise(
+        'danger',
+        `This is sent as ${parts} transactions with one approval, each with its own fees.${
+          isFirstPartOnly(tx, parts) ? ' Only the first part is shown.' : ''
+        }`,
+      );
+    }
+    reviewTransaction(sdk, tx, result, raise, {
+      raw: rawAccountUpdateOf(tx),
+      tokenFees: decoded?.tokenFees,
+      parts,
+      // Without an id of its own the signer becomes the payer.
+      payer: String(tx.transactionId?.accountId ?? signerOf(params)),
+    });
     if (tx.transactionMemo) {
       result.rows.push({label: 'Memo', value: clip(tx.transactionMemo)});
     }
     if (tx.maxTransactionFee) {
       result.rows.push({
         label: 'Network fee (max)',
-        value: String(tx.maxTransactionFee),
+        value: perPart(
+          tx.maxTransactionFee.toTinybars(),
+          parts,
+          describeHbar(sdk),
+        ),
       });
     }
   } catch (e) {

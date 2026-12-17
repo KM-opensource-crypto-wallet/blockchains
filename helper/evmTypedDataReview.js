@@ -351,7 +351,8 @@ const readSwapOrder = (primaryType, message) => {
       buyToken: message.buyToken,
       buyAmount: message.buyAmount,
       validTo: message.validTo,
-      isFilledInParts: message.partiallyFillable === true,
+      // Like the signer, which reads every value but an empty one as yes.
+      isFilledInParts: !!message.partiallyFillable,
     };
   }
   return null;
@@ -411,7 +412,11 @@ const reviewSwapOrder = (order, walletAddress, {result, raise}) => {
   }
 };
 
-const reviewSafeTransaction = (message, domain, {result, raise}) => {
+const reviewSafeTransaction = (
+  message,
+  domain,
+  {result, raise, knownTokens},
+) => {
   result.kind = 'safeTransaction';
   const safe = String(domain.verifyingContract);
   const data = message.data === undefined ? '0x' : String(message.data);
@@ -435,6 +440,7 @@ const reviewSafeTransaction = (message, domain, {result, raise}) => {
   const call = classifyEvmTxRisk({
     tx: {from: safe, to: String(message.to), data, value: '0x0'},
     decoded,
+    knownTokens,
   });
   if (decoded.kind === 'decoded') {
     result.rows.push(
@@ -473,7 +479,7 @@ const reviewSafeTransaction = (message, domain, {result, raise}) => {
 
 export const reviewEvmTypedData = (
   signTypeData,
-  {chainId, walletAddress} = {},
+  {chainId, walletAddress, knownTokens} = {},
 ) => {
   const result = {level: 'none', kind: 'typedData', reasons: [], rows: []};
   const raise = (level, reason) => {
@@ -712,7 +718,7 @@ export const reviewEvmTypedData = (
       );
     }
   } else if (primaryType === 'SafeTx') {
-    reviewSafeTransaction(message, domain, {result, raise});
+    reviewSafeTransaction(message, domain, {result, raise, knownTokens});
   } else if (swapOrder) {
     reviewSwapOrder(swapOrder, walletAddress, {result, raise});
   } else {

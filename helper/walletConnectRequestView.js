@@ -712,11 +712,16 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
       });
     }
     if (amount !== undefined) {
-      const label =
-        id !== undefined || chain.tokenInfo(tx.to).verified
-          ? 'Amount'
-          : AMOUNT_OR_TOKEN_ID;
-      rows.push({key: 'amount', label, kind: 'text', value: String(amount)});
+      rows.push(
+        id === undefined
+          ? tokenAmountRow(amount, chain.tokenInfo(tx.to))
+          : {
+              key: 'amount',
+              label: 'Amount',
+              kind: 'text',
+              value: String(amount),
+            },
+      );
     }
     // Moving tokens out of another account that approved this one.
     if (
@@ -781,7 +786,10 @@ const typedDataToken = signTypeData => {
   if (!parsed || parsed.version !== 'V4') {
     return null;
   }
-  const {domain = {}, message = {}, primaryType} = parsed.data;
+  const {primaryType} = parsed.data;
+  // A site can also send null for these.
+  const domain = parsed.data.domain || {};
+  const message = parsed.data.message || {};
   switch (primaryType) {
     case 'Permit':
     case 'TransferWithAuthorization':
@@ -1070,6 +1078,24 @@ export const getWalletConnectNetworkFeeGate = input => {
   }
   return {pending: false, blocked: !!problem};
 };
+
+/**
+ * What an "I understand" tick stands for. A warning can come later (the fee
+ * check, a token's fee) or change (an edited amount); the tick then no longer
+ * counts, because its key is another one.
+ */
+export const getWalletConnectWarningKey = ({
+  evmReview,
+  batchReview,
+  requestReview,
+  networkFeeGate,
+}) =>
+  JSON.stringify([
+    evmReview?.risk?.reasons,
+    batchReview?.calls?.map(call => call.risk.reasons),
+    requestReview?.reasons,
+    !!networkFeeGate?.needsAcknowledgement,
+  ]);
 
 const view = (state, native, note, problem = null) => ({
   state,

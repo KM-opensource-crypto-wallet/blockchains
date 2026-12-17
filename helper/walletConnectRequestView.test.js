@@ -9,6 +9,7 @@ import {ethers} from 'ethers';
 import {
   buildWalletConnectRequestView,
   getWalletConnectNetworkFeeGate,
+  getWalletConnectWarningKey,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectRequestView';
 import {
   getKnownTokenContracts,
@@ -404,6 +405,21 @@ describe('details', () => {
       'Network',
     ]);
     expect(find(view.details.first, 'Amount / Token ID').value).toBe('42');
+  });
+
+  it('shows a token moved with transferFrom in whole units', () => {
+    const token = new ethers.Interface([
+      'function transferFrom(address from, address to, uint256 value)',
+    ]);
+    const view = txView({
+      to: USDT,
+      data: token.encodeFunctionData('transferFrom', [
+        FROM,
+        TO,
+        1500000000000000000n,
+      ]),
+    });
+    expect(find(view.details.first, 'Amount').value).toBe('1.5 USDT');
   });
 
   it('shows the id and amount of an ERC-1155 transfer', () => {
@@ -2100,5 +2116,53 @@ describe('a preview that fails', () => {
       fiat: '$700.00',
       verified: true,
     });
+  });
+});
+
+describe('typed data without a domain or message', () => {
+  it.each([
+    ['Permit', {domain: null}],
+    ['TransferWithAuthorization', {domain: null}],
+    ['PermitSingle', {message: null}],
+  ])('still builds the screen for %s', (primaryType, missing) => {
+    const signTypeData = JSON.stringify({
+      types: {EIP712Domain: [], [primaryType]: []},
+      primaryType,
+      domain: {},
+      message: {},
+      ...missing,
+    });
+    expect(() => typedView(signTypeData)).not.toThrow();
+  });
+});
+
+describe('getWalletConnectWarningKey', () => {
+  const one = {requestReview: {reasons: ['Could not check the fee.']}};
+  it('stays the same while the warning does', () => {
+    expect(getWalletConnectWarningKey(one)).toBe(
+      getWalletConnectWarningKey({
+        requestReview: {reasons: [...one.requestReview.reasons], rows: [1]},
+      }),
+    );
+  });
+
+  it.each([
+    ['another reason', {requestReview: {reasons: ['It charges a fee.']}}],
+    [
+      'a warning of the fee check',
+      {...one, evmReview: {risk: {reasons: ['x']}}},
+    ],
+    [
+      'a warning of a call in a batch',
+      {...one, batchReview: {calls: [{risk: {reasons: ['x']}}]}},
+    ],
+    [
+      'a balance that is too low',
+      {...one, networkFeeGate: {needsAcknowledgement: true}},
+    ],
+  ])('changes with %s', (_name, next) => {
+    expect(getWalletConnectWarningKey(next)).not.toBe(
+      getWalletConnectWarningKey(one),
+    );
   });
 });

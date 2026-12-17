@@ -1,4 +1,4 @@
-import {safeJsonParse, safeJsonStringify} from '@walletconnect/safe-json';
+import {safeJsonStringify} from '@walletconnect/safe-json';
 import {captureError} from 'services/logger';
 
 /*
@@ -28,6 +28,21 @@ const isLegacyKey = key =>
 
 const asText = value =>
   typeof value === 'string' ? value : safeJsonStringify(value);
+
+// Plain JSON, plus the "123n" safeJsonStringify writes for a BigInt. Not the
+// reader that comes with it: that one can change long numbers inside texts, so
+// an entry would not read back as it was written.
+const fromText = text => {
+  try {
+    return JSON.parse(text, (_key, value) =>
+      typeof value === 'string' && /^\d+n$/.test(value)
+        ? BigInt(value.slice(0, -1))
+        : value,
+    );
+  } catch (e) {
+    return text;
+  }
+};
 
 const report = (error, op) =>
   captureError(error, {
@@ -97,9 +112,7 @@ export const openWalletConnectStore = async ({
   const nameOf = key => WALLET_CONNECT_PREFIX + normalizeKey(key);
   const getItem = async key => {
     const text = await store.get(nameOf(key));
-    return text === null || text === undefined
-      ? undefined
-      : safeJsonParse(text);
+    return text === null || text === undefined ? undefined : fromText(text);
   };
   const getKeys = async () =>
     (await store.keys())

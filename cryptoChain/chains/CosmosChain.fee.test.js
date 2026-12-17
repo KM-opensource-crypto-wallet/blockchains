@@ -86,6 +86,21 @@ describe('CosmosChain.getEstimateFee', () => {
     expect((await estimate()).gasFee.amount[0].amount).toBe('1121');
   });
 
+  it('follows the live price while the network is busy', async () => {
+    mockFetch.mockImplementation(async url =>
+      url.includes('/feemarket/')
+        ? {
+            prices: [
+              {denom: 'ibc/27', amount: '1'},
+              {denom: 'uatom', amount: '0.02'},
+            ],
+          }
+        : {minimum_gas_price: '0.005uatom'},
+    );
+    // 112002 gas × 0.02 × 1.1 = 2464.044 → 2465 uatom.
+    expect((await estimate()).gasFee.amount[0].amount).toBe('2465');
+  });
+
   it.each([
     ['cannot be reached', () => mockFetch.mockRejectedValue(new Error('x'))],
     ['gives no price', () => mockFetch.mockResolvedValue({})],

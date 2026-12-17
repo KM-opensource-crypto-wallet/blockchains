@@ -49,11 +49,19 @@ const withTimeout = promise => {
  * @param rows what fetchTransactionDetails answered: {txid, vout, value,
  *   scriptpubkey} and / or the previous transaction's bytes (`txhash`, or
  *   `prevtx` next to a scriptpubkey)
- * @param fetchRawTx async txid → hex, for segwit coins without bytes
+ * @param fetchRawTx async txid → hex, for coins without bytes
+ * @param isEstimate only a fee is worked out: fetch no more than the coins
+ *   that got no answer at all (some servers answer once per transaction, also
+ *   when two of its coins are spent)
  * @returns {Promise<object[]>} each requested coin with its checked `value`
  *   and what its input needs: `scriptpubkey` (segwit) or `txhash` (legacy)
  */
-export const provePrevouts = async ({requested, rows, fetchRawTx}) => {
+export const provePrevouts = async ({
+  requested,
+  rows,
+  fetchRawTx,
+  isEstimate = false,
+}) => {
   const list = Array.isArray(rows) ? rows.filter(Boolean) : [];
   const rawById = new Map();
   const addRaw = hex => {
@@ -76,7 +84,7 @@ export const provePrevouts = async ({requested, rows, fetchRawTx}) => {
   if (fetchRawTx) {
     const unproven = new Set(
       requested
-        .filter(coin => !rawById.has(coin.txid) && rowOf(coin))
+        .filter(coin => !rawById.has(coin.txid) && !(isEstimate && rowOf(coin)))
         .map(coin => coin.txid),
     );
     await Promise.all(

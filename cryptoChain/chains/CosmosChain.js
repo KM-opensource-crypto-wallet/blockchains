@@ -19,6 +19,8 @@ import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 // Price of one unit of gas in uatom, used when the node does not say its own.
 const DEFAULT_GAS_PRICE = '0.005';
 const GAS_MARGIN = 1.4;
+// On top of the live price, which can go up a little before the payment is in.
+const LIVE_PRICE_MARGIN = 1.1;
 
 // The lowest gas price the node accepts ("0.005000000000000000uatom").
 const getMinimumGasPrice = async () => {
@@ -35,6 +37,34 @@ const getMinimumGasPrice = async () => {
     console.error('error in get cosmos gas price', e);
     return DEFAULT_GAS_PRICE;
   }
+};
+
+// The price the network asks right now; it goes up while blocks are full. Null
+// when the node does not say.
+const getLiveGasPrice = async () => {
+  try {
+    const {prices} =
+      (await fetchRequest(
+        `${getRPCUrl('cosmos_rest')}/feemarket/v1/gas_prices`,
+      )) || {};
+    const price = Array.isArray(prices)
+      ? prices.find(item => item?.denom === 'uatom')?.amount
+      : null;
+    return Number(price) > 0 ? price : null;
+  } catch (e) {
+    console.error('error in get live cosmos gas price', e);
+    return null;
+  }
+};
+
+const getGasPrice = async () => {
+  const [minimum, live] = await Promise.all([
+    getMinimumGasPrice(),
+    getLiveGasPrice(),
+  ]);
+  return live && new BigNumber(live).gt(minimum)
+    ? new BigNumber(live).multipliedBy(LIVE_PRICE_MARGIN)
+    : minimum;
 };
 
 export const CosmosChain = () => {
@@ -110,7 +140,7 @@ export const CosmosChain = () => {
         };
         const [estimateGas, gasPrice] = await Promise.all([
           client.simulate(firstAccount.address, [msgAny], null),
-          getMinimumGasPrice(),
+          getGasPrice(),
         ]);
         const gas = new BigNumber(estimateGas)
           .multipliedBy(GAS_MARGIN)

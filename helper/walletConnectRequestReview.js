@@ -8,8 +8,9 @@
  * The request is {method, chainId, signTypeData, walletAddress} plus, for the
  * reviews that use them, `verifyContext` and `peerUrl` (the site a signature
  * is bound to), `decoded` (what fetchWalletConnectDecodedRequest read over
- * the network; undefined until it answers) and `bitcoinAddresses` (bip122:
- * getBitcoinAccountAddresses, the connected address first).
+ * the network; undefined until it answers), `knownTokens` (EVM:
+ * getKnownTokenContracts of the signing wallet) and `bitcoinAddresses`
+ * (bip122: getBitcoinAccountAddresses, the connected address first).
  */
 import {reviewEvmTypedData} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
@@ -39,13 +40,13 @@ const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
     ? [{address: walletAddress}]
     : [];
 
+const reviewTypedData = ({signTypeData, chainId, walletAddress, knownTokens}) =>
+  reviewEvmTypedData(signTypeData, {chainId, walletAddress, knownTokens});
+
 const REVIEWERS = {
-  eth_signTypedData: ({signTypeData, chainId, walletAddress}) =>
-    reviewEvmTypedData(signTypeData, {chainId, walletAddress}),
-  eth_signTypedData_v3: ({signTypeData, chainId, walletAddress}) =>
-    reviewEvmTypedData(signTypeData, {chainId, walletAddress}),
-  eth_signTypedData_v4: ({signTypeData, chainId, walletAddress}) =>
-    reviewEvmTypedData(signTypeData, {chainId, walletAddress}),
+  eth_signTypedData: reviewTypedData,
+  eth_signTypedData_v3: reviewTypedData,
+  eth_signTypedData_v4: reviewTypedData,
   signPsbt: request =>
     reviewPsbt(request.signTypeData, {
       chainId: request.chainId,

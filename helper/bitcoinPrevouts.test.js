@@ -66,6 +66,39 @@ describe('provePrevouts', () => {
     ).rejects.toThrow(PREVOUT_VALUE_MISMATCH_MESSAGE);
   });
 
+  it('asks for the transaction of a coin that got no answer of its own', async () => {
+    // Some servers answer once per transaction, also when two of its coins
+    // are spent.
+    const fetchRawTx = jest.fn(async () => A.hex);
+    const request = {
+      requested: [
+        {txid: A.txid, vout: 0, value: 1000},
+        {txid: A.txid, vout: 1, value: 2000},
+      ],
+      rows: [{txid: A.txid, vout: 0, value: 1000, scriptpubkey: script}],
+      fetchRawTx,
+      isEstimate: true,
+    };
+    const coins = await provePrevouts(request);
+    expect(coins.map(coin => coin.value)).toEqual([1000, 2000]);
+    expect(coins[1].txhash).toBe(A.hex);
+    expect(fetchRawTx).toHaveBeenCalledTimes(1);
+  });
+
+  it('only fetches what is missing while a fee is worked out', async () => {
+    const fetchRawTx = jest.fn(async () => A.hex);
+    const answered = {
+      requested: [{txid: A.txid, vout: 0, value: 1000}],
+      rows: [{txid: A.txid, vout: 0, value: 1000, scriptpubkey: script}],
+      fetchRawTx,
+      isEstimate: true,
+    };
+    await provePrevouts(answered);
+    expect(fetchRawTx).not.toHaveBeenCalled();
+    await provePrevouts({...answered, rows: []});
+    expect(fetchRawTx).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ['nothing came back', []],
     ['the answer is not a list', undefined],

@@ -18,6 +18,7 @@ import {
   Query,
   ScheduleCreateTransaction,
   Status,
+  TopicMessageSubmitTransaction,
   Transaction,
   TransactionId,
   TransactionResponse,
@@ -258,6 +259,33 @@ describe('hedera_signAndExecuteTransaction → sendRawTransaction', () => {
         privateKey,
       }),
     ).rejects.toThrow(/key that controls/);
+    expect(executeSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a message whose parts are paid by different accounts', async () => {
+    executeSpy.mockImplementation(async () => {
+      throw new Error('must not execute');
+    });
+    const list = [ACCOUNT_ID, '0.0.77'].flatMap(payer => {
+      const part = new TopicMessageSubmitTransaction()
+        .setTopicId('0.0.42')
+        .setMessage('hi')
+        .setTransactionId(TransactionId.generate(payer))
+        .setNodeAccountIds([new AccountId(3)])
+        .freeze();
+      return proto.TransactionList.decode(part.toBytes()).transactionList;
+    });
+    await expect(
+      HederaChain().sendRawTransaction({
+        signTypeData: {
+          signerAccountId: SIGNER,
+          transactionList: b64(
+            proto.TransactionList.encode({transactionList: list}).finish(),
+          ),
+        },
+        privateKey,
+      }),
+    ).rejects.toThrow(/paid by different accounts/);
     expect(executeSpy).not.toHaveBeenCalled();
   });
 
