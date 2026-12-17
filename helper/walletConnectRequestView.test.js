@@ -179,9 +179,7 @@ describe('title', () => {
     );
     expect(view.title).toBe('Sign order');
     expect(find(view.details.first, 'You give').value).toBe('5 USDT');
-    expect(find(view.details.first, 'You get at least').value).toBe(
-      `700 of ${FAKE}`,
-    );
+    expect(find(view.details.first, 'You get').value).toBe(`700 of ${FAKE}`);
   });
 
   it('names typed data, messages and batches', () => {

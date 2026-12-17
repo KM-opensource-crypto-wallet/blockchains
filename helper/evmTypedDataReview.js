@@ -309,18 +309,22 @@ const tokenAmountRow = (label, token, value) => {
   };
 };
 
-// 1inch `makerTraits`: the order is filled whole or not at all.
+// 1inch `makerTraits` (v4): the order is filled whole or not at all; it has an
+// extension, which can hold a contract that decides the amounts.
 const NO_PARTIAL_FILLS = 2n ** 255n;
+const HAS_EXTENSION = 2n ** 249n;
 
 // A swap order another service fills later: {maker, receiver, sellToken,
-// sellAmount, buyToken, buyAmount, validTo, isFilledInParts}, or null when it
-// is not one.
+// sellAmount, buyToken, buyAmount, validTo, isFilledInParts, canAmountChange},
+// or null when it is not one.
 const readSwapOrder = (primaryType, message) => {
   if (primaryType !== 'Order') {
     return null;
   }
   // 1inch limit orders (every version).
   if (hasOwn(message, 'makerAsset') && hasOwn(message, 'takerAsset')) {
+    // Null before v4, where a contract could always decide the amounts.
+    const traits = readAmount(message.makerTraits);
     return {
       maker: message.maker,
       receiver: message.receiver,
@@ -328,9 +332,8 @@ const readSwapOrder = (primaryType, message) => {
       sellAmount: message.makingAmount ?? message.makerAmount,
       buyToken: message.takerAsset,
       buyAmount: message.takingAmount ?? message.takerAmount,
-      isFilledInParts:
-        hasOwn(message, 'makerTraits') &&
-        !((readAmount(message.makerTraits) ?? 0n) & NO_PARTIAL_FILLS),
+      isFilledInParts: traits !== null && !(traits & NO_PARTIAL_FILLS),
+      canAmountChange: traits === null || !!(traits & HAS_EXTENSION),
     };
   }
   // CoW Protocol, and others with the same fields.
@@ -367,14 +370,21 @@ const reviewSwapOrder = (order, walletAddress, {result, raise}) => {
   }
   result.rows.push(
     tokenAmountRow('You give', order.sellToken, order.sellAmount),
-    tokenAmountRow('You get at least', order.buyToken, order.buyAmount),
-    ...(order.isFilledInParts
+    tokenAmountRow(
+      order.canAmountChange ? 'You get' : 'You get at least',
+      order.buyToken,
+      order.buyAmount,
+    ),
+    ...(order.canAmountChange
       ? [
           {
-            label: 'Can be filled in parts',
-            value: 'Yes, each part at this price or better',
+            label: 'What you get can change',
+            value: 'Yes, a contract can decide the final amount',
           },
         ]
+      : []),
+    ...(order.isFilledInParts
+      ? [{label: 'Can be filled in parts', value: 'Yes'}]
       : []),
     {
       label: 'Paid to',

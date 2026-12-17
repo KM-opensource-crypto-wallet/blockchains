@@ -22,7 +22,8 @@ import {toDirection} from 'dok-wallet-blockchain-networks/helper';
  * only after the backend confirmed the move, so a failed move changes nothing
  * and is tried again at the next start or alert action.
  */
-let moveInFlight = null;
+// The move, or a reset, that is running: only one at a time.
+let ownerChange = null;
 // Alert writes still on their way under the install id. The move waits for
 // them, so it never leaves one behind.
 const installIdWrites = new Set();
@@ -61,14 +62,14 @@ const moveAlerts = async (dispatch, getState) => {
 /** @returns the id to use for an alert call; never throws. */
 const resolveAlertUserId = async ({dispatch, getState}) => {
   if (!getState().notificationAlerts?.isAlertOwnerReady) {
-    moveInFlight =
-      moveInFlight ||
+    ownerChange =
+      ownerChange ||
       moveAlerts(dispatch, getState)
         .catch(err => console.warn('moveAlerts failed:', err?.message))
         .finally(() => {
-          moveInFlight = null;
+          ownerChange = null;
         });
-    await moveInFlight;
+    await ownerChange;
   }
   const {alertOwnerId, isAlertOwnerReady} = getState().notificationAlerts || {};
   return isAlertOwnerReady && alertOwnerId
@@ -280,6 +281,16 @@ export const deleteAlertsForWalletThunk = createAsyncThunk(
   },
 );
 
+const deleteAllAlerts = async getState => {
+  await Promise.allSettled([...installIdWrites]);
+  const {alertOwnerId, isAlertOwnerReady} = getState().notificationAlerts || {};
+  const userIds = [
+    alertOwnerId,
+    isAlertOwnerReady ? null : getMasterClientId(getState()),
+  ].filter(Boolean);
+  return Promise.all(userIds.map(userId => deleteSubscriptionsBulk({userId})));
+};
+
 /**
  * Delete ALL of the user's subscriptions and clear local alerts. Used when
  * the whole account/wallet set is reset. Until the move to the private owner
@@ -288,19 +299,18 @@ export const deleteAlertsForWalletThunk = createAsyncThunk(
 export const deleteAlertsForUserThunk = createAsyncThunk(
   'notificationAlerts/deleteAlertsForUser',
   async (_, {getState, rejectWithValue}) => {
-    // A move on its way could carry the alerts from one id to the other
-    // between the two deletes.
-    await moveInFlight;
-    const {alertOwnerId, isAlertOwnerReady} =
-      getState().notificationAlerts || {};
-    const userIds = [
-      alertOwnerId,
-      isAlertOwnerReady ? null : getMasterClientId(getState()),
-    ].filter(Boolean);
+    // A move during the deletes could carry the alerts past them.
+    while (ownerChange) {
+      await ownerChange;
+    }
+    const reset = deleteAllAlerts(getState);
+    ownerChange = reset
+      .catch(() => {})
+      .finally(() => {
+        ownerChange = null;
+      });
     try {
-      const results = await Promise.all(
-        userIds.map(userId => deleteSubscriptionsBulk({userId})),
-      );
+      const results = await reset;
       return {
         deletedCount: results.reduce(
           (sum, result) => sum + (result?.data?.deletedCount ?? 0),

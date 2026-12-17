@@ -225,9 +225,24 @@ describe('reviewEvmTypedData', () => {
     it('says when an order can be filled in parts', () => {
       const parts = message => row(review(message), 'Can be filled in parts');
       expect(parts(cow)).toBeUndefined();
-      expect(parts({...cow, partiallyFillable: true})).toMatch(/^Yes/);
+      expect(parts({...cow, partiallyFillable: true})).toBe('Yes');
       expect(parts(oneInch)).toBeUndefined();
-      expect(parts({...oneInch, makerTraits: '0'})).toMatch(/^Yes/);
+      expect(parts({...oneInch, makerTraits: '0'})).toBe('Yes');
+    });
+
+    it('does not promise an amount a contract can change', () => {
+      const changed = {
+        ...oneInch,
+        makerTraits: (2n ** 255n + 2n ** 249n).toString(),
+      };
+      const {makerTraits, ...older} = oneInch;
+      [changed, older].forEach(message => {
+        const result = review(message);
+        expect(row(result, 'You get at least')).toBeUndefined();
+        expect(row(result, 'You get')).toBe(`2000 of ${SPENDER}`);
+        expect(row(result, 'What you get can change')).toMatch(/^Yes/);
+      });
+      expect(row(review(oneInch), 'What you get can change')).toBeUndefined();
     });
 
     it('shows a CoW order with its fee and end time', () => {

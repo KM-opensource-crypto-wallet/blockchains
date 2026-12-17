@@ -187,6 +187,31 @@ describe('alert owner id', () => {
     ).toEqual([ownerOf(store).alertOwnerId]);
   });
 
+  it('no move starts while a reset is deleting', async () => {
+    const rows = useBackend({alerts: ['a']});
+    let finish;
+    api.deleteSubscriptionsBulk.mockImplementationOnce(
+      ({userId}) =>
+        new Promise(resolve => {
+          finish = () => {
+            const left = rows.filter(item => item.userId !== userId);
+            rows.splice(0, rows.length, ...left);
+            resolve({data: {deletedCount: 1}});
+          };
+        }),
+    );
+    const store = newStore();
+    const reset = store.dispatch(deleteAlertsForUserThunk());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const move = store.dispatch(ensureAlertOwner());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(api.getSubscriptionsByUser).not.toHaveBeenCalled();
+
+    finish();
+    await Promise.all([reset, move]);
+    expect(rows).toEqual([]);
+  });
+
   it('a reset clears both ids until the move is confirmed', async () => {
     useBackend({alerts: ['a'], canMove: false});
     const store = newStore();
