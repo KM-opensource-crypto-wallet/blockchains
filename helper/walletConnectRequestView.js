@@ -596,9 +596,11 @@ const tokenRow = (contract, chain) => {
   };
 };
 
-const amountRow = (raw, info) => {
+// Only an approval can be "Unlimited"; a transfer (`isTransfer`) moves exactly
+// the number it names, which for an NFT is often a very large ID.
+const amountRow = (raw, info, isTransfer = false) => {
   const amount = toBigInt(raw);
-  if (amount === null || amount >= UNLIMITED) {
+  if (amount === null || (!isTransfer && amount >= UNLIMITED)) {
     return {
       key: 'amount',
       label: 'Amount',
@@ -619,8 +621,8 @@ const amountRow = (raw, info) => {
 
 // The number of an approve / transfer. ERC-20 and ERC-721 share both calls, so
 // for a contract that is not known to be a token it can be an NFT's ID.
-const tokenAmountRow = (raw, info) => {
-  const row = amountRow(raw, info);
+const tokenAmountRow = (raw, info, isTransfer) => {
+  const row = amountRow(raw, info, isTransfer);
   if (info.verified || Number.isInteger(info.decimals)) {
     return row;
   }
@@ -691,7 +693,7 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     const info = chain.tokenInfo(tx.to);
     rows.push(addressRow('to', 'To', arg(args, '_to', 'to')));
     rows.push(tokenRow(tx.to, chain));
-    rows.push(tokenAmountRow(arg(args, '_value'), info));
+    rows.push(tokenAmountRow(arg(args, '_value'), info, true));
     consumed.add('To').add('Amount').add(AMOUNT_OR_TOKEN_ID);
     balanceOf = info;
   } else if (kind === 'tokenTransfer') {
@@ -714,7 +716,7 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     if (amount !== undefined) {
       rows.push(
         id === undefined
-          ? tokenAmountRow(amount, chain.tokenInfo(tx.to))
+          ? tokenAmountRow(amount, chain.tokenInfo(tx.to), true)
           : {
               key: 'amount',
               label: 'Amount',
@@ -1056,7 +1058,7 @@ const BALANCE_PROBLEM = BITCOIN_FEE_PROBLEMS.BALANCE;
  * limit / on Tron, the fee limit is too low). When the wallet cannot pay for
  * a request it only signs, `needsAcknowledgement` (the "I understand" tick)
  * instead: nothing is charged unless the site sends it. A fee that could not
- * be worked out blocks nothing. `input` is the view's input (method, requestId,
+ * be worked out blocks nothing; on Tron it adds a `warning`. `input` is the view's input (method, requestId,
  * networkFee; evmReview and customFee for EVM).
  */
 export const getWalletConnectNetworkFeeGate = input => {
@@ -1069,7 +1071,11 @@ export const getWalletConnectNetworkFeeGate = input => {
     return {pending: true, blocked: false};
   }
   if (answer.state !== 'ready' || !answer.fee) {
-    return {pending: false, blocked: false};
+    return {
+      pending: false,
+      blocked: false,
+      ...(chain === 'tron' && {warning: TRON_FEE_UNKNOWN_REASON}),
+    };
   }
   const problem =
     chain === 'evm' ? evmFeeOf(input, answer)?.problem : answer.fee.problem;
@@ -1095,6 +1101,7 @@ export const getWalletConnectWarningKey = ({
     batchReview?.calls?.map(call => call.risk.reasons),
     requestReview?.reasons,
     !!networkFeeGate?.needsAcknowledgement,
+    networkFeeGate?.warning,
   ]);
 
 const view = (state, native, note, problem = null) => ({

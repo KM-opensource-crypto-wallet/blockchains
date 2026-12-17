@@ -422,6 +422,21 @@ describe('details', () => {
     expect(find(view.details.first, 'Amount').value).toBe('1.5 USDT');
   });
 
+  it.each([
+    ['transferFrom', [FROM, TO, 2n ** 200n + 1n]],
+    ['transfer', [TO, 2n ** 200n + 1n]],
+  ])('shows the full number of a large %s, never "Unlimited"', (name, args) => {
+    const nft = new ethers.Interface([
+      'function transferFrom(address from, address to, uint256 tokenId)',
+      'function transfer(address to, uint256 tokenId)',
+    ]);
+    const view = txView({to: FAKE, data: nft.encodeFunctionData(name, args)});
+    expect(find(view.details.first, 'Amount / Token ID')).toMatchObject({
+      value: String(2n ** 200n + 1n),
+      danger: false,
+    });
+  });
+
   it('shows the id and amount of an ERC-1155 transfer', () => {
     const multi = new ethers.Interface([
       'function safeTransferFrom(address from, address to, uint256 id, uint256 amount, bytes data)',
@@ -1591,6 +1606,7 @@ describe('Tron network fee', () => {
     expect(gate({requestId: 7, state: 'failed', fee: null})).toEqual({
       pending: false,
       blocked: false,
+      warning: expect.stringContaining('could not be worked out'),
     });
     expect(
       getWalletConnectNetworkFeeGate({
@@ -2148,6 +2164,17 @@ describe('getWalletConnectWarningKey', () => {
 
   it.each([
     ['another reason', {requestReview: {reasons: ['It charges a fee.']}}],
+    [
+      'a Tron fee that could not be worked out',
+      {
+        ...one,
+        networkFeeGate: getWalletConnectNetworkFeeGate({
+          method: 'tron_signTransaction',
+          requestId: 1,
+          networkFee: {requestId: 1, state: 'unavailable'},
+        }),
+      },
+    ],
     [
       'a warning of the fee check',
       {...one, evmReview: {risk: {reasons: ['x']}}},
