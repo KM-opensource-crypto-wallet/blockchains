@@ -322,7 +322,9 @@ describe('reviewSolanaRequest', () => {
         null,
       ),
     ]);
-    expect(reviewSolanaRequest({transaction: tx}, WALLET).blocked).toBe(false);
+    const r = reviewSolanaRequest({transaction: tx}, WALLET);
+    expect(r.blocked).toBe(false);
+    expect(row(r, 'New holder')).toBe('The owner of the token account');
     expect(getSolanaTakeoverReason(tx, WALLET)).toBeNull();
   });
 

@@ -17,6 +17,7 @@ import dayjs from 'dayjs';
 import trc20Abi from 'dok-wallet-blockchain-networks/abis/trc20.json';
 import {
   getTronHiddenCallReason,
+  getTronOldFreezeReason,
   getTronOtherOwnerReason,
   getTronTakeoverReason,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
@@ -27,11 +28,12 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 
 // WalletConnect: a transaction of another account, one that hands the account
-// to other keys, or whose contract call the screen cannot show, is never
-// signed, whatever the dApp sends.
+// to other keys, one Tron no longer accepts, or whose contract call the screen
+// cannot show, is never signed, whatever the dApp sends.
 const refuseUnsafeTron = (transaction, walletAddress) => {
   const reason =
     getTronTakeoverReason(transaction) ||
+    getTronOldFreezeReason(transaction) ||
     getTronHiddenCallReason(transaction) ||
     getTronOtherOwnerReason(transaction, walletAddress || 'unknown');
   if (reason) {

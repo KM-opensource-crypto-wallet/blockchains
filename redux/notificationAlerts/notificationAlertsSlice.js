@@ -23,6 +23,9 @@ import {toDirection} from 'dok-wallet-blockchain-networks/helper';
  * and is tried again at the next start or alert action.
  */
 let moveInFlight = null;
+// Alert writes still on their way under the install id. The move waits for
+// them, so it never leaves one behind.
+const installIdWrites = new Set();
 
 const moveAlerts = async (dispatch, getState) => {
   const installId = getMasterClientId(getState());
@@ -35,20 +38,23 @@ const moveAlerts = async (dispatch, getState) => {
     dispatch(setAlertOwnerId(v4()));
   }
   const alertOwnerId = getState().notificationAlerts?.alertOwnerId;
-  const subs = (await getSubscriptionsByUser(installId))?.data;
-  if (!Array.isArray(subs)) {
-    throw new Error('The alerts could not be read');
-  }
-  if (subs.length) {
-    // One call moves every alert of this install.
-    const moved = await updateSubscription(subs[0]._id, {
-      userId: installId,
-      newUserId: alertOwnerId,
-    });
-    if (moved?.data?.userId !== alertOwnerId) {
-      throw new Error('The backend did not confirm the move');
+  do {
+    await Promise.allSettled([...installIdWrites]);
+    const subs = (await getSubscriptionsByUser(installId))?.data;
+    if (!Array.isArray(subs)) {
+      throw new Error('The alerts could not be read');
     }
-  }
+    if (subs.length) {
+      // One call moves every alert of this install.
+      const moved = await updateSubscription(subs[0]._id, {
+        userId: installId,
+        newUserId: alertOwnerId,
+      });
+      if (moved?.data?.userId !== alertOwnerId) {
+        throw new Error('The backend did not confirm the move');
+      }
+    }
+  } while (installIdWrites.size);
   dispatch(setAlertOwnerReady());
 };
 
@@ -70,6 +76,21 @@ const resolveAlertUserId = async ({dispatch, getState}) => {
     : getMasterClientId(getState());
 };
 
+/** Runs `write(userId)`; one under the install id holds the move back. */
+const writeAlert = async (thunkAPI, write) => {
+  const userId = await resolveAlertUserId(thunkAPI);
+  const request = write(userId);
+  if (userId !== getMasterClientId(thunkAPI.getState())) {
+    return request;
+  }
+  installIdWrites.add(request);
+  try {
+    return await request;
+  } finally {
+    installIdWrites.delete(request);
+  }
+};
+
 /** Run at app start, so installs that never open the alerts move too. */
 export const ensureAlertOwner = createAsyncThunk(
   'notificationAlerts/ensureAlertOwner',
@@ -87,25 +108,26 @@ export const createCustomAlert = createAsyncThunk(
   async ({payload, oneSignalPlayerId}, thunkAPI) => {
     const {rejectWithValue} = thunkAPI;
     try {
-      const userId = await resolveAlertUserId(thunkAPI);
-      const result = await createSubscription({
-        userId,
-        walletId: payload.walletId,
-        oneSignalPlayerId,
-        wallet: payload.wallet,
-        coin: {
-          symbol: payload.coinSymbol,
-          chain_name: payload.chainName,
-          chain_display_name: payload.chainDisplayName ?? null,
-          isNative: payload.coinType !== 'token',
-          decimal: payload.coinDecimal ?? 18,
-          ...(payload.contractAddress
-            ? {contractAddress: payload.contractAddress}
-            : {}),
-        },
-        direction: toDirection(payload.notifyOnReceive, payload.notifyOnSend),
-        minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
-      });
+      const result = await writeAlert(thunkAPI, userId =>
+        createSubscription({
+          userId,
+          walletId: payload.walletId,
+          oneSignalPlayerId,
+          wallet: payload.wallet,
+          coin: {
+            symbol: payload.coinSymbol,
+            chain_name: payload.chainName,
+            chain_display_name: payload.chainDisplayName ?? null,
+            isNative: payload.coinType !== 'token',
+            decimal: payload.coinDecimal ?? 18,
+            ...(payload.contractAddress
+              ? {contractAddress: payload.contractAddress}
+              : {}),
+          },
+          direction: toDirection(payload.notifyOnReceive, payload.notifyOnSend),
+          minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
+        }),
+      );
       return {...payload, backendId: result?.data?._id ?? null};
     } catch (err) {
       const message =
@@ -124,14 +146,16 @@ export const updateAlertThunk = createAsyncThunk(
   'notificationAlerts/updateAlert',
   async ({payload, oneSignalPlayerId}, thunkAPI) => {
     if (payload.backendId) {
-      await updateSubscription(payload.backendId, {
-        // The owner's id: the backend needs it to change where an alert is
-        // delivered.
-        userId: await resolveAlertUserId(thunkAPI),
-        direction: toDirection(payload.notifyOnReceive, payload.notifyOnSend),
-        minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
-        ...(oneSignalPlayerId ? {oneSignalPlayerId} : {}),
-      }).catch(err => console.error('updateAlertThunk error:', err?.message));
+      await writeAlert(thunkAPI, userId =>
+        updateSubscription(payload.backendId, {
+          // The owner's id: the backend needs it to change where an alert is
+          // delivered.
+          userId,
+          direction: toDirection(payload.notifyOnReceive, payload.notifyOnSend),
+          minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
+          ...(oneSignalPlayerId ? {oneSignalPlayerId} : {}),
+        }),
+      ).catch(err => console.error('updateAlertThunk error:', err?.message));
     }
     return payload;
   },
@@ -264,6 +288,9 @@ export const deleteAlertsForWalletThunk = createAsyncThunk(
 export const deleteAlertsForUserThunk = createAsyncThunk(
   'notificationAlerts/deleteAlertsForUser',
   async (_, {getState, rejectWithValue}) => {
+    // A move on its way could carry the alerts from one id to the other
+    // between the two deletes.
+    await moveInFlight;
     const {alertOwnerId, isAlertOwnerReady} =
       getState().notificationAlerts || {};
     const userIds = [

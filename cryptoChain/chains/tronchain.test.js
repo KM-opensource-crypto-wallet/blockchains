@@ -339,6 +339,37 @@ describe('TronChain', () => {
     );
 
     it.each(['signRawTransaction', 'sendRawTransaction'])(
+      '%s refuses the old freeze without signing',
+      async method => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        const error = await instance[method]({
+          payload: {
+            transactionData: {
+              ...permissionUpdate,
+              raw_data: {
+                contract: [
+                  {
+                    type: 'FreezeBalanceContract',
+                    parameter: {
+                      value: {owner_address: 'addressFromPrivateKey'},
+                    },
+                  },
+                ],
+              },
+            },
+          },
+          privateKey: 'aa'.repeat(32),
+        }).then(
+          () => null,
+          e => e,
+        );
+        expect(String(error?.message ?? error)).toMatch(/no longer accepts/);
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        console.error.mockRestore();
+      },
+    );
+
+    it.each(['signRawTransaction', 'sendRawTransaction'])(
       '%s refuses a contract call given without its data',
       async method => {
         jest.spyOn(console, 'error').mockImplementation(() => {});

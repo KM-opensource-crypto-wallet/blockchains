@@ -234,6 +234,105 @@ const reviewTopicMessage = (tx, result, raise) => {
   );
 };
 
+const movedTokensOf = tx => [
+  ...[...tx.tokenTransfers].map(([tokenId]) => String(tokenId)),
+  ...[...tx.nftTransfers].map(([tokenId]) => String(tokenId)),
+];
+
+// Hedera allows 10 token lists in one transfer.
+const MAX_MOVED_TOKENS = 20;
+
+/**
+ * The ids of the tokens and NFTs a request moves, for looking up the fees
+ * they charge. Also inside a scheduled transaction. Never throws.
+ */
+export const getHederaMovedTokens = params => {
+  try {
+    const sdk = require('@hiero-ledger/sdk');
+    const tx = sdk.Transaction.fromBytes(fromBase64(params.transactionList));
+    const moved =
+      tx instanceof sdk.ScheduleCreateTransaction
+        ? scheduledTransactionOf(tx)
+        : tx;
+    return moved instanceof sdk.TransferTransaction
+      ? [...new Set(movedTokensOf(moved))].slice(0, MAX_MOVED_TOKENS)
+      : [];
+  } catch (e) {
+    return [];
+  }
+};
+
+const describeFeeAmount = (sdk, fee) =>
+  fee.denominating_token_id
+    ? `${fee.amount} of token ${fee.denominating_token_id}`
+    : String(sdk.Hbar.fromTinybars(fee.amount));
+const describeShare = ({numerator, denominator} = {}) =>
+  `${Number(((100 * numerator) / denominator).toFixed(4))}%`;
+
+// The issuer of a token can charge a fee on each transfer. It is kept with the
+// token, not in the transaction, and no limit can be set for it, so it comes
+// from a lookup (`tokenFees`, service/walletConnectDecode).
+const reviewTokenFees = (sdk, tokenIds, tokenFees, {result, raise}) => {
+  tokenIds.forEach(tokenId => {
+    const label = `Token ${tokenId} fee`;
+    const fees = tokenFees?.[tokenId];
+    if (!fees) {
+      result.rows.push({label, value: 'Not checked'});
+      raise(
+        'danger',
+        'A Hedera token can charge its own fee on a transfer, up to your whole balance. The wallet could not check the fee of this token.',
+      );
+      return;
+    }
+    (fees.fixed_fees || []).forEach(fee => {
+      result.rows.push({
+        label,
+        value: `${describeFeeAmount(sdk, fee)} to ${
+          fee.collector_account_id
+        }, paid by the sender`,
+      });
+      raise(
+        'danger',
+        'This token charges its sender a fee of its own, on top of what is sent.',
+      );
+    });
+    (fees.fractional_fees || []).forEach(fee => {
+      const limits = [
+        fee.minimum ? `at least ${fee.minimum}` : null,
+        fee.maximum ? `at most ${fee.maximum}` : null,
+      ].filter(Boolean);
+      result.rows.push({
+        label,
+        value: `${describeShare(fee.amount)} of the amount${
+          limits.length ? ` (${limits.join(', ')})` : ''
+        } to ${fee.collector_account_id}, ${
+          fee.net_of_transfers ? 'paid by the sender' : 'taken from it'
+        }`,
+      });
+      raise('warn', 'This token charges a part of each transfer as a fee.');
+    });
+    (fees.royalty_fees || []).forEach(fee => {
+      result.rows.push({
+        label,
+        value: `${describeShare(fee.amount)} of the price to ${
+          fee.collector_account_id
+        }${
+          fee.fallback_fee
+            ? `, or ${describeFeeAmount(
+                sdk,
+                fee.fallback_fee,
+              )} from the receiver when nothing is paid`
+            : ''
+        }`,
+      });
+      raise(
+        fee.fallback_fee ? 'danger' : 'warn',
+        'This NFT charges a fee of its own when it changes hands.',
+      );
+    });
+  });
+};
+
 // Types reviewed without a warning beyond their rows (AccountUpdate gets here
 // only without a new key).
 const KNOWN_TRANSACTION_TYPES = [
@@ -244,7 +343,7 @@ const KNOWN_TRANSACTION_TYPES = [
   'AccountUpdateTransaction',
 ];
 
-const reviewTransaction = (sdk, tx, result, raise, raw) => {
+const reviewTransaction = (sdk, tx, result, raise, raw, tokenFees) => {
   const takeover = getHederaTakeoverReason(tx);
   if (takeover) {
     result.blocked = true;
@@ -293,7 +392,7 @@ const reviewTransaction = (sdk, tx, result, raise, raw) => {
   } else if (tx instanceof sdk.ScheduleCreateTransaction) {
     const scheduled = scheduledTransactionOf(tx);
     if (scheduled && !(scheduled instanceof sdk.ScheduleCreateTransaction)) {
-      reviewTransaction(sdk, scheduled, result, raise, raw);
+      reviewTransaction(sdk, scheduled, result, raise, raw, tokenFees);
     }
     raise(
       'danger',
@@ -345,6 +444,7 @@ const reviewTransaction = (sdk, tx, result, raise, raw) => {
           .join(', '),
       });
     }
+    reviewTokenFees(sdk, movedTokensOf(tx), tokenFees, {result, raise});
   } else if (tx instanceof sdk.TopicMessageSubmitTransaction) {
     reviewTopicMessage(tx, result, raise);
   } else if (tx instanceof sdk.AccountUpdateTransaction) {
@@ -365,8 +465,9 @@ const reviewTransaction = (sdk, tx, result, raise, raw) => {
 };
 
 // Risk review for the requests this wallet signs (hedera_signAndExecute-
-// Transaction); null for the others. Never throws.
-export const reviewHederaRequest = (method, params) => {
+// Transaction); null for the others. Never throws. `decoded`: {tokenFees} from
+// service/walletConnectDecode; a token without its fees there needs the tick.
+export const reviewHederaRequest = (method, params, decoded) => {
   if (method !== 'hedera_signAndExecuteTransaction') {
     return null;
   }
@@ -382,7 +483,14 @@ export const reviewHederaRequest = (method, params) => {
   try {
     const sdk = require('@hiero-ledger/sdk');
     const tx = sdk.Transaction.fromBytes(fromBase64(params.transactionList));
-    reviewTransaction(sdk, tx, result, raise, rawAccountUpdateOf(tx));
+    reviewTransaction(
+      sdk,
+      tx,
+      result,
+      raise,
+      rawAccountUpdateOf(tx),
+      decoded?.tokenFees,
+    );
     if (tx.transactionMemo) {
       result.rows.push({label: 'Memo', value: clip(tx.transactionMemo)});
     }

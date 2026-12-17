@@ -26,6 +26,7 @@ import {proto} from '@hiero-ledger/proto';
 import {Buffer} from 'buffer';
 import {
   describeHederaRequest,
+  getHederaMovedTokens,
   getHederaTakeoverReason,
   reviewHederaRequest,
 } from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
@@ -97,11 +98,12 @@ describe('describeHederaRequest', () => {
 
 describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
   const withId = tx => tx.setTransactionId(TransactionId.generate('0.0.1234'));
-  const review = tx =>
-    reviewHederaRequest('hedera_signAndExecuteTransaction', {
-      signerAccountId: SIGNER,
-      transactionList: b64(withId(tx).toBytes()),
-    });
+  const review = (tx, decoded) =>
+    reviewHederaRequest(
+      'hedera_signAndExecuteTransaction',
+      {signerAccountId: SIGNER, transactionList: b64(withId(tx).toBytes())},
+      decoded,
+    );
   const row = (r, label) => r.rows.find(x => x.label === label)?.value;
   const newKey = PrivateKey.fromStringECDSA('11'.repeat(32)).publicKey;
 
@@ -222,16 +224,153 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
     ).toBe('danger');
   });
 
+  const FREE = {fixed_fees: [], fractional_fees: []};
+  const tokenTransfer = () =>
+    new TransferTransaction()
+      .addHbarTransfer('0.0.1234', new Hbar(-1))
+      .addHbarTransfer('0.0.3', new Hbar(1))
+      .addTokenTransfer('0.0.777', '0.0.1234', -10)
+      .addTokenTransfer('0.0.777', '0.0.3', 10);
+
   it('shows token transfers and leaves plain transfers without a warning', () => {
-    const r = review(
-      new TransferTransaction()
-        .addHbarTransfer('0.0.1234', new Hbar(-1))
-        .addHbarTransfer('0.0.3', new Hbar(1))
-        .addTokenTransfer('0.0.777', '0.0.1234', -10)
-        .addTokenTransfer('0.0.777', '0.0.3', 10),
-    );
+    const r = review(tokenTransfer(), {tokenFees: {'0.0.777': FREE}});
     expect(r.level).toBe('none');
     expect(row(r, 'Token 0.0.777')).toBe('0.0.1234: -10, 0.0.3: 10');
+    expect(row(r, 'Token 0.0.777 fee')).toBeUndefined();
+  });
+
+  describe("a token's own fee", () => {
+    // As the mirror node answers for 0.0.10985376.
+    const FEES = {
+      fixed_fees: [
+        {
+          amount: 1000000000000,
+          collector_account_id: '0.0.99',
+          denominating_token_id: null,
+        },
+      ],
+      fractional_fees: [
+        {
+          amount: {numerator: 1, denominator: 10},
+          collector_account_id: '0.0.98',
+          denominating_token_id: '0.0.777',
+          maximum: null,
+          minimum: 0,
+          net_of_transfers: false,
+        },
+      ],
+    };
+    const feeRows = r =>
+      r.rows.filter(item => / fee$/.test(item.label)).map(item => item.value);
+
+    it('shows every fee and asks for the tick', () => {
+      const r = review(tokenTransfer(), {tokenFees: {'0.0.777': FEES}});
+      expect(r.level).toBe('danger');
+      expect(r.blocked).toBe(false);
+      expect(feeRows(r)).toEqual([
+        '10000 ℏ to 0.0.99, paid by the sender',
+        '10% of the amount to 0.0.98, taken from it',
+      ]);
+    });
+
+    it('only warns for a part of the amount', () => {
+      const r = review(tokenTransfer(), {
+        tokenFees: {
+          '0.0.777': {
+            fixed_fees: [],
+            fractional_fees: [
+              {
+                ...FEES.fractional_fees[0],
+                minimum: 5,
+                maximum: 50,
+                net_of_transfers: true,
+              },
+            ],
+          },
+        },
+      });
+      expect(r.level).toBe('warn');
+      expect(feeRows(r)).toEqual([
+        '10% of the amount (at least 5, at most 50) to 0.0.98, paid by the sender',
+      ]);
+    });
+
+    it('shows a fee in another token and an NFT royalty', () => {
+      const r = review(
+        new TransferTransaction().addNftTransfer(
+          '0.0.888',
+          7,
+          '0.0.1234',
+          '0.0.3',
+        ),
+        {
+          tokenFees: {
+            '0.0.888': {
+              fixed_fees: [
+                {
+                  amount: 25,
+                  collector_account_id: '0.0.99',
+                  denominating_token_id: '0.0.456',
+                },
+              ],
+              royalty_fees: [
+                {
+                  amount: {numerator: 1, denominator: 20},
+                  collector_account_id: '0.0.98',
+                  fallback_fee: {
+                    amount: 500000000,
+                    denominating_token_id: null,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      );
+      expect(r.level).toBe('danger');
+      expect(feeRows(r)).toEqual([
+        '25 of token 0.0.456 to 0.0.99, paid by the sender',
+        '5% of the price to 0.0.98, or 5 ℏ from the receiver when nothing is paid',
+      ]);
+    });
+
+    it.each([[undefined], [null], [{tokenFees: {}}]])(
+      'asks for the tick when the fee is not known (%p)',
+      decoded => {
+        const r = review(tokenTransfer(), decoded);
+        expect(r.level).toBe('danger');
+        expect(row(r, 'Token 0.0.777 fee')).toBe('Not checked');
+      },
+    );
+
+    it('is shown for a scheduled transfer too', () => {
+      const r = review(
+        new ScheduleCreateTransaction().setScheduledTransaction(
+          tokenTransfer(),
+        ),
+        {tokenFees: {'0.0.777': FEES}},
+      );
+      expect(feeRows(r)).toHaveLength(2);
+    });
+
+    it('names the tokens to look up, also inside a schedule', () => {
+      const params = tx => ({transactionList: b64(tx.toBytes())});
+      expect(getHederaMovedTokens(params(tokenTransfer()))).toEqual([
+        '0.0.777',
+      ]);
+      expect(
+        getHederaMovedTokens(
+          params(
+            new ScheduleCreateTransaction().setScheduledTransaction(
+              tokenTransfer(),
+            ),
+          ),
+        ),
+      ).toEqual(['0.0.777']);
+      expect(getHederaMovedTokens(params(transfer()))).toEqual([]);
+      expect(getHederaMovedTokens({transactionList: 'x'})).toEqual([]);
+      expect(getHederaMovedTokens(undefined)).toEqual([]);
+    });
   });
 
   it('shows the tokens an account adds or removes, without a warning', () => {

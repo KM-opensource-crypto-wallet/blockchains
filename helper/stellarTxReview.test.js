@@ -53,6 +53,45 @@ describe('operations with a row of their own', () => {
       'none',
     ],
     [
+      'allowTrust (authorize)',
+      Operation.allowTrust({trustor: other, assetCode: 'USD', authorize: 1}),
+      `${other} may hold your USD`,
+      'none',
+    ],
+    [
+      'allowTrust (open offers only)',
+      Operation.allowTrust({trustor: other, assetCode: 'USD', authorize: 2}),
+      `${other} may only keep the open offers for your USD`,
+      'none',
+    ],
+    [
+      'revokeOfferSponsorship',
+      Operation.revokeOfferSponsorship({seller: other, offerId: '42'}),
+      `an offer #42 (${other})`,
+      'none',
+    ],
+    [
+      'revokeDataSponsorship',
+      Operation.revokeDataSponsorship({account: other, name: 'config'}),
+      `a data entry config (${other})`,
+      'none',
+    ],
+    [
+      'revokeTrustlineSponsorship',
+      Operation.revokeTrustlineSponsorship({account: other, asset}),
+      `a trust line USD (issuer ${wallet.publicKey()}) (${other})`,
+      'none',
+    ],
+    [
+      'revokeSignerSponsorship',
+      Operation.revokeSignerSponsorship({
+        account: other,
+        signer: {ed25519PublicKey: wallet.publicKey()},
+      }),
+      `a signer ${wallet.publicKey()} (${other})`,
+      'none',
+    ],
+    [
       'setTrustLineFlags',
       Operation.setTrustLineFlags({
         trustor: other,

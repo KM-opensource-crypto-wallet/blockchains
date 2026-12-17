@@ -36,6 +36,13 @@ const report = (error, op) =>
   });
 
 const copyLegacyEntries = async ({store, legacy, normalizeKey}) => {
+  // Left by an earlier try that failed; the library kept using the old place
+  // since, so they can be out of date.
+  for (const key of await store.keys()) {
+    if (key.startsWith(WALLET_CONNECT_PREFIX)) {
+      await store.remove(key);
+    }
+  }
   for (const key of (await legacy.keys()).filter(isLegacyKey)) {
     const value = await legacy.get(key);
     if (value === null || value === undefined) {

@@ -86,8 +86,8 @@ const REVIEWERS = {
     reviewXrplRequest(signTypeData, walletAddress),
   xrpl_submitTransaction: ({signTypeData, walletAddress}) =>
     reviewXrplRequest(signTypeData, walletAddress),
-  hedera_signAndExecuteTransaction: ({method, signTypeData}) =>
-    reviewHederaRequest(method, signTypeData),
+  hedera_signAndExecuteTransaction: ({method, signTypeData, decoded}) =>
+    reviewHederaRequest(method, signTypeData, decoded),
   ton_sendMessage: ({signTypeData}) => reviewTonTransaction(signTypeData),
   ton_signData: ({signTypeData, verifyContext, peerUrl}) =>
     reviewTonSignData(signTypeData, {verifyContext, peerUrl}),

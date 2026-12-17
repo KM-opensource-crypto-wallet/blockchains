@@ -24,6 +24,29 @@ const REVOKED_SPONSORSHIPS = Object.freeze({
   revokeSignerSponsorship: 'a signer',
 });
 
+// Which one, for the kinds an account can have several of.
+const sponsoredEntryOf = op => {
+  if (op.type === 'revokeTrustlineSponsorship') {
+    return assetName(op.asset);
+  }
+  if (op.type === 'revokeOfferSponsorship') {
+    return `#${op.offerId}`;
+  }
+  if (op.type === 'revokeDataSponsorship') {
+    return String(op.name);
+  }
+  if (op.type === 'revokeSignerSponsorship') {
+    return Object.values(op.signer || {}).join(', ');
+  }
+  return null;
+};
+
+// allowTrust: 2 leaves open offers in place and nothing else.
+const ALLOW_TRUST_STATES = Object.freeze({
+  1: 'may hold',
+  2: 'may only keep the open offers for',
+});
+
 // setOptions account flags.
 const ACCOUNT_FLAGS = [
   [1, 'your approval is needed to hold your assets'],
@@ -290,7 +313,7 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
         result.rows.push({
           label: 'Changes trust line',
           value: `${op.trustor} ${
-            op.authorize ? 'may hold' : 'may not hold or send'
+            ALLOW_TRUST_STATES[Number(op.authorize)] ?? 'may not hold or send'
           } your ${op.assetCode}`,
         });
         break;
@@ -434,11 +457,14 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
         break;
       default:
         if (REVOKED_SPONSORSHIPS[op.type]) {
-          const subject =
+          const owner =
             op.account ?? op.seller ?? op.balanceId ?? op.liquidityPoolId;
+          const entry = sponsoredEntryOf(op);
           result.rows.push({
             label: 'Stops paying reserves for',
-            value: `${REVOKED_SPONSORSHIPS[op.type]} (${subject})`,
+            value: `${REVOKED_SPONSORSHIPS[op.type]}${
+              entry ? ` ${entry}` : ''
+            } (${owner})`,
           });
           break;
         }

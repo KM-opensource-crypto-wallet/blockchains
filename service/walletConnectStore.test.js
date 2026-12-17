@@ -65,6 +65,26 @@ describe('openWalletConnectStore', () => {
     expect(await storage.getItem(SESSION_KEY)).toEqual([{topic: 't1'}]);
   });
 
+  it('a second try does not keep what the failed one copied', async () => {
+    const store = kv();
+    const legacy = kv({...oldEntries(), 'wc@2:gone': '"old"'});
+    const save = store.setDurable;
+    store.setDurable = jest.fn(async (key, value) => {
+      if (key.endsWith('state')) {
+        throw new Error('full');
+      }
+      await save(key, value);
+    });
+    expect(await openWalletConnectStore({store, legacy})).toBeUndefined();
+    // The library goes on with its old place and drops an entry there.
+    legacy.map.delete('wc@2:gone');
+
+    store.setDurable = save;
+    const storage = await openWalletConnectStore({store, legacy});
+    expect(await storage.getItem('wc@2:gone')).toBeUndefined();
+    expect(await storage.getItem(SESSION_KEY)).toEqual([{topic: 't1'}]);
+  });
+
   it('keeps the old place when a copy does not read back', async () => {
     const store = kv();
     store.get = jest.fn(async () => null);

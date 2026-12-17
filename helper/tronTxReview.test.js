@@ -6,6 +6,7 @@
  */
 import {
   getTronHiddenCallReason,
+  getTronOldFreezeReason,
   getTronTakeoverReason,
   readTronAmount,
   readTronCallData,
@@ -72,6 +73,22 @@ describe('reviewTronTransaction', () => {
     expect(review.blocked).toBe(true);
     expect(review.level).toBe('danger');
     expect(getTronTakeoverReason(t)).toMatch(/controls your Tron account/);
+  });
+
+  it('blocks the old freeze Tron closed, not its unfreeze', () => {
+    const t = tx('FreezeBalanceContract', {
+      owner_address: OWNER_HEX,
+      frozen_balance: 5000000,
+      frozen_duration: 3,
+    });
+    const review = reviewTronTransaction(t);
+    expect(review.blocked).toBe(true);
+    expect(review.level).toBe('danger');
+    expect(getTronOldFreezeReason(t)).toMatch(/no longer accepts/);
+
+    const unfreeze = tx('UnfreezeBalanceContract', {owner_address: OWNER_HEX});
+    expect(reviewTronTransaction(unfreeze).blocked).toBe(false);
+    expect(getTronOldFreezeReason(undefined)).toBeNull();
   });
 
   it('shows a TRX transfer without a warning', () => {

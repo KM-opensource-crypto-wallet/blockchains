@@ -185,7 +185,8 @@ describe('reviewEvmTypedData', () => {
       takerAsset: SPENDER,
       makingAmount: '1000',
       takingAmount: '2000',
-      makerTraits: '0',
+      // Filled whole or not at all.
+      makerTraits: (2n ** 255n).toString(),
     };
     const cow = {
       sellToken: TOKEN,
@@ -219,6 +220,14 @@ describe('reviewEvmTypedData', () => {
         },
         {label: 'Paid to', value: 'This wallet'},
       ]);
+    });
+
+    it('says when an order can be filled in parts', () => {
+      const parts = message => row(review(message), 'Can be filled in parts');
+      expect(parts(cow)).toBeUndefined();
+      expect(parts({...cow, partiallyFillable: true})).toMatch(/^Yes/);
+      expect(parts(oneInch)).toBeUndefined();
+      expect(parts({...oneInch, makerTraits: '0'})).toMatch(/^Yes/);
     });
 
     it('shows a CoW order with its fee and end time', () => {

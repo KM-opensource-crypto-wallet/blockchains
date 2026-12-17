@@ -538,7 +538,11 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
           },
           {
             label: label('New holder'),
-            value: newAuthority ?? 'Nobody, for good',
+            value:
+              newAuthority ??
+              (right === CLOSE_ACCOUNT_AUTHORITY
+                ? 'The owner of the token account'
+                : 'Nobody, for good'),
           },
         );
         if (TOKEN_ACCOUNT_AUTHORITIES.includes(right)) {

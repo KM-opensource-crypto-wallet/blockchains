@@ -136,6 +136,36 @@ describe('alert owner id', () => {
     expect(api.getSubscriptionsByUser).toHaveBeenCalledTimes(1);
   });
 
+  it('the move waits for an alert still on its way under the install id', async () => {
+    const rows = useBackend({alerts: ['a']});
+    const store = newStore();
+    // The first move fails, so the create goes out under the install id.
+    api.getSubscriptionsByUser.mockRejectedValueOnce(new Error('offline'));
+    let arrive;
+    api.createSubscription.mockImplementation(
+      body =>
+        new Promise(resolve => {
+          arrive = () => {
+            rows.push({_id: 'late', userId: body.userId});
+            resolve({data: {_id: 'late'}});
+          };
+        }),
+    );
+    const create = store.dispatch(
+      createCustomAlert({payload: {walletId: 'w'}}),
+    );
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const move = store.dispatch(ensureAlertOwner());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ownerOf(store).isAlertOwnerReady).toBe(false);
+
+    arrive();
+    await Promise.all([create, move]);
+    const {alertOwnerId, isAlertOwnerReady} = ownerOf(store);
+    expect(isAlertOwnerReady).toBe(true);
+    expect(rows.map(row => row.userId)).toEqual([alertOwnerId, alertOwnerId]);
+  });
+
   it('sends the owner id with a delete', async () => {
     useBackend();
     const store = newStore();
@@ -143,6 +173,18 @@ describe('alert owner id', () => {
     expect(api.deleteSubscription).toHaveBeenCalledWith('a', {
       userId: ownerOf(store).alertOwnerId,
     });
+  });
+
+  it('a reset during the move waits for it', async () => {
+    useBackend({alerts: ['a']});
+    const store = newStore();
+    const move = store.dispatch(ensureAlertOwner());
+    await store.dispatch(deleteAlertsForUserThunk());
+    await move;
+    expect(ownerOf(store).isAlertOwnerReady).toBe(true);
+    expect(
+      api.deleteSubscriptionsBulk.mock.calls.map(([arg]) => arg.userId),
+    ).toEqual([ownerOf(store).alertOwnerId]);
   });
 
   it('a reset clears both ids until the move is confirmed', async () => {

@@ -39,6 +39,13 @@ export const getTronTakeoverReason = tx => {
     : null;
 };
 
+// Freezing the first way (Stake 1.0). Tron closed it when Stake 2.0 came, so
+// no site has a use for it; unfreezing what was frozen that way still works.
+export const getTronOldFreezeReason = tx =>
+  (contractsOf(tx) || []).some(c => c?.type === 'FreezeBalanceContract')
+    ? 'This request freezes TRX in the old way (FreezeBalance), which Tron no longer accepts.'
+    : null;
+
 // With no `data`, TronWeb signs the call it works out from
 // `function_selector` and `parameter`, while this review, the preview and the
 // fee read `data`. TronWeb always fills in `data` when it builds a
@@ -215,6 +222,11 @@ export const reviewTronTransaction = (tx, walletAddress) => {
   if (takeover) {
     result.blocked = true;
     raise('danger', `${takeover} It cannot be signed.`);
+  }
+  const oldFreeze = getTronOldFreezeReason(tx);
+  if (oldFreeze) {
+    result.blocked = true;
+    raise('danger', `${oldFreeze} It cannot be signed.`);
   }
   const hiddenCall = getTronHiddenCallReason(tx);
   if (hiddenCall) {

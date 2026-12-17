@@ -309,8 +309,12 @@ const tokenAmountRow = (label, token, value) => {
   };
 };
 
+// 1inch `makerTraits`: the order is filled whole or not at all.
+const NO_PARTIAL_FILLS = 2n ** 255n;
+
 // A swap order another service fills later: {maker, receiver, sellToken,
-// sellAmount, buyToken, buyAmount, validTo}, or null when it is not one.
+// sellAmount, buyToken, buyAmount, validTo, isFilledInParts}, or null when it
+// is not one.
 const readSwapOrder = (primaryType, message) => {
   if (primaryType !== 'Order') {
     return null;
@@ -324,6 +328,9 @@ const readSwapOrder = (primaryType, message) => {
       sellAmount: message.makingAmount ?? message.makerAmount,
       buyToken: message.takerAsset,
       buyAmount: message.takingAmount ?? message.takerAmount,
+      isFilledInParts:
+        hasOwn(message, 'makerTraits') &&
+        !((readAmount(message.makerTraits) ?? 0n) & NO_PARTIAL_FILLS),
     };
   }
   // CoW Protocol, and others with the same fields.
@@ -341,6 +348,7 @@ const readSwapOrder = (primaryType, message) => {
       buyToken: message.buyToken,
       buyAmount: message.buyAmount,
       validTo: message.validTo,
+      isFilledInParts: message.partiallyFillable === true,
     };
   }
   return null;
@@ -360,6 +368,14 @@ const reviewSwapOrder = (order, walletAddress, {result, raise}) => {
   result.rows.push(
     tokenAmountRow('You give', order.sellToken, order.sellAmount),
     tokenAmountRow('You get at least', order.buyToken, order.buyAmount),
+    ...(order.isFilledInParts
+      ? [
+          {
+            label: 'Can be filled in parts',
+            value: 'Yes, each part at this price or better',
+          },
+        ]
+      : []),
     {
       label: 'Paid to',
       value: isPaidToWallet
