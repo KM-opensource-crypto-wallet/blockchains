@@ -119,7 +119,16 @@ We pay at least **$100 (USD)** for a critical issue: one that can lose user fund
 
 Other valid reports may receive a reward at our discretion. Above the minimum, the amount depends on the severity and impact of the issue and on the quality of the report.
 
-A reward is paid only for a valid, in-scope report that is new to us, and only to the first person who reports the issue.
+These conditions are rare, so an issue that requires one of them is rated Low, even if funds could be lost:
+
+- the user connects the wallet to a malicious or compromised site or dApp, for example over WalletConnect, and approves its request;
+- a third party we rely on is dishonest or compromised: an RPC node, an Electrum server, or an exchange or swap provider;
+- someone has access to the user's device, browser, unlocked wallet or other accounts, such as their Google Drive;
+- an uncommon setup or action: multisig or shared accounts, hidden wallets with particular settings, restoring an old-format backup, or an unusual combination of settings.
+
+We pay only for a valid, in-scope report that is new to us, and only to the first person who reports it. An issue counts once, however many places it appears: further cases of a reported issue, and gaps in a fix we are already making, are not rewarded again. An issue already fixed in our public repositories, including development branches, when you report it is not new.
+
+We pay in stablecoins, such as USDT and USDC (ERC-20, BEP-20, Base, Arbitrum, Polygon, etc.) to the address you give us, after we have confirmed the report. These rules apply to reports we receive from 18 December 2026.
 
 ### Disclosure
 
