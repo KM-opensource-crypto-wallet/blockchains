@@ -73,11 +73,11 @@ For help with your own wallet, funds or account, contact [DOK Wallet](https://do
 
 ## Security
 
-How the shared code protects keys and transactions, and how to report a vulnerability privately, is described in [SECURITY.md](./SECURITY.md). The [bug bounty](#bug-bounty) pays at least $100 for a critical issue that can lose user funds.
+How the shared code protects keys and transactions, and how to report a vulnerability privately, is described in [SECURITY.md](./SECURITY.md). Valid reports are rewarded by our [bug bounty](#bug-bounty).
 
 ## Bug bounty
 
-DOK Wallet (Moreover4u2 Ltd) and KIML Wallet (KIML View Ltd) pay at least $100 for a critical issue that can lose user funds. Report every security issue privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
+DOK Wallet (Moreover4u2 Ltd) and KIML Wallet (KIML View Ltd) pay for valid security reports by severity: see [Rewards](#rewards). Report every security issue privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
 
 ### Scope
 
@@ -100,11 +100,12 @@ We are most interested in issues that could:
 ### Out of scope
 
 - Issues in third-party services we do not run (for example wallets, dApps, RPC providers or exchanges), unless our code uses them in an unsafe way.
-- Attacks that need a rooted, jailbroken or already compromised device.
+- Attacks that need a rooted or jailbroken device, or malware on the device.
 - Social engineering, phishing of our staff or users, and physical attacks.
 - Denial of service, spam and rate-limit findings.
 - Reports from automated scanners with no working proof of impact.
 - Missing best practices with no security impact (for example headers or cookie flags).
+- Issues that need one of the rare conditions listed under [Rewards](#rewards) are in scope, but rated Low and not paid.
 
 ### Rules
 
@@ -115,11 +116,25 @@ We are most interested in issues that could:
 
 ### Rewards
 
-We pay at least **$100 (USD)** for a critical issue: one that can lose user funds, for example by exposing a recovery phrase or private key, or by moving funds or signing a transaction the user did not approve.
+We pay by severity:
 
-Other valid reports may receive a reward at our discretion. Above the minimum, the amount depends on the severity and impact of the issue and on the quality of the report.
+| Severity | Reward | What it means                                                                                                                                            |
+| -------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Critical | $100   | An attacker can take users' funds or keys in normal use of the app.                                                                                      |
+| High     | $50    | An attacker can take funds, but only when the user takes an ordinary step in the app that the attacker cannot force, such as sending or swapping.        |
+| Medium   | $20    | Users can lose funds, but not to the attacker (for example to network fees or a locked reserve), or an attacker can link a user's addresses or identity. |
+| Low      | $0     | No attacker can trigger it, the impact is small, or it needs one of the rare conditions below.                                                           |
 
-A reward is paid only for a valid, in-scope report that is new to us, and only to the first person who reports the issue.
+These conditions are rare, so an issue that requires one of them is rated Low, even if funds could be lost:
+
+- the user connects the wallet to a malicious or compromised site or dApp, for example over WalletConnect, and approves its request;
+- a third party we rely on is dishonest or compromised: an RPC node, an Electrum server, or an exchange or swap provider;
+- someone has access to the user's device, browser, unlocked wallet or other accounts, such as their Google Drive;
+- an uncommon setup or action: multisig or shared accounts, hidden wallets with particular settings, restoring an old-format backup, or an unusual combination of settings.
+
+We pay only for a valid, in-scope report that is new to us, and only to the first person who reports it. An issue counts once, however many places it appears: further cases of a reported issue, and gaps in a fix we are already making, are not rewarded again. An issue already fixed in our public repositories, including development branches, when you report it is not new.
+
+We pay in stablecoins, such as USDT and USDC (ERC-20, BEP-20, Base, Arbitrum, Polygon, etc.) to the address you give us, after we have confirmed the report. These rules apply to reports we receive from 18 December 2026.
 
 ### Disclosure
 
