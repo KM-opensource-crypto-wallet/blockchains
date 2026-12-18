@@ -105,6 +105,7 @@ We are most interested in issues that could:
 - Denial of service, spam and rate-limit findings.
 - Reports from automated scanners with no working proof of impact.
 - Missing best practices with no security impact (for example headers or cookie flags).
+- Issues that need one of the rare conditions listed under [Rewards](#rewards) are in scope, but rated Low and not paid.
 
 ### Rules
 
