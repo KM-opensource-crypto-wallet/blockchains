@@ -1109,7 +1109,17 @@ export const getWalletConnectNetworkFeeGate = input => {
   const problem =
     chain === 'evm' ? evmFeeOf(input, answer)?.problem : answer.fee.problem;
   if (problem === BALANCE_PROBLEM && isSignOnly(input)) {
-    return {pending: false, blocked: false, needsAcknowledgement: true};
+    // The figures the warning shows: a tick counts only for these.
+    const shortfall = JSON.stringify(
+      chain === 'evm' ? evmFeeOf(input, answer) : answer.fee,
+      (_key, value) => (typeof value === 'bigint' ? String(value) : value),
+    );
+    return {
+      pending: false,
+      blocked: false,
+      needsAcknowledgement: true,
+      shortfall,
+    };
   }
   return {pending: false, blocked: !!problem};
 };
@@ -1130,6 +1140,7 @@ export const getWalletConnectWarningKey = ({
     batchReview?.calls?.map(call => call.risk.reasons),
     requestReview?.reasons,
     !!networkFeeGate?.needsAcknowledgement,
+    networkFeeGate?.shortfall,
     networkFeeGate?.warning,
   ]);
 

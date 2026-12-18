@@ -592,6 +592,49 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
       expect(r.reasons.join(' ')).toMatch(/paid by different accounts/);
     });
 
+    it('adds up the network fee limit of each part', () => {
+      // Two parts of one message, without node ids, with their own limits.
+      const part = (seconds, tinybars, number) => ({
+        signedTransactionBytes: proto.SignedTransaction.encode({
+          bodyBytes: proto.TransactionBody.encode({
+            transactionID: {
+              accountID: {accountNum: 1234},
+              transactionValidStart: {seconds, nanos: 0},
+            },
+            transactionFee: tinybars,
+            transactionValidDuration: {seconds: 120},
+            consensusSubmitMessage: {
+              topicID: {topicNum: 42},
+              message: Buffer.from('hi'),
+              chunkInfo: {
+                initialTransactionID: {
+                  accountID: {accountNum: 1234},
+                  transactionValidStart: {seconds: 1000, nanos: 0},
+                },
+                total: 2,
+                number,
+              },
+            },
+          }).finish(),
+        }).finish(),
+      });
+      const r = reviewHederaRequest('hedera_signAndExecuteTransaction', {
+        signerAccountId: SIGNER,
+        transactionList: b64(
+          proto.TransactionList.encode({
+            transactionList: [
+              part(1000, 200000000, 1),
+              part(1001, 2000000000, 2),
+            ],
+          }).finish(),
+        ),
+      });
+      expect(value(r, 'Sent in')).toEqual(['2 parts']);
+      expect(value(r, 'Network fee (max)')).toEqual([
+        '22 ℏ (up to 20 ℏ for one part)',
+      ]);
+    });
+
     it('takes the signer as the payer when the request names none', () => {
       const r = reviewHederaRequest('hedera_signAndExecuteTransaction', {
         signerAccountId: SIGNER,

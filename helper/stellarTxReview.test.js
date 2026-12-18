@@ -366,6 +366,70 @@ describe('reviewStellarTransaction amounts and fee', () => {
     expect(r.reasons.join(' ')).toMatch(/can never claim/);
   });
 
+  it('needs an acknowledgement when two time rules leave no time to claim', () => {
+    const {
+      predicateAnd,
+      predicateBeforeAbsoluteTime,
+      predicateBeforeRelativeTime,
+      predicateNot,
+      predicateOr,
+    } = Claimant;
+    const review = predicate =>
+      reviewStellarTransaction(
+        xdrOf(claimable(new Claimant(other, predicate))),
+        undefined,
+        BEFORE_2027,
+      );
+    // Within 1 minute, and also not within 2 minutes.
+    const relative = review(
+      predicateAnd(
+        predicateBeforeRelativeTime('60'),
+        predicateNot(predicateBeforeRelativeTime('120')),
+      ),
+    );
+    expect(relative.level).toBe('danger');
+    expect(relative.reasons.join(' ')).toMatch(/can never claim/);
+    // Before 1 Jan 2027, and also after 2 Jan 2027.
+    const absolute = review(
+      predicateAnd(
+        predicateBeforeAbsoluteTime('1798761600'),
+        predicateNot(predicateBeforeAbsoluteTime('1798848000')),
+      ),
+    );
+    expect(absolute.reasons.join(' ')).toMatch(/can never claim/);
+    // Between 1 and 2 minutes after sending, or the same turned around: a
+    // time is left.
+    const window = predicateAnd(
+      predicateNot(predicateBeforeRelativeTime('60')),
+      predicateBeforeRelativeTime('120'),
+    );
+    for (const predicate of [
+      window,
+      predicateOr(window, predicateNot(window)),
+    ]) {
+      const r = review(predicate);
+      expect(r.level).toBe('warn');
+      expect(r.reasons.join(' ')).not.toMatch(/can never claim/);
+    }
+  });
+
+  it('counts only the reserve the wallet pays', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.createClaimableBalance({
+          asset: Asset.native(),
+          amount: '1',
+          claimants: [new Claimant(wallet.publicKey())],
+          source: other,
+        }),
+      ),
+      wallet.publicKey(),
+    );
+    expect(row(r, 'Acts for')).toBe(other);
+    expect(row(r, 'Reserve locked')).toBeUndefined();
+    expect(r.reasons.join(' ')).not.toMatch(/in your account/);
+  });
+
   it('needs an acknowledgement when the claim time has already passed', () => {
     const past = Claimant.predicateBeforeAbsoluteTime('1798761600');
     const r = reviewStellarTransaction(

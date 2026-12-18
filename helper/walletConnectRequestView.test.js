@@ -2033,7 +2033,7 @@ describe('network fee of a request that is only signed', () => {
 
   it('asks for the tick instead of blocking when the balance is too low', () => {
     const short = ready({...sol, problem: 'balance'});
-    expect(gateOf('solana_signTransaction', short)).toEqual({
+    expect(gateOf('solana_signTransaction', short)).toMatchObject({
       pending: false,
       blocked: false,
       needsAcknowledgement: true,
@@ -2295,5 +2295,26 @@ describe('getWalletConnectWarningKey', () => {
     expect(getWalletConnectWarningKey(next)).not.toBe(
       getWalletConnectWarningKey(one),
     );
+  });
+  it('changes when the amounts of a too-low balance change', () => {
+    const keyOf = fee =>
+      getWalletConnectWarningKey({
+        ...one,
+        networkFeeGate: getWalletConnectNetworkFeeGate({
+          method: 'solana_signTransaction',
+          requestId: 1,
+          networkFee: {requestId: 1, state: 'ready', fee},
+        }),
+      });
+    const short = {
+      feeLamports: '5200',
+      sendsLamports: '0',
+      totalLamports: '5200',
+      balanceLamports: '4000',
+      paidBySite: false,
+      problem: 'balance',
+    };
+    expect(keyOf(short)).toBe(keyOf({...short}));
+    expect(keyOf({...short, totalLamports: '9200'})).not.toBe(keyOf(short));
   });
 });

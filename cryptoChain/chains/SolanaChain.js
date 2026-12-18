@@ -242,6 +242,30 @@ const buildCheckedSwapLeg = async ({
   return built;
 };
 
+// Builds and checks every leg of a swap, together (reads only).
+const buildCheckedSwapLegs = async ({
+  executables,
+  fromAddress,
+  solanaProvider,
+  shown,
+}) => {
+  const checked = [];
+  const legs = [];
+  for (let legIndex = 0; legIndex < executables.length; legIndex++) {
+    legs.push(
+      await buildCheckedSwapLeg({
+        executables,
+        legIndex,
+        checked,
+        fromAddress,
+        solanaProvider,
+        shown,
+      }),
+    );
+  }
+  return legs;
+};
+
 // Builds a signable VersionedTransaction from one SVM executable.
 // - base64 payloads already contain compute-budget instructions and a
 //   blockhash from quote time; when no third-party signature is present the
@@ -2101,6 +2125,18 @@ export const SolanaChain = () => {
         return signature;
       };
 
+      // All legs are checked before the first is signed: once it is sent, a
+      // refused later leg would leave the route half done.
+      if (executables.length > 1) {
+        await retryFunc(solanaProvider =>
+          buildCheckedSwapLegs({
+            executables,
+            fromAddress: from,
+            solanaProvider,
+            shown,
+          }),
+        );
+      }
       let lastSignature = null;
       for (let i = 0; i < executables.length; i++) {
         lastSignature = await executeSwapLeg(i, true);
@@ -2123,16 +2159,13 @@ export const SolanaChain = () => {
       const shown = {amount, contractAddress, decimal};
       return await retryFunc(async solanaProvider => {
         let totalLamports = 0;
-        const checked = [];
-        for (let legIndex = 0; legIndex < executables.length; legIndex++) {
-          const {transaction} = await buildCheckedSwapLeg({
-            executables,
-            legIndex,
-            checked,
-            fromAddress,
-            solanaProvider,
-            shown,
-          });
+        const legs = await buildCheckedSwapLegs({
+          executables,
+          fromAddress,
+          solanaProvider,
+          shown,
+        });
+        for (const {transaction} of legs) {
           const baseFee = await solanaProvider.getFeeForMessage(
             transaction.message,
           );

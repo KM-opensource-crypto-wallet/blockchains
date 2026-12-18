@@ -416,6 +416,19 @@ describe('SolanaChain swap checks', () => {
       ).rejects.toThrow(/stopped: it sends more SOL than the amount shown/);
       expect(simulate).not.toHaveBeenCalled();
     });
+
+    it('checks every transaction of the swap before signing the first', async () => {
+      const leg = providerTx(sendSol(600000000));
+      await expect(
+        SolanaChain().swap({
+          swapData: {svmTransactions: [leg, leg]},
+          from: fromAddress,
+          privateKey,
+          ...solSwap,
+        }),
+      ).rejects.toThrow(/stopped: it sends more SOL than the amount shown/);
+      expect(simulate).not.toHaveBeenCalled();
+    });
   });
 
   it('refuses a swap of more than 4 transactions', async () => {

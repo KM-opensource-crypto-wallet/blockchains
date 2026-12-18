@@ -289,6 +289,45 @@ const perPart = (amount, parts, describe) =>
 const describeHbar = sdk => tinybars =>
   String(sdk.Hbar.fromTinybars(String(tinybars)));
 
+// The network fee limit of each part of a final transaction, as it stands in
+// the bytes that get signed (the highest of a part's copies for different
+// nodes), or null when the parts are not in the bytes yet.
+const partFeesOf = (tx, parts) => {
+  const list = tx?._signedTransactions?.list || [];
+  if (parts < 2 || !list.length) {
+    return null;
+  }
+  const {proto} = require('@hiero-ledger/proto');
+  const byPart = new Map();
+  list.forEach(({bodyBytes}) => {
+    const body = proto.TransactionBody.decode(bodyBytes);
+    const id = toHex(
+      proto.TransactionID.encode(body.transactionID || {}).finish(),
+    );
+    const fee = BigInt(String(body.transactionFee ?? 0));
+    if (!byPart.has(id) || fee > byPart.get(id)) {
+      byPart.set(id, fee);
+    }
+  });
+  return byPart.size === parts ? [...byPart.values()] : null;
+};
+
+// The network fee limit of all parts together.
+const describeNetworkFee = (sdk, tx, parts) => {
+  const describe = describeHbar(sdk);
+  const fees = partFeesOf(tx, parts);
+  if (!fees || fees.every(fee => fee === fees[0])) {
+    return perPart(
+      fees?.[0] ?? tx.maxTransactionFee.toTinybars(),
+      parts,
+      describe,
+    );
+  }
+  const total = fees.reduce((sum, fee) => sum + fee, 0n);
+  const highest = fees.reduce((max, fee) => (fee > max ? fee : max), 0n);
+  return `${describe(total)} (up to ${describe(highest)} for one part)`;
+};
+
 const reviewTopicMessage = (sdk, tx, result, raise, {parts, payer}) => {
   result.rows.push(
     {label: 'Topic', value: String(tx.topicId)},
@@ -631,11 +670,7 @@ export const reviewHederaRequest = (method, params, decoded) => {
     if (tx.maxTransactionFee) {
       result.rows.push({
         label: 'Network fee (max)',
-        value: perPart(
-          tx.maxTransactionFee.toTinybars(),
-          parts,
-          describeHbar(sdk),
-        ),
+        value: describeNetworkFee(sdk, tx, parts),
       });
     }
   } catch (e) {

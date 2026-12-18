@@ -218,7 +218,73 @@ const describeTime = seconds => {
     : `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 };
 
-const SOME_CONDITIONS = {text: 'has conditions', never: false, always: false};
+// When a claimant may claim, as times counted from the ledger that creates
+// the balance (also the earliest it can be claimed): a sorted list of
+// [from, to) spans in seconds, or null when the wallet cannot tell.
+const ALL_TIMES = [[0, Infinity]];
+const timesBefore = end => (end > 0 ? [[0, end]] : []);
+const joinSpans = spans =>
+  [...spans]
+    .sort((a, b) => a[0] - b[0])
+    .reduce((joined, [from, to]) => {
+      const last = joined[joined.length - 1];
+      if (last && from <= last[1]) {
+        last[1] = Math.max(last[1], to);
+      } else {
+        joined.push([from, to]);
+      }
+      return joined;
+    }, []);
+const invertTimes = spans => {
+  const inverted = [];
+  let from = 0;
+  spans.forEach(([start, end]) => {
+    if (start > from) {
+      inverted.push([from, start]);
+    }
+    from = end;
+  });
+  if (from < Infinity) {
+    inverted.push([from, Infinity]);
+  }
+  return inverted;
+};
+const intersectTimes = (a, b) =>
+  joinSpans(
+    a.flatMap(([from, to]) =>
+      b
+        .map(([start, end]) => [Math.max(from, start), Math.min(to, end)])
+        .filter(([start, end]) => start < end),
+    ),
+  );
+const isAllTimes = times =>
+  times?.length === 1 && times[0][0] <= 0 && times[0][1] === Infinity;
+// AND: no time when the known parts leave none, whatever the others say.
+// OR: every time when the known parts cover it.
+const combineTimes = (parts, isAnd) => {
+  const known = parts.filter(part => part.times).map(part => part.times);
+  const combined = known.reduce(
+    (acc, times) =>
+      isAnd ? intersectTimes(acc, times) : joinSpans([...acc, ...times]),
+    isAnd ? ALL_TIMES : [],
+  );
+  if (known.length === parts.length) {
+    return combined;
+  }
+  if (isAnd ? !combined.length : isAllTimes(combined)) {
+    return combined;
+  }
+  return null;
+};
+
+const withTimes = (reading, times) => ({
+  ...reading,
+  times,
+  never: !!times && !times.length,
+  always: isAllTimes(times),
+});
+
+const SOME_CONDITIONS = withTimes({text: 'has conditions'}, null);
 
 // When a claimant may claim, in plain words (`negated`: the same condition
 // turned around), and whether that can never or always be the case. `now` is
@@ -228,39 +294,35 @@ const readClaimPredicate = (predicate, now) => {
     const value = predicate.value();
     switch (predicate.switch().name) {
       case 'claimPredicateUnconditional':
-        return {text: 'any time', negated: 'never', never: false, always: true};
+        return withTimes({text: 'any time', negated: 'never'}, ALL_TIMES);
       case 'claimPredicateBeforeAbsoluteTime': {
         const seconds = BigInt(value.toString());
         const time = describeTime(seconds);
-        return {
-          text: `before ${time}`,
-          negated: `after ${time}`,
-          never: Number(seconds) * 1000 <= now,
-          always: false,
-        };
+        return withTimes(
+          {text: `before ${time}`, negated: `after ${time}`},
+          timesBefore(Number(seconds) - now / 1000),
+        );
       }
       case 'claimPredicateBeforeRelativeTime': {
-        // Counted from the ledger that creates the balance, which is also the
-        // earliest it can be claimed: 0 seconds is never.
         const seconds = BigInt(value.toString());
         const span = describeSeconds(seconds);
-        return {
-          text: `within ${span} of sending`,
-          negated: `${span} after sending`,
-          never: seconds <= 0n,
-          always: false,
-        };
+        return withTimes(
+          {
+            text: `within ${span} of sending`,
+            negated: `${span} after sending`,
+          },
+          timesBefore(Number(seconds)),
+        );
       }
       case 'claimPredicateNot': {
         if (!value) {
           return SOME_CONDITIONS;
         }
         const inner = readClaimPredicate(value, now);
-        return {
-          text: inner.negated ?? `not (${inner.text})`,
-          never: inner.always,
-          always: inner.never,
-        };
+        return withTimes(
+          {text: inner.negated ?? `not (${inner.text})`},
+          inner.times && invertTimes(inner.times),
+        );
       }
       case 'claimPredicateAnd':
       case 'claimPredicateOr': {
@@ -269,18 +331,15 @@ const readClaimPredicate = (predicate, now) => {
           return SOME_CONDITIONS;
         }
         const isAnd = predicate.switch().name === 'claimPredicateAnd';
-        return {
-          text: parts
-            .map(part => (part.joined ? `(${part.text})` : part.text))
-            .join(isAnd ? ' and ' : ' or '),
-          joined: true,
-          never: isAnd
-            ? parts.some(part => part.never)
-            : parts.every(part => part.never),
-          always: isAnd
-            ? parts.every(part => part.always)
-            : parts.some(part => part.always),
-        };
+        return withTimes(
+          {
+            text: parts
+              .map(part => (part.joined ? `(${part.text})` : part.text))
+              .join(isAnd ? ' and ' : ' or '),
+            joined: true,
+          },
+          combineTimes(parts, isAnd),
+        );
       }
       default:
         return SOME_CONDITIONS;
@@ -391,7 +450,9 @@ export const reviewStellarTransaction = (
   let entryReserves = 0;
   operations.forEach(op => {
     const actsFor = baseAccount(op.source ?? outerSource);
-    if (!walletAddress || actsFor === walletAddress) {
+    // Reserves are paid by the account an operation acts for.
+    const isOwn = !walletAddress || actsFor === walletAddress;
+    if (isOwn) {
       entryReserves += newEntryReserves(op);
     }
     if (walletAddress && actsFor && actsFor !== walletAddress) {
@@ -537,7 +598,9 @@ export const reviewStellarTransaction = (
           destination: claimant?.destination,
           ...readClaimPredicate(claimant?.predicate, now),
         }));
-        claimantCount += claimants.length;
+        if (isOwn) {
+          claimantCount += claimants.length;
+        }
         result.rows.push({
           label: 'Sends (to be claimed)',
           value: `${op.amount} ${assetName(op.asset)}, claimable by ${
