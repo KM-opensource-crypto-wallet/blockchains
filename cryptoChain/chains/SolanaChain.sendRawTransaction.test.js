@@ -208,11 +208,30 @@ describe('SolanaChain swap checks', () => {
       'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY4wQEHw2ZcV6cS',
     );
     const destination = new PublicKey(Uint8Array.from({length: 32}, () => 5));
-    // The wallet's associated account of MINT.
-    const [ownAccount] = PublicKey.findProgramAddressSync(
-      [wallet.publicKey.toBuffer(), TOKEN_PROGRAM.toBuffer(), MINT.toBuffer()],
-      new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'),
+    const WSOL = new PublicKey('So11111111111111111111111111111111111111112');
+    const ATA_PROGRAM = new PublicKey(
+      'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
     );
+    // An owner's (by default the wallet's) associated account of a token.
+    const associated = (mint, owner = wallet.publicKey) =>
+      PublicKey.findProgramAddressSync(
+        [owner.toBuffer(), TOKEN_PROGRAM.toBuffer(), mint.toBuffer()],
+        ATA_PROGRAM,
+      )[0];
+    // Opens another owner's wrapped-SOL account (CreateIdempotent).
+    const openOthersWsol = {
+      programId: ATA_PROGRAM,
+      keys: [
+        wallet.publicKey,
+        associated(WSOL, recipient),
+        recipient,
+        WSOL,
+        SystemProgram.programId,
+        TOKEN_PROGRAM,
+      ].map(pubkey => ({pubkey, isSigner: false, isWritable: false})),
+      data: Buffer.from([1]),
+    };
+    const ownAccount = associated(MINT);
     const tokenSwap = {
       amount: '2',
       contractAddress: MINT.toBase58(),
@@ -231,10 +250,10 @@ describe('SolanaChain swap checks', () => {
       keys: [...accounts.map(key), walletSigns],
       data: Buffer.from(data),
     });
-    const sendSol = lamports =>
+    const sendSol = (lamports, toPubkey = recipient) =>
       SystemProgram.transfer({
         fromPubkey: wallet.publicKey,
-        toPubkey: recipient,
+        toPubkey,
         lamports,
       });
     // TransferChecked (source, mint, destination, wallet) and plain Transfer.
@@ -270,6 +289,22 @@ describe('SolanaChain swap checks', () => {
         [sendToken(MINT, 2000001)],
         tokenSwap,
         /stopped: it sends more of the token than the amount shown/,
+      ],
+      [
+        'sends the SOL shown and the same again as wrapped SOL',
+        [sendSol(1000000000), sendToken(WSOL, 1000000000)],
+        solSwap,
+        /stopped: it sends more SOL than the amount shown/,
+      ],
+      [
+        'wraps SOL for another owner and also sends wrapped SOL',
+        [
+          openOthersWsol,
+          sendSol(1000000000, associated(WSOL, recipient)),
+          sendToken(WSOL, 1000000000),
+        ],
+        solSwap,
+        /stopped: it sends more SOL than the amount shown/,
       ],
       [
         'sends another token',
@@ -320,6 +355,14 @@ describe('SolanaChain swap checks', () => {
         solSwap,
       ],
       ['the token shown', [sendToken(MINT, 2000000)], tokenSwap],
+      [
+        'the SOL shown, wrapped in its own account first',
+        [
+          sendSol(1000000000, associated(WSOL)),
+          sendFrom(associated(WSOL), 1000000000),
+        ],
+        solSwap,
+      ],
       [
         'the token shown from its own account',
         [sendFrom(ownAccount, 2000000)],

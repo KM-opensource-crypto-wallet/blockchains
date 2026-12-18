@@ -43,6 +43,30 @@ describe('getSwapMemoProblem', () => {
     expect(check(memo)).toMatch(reason);
   });
 
+  it.each([
+    ['credits a trade account', 'TRADE+:thor1other', true],
+    ['adds liquidity', '+:BTC.BTC:thor1other', true],
+    ['is not a swap on a bitcoin route', 'LIMIT:ETH.ETH:0x2', true],
+    ['is a THORChain action on another chain', 'loan+:ETH.ETH:0x2', false],
+  ])('stops a memo that %s', (_l, memo, isHex) => {
+    expect(check(isHex ? hex(memo) : memo, {isHex})).toMatch(
+      /^The swap was stopped: its memo does not ask for a swap/,
+    );
+  });
+
+  it('reads a bitcoin memo with blank space around it', () => {
+    const padded = text => hex(`\n ${text}\r\n`);
+    expect(check(padded(`=:ETH.ETH:${OTHER}:0`), {isHex: true})).toMatch(
+      /another address/,
+    );
+    expect(check(padded(`=:ETH.ETH:${DEST}:0`), {isHex: true})).toBeNull();
+  });
+
+  it('leaves a binary bitcoin memo and other deposit notes alone', () => {
+    expect(check('00013a41', {isHex: true})).toBeNull();
+    expect(check('order:1234')).toBeNull();
+  });
+
   it('compares bech32 addresses in any case and base58 exactly', () => {
     const btc = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
     expect(

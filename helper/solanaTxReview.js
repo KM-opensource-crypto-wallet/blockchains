@@ -308,20 +308,27 @@ const takeoverOf = (ix, wallet) => {
 // new accounts). Other ways SOL leaves (a program creating a token account
 // the wallet pays for) are not counted, so this is the least the transaction
 // takes from the wallet besides the fee.
+// SOL one System instruction sends from the wallet (to accounts[1]), or
+// null when it sends none.
+const systemLamportsOf = (ix, wallet) => {
+  if (ix.program !== SYSTEM_PROGRAM || ix.accounts[0] !== wallet) {
+    return null;
+  }
+  const index = readU32(ix.data, 0);
+  if (index === SYSTEM_TRANSFER || index === SYSTEM_CREATE_ACCOUNT) {
+    return readLamports(ix.data, 4);
+  }
+  if (index === SYSTEM_CREATE_ACCOUNT_WITH_SEED) {
+    return createWithSeedLamports(ix.data);
+  }
+  return null;
+};
+
 const lamportsSentBy = (instructions, wallet) =>
-  instructions.reduce((sum, ix) => {
-    if (ix.program !== SYSTEM_PROGRAM || ix.accounts[0] !== wallet) {
-      return sum;
-    }
-    const index = readU32(ix.data, 0);
-    let lamports = null;
-    if (index === SYSTEM_TRANSFER || index === SYSTEM_CREATE_ACCOUNT) {
-      lamports = readLamports(ix.data, 4);
-    } else if (index === SYSTEM_CREATE_ACCOUNT_WITH_SEED) {
-      lamports = createWithSeedLamports(ix.data);
-    }
-    return lamports === null ? sum : sum + lamports;
-  }, 0n);
+  instructions.reduce(
+    (sum, ix) => sum + (systemLamportsOf(ix, wallet) ?? 0n),
+    0n,
+  );
 
 /**
  * What the network fee check needs from one base64 transaction:
@@ -382,33 +389,46 @@ const associatedAccountOf = (owner, mint, tokenProgram) => {
   }
 };
 
-// The token of each account whose token the swap can tell: the wallet's
-// associated accounts of the token being swapped, and the accounts the swap
-// itself opens (the programs check the token they are opened for).
+// The owner a token InitializeAccount gives the account: an account of
+// InitializeAccount, in the data of InitializeAccount2 and 3.
+const initializedOwnerOf = ix => {
+  if (ix.data[0] === TOKEN_INITIALIZE_ACCOUNT[0]) {
+    return ix.accounts[2];
+  }
+  try {
+    return new PublicKey(ix.data.subarray(1, 33)).toBase58();
+  } catch (e) {
+    return null;
+  }
+};
+
+// The token and owner ({mint, owner}) of each account the swap can tell: the
+// wallet's associated accounts of the token being swapped, and the accounts
+// the swap itself opens (the programs check the token they are opened for).
 const knownTokenAccounts = (instructions, wallet, mint) => {
-  const mints = new Map();
-  const remember = (account, tokenMint) => {
+  const accounts = new Map();
+  const remember = (account, tokenMint, owner) => {
     if (account && tokenMint) {
-      mints.set(account, tokenMint);
+      accounts.set(account, {mint: tokenMint, owner});
     }
   };
   TOKEN_PROGRAMS.forEach(program => {
-    remember(associatedAccountOf(wallet, mint, program), mint);
+    remember(associatedAccountOf(wallet, mint, program), mint, wallet);
   });
   instructions.forEach(ix => {
     if (
       ix.program === ASSOCIATED_TOKEN_PROGRAM &&
       [undefined, ATA_CREATE, ATA_CREATE_IDEMPOTENT].includes(ix.data[0])
     ) {
-      remember(ix.accounts[1], ix.accounts[3]);
+      remember(ix.accounts[1], ix.accounts[3], ix.accounts[2]);
     } else if (
       TOKEN_PROGRAMS.includes(ix.program) &&
       TOKEN_INITIALIZE_ACCOUNT.includes(ix.data[0])
     ) {
-      remember(ix.accounts[0], ix.accounts[1]);
+      remember(ix.accounts[0], ix.accounts[1], initializedOwnerOf(ix));
     }
   });
-  return mints;
+  return accounts;
 };
 
 // A token transfer: {source, mint, amount}. Plain Transfer does not name its
@@ -510,7 +530,8 @@ export const getSolanaSwapRefusal = (legs, walletAddress, {mint, units}) => {
         ? tokenTransferOf(ix)
         : null;
     if (transfer) {
-      const transferMint = transfer.mint ?? tokenAccounts.get(transfer.source);
+      const transferMint =
+        transfer.mint ?? tokenAccounts.get(transfer.source)?.mint;
       if (transfer.amount === null || transferMint !== swapMint) {
         return 'It sends a token other than the one shown.';
       }
@@ -520,7 +541,22 @@ export const getSolanaSwapRefusal = (legs, walletAddress, {mint, units}) => {
   if (typeof units !== 'bigint') {
     return 'The swap amount cannot be read.';
   }
-  const lamports = lamportsSentBy(instructions, walletAddress);
+  // SOL put into the wallet's own wrapped-SOL accounts can leave from there,
+  // as can wrapped SOL it already held; neither is counted twice.
+  let sent = 0n;
+  let wrapped = 0n;
+  for (const ix of instructions) {
+    const lamports = systemLamportsOf(ix, walletAddress);
+    const to = lamports === null ? null : tokenAccounts.get(ix.accounts[1]);
+    if (to?.mint === WRAPPED_SOL_MINT && to.owner === walletAddress) {
+      wrapped += lamports;
+    } else if (lamports !== null) {
+      sent += lamports;
+    }
+  }
+  const lamports = mint
+    ? sent + wrapped
+    : sent + (wrapped > tokens ? wrapped : tokens);
   if (lamports > (mint ? 0n : units) + SWAP_SOL_ALLOWANCE_LAMPORTS) {
     return mint
       ? 'It also sends SOL that the swap screen does not show. Choose another provider.'
