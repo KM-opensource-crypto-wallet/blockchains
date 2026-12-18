@@ -73,11 +73,11 @@ For help with your own wallet, funds or account, contact [DOK Wallet](https://do
 
 ## Security
 
-How the shared code protects keys and transactions, and how to report a vulnerability privately, is described in [SECURITY.md](./SECURITY.md). The [bug bounty](#bug-bounty) pays at least $100 for a critical issue that can lose user funds.
+How the shared code protects keys and transactions, and how to report a vulnerability privately, is described in [SECURITY.md](./SECURITY.md). Valid reports are rewarded by our [bug bounty](#bug-bounty).
 
 ## Bug bounty
 
-DOK Wallet (Moreover4u2 Ltd) and KIML Wallet (KIML View Ltd) pay at least $100 for a critical issue that can lose user funds. Report every security issue privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
+DOK Wallet (Moreover4u2 Ltd) and KIML Wallet (KIML View Ltd) pay for valid security reports by severity: see [Rewards](#rewards). Report every security issue privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
 
 ### Scope
 
@@ -100,7 +100,7 @@ We are most interested in issues that could:
 ### Out of scope
 
 - Issues in third-party services we do not run (for example wallets, dApps, RPC providers or exchanges), unless our code uses them in an unsafe way.
-- Attacks that need a rooted, jailbroken or already compromised device.
+- Attacks that need a rooted or jailbroken device, or malware on the device.
 - Social engineering, phishing of our staff or users, and physical attacks.
 - Denial of service, spam and rate-limit findings.
 - Reports from automated scanners with no working proof of impact.
@@ -115,9 +115,14 @@ We are most interested in issues that could:
 
 ### Rewards
 
-We pay at least **$100 (USD)** for a critical issue: one that can lose user funds, for example by exposing a recovery phrase or private key, or by moving funds or signing a transaction the user did not approve.
+We pay by severity:
 
-Other valid reports may receive a reward at our discretion. Above the minimum, the amount depends on the severity and impact of the issue and on the quality of the report.
+| Severity | Reward | What it means                                                                                                                                            |
+| -------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Critical | $100   | An attacker can take users' funds or keys in normal use of the app.                                                                                      |
+| High     | $50    | An attacker can take funds, but only when the user takes an ordinary step in the app that the attacker cannot force, such as sending or swapping.        |
+| Medium   | $20    | Users can lose funds, but not to the attacker (for example to network fees or a locked reserve), or an attacker can link a user's addresses or identity. |
+| Low      | $0     | No attacker can trigger it, the impact is small, or it needs one of the rare conditions below.                                                           |
 
 These conditions are rare, so an issue that requires one of them is rated Low, even if funds could be lost:
 
