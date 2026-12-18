@@ -1081,6 +1081,15 @@ const evmFeeOf = (input, answer) => {
 // 'balance' in every chain's fee problems: the wallet cannot pay the fee.
 const BALANCE_PROBLEM = BITCOIN_FEE_PROBLEMS.BALANCE;
 
+// The two amounts a "Not enough …" warning shows: what is needed, and the
+// balance.
+const SHOWN_SHORTFALL = {
+  evm: fee => [fee.totalWei, fee.balanceWei],
+  tron: fee => [fee.totalSun, fee.balanceSun],
+  bitcoin: fee => [fee.totalSats, fee.availableSats],
+  solana: fee => [fee.totalLamports, fee.balanceLamports],
+};
+
 /**
  * What the network fee does to Confirm: `pending` while the fee is being
  * worked out, `blocked` when the wallet cannot pay it (or, on EVM, the gas
@@ -1109,11 +1118,12 @@ export const getWalletConnectNetworkFeeGate = input => {
   const problem =
     chain === 'evm' ? evmFeeOf(input, answer)?.problem : answer.fee.problem;
   if (problem === BALANCE_PROBLEM && isSignOnly(input)) {
-    // The figures the warning shows: a tick counts only for these.
-    const shortfall = JSON.stringify(
+    // The amounts the warning shows: a tick counts only for these.
+    const shortfall = SHOWN_SHORTFALL[chain](
       chain === 'evm' ? evmFeeOf(input, answer) : answer.fee,
-      (_key, value) => (typeof value === 'bigint' ? String(value) : value),
-    );
+    )
+      .map(String)
+      .join('/');
     return {
       pending: false,
       blocked: false,

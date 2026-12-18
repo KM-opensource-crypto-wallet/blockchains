@@ -2316,5 +2316,9 @@ describe('getWalletConnectWarningKey', () => {
     };
     expect(keyOf(short)).toBe(keyOf({...short}));
     expect(keyOf({...short, totalLamports: '9200'})).not.toBe(keyOf(short));
+    // The warning shows the total and the balance only.
+    expect(keyOf({...short, feeLamports: '200', sendsLamports: '5000'})).toBe(
+      keyOf(short),
+    );
   });
 });
