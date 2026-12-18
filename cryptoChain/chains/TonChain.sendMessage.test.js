@@ -7,9 +7,10 @@
  * suites). Network is stubbed at TonClient.prototype.open.
  */
 import {Buffer} from 'buffer';
-import {Cell, TonClient, WalletContractV4} from '@ton/ton';
+import {Cell, SendMode, TonClient, WalletContractV4} from '@ton/ton';
 import {keyPairFromSeed} from '@ton/crypto';
 import {TonChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TonChain';
+import {convertToSmallAmount} from 'dok-wallet-blockchain-networks/helper';
 
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   convertToSmallAmount: jest.fn(),
@@ -177,5 +178,84 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
       privateKey,
     });
     expect(opened.send).toHaveBeenCalledTimes(2);
+  });
+});
+
+// Native sends and the fee estimates of the Send screen.
+describe('TonChain.send and the fee estimates', () => {
+  let opened;
+  let estimate;
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    convertToSmallAmount.mockReturnValue('100000000');
+    opened = {
+      getSeqno: jest.fn(async () => SEQNO),
+      send: jest.fn(async () => {}),
+      createTransfer: jest.fn(args => wallet.createTransfer(args)),
+      getWalletAddress: jest.fn(async () => wallet.address),
+    };
+    jest.spyOn(TonClient.prototype, 'open').mockReturnValue(opened);
+    // A balance lookup that fails, as on a rate limit.
+    jest
+      .spyOn(TonClient.prototype, 'getBalance')
+      .mockRejectedValue(new Error('429'));
+    estimate = jest
+      .spyOn(TonClient.prototype, 'estimateExternalMessageFee')
+      .mockResolvedValue({
+        source_fees: {fwd_fee: 1, in_fwd_fee: 1, gas_fee: 1, storage_fee: 1},
+      });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const send = isMax =>
+    TonChain().send({
+      to: RECIPIENT,
+      from: wallet.address.toString(),
+      amount: '0.1',
+      transactionFee: '0.005',
+      privateKey,
+      isMax,
+    });
+
+  it('sends only the amount when the user did not choose Max', async () => {
+    await send(false);
+    expect(opened.createTransfer.mock.calls[0][0].sendMode).toBe(
+      SendMode.PAY_GAS_SEPARATELY,
+    );
+  });
+
+  it('sends the whole balance when the user chose Max', async () => {
+    await send(true);
+    expect(opened.createTransfer.mock.calls[0][0].sendMode).toBe(
+      SendMode.CARRY_ALL_REMAINING_BALANCE,
+    );
+  });
+
+  it('estimates the fee of a send without the wallet key', async () => {
+    await TonChain().getEstimateFee({
+      toAddress: RECIPIENT,
+      amount: '0.1',
+      privateKey,
+    });
+    expect(opened.createTransfer.mock.calls[0][0].secretKey).not.toEqual(
+      keyPair.secretKey,
+    );
+    expect(estimate.mock.calls[0][1]).toMatchObject({ignoreSignature: true});
+  });
+
+  it('estimates the fee of a token send without the wallet key', async () => {
+    await TonChain().getEstimateFeeForToken({
+      toAddress: RECIPIENT,
+      contractAddress: RECIPIENT,
+      amount: '1',
+      decimals: 6,
+      privateKey,
+    });
+    expect(opened.createTransfer.mock.calls[0][0].secretKey).not.toEqual(
+      keyPair.secretKey,
+    );
+    expect(estimate.mock.calls[0][1]).toMatchObject({ignoreSignature: true});
   });
 });

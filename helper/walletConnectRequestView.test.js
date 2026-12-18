@@ -25,6 +25,9 @@ const CHAIN = 'eip155:56';
 // A site can make a preview fail on purpose, so it is never stated as certain.
 const REVERTED_NOTE =
   'This transaction fails in the preview, but it could still go through when it is sent. You pay the network fee either way.';
+// The site can send any of several transactions on its own.
+const SEPARATE_TRANSACTIONS_NOTE =
+  'Each transaction can be sent on its own, so this adds up what each one takes from this wallet and leaves out what comes in.';
 const FROM = '0x8894E0a0c962CB723c1976a4421c95949bE2D4E3';
 const TO = '0x2222222222222222222222222222222222222222';
 const SPENDER = '0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af';
@@ -2111,6 +2114,24 @@ describe('a preview that fails', () => {
     });
     expect(view.assets.note).toBe(
       'Transaction 2 fails in the preview, but it could still go through when it is sent.',
+    );
+  });
+
+  it('says that several Solana transactions are added up without what comes in', () => {
+    const out = {
+      status: 'success',
+      error: null,
+      changes: [
+        {asset: {type: 'native', contract: null}, delta: '-50000000000'},
+      ],
+      lossesOnly: true,
+    };
+    expect(solanaView(out).assets.note).toBe(SEPARATE_TRANSACTIONS_NOTE);
+    expect(solanaView({...out, failed: [2]}).assets.note).toBe(
+      `Transaction 2 fails in the preview, but it could still go through when it is sent. ${SEPARATE_TRANSACTIONS_NOTE}`,
+    );
+    expect(solanaView({...out, changes: []}).assets.note).toBe(
+      'Nothing leaves this wallet in these transactions. Approvals and permission changes are not shown here.',
     );
   });
 

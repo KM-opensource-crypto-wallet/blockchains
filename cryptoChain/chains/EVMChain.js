@@ -42,6 +42,11 @@ import {
   SWAP_QUOTE_EXPIRED_ERROR,
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
+import {
+  PERMIT2_ABI,
+  refuseUnsafeEvmSwap,
+  requirePermit2,
+} from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
 import axios from 'axios';
 import {ErrorDecoder} from 'ethers-decode-error';
 import {
@@ -1384,8 +1389,21 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       additionalL1FeePercentage,
       isFetchNonce,
       existingNonce,
-    }) =>
-      retryFunc(async evmProvider => {
+      amount,
+      contractAddress,
+      decimal,
+    }) => {
+      // Checked before pricing too, so the screen says why before Confirm.
+      if (swapData) {
+        refuseUnsafeEvmSwap({
+          swapData,
+          from: fromAddress,
+          amount,
+          contractAddress,
+          decimal,
+        });
+      }
+      return retryFunc(async evmProvider => {
         try {
           if (!swapData) {
             // Callers must route transfers without swap calldata to
@@ -1429,7 +1447,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           console.error('Error in getEstimateSwapFee', e);
           throw e;
         }
-      }),
+      });
+    },
     createCall: async ({toAddress, amount, decimals}) => {
       try {
         return [toAddress, convertToSmallAmount(amount, decimals || 18), '0x'];
@@ -3333,7 +3352,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       maxPriorityFeePerGas,
       isMax,
       nonce,
+      contractAddress,
+      decimal,
     }) => {
+      // Outside the try: the error decoder below would rewrite the reason.
+      if (swapData) {
+        refuseUnsafeEvmSwap({swapData, from, amount, contractAddress, decimal});
+      }
       try {
         const tx = await retryFunc(async evmProvider => {
           let finalEstimateGas = estimateGas;
@@ -3427,20 +3452,20 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     },
     readPermitAllowance: async ({
       from,
-      permitAbi,
       spenderAddress,
       swapTo,
       contractAddress,
       amountInWei,
       privateKey,
-    }) =>
-      retryFunc(async evmProvider => {
+    }) => {
+      requirePermit2(spenderAddress);
+      return retryFunc(async evmProvider => {
         let permit2Amount;
         let permit2Expiration;
         const walletSigner = new ethers.Wallet(privateKey, evmProvider);
         const permit2Contract = new ethers.Contract(
           spenderAddress,
-          permitAbi,
+          PERMIT2_ABI,
           walletSigner,
         );
         [permit2Amount, permit2Expiration] = await permit2Contract.allowance(
@@ -3466,23 +3491,24 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           isApproved,
           required,
         };
-      }),
+      });
+    },
     getEstimateFeeForPermitApprove: async ({
       from,
       contractAddress,
       spenderAddress,
       swapTo,
-      permitAbi,
       amountInWei,
       feesType,
       nonce,
       permit2Amount,
       existingNonce,
-    }) =>
-      retryFunc(async evmProvider => {
+    }) => {
+      requirePermit2(spenderAddress);
+      return retryFunc(async evmProvider => {
         const permit2Contract = new ethers.Contract(
           spenderAddress,
-          permitAbi,
+          PERMIT2_ABI,
           evmProvider,
         );
         let estimateGas;
@@ -3517,9 +3543,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           fee: obj.fee,
           permit2Amount,
         };
-      }),
+      });
+    },
     approvePermit2: async ({
-      permitAbi,
       swapTo,
       from,
       contractAddress,
@@ -3533,13 +3559,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       isMax,
       privateKey,
     }) => {
+      requirePermit2(spenderAddress);
       const tx = await retryFunc(async evmProvider => {
         let finalEstimateGas =
           estimateGas != null ? BigInt(estimateGas) : undefined;
         if (typeof finalEstimateGas !== 'bigint') {
           const permit2Contract = new ethers.Contract(
             spenderAddress,
-            permitAbi,
+            PERMIT2_ABI,
             evmProvider,
           );
           finalEstimateGas = await permit2Contract.approve.estimateGas(
@@ -3563,7 +3590,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const walletSigner = new ethers.Wallet(privateKey).connect(evmProvider);
         const permit2Contract = new ethers.Contract(
           spenderAddress,
-          permitAbi,
+          PERMIT2_ABI,
           walletSigner,
         );
         const builtTx = await permit2Contract.approve.populateTransaction(

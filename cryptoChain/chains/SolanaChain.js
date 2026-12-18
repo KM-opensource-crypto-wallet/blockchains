@@ -40,8 +40,10 @@ import nacl from 'tweetnacl';
 import {getSolanaContract} from 'dok-wallet-blockchain-networks/service/solflare';
 import {
   getSolanaFeeFacts,
+  getSolanaSwapRefusal,
   getSolanaTakeoverReason,
 } from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
+import {SWAP_REFUSED_PREFIX} from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
 import {computeSolanaNetworkFee} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
 import {nanoid} from 'nanoid';
 import {
@@ -107,6 +109,34 @@ const getSvmExecutables = swapData => {
     return swapData.svmTransactions;
   }
   return [swapData];
+};
+
+// One swap is sent as at most this many transactions; each is signed only
+// after the one before it landed.
+const MAX_SWAP_TRANSACTIONS = 4;
+
+const getSwapExecutables = swapData => {
+  const executables = getSvmExecutables(swapData);
+  if (executables.length > MAX_SWAP_TRANSACTIONS) {
+    throw new Error(
+      `${SWAP_REFUSED_PREFIX} it needs ${executables.length} transactions; the wallet sends at most ${MAX_SWAP_TRANSACTIONS} for one swap.`,
+    );
+  }
+  return executables;
+};
+
+// Each transaction of a provider's swap is checked before it is simulated,
+// priced or signed (helper/solanaTxReview getSolanaSwapRefusal).
+const refuseUnsafeSolanaSwapLeg = (transaction, walletAddress) => {
+  const reason = getSolanaSwapRefusal(
+    Buffer.from(transaction.serialize()).toString('base64'),
+    walletAddress,
+  );
+  if (reason) {
+    throw new Error(
+      `${SWAP_REFUSED_PREFIX} ${reason[0].toLowerCase()}${reason.slice(1)}`,
+    );
+  }
 };
 
 const isHexString = value =>
@@ -355,10 +385,13 @@ export const SolanaChain = () => {
         return await cb(solanaProvider);
       } catch (e) {
         console.log('Error for solana rpc', rpcs[i], 'Errors:', e);
-        if (isSwapBlockingError(e?.message)) {
-          // A leg-0 simulation failure is deterministic — retrying on the
-          // next RPC repeats it, and a later RPC's transport error would
-          // replace the message sendFunds keys on.
+        if (
+          isSwapBlockingError(e?.message) ||
+          e?.message?.startsWith(SWAP_REFUSED_PREFIX)
+        ) {
+          // A leg-0 simulation failure or a refused swap is deterministic —
+          // retrying on the next RPC repeats it, and a later RPC's transport
+          // error would replace the message the screen shows.
           throw e;
         }
         if (i === rpcs.length - 1) {
@@ -1893,7 +1926,7 @@ export const SolanaChain = () => {
     // inside retryFunc) re-signed with a fresh blockhash on every transient
     // error and could execute a landed leg twice.
     swap: async ({swapData, from, privateKey}) => {
-      const executables = getSvmExecutables(swapData);
+      const executables = getSwapExecutables(swapData);
       const secretKey = bs58.decode(privateKey);
       const keypair = Keypair.fromSecretKey(secretKey, {
         skipValidation: true,
@@ -1909,6 +1942,7 @@ export const SolanaChain = () => {
               from,
               solanaProvider,
             );
+            refuseUnsafeSolanaSwapLeg(built.transaction, from);
             // The send below skips preflight, so simulate here or an expired
             // route (stale minOut, or a co-signed transaction whose
             // quote-time blockhash can't be refreshed) burns the fee
@@ -1980,8 +2014,8 @@ export const SolanaChain = () => {
     // (same contract as Tron transfers, which the transfer UI already
     // tolerates).
     getEstimateSwapFee: async ({swapData, fromAddress}) => {
+      const executables = getSwapExecutables(swapData);
       return await retryFunc(async solanaProvider => {
-        const executables = getSvmExecutables(swapData);
         let totalLamports = 0;
         for (const executable of executables) {
           const {transaction} = await buildSwapVersionedTransaction(
@@ -1989,6 +2023,7 @@ export const SolanaChain = () => {
             fromAddress,
             solanaProvider,
           );
+          refuseUnsafeSolanaSwapLeg(transaction, fromAddress);
           const baseFee = await solanaProvider.getFeeForMessage(
             transaction.message,
           );

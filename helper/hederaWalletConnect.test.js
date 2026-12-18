@@ -8,6 +8,7 @@ import {
   AccountDeleteTransaction,
   AccountId,
   AccountUpdateTransaction,
+  ContractCallQuery,
   ContractExecuteTransaction,
   CustomFeeLimit,
   CustomFixedFee,
@@ -611,11 +612,43 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
   });
 
   it('returns null for methods it does not review, danger for bad bytes', () => {
-    expect(reviewHederaRequest('hedera_signAndExecuteQuery', {})).toBeNull();
+    expect(reviewHederaRequest('hedera_signTransaction', {})).toBeNull();
     expect(
       reviewHederaRequest('hedera_signAndExecuteTransaction', {
         transactionList: 'AAAA',
       }).level,
     ).toBe('danger');
+  });
+});
+
+describe('reviewHederaRequest (hedera_signAndExecuteQuery)', () => {
+  const review = query =>
+    reviewHederaRequest('hedera_signAndExecuteQuery', {
+      signerAccountId: SIGNER,
+      query: b64(query.toBytes()),
+    });
+  const row = (r, label) => r.rows.find(x => x.label === label)?.value;
+
+  it('shows what a query reads and that the wallet pays its fee', () => {
+    const r = review(new AccountBalanceQuery().setAccountId('0.0.9'));
+    expect(row(r, 'Query')).toBe('Account balance');
+    expect(row(r, 'Account')).toBe('0.0.9');
+    expect(row(r, 'Query fee')).toBe('Paid by you, up to 1 HBAR');
+    expect(r.level).toBe('warn');
+    expect(r.blocked).toBe(false);
+  });
+
+  it('names the contract a read-only contract call reads', () => {
+    const r = review(new ContractCallQuery().setContractId('0.0.77').setGas(1));
+    expect(row(r, 'Query')).toBe('Contract call (read only)');
+    expect(row(r, 'Contract')).toBe('0.0.77');
+  });
+
+  it('marks a query it cannot read as danger', () => {
+    const r = reviewHederaRequest('hedera_signAndExecuteQuery', {
+      query: 'bm9wZQ==',
+    });
+    expect(r.level).toBe('danger');
+    expect(r.blocked).toBe(false);
   });
 });

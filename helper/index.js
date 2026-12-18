@@ -158,13 +158,24 @@ function formatUnits(value, decimals) {
   return `${sign}${whole}.${fraction}`;
 }
 
+// Decimals as a whole number, 0 included (a token whose smallest unit is one
+// token); null when missing or unreadable.
+const readDecimals = value => {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+  const decimals = Number(value);
+  return Number.isInteger(decimals) && decimals >= 0 ? decimals : null;
+};
+
 export function parseBalance(tokenPrice, tokenDecimals) {
   try {
-    if (!tokenPrice || !tokenDecimals) {
+    const decimals = readDecimals(tokenDecimals);
+    if (!tokenPrice || decimals === null) {
       return '0';
     }
     const bnTokenPrice = new BigNumber(tokenPrice).toFixed(0);
-    return formatUnits(bnTokenPrice, Number(tokenDecimals));
+    return formatUnits(bnTokenPrice, decimals);
   } catch (e) {
     console.error('Error in price', e);
     return '0';
@@ -173,11 +184,12 @@ export function parseBalance(tokenPrice, tokenDecimals) {
 
 export function calculatePrice(tokenPrice, tokenDecimals, realPrice) {
   try {
-    if (!tokenPrice || !tokenDecimals || !realPrice) {
+    const decimals = readDecimals(tokenDecimals);
+    if (!tokenPrice || decimals === null || !realPrice) {
       return '0';
     }
     const sanitizedPrice = new BigNumber(tokenPrice).toFixed(0);
-    const parseBalString = formatUnits(sanitizedPrice, Number(tokenDecimals));
+    const parseBalString = formatUnits(sanitizedPrice, decimals);
     const parseBal = new BigNumber(parseBalString);
     const currentPriceBigNumber = new BigNumber(realPrice);
     const finalPrice = parseBal.multipliedBy(currentPriceBigNumber);
@@ -190,14 +202,13 @@ export function calculatePrice(tokenPrice, tokenDecimals, realPrice) {
 
 export function convertToSmallAmount(tokenPrice, tokenDecimals) {
   try {
-    if (!tokenPrice || !tokenDecimals) {
+    const decimals = readDecimals(tokenDecimals);
+    if (!tokenPrice || decimals === null) {
       return '0';
     }
     // Use toFixed to prevent scientific notation and ensure proper decimal handling
-    const sanitizedPrice = new BigNumber(tokenPrice).toFixed(
-      Number(tokenDecimals),
-    );
-    return parseUnits(sanitizedPrice, Number(tokenDecimals)).toString();
+    const sanitizedPrice = new BigNumber(tokenPrice).toFixed(decimals);
+    return parseUnits(sanitizedPrice, decimals).toString();
   } catch (e) {
     console.error('Error in convertToSmallAmount', e);
     return '0';

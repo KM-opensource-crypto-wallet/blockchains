@@ -437,6 +437,8 @@ describe('hedera_signAndExecuteQuery → signAndExecuteQuery', () => {
 
     expect(result).toEqual({response: b64(balance.toBytes())});
     expect(executed).toBeInstanceOf(AccountBalanceQuery);
+    // The query fee the signer pays is capped by the wallet, not the SDK.
+    expect(String(executed._maxQueryPayment)).toBe(String(new Hbar(1)));
     const [client] = clients;
     expect(String(client.setOperator.mock.calls[0][0])).toBe(ACCOUNT_ID);
     expect(client.close).toHaveBeenCalled();

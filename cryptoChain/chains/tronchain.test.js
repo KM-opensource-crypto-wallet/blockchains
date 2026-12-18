@@ -602,6 +602,50 @@ describe('TronChain', () => {
     });
   });
 
+  // The provider's swap is checked (helper/swapTxGuard) before anything is
+  // simulated, priced or signed.
+  describe('swap checks', () => {
+    const WALLET = 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo';
+    const ROUTER = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    const relaySwap = parameter => ({
+      type: 'TriggerSmartContract',
+      parameter: {
+        owner_address: WALLET,
+        contract_address: ROUTER,
+        data: `12aa3caf${'0'.repeat(64)}`,
+        call_value: 0,
+        ...parameter,
+      },
+    });
+    const swap = swapData =>
+      instance.swap({swapData, from: WALLET, amount: '1', privateKey: 'key'});
+
+    it('refuses a swap for another account before asking a node', async () => {
+      await expect(swap(relaySwap({owner_address: ROUTER}))).rejects.toThrow(
+        /The swap was stopped: it acts for another Tron account/,
+      );
+      expect(tronWeb.fullNode.request).not.toHaveBeenCalled();
+    });
+
+    it('refuses a raw transaction it cannot decode', async () => {
+      await expect(swap({data: '0x0a02abcd'})).rejects.toThrow(
+        /The swap was stopped: its transaction cannot be read/,
+      );
+      expect(tronWeb.fullNode.request).not.toHaveBeenCalled();
+    });
+
+    it('refuses to price a swap that approves a token', async () => {
+      const approve = `095ea7b3${'0'.repeat(128)}`;
+      await expect(
+        instance.getEstimateSwapFee({
+          swapData: relaySwap({data: approve}),
+          fromAddress: WALLET,
+          amount: '1',
+        }),
+      ).rejects.toThrow(/The swap was stopped: it calls approve/);
+    });
+  });
+
   describe('approve', () => {
     // The swap waits for the approval to be in a block, like
     // EVMChain.approve. trx.getTransactionInfo reads the solidity node, which

@@ -126,3 +126,85 @@ describe('SolanaChain.sendRawTransaction (solana_signAndSendTransaction)', () =>
     expect(sent.signatures[0].some(b => b !== 0)).toBe(true);
   });
 });
+
+// In-app swaps: each transaction a provider built is checked before it is
+// priced or signed, and one swap sends at most a few transactions.
+describe('SolanaChain swap checks', () => {
+  const TOKEN_PROGRAM = new PublicKey(
+    'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  );
+  // As LI.FI sends it: co-signed, so the wallet does not refresh it.
+  const providerTx = instruction => {
+    const message = new TransactionMessage({
+      payerKey: coSigner.publicKey,
+      recentBlockhash,
+      instructions: [instruction],
+    }).compileToV0Message();
+    const tx = new VersionedTransaction(message);
+    tx.sign([coSigner]);
+    return {data: Buffer.from(tx.serialize()).toString('base64')};
+  };
+  const assignWallet = providerTx(
+    SystemProgram.assign({
+      accountPubkey: wallet.publicKey,
+      programId: recipient,
+    }),
+  );
+  let simulate;
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    simulate = jest.spyOn(Connection.prototype, 'simulateTransaction');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('refuses to sign a swap that hands over the wallet account', async () => {
+    await expect(
+      SolanaChain().swap({
+        swapData: assignWallet,
+        from: wallet.publicKey.toBase58(),
+        privateKey,
+      }),
+    ).rejects.toThrow(/The swap was stopped: this request assigns your wallet/);
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('refuses to price it, so the screen says why before Confirm', async () => {
+    await expect(
+      SolanaChain().getEstimateSwapFee({
+        swapData: assignWallet,
+        fromAddress: wallet.publicKey.toBase58(),
+      }),
+    ).rejects.toThrow(/The swap was stopped: this request assigns your wallet/);
+  });
+
+  it('refuses a swap that lets another address spend a token account', async () => {
+    const approve = providerTx({
+      programId: TOKEN_PROGRAM,
+      keys: [
+        {pubkey: recipient, isSigner: false, isWritable: true},
+        {pubkey: coSigner.publicKey, isSigner: false, isWritable: false},
+        {pubkey: wallet.publicKey, isSigner: true, isWritable: false},
+      ],
+      data: Buffer.from([4, 255, 255, 255, 255, 255, 255, 255, 255]),
+    });
+    await expect(
+      SolanaChain().getEstimateSwapFee({
+        swapData: approve,
+        fromAddress: wallet.publicKey.toBase58(),
+      }),
+    ).rejects.toThrow(/The swap was stopped: .*spend tokens/);
+  });
+
+  it('refuses a swap of more than 4 transactions', async () => {
+    const legs = Array.from({length: 5}, () => assignWallet);
+    await expect(
+      SolanaChain().getEstimateSwapFee({
+        swapData: {svmTransactions: legs},
+        fromAddress: wallet.publicKey.toBase58(),
+      }),
+    ).rejects.toThrow(/The swap was stopped: it needs 5 transactions/);
+  });
+});

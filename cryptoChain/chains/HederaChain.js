@@ -28,6 +28,7 @@ import {
 import {
   getHederaMixedPayersReason,
   getHederaTakeoverReason,
+  HEDERA_MAX_QUERY_PAYMENT_HBAR,
 } from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
 
 /**
@@ -643,7 +644,8 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
       }
     },
     // hedera_signAndExecuteQuery: {signerAccountId, query} → {response}. The
-    // signer pays the query fee, so it runs on an operator client.
+    // signer pays the query fee, so it runs on an operator client, with the
+    // cap the review screen shows set here rather than left to the SDK.
     signAndExecuteQuery: async ({signTypeData, privateKey, chainId}) => {
       let client;
       try {
@@ -654,6 +656,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         );
         const key = PrivateKey.fromStringECDSA(privateKey);
         const query = Query.fromBytes(fromBase64(queryBytes));
+        query.setMaxQueryPayment(new Hbar(HEDERA_MAX_QUERY_PAYMENT_HBAR));
         client = newClient().setOperator(signerAccountId, key);
         const result = await query.execute(client);
         return {

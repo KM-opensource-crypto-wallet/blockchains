@@ -306,7 +306,6 @@ describe('reviewXrplRequest', () => {
         Amount: '1000000',
       },
     ],
-    ['TicketCreate', {TicketCount: 3}],
     ['DepositPreauth', {Authorize: OTHER}],
   ])('says what a %s does, not only its type', (TransactionType, fields) => {
     const r = reviewXrplRequest(request({TransactionType, ...fields}));
@@ -316,6 +315,25 @@ describe('reviewXrplRequest', () => {
     expect(own.length).toBeGreaterThan(0);
     expect(r.level).toBe('none');
     expect(own.map(item => item.value).join(' ')).not.toMatch(/undefined/);
+  });
+
+  it('shows the XRP that tickets lock as reserve, with a warning', () => {
+    const tickets = TicketCount =>
+      reviewXrplRequest(
+        request({TransactionType: 'TicketCreate', TicketCount}),
+      );
+    const r = tickets(3);
+    expect(row(r, 'Tickets')).toBe('3');
+    expect(row(r, 'Reserve')).toBe(
+      'Locks 0.6 XRP as reserve (freed only as each ticket is used)',
+    );
+    expect(r.level).toBe('warn');
+    expect(tickets(10).level).toBe('warn');
+    expect(tickets(11).level).toBe('danger');
+    expect(row(tickets(11), 'Reserve')).toMatch(/^Locks 2\.2 XRP /);
+    for (const count of [0, '3x', undefined]) {
+      expect(tickets(count).level).toBe('danger');
+    }
   });
 
   it('shows the amount and the pool of an AMM withdrawal', () => {

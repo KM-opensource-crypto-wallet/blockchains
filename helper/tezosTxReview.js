@@ -4,20 +4,35 @@
  * only its destination and amount, so that is what is shown. Any other kind
  * of operation is refused by the signer and blocked here. Contract call data
  * in the request is not sent, which is flagged: the transfer then does
- * something else than the site intended.
+ * something else than the site intended. A batch also shows how many
+ * operations it has and their total, and every transfer to a tz address can
+ * burn the cost of creating that account.
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
-const MUTEZ = 1000000;
+const MUTEZ = 1000000n;
+// A transfer to a tz address that does not exist yet burns the storage of the
+// new account: 257 bytes x 250 mutez.
+const NEW_ACCOUNT_BURN_MUTEZ = 64250n;
+const IMPLICIT_ADDRESS = /^tz[1-4]/;
+const MANY_TRANSFERS = 5;
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
 const formatTez = mutez => {
-  const fraction = String(mutez % MUTEZ)
+  const value = BigInt(mutez);
+  const fraction = String(value % MUTEZ)
     .padStart(6, '0')
     .replace(/0+$/, '');
-  return `${Math.floor(mutez / MUTEZ)}${fraction ? `.${fraction}` : ''} XTZ`;
+  return `${value / MUTEZ}${fraction ? `.${fraction}` : ''} XTZ`;
 };
+
+const newAddressFee = count =>
+  count === 1
+    ? `Up to ${formatTez(NEW_ACCOUNT_BURN_MUTEZ)} burned if the address is new`
+    : `Up to ${count} × ${formatTez(
+        NEW_ACCOUNT_BURN_MUTEZ,
+      )} burned if the addresses are new`;
 
 // The operations of a request, as the signer reads them.
 export const getTezosSendOperations = signTypeData => {
@@ -48,6 +63,8 @@ export const reviewTezosSend = signTypeData => {
       raise('danger', 'This Tezos request could not be read.');
       return result;
     }
+    let total = 0n;
+    const implicitDestinations = new Set();
     operations.forEach((op, index) => {
       const label = name =>
         operations.length > 1 ? `#${index + 1} ${name}` : name;
@@ -73,6 +90,10 @@ export const reviewTezosSend = signTypeData => {
         label: label('Sends'),
         value: `${formatTez(mutez)} to ${op.destination}`,
       });
+      total += BigInt(mutez);
+      if (IMPLICIT_ADDRESS.test(op.destination)) {
+        implicitDestinations.add(op.destination);
+      }
       if (op.parameters !== undefined && op.parameters !== null) {
         result.rows.push({
           label: label('Contract call data'),
@@ -84,6 +105,24 @@ export const reviewTezosSend = signTypeData => {
         );
       }
     });
+    if (operations.length > 1) {
+      result.rows.push(
+        {label: 'Operations', value: String(operations.length)},
+        {label: 'Total sent', value: formatTez(total)},
+      );
+    }
+    if (implicitDestinations.size) {
+      result.rows.push({
+        label: 'New address fee',
+        value: newAddressFee(implicitDestinations.size),
+      });
+    }
+    if (operations.length > MANY_TRANSFERS) {
+      raise(
+        'warn',
+        'Many transfers in one request. Check every address and amount before you continue.',
+      );
+    }
   } catch (e) {
     raise('danger', 'This Tezos request could not be read.');
   }

@@ -7,6 +7,9 @@
  * operations are shown with their amounts, without a warning. Every operation
  * has a row of its own, also the account it acts for when that is not the
  * wallet's. The most the transaction can pay in network fees is always shown.
+ * A claimable balance locks a reserve per claimant until it is claimed, so it
+ * is a warning, and danger when a claimant can never claim it or the reserve
+ * is large.
  */
 import {MuxedAccount, Networks, TransactionBuilder} from '@stellar/stellar-sdk';
 import {Buffer} from 'buffer';
@@ -71,6 +74,10 @@ const STROOPS_PER_XLM = 10000000n;
 // request needs.
 const HIGH_FEE_STROOPS = 1n * STROOPS_PER_XLM;
 const VERY_HIGH_FEE_STROOPS = 100n * STROOPS_PER_XLM;
+// Each claimant of a claimable balance locks one base reserve (0.5 XLM) in the
+// sending account until the balance is claimed.
+const CLAIMANT_RESERVE_STROOPS = STROOPS_PER_XLM / 2n;
+const HIGH_RESERVE_STROOPS = 5n * STROOPS_PER_XLM;
 
 const formatXlm = stroops => {
   const fraction = (stroops % STROOPS_PER_XLM)
@@ -161,6 +168,96 @@ const shortId = id => {
   return text.length > 16 ? `${text.slice(0, 8)}…${text.slice(-8)}` : text;
 };
 
+const describeSeconds = seconds => {
+  const [size, name] = [
+    [86400n, 'day'],
+    [3600n, 'hour'],
+    [60n, 'minute'],
+  ].find(([unit]) => seconds >= unit && seconds % unit === 0n) ?? [
+    1n,
+    'second',
+  ];
+  const count = seconds / size;
+  return `${count} ${name}${count === 1n ? '' : 's'}`;
+};
+
+const describeTime = seconds => {
+  const date = new Date(Number(seconds) * 1000);
+  return Number.isNaN(date.getTime())
+    ? `${seconds} (Unix time)`
+    : `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+};
+
+const SOME_CONDITIONS = {text: 'has conditions', never: false, always: false};
+
+// When a claimant may claim, in plain words (`negated`: the same condition
+// turned around), and whether that can never or always be the case.
+const readClaimPredicate = predicate => {
+  try {
+    const value = predicate.value();
+    switch (predicate.switch().name) {
+      case 'claimPredicateUnconditional':
+        return {text: 'any time', negated: 'never', never: false, always: true};
+      case 'claimPredicateBeforeAbsoluteTime': {
+        const time = describeTime(BigInt(value.toString()));
+        return {
+          text: `before ${time}`,
+          negated: `after ${time}`,
+          never: false,
+          always: false,
+        };
+      }
+      case 'claimPredicateBeforeRelativeTime': {
+        // Counted from the ledger that creates the balance, which is also the
+        // earliest it can be claimed: 0 seconds is never.
+        const seconds = BigInt(value.toString());
+        const span = describeSeconds(seconds);
+        return {
+          text: `within ${span} of sending`,
+          negated: `${span} after sending`,
+          never: seconds <= 0n,
+          always: false,
+        };
+      }
+      case 'claimPredicateNot': {
+        if (!value) {
+          return SOME_CONDITIONS;
+        }
+        const inner = readClaimPredicate(value);
+        return {
+          text: inner.negated ?? `not (${inner.text})`,
+          never: inner.always,
+          always: inner.never,
+        };
+      }
+      case 'claimPredicateAnd':
+      case 'claimPredicateOr': {
+        const parts = (value || []).map(readClaimPredicate);
+        if (!parts.length) {
+          return SOME_CONDITIONS;
+        }
+        const isAnd = predicate.switch().name === 'claimPredicateAnd';
+        return {
+          text: parts
+            .map(part => (part.joined ? `(${part.text})` : part.text))
+            .join(isAnd ? ' and ' : ' or '),
+          joined: true,
+          never: isAnd
+            ? parts.some(part => part.never)
+            : parts.every(part => part.never),
+          always: isAnd
+            ? parts.every(part => part.always)
+            : parts.some(part => part.always),
+        };
+      }
+      default:
+        return SOME_CONDITIONS;
+    }
+  } catch (e) {
+    return SOME_CONDITIONS;
+  }
+};
+
 const memoOf = transaction => {
   const memo = (transaction?.innerTransaction ?? transaction)?.memo;
   if (!memo || memo.type === 'none' || memo.value == null) {
@@ -228,6 +325,7 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
     raise('danger', `${takeover} It cannot be signed.`);
   }
   const outerSource = (transaction?.innerTransaction ?? transaction)?.source;
+  let claimantCount = 0;
   operations.forEach(op => {
     const actsFor = baseAccount(op.source ?? outerSource);
     if (walletAddress && actsFor && actsFor !== walletAddress) {
@@ -367,17 +465,29 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
           value: 'Restores archived contract data',
         });
         break;
-      case 'createClaimableBalance':
+      case 'createClaimableBalance': {
         // The amount leaves the account now and waits for its claimants.
+        const claimants = (op.claimants || []).map(claimant => ({
+          destination: claimant?.destination,
+          ...readClaimPredicate(claimant?.predicate),
+        }));
+        claimantCount += claimants.length;
         result.rows.push({
           label: 'Sends (to be claimed)',
           value: `${op.amount} ${assetName(op.asset)}, claimable by ${
-            (op.claimants || [])
-              .map(claimant => claimant?.destination)
+            claimants
+              .map(claimant => `${claimant.destination} (${claimant.text})`)
               .join(', ') || 'nobody'
           }`,
         });
+        if (claimants.some(claimant => claimant.never)) {
+          raise(
+            'danger',
+            'A claimant of this balance can never claim it. If nobody else does, the amount and its reserve stay locked for good.',
+          );
+        }
         break;
+      }
       case 'claimClaimableBalance':
         result.rows.push({
           label: 'Claims balance',
@@ -474,5 +584,15 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
         );
     }
   });
+  if (claimantCount) {
+    const reserve = BigInt(claimantCount) * CLAIMANT_RESERVE_STROOPS;
+    result.rows.push({label: 'Reserve locked', value: formatXlm(reserve)});
+    raise(
+      reserve > HIGH_RESERVE_STROOPS ? 'danger' : 'warn',
+      `This locks ${formatXlm(
+        reserve,
+      )} in your account as reserve (0.5 XLM for each claimant) until the balance is claimed.`,
+    );
+  }
   return result;
 };

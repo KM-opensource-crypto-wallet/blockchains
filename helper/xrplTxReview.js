@@ -5,8 +5,9 @@
  * account's own key; and a transaction that names another account as its
  * sender. AccountDelete (sends the whole balance away), NFT offers (the price
  * is not checked) and any type outside KNOWN_TYPES are danger. Payments, DEX
- * offers and trust lines are summarised; AMM deposits, burning an NFT and
- * changing account settings are summarised with a warning. Every other known
+ * offers and trust lines are summarised; AMM deposits, burning an NFT,
+ * changing account settings and tickets (each locks a reserve) are summarised
+ * with a warning. Every other known
  * type lists its own fields (FIELD_LABELS), so none is shown by name only.
  */
 
@@ -279,6 +280,9 @@ export const getXrplTakeoverReason = tx => {
 // is a few drops; a few special transactions cost a fraction of an XRP.
 const HIGH_FEE_DROPS = 10000n; // 0.01 XRP
 const VERY_HIGH_FEE_DROPS = 1000000n; // 1 XRP
+// Each ticket locks the owner reserve (0.2 XRP) until it is used.
+const TICKET_RESERVE_DROPS = 200000n;
+const MANY_TICKETS = 10;
 
 // The stated fee in drops; undefined when the request leaves it to the
 // wallet, null when it is not a whole number.
@@ -521,6 +525,31 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
         value: `${describeAsset(tx.Asset)} / ${describeAsset(tx.Asset2)}`,
       });
       result.rows.push(...fieldRows(tx, ['Asset', 'Asset2']));
+    } else if (type === 'TicketCreate') {
+      const count = uintOf(tx.TicketCount);
+      result.rows.push({
+        label: 'Tickets',
+        value: String(tx.TicketCount ?? 'Not given'),
+      });
+      if (!count) {
+        raise(
+          'danger',
+          'The wallet could not read how many tickets this creates.',
+        );
+      } else {
+        const reserve = describeAmount(
+          String(BigInt(count) * TICKET_RESERVE_DROPS),
+        );
+        result.rows.push({
+          label: 'Reserve',
+          value: `Locks ${reserve} as reserve (freed only as each ticket is used)`,
+        });
+        raise(
+          count > MANY_TICKETS ? 'danger' : 'warn',
+          `This sets aside ${count} tickets and locks ${reserve} of your balance as reserve until each ticket is used.`,
+        );
+      }
+      result.rows.push(...fieldRows(tx, ['TicketCount']));
     } else if (type === 'SetRegularKey') {
       result.rows.push({label: 'Change', value: 'Removes the second key'});
     } else if (type === 'SignerListSet') {

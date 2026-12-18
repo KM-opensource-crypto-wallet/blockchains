@@ -4,7 +4,9 @@
  * read with the chain's metadata, so the screen first shows it as unreadable
  * (danger) and then, when PolkadotChain.describeWalletConnectCall could decode
  * it over the wallet's own connection, shows the call. Plain balance
- * transfers are summarised; every other call stays danger.
+ * transfers are summarised; every other call stays danger. A tip is graded in
+ * the chain's own unit: above 0.1 (or above the amount sent) warns, above 1
+ * is danger.
  *   decoded: undefined / null – not decoded;
  *            {otherNetwork: true} – the payload is for another network;
  *            {unreadable: true} – its call is not exactly one call of this
@@ -63,6 +65,10 @@ const toBigIntOrNull = value => {
   }
 };
 
+// One whole coin in the smallest unit, or null without readable decimals.
+const unitOf = decimals =>
+  Number.isInteger(decimals) && decimals >= 0 ? 10n ** BigInt(decimals) : null;
+
 const formatUnits = (amount, decimals, symbol) => {
   const places = Number.isInteger(decimals) && decimals >= 0 ? decimals : null;
   if (places === null || !symbol) {
@@ -101,11 +107,22 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
       result.blocked = true;
       return result;
     }
+    const shownTip = formatUnits(tip, decoded?.decimals, decoded?.symbol);
     if (tip > 0n) {
-      result.rows.push({
-        label: 'Tip',
-        value: formatUnits(tip, decoded?.decimals, decoded?.symbol),
-      });
+      result.rows.push({label: 'Tip', value: shownTip});
+      // Paid on top of the network fee and never refunded.
+      const unit = unitOf(decoded?.decimals);
+      if (unit !== null && tip > unit) {
+        raise(
+          'danger',
+          `This transaction adds a tip of ${shownTip}. That is far more than a normal tip, and it is not refunded.`,
+        );
+      } else if (unit !== null && tip * 10n > unit) {
+        raise(
+          'warn',
+          `This transaction adds a tip of ${shownTip}. That is higher than usual.`,
+        );
+      }
     }
     if (decoded?.otherNetwork) {
       result.rows.push({label: 'Call data', value: clip(payload.method)});
@@ -148,6 +165,12 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
           args[0]
         }`,
       });
+      if (tip > amount) {
+        raise(
+          'warn',
+          `The tip of this transaction (${shownTip}) is more than the amount it sends.`,
+        );
+      }
       return result;
     }
     if (decoded.section === 'balances' && decoded.method === 'transferAll') {

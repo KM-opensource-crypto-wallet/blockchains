@@ -28,8 +28,10 @@
  * loading, not available on the network, the nodes failed, or the transaction
  * fails in it) what the request itself says it sends, marked as not
  * simulated. A site can make a preview fail on purpose, so a failing one
- * never empties the card. A Bitcoin transaction says itself what it moves, so
- * its card comes from the request's review and is never a simulation.
+ * never empties the card. Several Solana transactions can each be sent on
+ * their own, so their card adds up only what each one takes. A Bitcoin
+ * transaction says itself what it moves, so its card comes from the
+ * request's review and is never a simulation.
  */
 import BigNumber from 'bignumber.js';
 import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
@@ -60,6 +62,11 @@ export const ASSET_COPY = {
   // The preview reads balances only; it never says a request is harmless.
   noChanges:
     'No balance changes found. Approvals and permission changes are not shown here.',
+  // Several Solana transactions: only what each one takes, added up.
+  separateTransactions:
+    'Each transaction can be sent on its own, so this adds up what each one takes from this wallet and leaves out what comes in.',
+  nothingLeaves:
+    'Nothing leaves this wallet in these transactions. Approvals and permission changes are not shown here.',
   fallback: 'From the request, not simulated. Other tokens may also move.',
 };
 const COLLECTIBLES_NOTE =
@@ -77,6 +84,18 @@ const partFailedNote = failed =>
     : `Transactions ${failed.join(
         ', ',
       )} fail in the preview, but they could still go through when they are sent.`;
+const readyNote = (result, items) => {
+  const failedNote = result.failed?.length
+    ? partFailedNote(result.failed)
+    : null;
+  if (result.lossesOnly) {
+    const note = items.length
+      ? ASSET_COPY.separateTransactions
+      : ASSET_COPY.nothingLeaves;
+    return failedNote ? `${failedNote} ${note}` : note;
+  }
+  return failedNote || (items.length ? null : ASSET_COPY.noChanges);
+};
 export const PREVIEW_UNKNOWN_CALL_REASON =
   'The wallet could not read this call. The preview above is a simulation: it does not show approvals or permission changes, and a contract can act differently when the transaction is sent. Only continue if you trust this site.';
 const SIGN_BLOCKED_REASON =
@@ -524,11 +543,7 @@ const readAssets = (input, chain) => {
       state,
       items,
       totalFiat,
-      note: current.result.failed?.length
-        ? partFailedNote(current.result.failed)
-        : items.length
-        ? null
-        : ASSET_COPY.noChanges,
+      note: readyNote(current.result, items),
       simulated: true,
       canRetry: false,
     };

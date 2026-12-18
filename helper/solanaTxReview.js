@@ -6,8 +6,9 @@
  * token account the wallet controls (alone or as one of its signers) to
  * someone else. SOL leaving the wallet (transfers, new accounts it funds, closed token
  * accounts) is shown; System instructions for the wallet that it cannot read
- * are danger. Token delegations are graded like EVM approvals; instructions
- * for programs the wallet cannot read are danger. The fee payer always comes
+ * are danger. Token delegations are graded like EVM approvals, and a plain
+ * Approve (it names neither the token nor its decimals) is danger for any
+ * amount; instructions for programs the wallet cannot read are danger. The fee payer always comes
  * from the transaction itself, and when the wallet pays, the most the network
  * fee can be (base fee plus the priority fee the transaction sets) is shown.
  * Token instructions for the wallet that the review cannot read are danger, as
@@ -148,6 +149,10 @@ const TOKEN_AUTHORITY_NAMES = Object.freeze({
   16: 'Pausing the token',
 });
 const U64_MAX = 2n ** 64n - 1n;
+// A checked approval above either of these is far more than a site needs:
+// half of what the field holds, or a trillion whole tokens.
+const HUGE_APPROVAL_RAW = 2n ** 63n;
+const HUGE_APPROVAL_TOKENS = 10n ** 12n;
 
 // Accounts loaded from an address lookup table cannot be resolved offline.
 const LOOKUP_TABLE_ADDRESS = 'an address from a lookup table (not shown)';
@@ -354,6 +359,30 @@ export const getSolanaTakeoverReason = (base64Tx, walletAddress) => {
   return null;
 };
 
+// In-app swaps: besides a takeover, a swap is refused when it lets another
+// address spend from one of the wallet's token accounts; a swap never needs
+// that. Null when neither is in the transaction.
+export const getSolanaSwapRefusal = (base64Tx, walletAddress) => {
+  const tx = decode(base64Tx);
+  if (!tx) {
+    return 'This transaction could not be read.';
+  }
+  for (const ix of instructionsOf(tx)) {
+    const takeover = takeoverOf(ix, walletAddress);
+    if (takeover) {
+      return takeover;
+    }
+    if (
+      TOKEN_PROGRAMS.includes(ix.program) &&
+      (ix.data[0] === TOKEN_APPROVE || ix.data[0] === TOKEN_APPROVE_CHECKED) &&
+      tokenRoleOf(ix, walletAddress) !== null
+    ) {
+      return 'This request lets another address spend tokens from one of your token accounts.';
+    }
+  }
+  return null;
+};
+
 const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
   const tx = decode(base64Tx);
   if (!tx) {
@@ -496,22 +525,51 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
         return;
       }
       if (op === TOKEN_APPROVE || op === TOKEN_APPROVE_CHECKED) {
-        const delegate = ix.accounts[op === TOKEN_APPROVE ? 1 : 2];
+        // Approve: source, delegate, owner. ApproveChecked: source, mint,
+        // delegate, owner (+ decimals in the data).
+        const checked = op === TOKEN_APPROVE_CHECKED;
+        const delegate = ix.accounts[checked ? 2 : 1];
         if (!role) {
           return;
         }
         const amount = readU64(ix.data, 1);
+        const decimals = ix.data[9] ?? 0;
+        const [source, shownDelegate, mint] = shown(
+          ix.accounts[0],
+          delegate,
+          ...(checked ? [ix.accounts[1]] : []),
+        );
         result.rows.push(
-          {label: label('Delegate'), value: shown(delegate)[0]},
+          {label: label('Token account'), value: source},
+          ...(checked ? [{label: label('Token'), value: mint}] : []),
+          {label: label('Delegate'), value: shownDelegate},
           {
             label: label('Amount'),
-            value: amount === U64_MAX ? 'Unlimited' : amount.toString(),
+            value:
+              amount === U64_MAX
+                ? 'Unlimited'
+                : checked
+                ? formatUnits(amount, decimals)
+                : `${amount} (smallest unit)`,
           },
         );
         if (amount === U64_MAX) {
           raise(
             'danger',
             `Gives ${delegate} unlimited access to one of your token accounts.`,
+          );
+        } else if (amount > 0n && !checked) {
+          raise(
+            'danger',
+            `Lets ${delegate} spend from one of your token accounts. The wallet cannot tell which token or how much that is.`,
+          );
+        } else if (
+          amount >= HUGE_APPROVAL_RAW ||
+          amount >= HUGE_APPROVAL_TOKENS * 10n ** BigInt(decimals)
+        ) {
+          raise(
+            'danger',
+            `Lets ${delegate} spend a very large amount from one of your token accounts.`,
           );
         } else if (amount > 0n) {
           raise(

@@ -80,6 +80,60 @@ export const describeHederaRequest = (method, params) => {
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 
+// The most a query may cost the account that runs it; HederaChain sets it on
+// every query it runs (hedera_signAndExecuteQuery).
+export const HEDERA_MAX_QUERY_PAYMENT_HBAR = 1;
+// Queries in plain words, matched with instanceof like the transactions.
+const QUERY_NAMES = [
+  ['AccountBalanceQuery', 'Account balance'],
+  ['AccountInfoQuery', 'Account information'],
+  ['AccountRecordsQuery', 'Account records'],
+  ['ContractCallQuery', 'Contract call (read only)'],
+  ['ContractInfoQuery', 'Contract information'],
+  ['ContractByteCodeQuery', 'Contract code'],
+  ['FileContentsQuery', 'File contents'],
+  ['FileInfoQuery', 'File information'],
+  ['TokenInfoQuery', 'Token information'],
+  ['TokenNftInfoQuery', 'NFT information'],
+  ['TopicInfoQuery', 'Topic information'],
+  ['ScheduleInfoQuery', 'Schedule information'],
+  ['TransactionReceiptQuery', 'Transaction receipt'],
+  ['TransactionRecordQuery', 'Transaction record'],
+  ['NetworkVersionInfoQuery', 'Network version'],
+];
+// What a query reads, by the getter that names it.
+const QUERY_TARGETS = [
+  ['accountId', 'Account'],
+  ['contractId', 'Contract'],
+  ['tokenId', 'Token'],
+  ['nftId', 'NFT'],
+  ['topicId', 'Topic'],
+  ['fileId', 'File'],
+  ['scheduleId', 'Schedule'],
+  ['transactionId', 'Transaction'],
+];
+
+// A query only reads, but the signing account pays for it.
+const reviewQuery = (sdk, query, result, raise) => {
+  const name = QUERY_NAMES.find(
+    ([type]) => sdk[type] && query instanceof sdk[type],
+  );
+  result.rows.push({label: 'Query', value: name ? name[1] : 'Other query'});
+  QUERY_TARGETS.forEach(([getter, label]) => {
+    if (query[getter] != null) {
+      result.rows.push({label, value: String(query[getter])});
+    }
+  });
+  result.rows.push({
+    label: 'Query fee',
+    value: `Paid by you, up to ${HEDERA_MAX_QUERY_PAYMENT_HBAR} HBAR`,
+  });
+  raise(
+    'warn',
+    `This asks the Hedera network for information. Your account pays the query fee, up to ${HEDERA_MAX_QUERY_PAYMENT_HBAR} HBAR.`,
+  );
+};
+
 // The transaction a decoded ScheduleCreate carries. The SDK keeps it only in
 // this field (set by ScheduleCreateTransaction._fromProtobuf); there is no
 // public getter.
@@ -517,10 +571,14 @@ const reviewTransaction = (
 };
 
 // Risk review for the requests this wallet signs (hedera_signAndExecute-
-// Transaction); null for the others. Never throws. `decoded`: {tokenFees} from
-// service/walletConnectDecode; a token without its fees there needs the tick.
+// Transaction, hedera_signAndExecuteQuery); null for the others. Never throws.
+// `decoded`: {tokenFees} from service/walletConnectDecode; a token without its
+// fees there needs the tick.
 export const reviewHederaRequest = (method, params, decoded) => {
-  if (method !== 'hedera_signAndExecuteTransaction') {
+  if (
+    method !== 'hedera_signAndExecuteTransaction' &&
+    method !== 'hedera_signAndExecuteQuery'
+  ) {
     return null;
   }
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
@@ -532,6 +590,16 @@ export const reviewHederaRequest = (method, params, decoded) => {
       result.reasons.push(reason);
     }
   };
+  if (method === 'hedera_signAndExecuteQuery') {
+    try {
+      const sdk = require('@hiero-ledger/sdk');
+      const query = sdk.Query.fromBytes(fromBase64(params.query));
+      reviewQuery(sdk, query, result, raise);
+    } catch (e) {
+      raise('danger', 'This Hedera query could not be read.');
+    }
+    return result;
+  }
   try {
     const sdk = require('@hiero-ledger/sdk');
     const tx = sdk.Transaction.fromBytes(fromBase64(params.transactionList));

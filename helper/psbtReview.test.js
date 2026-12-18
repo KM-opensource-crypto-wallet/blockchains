@@ -350,6 +350,59 @@ describe('reviewPsbt', () => {
     expect(review.reasons.join(' ')).toMatch(/more than 10%/);
   });
 
+  // A SINGLE|ANYONECANPAY signature covers only its own input and the output
+  // at the same index, so that pair can be used without the rest.
+  describe('inputs that can be used on their own', () => {
+    const pairs = list => {
+      const psbt = new bitcoin.Psbt({network});
+      list.forEach(([value, out, sighashType], index) => {
+        psbt.addInput({
+          hash: `${index + 1}`.padStart(2, '0').repeat(32),
+          index: 0,
+          witnessUtxo: {script: p2wpkh(walletKey).output, value},
+          ...(sighashType !== undefined ? {sighashType} : {}),
+        });
+        psbt.addOutput({address: walletAddress, value: out});
+      });
+      return reviewPsbt(
+        {psbt: psbt.toBase64(), signInputs: list.map((_, index) => ({index}))},
+        {chainId: TESTNET, walletAddress},
+      );
+    };
+
+    it('flags a pair whose input holds much more than its output', () => {
+      // Together the inputs and outputs balance, but input #0 with only
+      // Output 1 leaves 0.0099 BTC open.
+      const review = pairs([
+        [1000000, 10000, 0x83],
+        [10000, 990000, 0x83],
+      ]);
+      expect(review.level).toBe('danger');
+      expect(review.reasons.join(' ')).toMatch(
+        /Input #0 can be used with only Output 1.*0\.0099 BTC/,
+      );
+      // The net of all pairs is not what can leave, so no total is shown.
+      expect(review.moves.complete).toBe(false);
+    });
+
+    it('flags such a pair even when another input uses ALL', () => {
+      const review = pairs([
+        [1000000, 10000, 0x83],
+        [10000, 990000],
+      ]);
+      expect(review.level).toBe('danger');
+      expect(review.reasons.join(' ')).toMatch(/Input #0 can be used/);
+    });
+
+    it('needs no warning when every pair pays at least its input', () => {
+      const review = pairs([
+        [10000, 500000, 0x83],
+        [20000, 600000, 0x83],
+      ]);
+      expect(review.level).toBe('none');
+    });
+  });
+
   it('flags a PSBT it cannot read as danger without blocking', () => {
     const review = reviewPsbt({psbt: 'not-a-psbt'}, {chainId: TESTNET});
     expect(review.level).toBe('danger');

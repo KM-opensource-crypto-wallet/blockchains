@@ -305,20 +305,74 @@ describe('reviewStellarTransaction amounts and fee', () => {
     amount: '1',
   });
 
-  it('shows the amount and the claimants of a claimable balance', () => {
+  const claimable = (...claimants) =>
+    Operation.createClaimableBalance({
+      asset: Asset.native(),
+      amount: '250.5',
+      claimants,
+    });
+
+  it('shows the amount, the claimants and the reserve of a claimable balance', () => {
+    const r = reviewStellarTransaction(xdrOf(claimable(new Claimant(other))));
+    expect(row(r, 'Sends (to be claimed)')).toBe(
+      `250.5000000 XLM, claimable by ${other} (any time)`,
+    );
+    expect(row(r, 'Reserve locked')).toBe('0.5 XLM');
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/0\.5 XLM .* reserve/);
+  });
+
+  it('says when each claimant may claim', () => {
+    const {
+      predicateAnd,
+      predicateBeforeAbsoluteTime,
+      predicateNot,
+      predicateOr,
+    } = Claimant;
+    const within = Claimant.predicateBeforeRelativeTime('86400');
     const r = reviewStellarTransaction(
       xdrOf(
-        Operation.createClaimableBalance({
-          asset: Asset.native(),
-          amount: '250.5',
-          claimants: [new Claimant(other)],
-        }),
+        claimable(
+          new Claimant(other, predicateBeforeAbsoluteTime('1798761600')),
+          new Claimant(
+            wallet.publicKey(),
+            predicateOr(
+              predicateNot(within),
+              predicateAnd(within, Claimant.predicateUnconditional()),
+            ),
+          ),
+        ),
       ),
     );
     expect(row(r, 'Sends (to be claimed)')).toBe(
-      `250.5000000 XLM, claimable by ${other}`,
+      `250.5000000 XLM, claimable by ${other} (before 2027-01-01 00:00 UTC), ${wallet.publicKey()} (1 day after sending or (within 1 day of sending and any time))`,
     );
-    expect(r.level).toBe('none');
+    expect(row(r, 'Reserve locked')).toBe('1 XLM');
+    expect(r.level).toBe('warn');
+  });
+
+  it('needs an acknowledgement when a claimant can never claim', () => {
+    const never = Claimant.predicateNot(Claimant.predicateUnconditional());
+    const r = reviewStellarTransaction(
+      xdrOf(claimable(new Claimant(other, never))),
+    );
+    expect(row(r, 'Sends (to be claimed)')).toMatch(/\(never\)$/);
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/can never claim/);
+  });
+
+  it('needs an acknowledgement when more than 5 XLM of reserve is locked', () => {
+    const claimants = [10, 11, 12, 13, 14, 15].map(
+      seed =>
+        new Claimant(
+          Keypair.fromRawEd25519Seed(Buffer.alloc(32, seed)).publicKey(),
+        ),
+    );
+    const r = reviewStellarTransaction(
+      xdrOf(claimable(...claimants), claimable(...claimants)),
+    );
+    expect(row(r, 'Reserve locked')).toBe('6 XLM');
+    expect(r.level).toBe('danger');
   });
 
   // Anyone can issue an asset called USDC: the issuer tells them apart.

@@ -34,6 +34,42 @@ describe('reviewTezosSend', () => {
     ]);
     expect(row(r, '#1 Sends')).toBe(`1.5 XTZ to ${DEST}`);
     expect(row(r, '#2 Sends')).toBe(`0.000001 XTZ to ${DEST}`);
+    expect(row(r, 'Operations')).toBe('2');
+    expect(row(r, 'Total sent')).toBe('1.500001 XTZ');
+    expect(r.level).toBe('none');
+  });
+
+  it('shows what is burned when the receiving addresses are new', () => {
+    const one = reviewTezosSend({operations: [transfer()]});
+    expect(row(one, 'New address fee')).toBe(
+      'Up to 0.06425 XTZ burned if the address is new',
+    );
+    const OTHER = 'tz2BFTyPeYRzxd5aiBchbXN3WCZhx7BqbMBq';
+    const r = reviewTezosSend({
+      operations: [
+        transfer(),
+        transfer(),
+        transfer({destination: OTHER}),
+        transfer({destination: CONTRACT}),
+      ],
+    });
+    // A contract address is never new; the same address only once.
+    expect(row(r, 'New address fee')).toBe(
+      'Up to 2 × 0.06425 XTZ burned if the addresses are new',
+    );
+    const toContract = reviewTezosSend({
+      operations: [transfer({destination: CONTRACT})],
+    });
+    expect(row(toContract, 'New address fee')).toBeUndefined();
+  });
+
+  it('warns about many transfers in one request', () => {
+    const many = n =>
+      reviewTezosSend({operations: Array.from({length: n}, () => transfer())});
+    expect(many(5).level).toBe('none');
+    expect(many(6).level).toBe('warn');
+    expect(row(many(6), 'Total sent')).toBe('9 XTZ');
+    expect(many(6).reasons.join(' ')).toMatch(/Many transfers/);
   });
 
   it('reads the amount the way the signer converts it', () => {

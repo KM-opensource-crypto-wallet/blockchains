@@ -46,9 +46,12 @@ export const rebuildWalletFromSecret = async (walletData, deriveCoin) => {
     return {wallet: null, rebuiltCoins: 0, skippedCoins: coins.length};
   }
   const base = {...walletData};
-  // Address material the backup brought along is never reused.
+  // Address material the backup brought along is never reused, nor its
+  // connected sites (which site gets which address); sites connect again.
   delete base.chain_existing_coin;
   delete base.selectedNft;
+  delete base.session;
+  delete base.walletData;
   if (!hasPhrase) {
     // Worked out again from the private key.
     delete base.address;

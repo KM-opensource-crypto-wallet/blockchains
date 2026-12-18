@@ -16,6 +16,7 @@ import {
 } from '@solana/web3.js';
 import {
   AuthorityType,
+  createApproveCheckedInstruction,
   createApproveInstruction,
   createAssociatedTokenAccountIdempotentInstruction,
   createAssociatedTokenAccountInstruction,
@@ -447,7 +448,7 @@ describe('reviewSolanaRequest', () => {
     });
   });
 
-  it('marks an unlimited token delegate as danger and a bounded one as warn', () => {
+  it('marks an unlimited token delegate as danger', () => {
     const unlimited = review([
       createApproveInstruction(
         tokenAccount,
@@ -460,10 +461,49 @@ describe('reviewSolanaRequest', () => {
     expect(unlimited.blocked).toBe(false);
     expect(row(unlimited, 'Delegate')).toBe(other.toBase58());
     expect(row(unlimited, 'Amount')).toBe('Unlimited');
+  });
+
+  // Approve names neither the token nor its decimals.
+  it('needs an acknowledgement for any amount a plain approval gives', () => {
     const bounded = review([
       createApproveInstruction(tokenAccount, other, wallet.publicKey, 10n),
     ]);
+    expect(bounded.level).toBe('danger');
+    expect(row(bounded, 'Token account')).toBe(tokenAccount.toBase58());
+    expect(row(bounded, 'Amount')).toBe('10 (smallest unit)');
+    expect(bounded.reasons.join(' ')).toMatch(/cannot tell which token/);
+    const none = review([
+      createApproveInstruction(tokenAccount, other, wallet.publicKey, 0n),
+    ]);
+    expect(none.level).toBe('none');
+  });
+
+  it('shows the token and the amount of a checked approval', () => {
+    const mint = Keypair.fromSeed(
+      Uint8Array.from({length: 32}, () => 10),
+    ).publicKey;
+    const approve = (amount, decimals = 6) =>
+      review([
+        createApproveCheckedInstruction(
+          tokenAccount,
+          mint,
+          other,
+          wallet.publicKey,
+          amount,
+          decimals,
+        ),
+      ]);
+    const bounded = approve(1500000n);
+    expect(row(bounded, 'Token account')).toBe(tokenAccount.toBase58());
+    expect(row(bounded, 'Token')).toBe(mint.toBase58());
+    expect(row(bounded, 'Delegate')).toBe(other.toBase58());
+    expect(row(bounded, 'Amount')).toBe('1.5');
     expect(bounded.level).toBe('warn');
+    // A trillion whole tokens, or more than half of what the field holds.
+    expect(approve(10n ** 18n).level).toBe('danger');
+    expect(approve(10n ** 18n - 1n).level).toBe('warn');
+    expect(approve(2n ** 63n, 9).level).toBe('danger');
+    expect(approve(2n ** 63n - 1n, 9).level).toBe('warn');
   });
 
   it('shows token transfers sent from the wallet', () => {

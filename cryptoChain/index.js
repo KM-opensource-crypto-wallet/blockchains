@@ -638,6 +638,10 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
         from: wallet.address,
         privateKey: wallet.privateKey,
         ...payload,
+        // The token being swapped: the swap may spend at most the amount of
+        // it that the screen shows (helper/swapTxGuard).
+        contractAddress: token.contractAddress,
+        decimal: token.decimal,
       });
     },
     getEstimateSwapFee: async payload => {
