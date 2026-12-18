@@ -15,8 +15,10 @@ const ACCESS_CALLS = {
   39509351: 'increaseAllowance',
   d73dd623: 'increaseApproval',
   cae9ca51: 'approveAndCall',
+  '3177029f': 'approveAndCall',
   a22cb465: 'setApprovalForAll',
   d505accf: 'permit',
+  '8fcbaf0c': 'permit',
   '87517c45': 'approve (Permit2)',
   '23b872dd': 'transferFrom',
   '42842e0e': 'safeTransferFrom',
@@ -24,7 +26,12 @@ const ACCESS_CALLS = {
   f242432a: 'safeTransferFrom',
   '2eb2c2d6': 'safeBatchTransferFrom',
   '4000aea0': 'transferAndCall',
+  '1296ee62': 'transferAndCall',
+  d8fbe994: 'transferFromAndCall',
+  c1d34b89: 'transferFromAndCall',
   '9bd9bbc6': 'send',
+  '959b8c3f': 'authorizeOperator',
+  '62ad1b83': 'operatorSend',
 };
 const TRANSFER = 'a9059cbb';
 // transfer(address,uint256): selector and two 32-byte words.

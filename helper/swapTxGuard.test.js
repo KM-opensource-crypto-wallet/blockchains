@@ -65,6 +65,19 @@ describe('refuseUnsafeEvmSwap', () => {
     expect(evm({data: permit2})).toThrow(/access to your tokens/);
   });
 
+  it.each([
+    ['959b8c3f', 'authorizeOperator'],
+    ['62ad1b83', 'operatorSend'],
+    ['3177029f', 'approveAndCall'],
+    ['1296ee62', 'transferAndCall'],
+    ['d8fbe994', 'transferFromAndCall'],
+    ['c1d34b89', 'transferFromAndCall'],
+    ['8fcbaf0c', 'permit'],
+  ])('refuses %s (%s) on any contract', (selector, name) => {
+    const data = call(selector, addressWord(OTHER), word(1));
+    expect(evm({to: OTHER, data})).toThrow(name);
+  });
+
   it('lets a token swap send at most the amount shown of that token', () => {
     const send = units => call('a9059cbb', addressWord(OTHER), word(units));
     expect(evm({to: TOKEN, data: send(1500000)}, ofToken)).not.toThrow();
