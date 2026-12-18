@@ -125,12 +125,68 @@ const getSwapExecutables = swapData => {
   return executables;
 };
 
-// Each transaction of a provider's swap is checked before it is simulated,
-// priced or signed (helper/solanaTxReview getSolanaSwapRefusal).
-const refuseUnsafeSolanaSwapLeg = (transaction, walletAddress) => {
+// The amount the swap screen shows, in the smallest unit; rounded up so the
+// limit is never below what the provider worked out from the same amount.
+const toSwapUnits = (amount, decimals) => {
+  const value = new BigNumber(amount);
+  const places = Number(decimals);
+  return value.isFinite() && !value.isNegative() && Number.isInteger(places)
+    ? BigInt(
+        value.shiftedBy(places).integerValue(BigNumber.ROUND_CEIL).toFixed(),
+      )
+    : null;
+};
+
+// Every account of a swap transaction, its lookup tables read (the tables
+// the wallet already loaded to build it are reused). A table that cannot be
+// read throws, so the next RPC is tried.
+const getSwapAccountKeys = async (
+  transaction,
+  solanaProvider,
+  loadedTables = [],
+) => {
+  const tables = await Promise.all(
+    (transaction.message.addressTableLookups || []).map(async lookup => {
+      const loaded = loadedTables.find(table =>
+        table.key.equals(lookup.accountKey),
+      );
+      if (loaded) {
+        return loaded;
+      }
+      const table = await solanaProvider.getAddressLookupTable(
+        lookup.accountKey,
+      );
+      if (!table?.value) {
+        throw new Error('Address lookup table not found');
+      }
+      return table.value;
+    }),
+  );
+  const keys = transaction.message.getAccountKeys({
+    addressLookupTableAccounts: tables,
+  });
+  return Array.from({length: keys.length}, (_, i) => keys.get(i).toBase58());
+};
+
+// The transactions of a provider's swap are checked together, each time one
+// is built and before it is simulated, priced or signed, against the amount
+// the swap screen shows (helper/solanaTxReview getSolanaSwapRefusal).
+// `legs`: [{transaction, accountKeys}]; `shown`: {amount, contractAddress,
+// decimal} (no contractAddress for SOL).
+const refuseUnsafeSolanaSwapLegs = (legs, walletAddress, shown) => {
   const reason = getSolanaSwapRefusal(
-    Buffer.from(transaction.serialize()).toString('base64'),
+    legs.map(leg => ({
+      transaction: Buffer.from(leg.transaction.serialize()).toString('base64'),
+      accountKeys: leg.accountKeys,
+    })),
     walletAddress,
+    {
+      mint: shown.contractAddress || null,
+      units: toSwapUnits(
+        shown.amount,
+        shown.contractAddress ? shown.decimal : 9,
+      ),
+    },
   );
   if (reason) {
     throw new Error(
@@ -153,6 +209,37 @@ const decodeInstructionData = data => {
     return Buffer.from(raw, 'hex');
   }
   return Buffer.from(raw, 'base64');
+};
+
+// Builds one leg of a swap and checks it, together with the legs built
+// before it (`checked`, by leg index), before anything else is done with it.
+const buildCheckedSwapLeg = async ({
+  executables,
+  legIndex,
+  checked,
+  fromAddress,
+  solanaProvider,
+  shown,
+}) => {
+  const built = await buildSwapVersionedTransaction(
+    executables[legIndex],
+    fromAddress,
+    solanaProvider,
+  );
+  checked[legIndex] = {
+    transaction: built.transaction,
+    accountKeys: await getSwapAccountKeys(
+      built.transaction,
+      solanaProvider,
+      built.lookupTables,
+    ),
+  };
+  refuseUnsafeSolanaSwapLegs(
+    checked.slice(0, legIndex + 1),
+    fromAddress,
+    shown,
+  );
+  return built;
 };
 
 // Builds a signable VersionedTransaction from one SVM executable.
@@ -219,6 +306,7 @@ const buildSwapVersionedTransaction = async (
     return {
       transaction: new VersionedTransaction(message),
       lastValidBlockHeight: latest.lastValidBlockHeight,
+      lookupTables,
     };
   }
   throw new Error('Unsupported Solana swap payload');
@@ -1925,8 +2013,17 @@ export const SolanaChain = () => {
     // ('expired'), and then exactly once — the old shape (the whole loop
     // inside retryFunc) re-signed with a fresh blockhash on every transient
     // error and could execute a landed leg twice.
-    swap: async ({swapData, from, privateKey}) => {
+    swap: async ({
+      swapData,
+      from,
+      privateKey,
+      amount,
+      contractAddress,
+      decimal,
+    }) => {
       const executables = getSwapExecutables(swapData);
+      const shown = {amount, contractAddress, decimal};
+      const checked = [];
       const secretKey = bs58.decode(privateKey);
       const keypair = Keypair.fromSecretKey(secretKey, {
         skipValidation: true,
@@ -1937,12 +2034,14 @@ export const SolanaChain = () => {
         // nothing has been broadcast yet, so replays here are harmless.
         const {transaction, lastValidBlockHeight} = await retryFunc(
           async solanaProvider => {
-            const built = await buildSwapVersionedTransaction(
-              executables[legIndex],
-              from,
+            const built = await buildCheckedSwapLeg({
+              executables,
+              legIndex,
+              checked,
+              fromAddress: from,
               solanaProvider,
-            );
-            refuseUnsafeSolanaSwapLeg(built.transaction, from);
+              shown,
+            });
             // The send below skips preflight, so simulate here or an expired
             // route (stale minOut, or a co-signed transaction whose
             // quote-time blockhash can't be refreshed) burns the fee
@@ -2013,17 +2112,27 @@ export const SolanaChain = () => {
     // instructions. No user-adjustable knobs on Solana → null gas fields
     // (same contract as Tron transfers, which the transfer UI already
     // tolerates).
-    getEstimateSwapFee: async ({swapData, fromAddress}) => {
+    getEstimateSwapFee: async ({
+      swapData,
+      fromAddress,
+      amount,
+      contractAddress,
+      decimal,
+    }) => {
       const executables = getSwapExecutables(swapData);
+      const shown = {amount, contractAddress, decimal};
       return await retryFunc(async solanaProvider => {
         let totalLamports = 0;
-        for (const executable of executables) {
-          const {transaction} = await buildSwapVersionedTransaction(
-            executable,
+        const checked = [];
+        for (let legIndex = 0; legIndex < executables.length; legIndex++) {
+          const {transaction} = await buildCheckedSwapLeg({
+            executables,
+            legIndex,
+            checked,
             fromAddress,
             solanaProvider,
-          );
-          refuseUnsafeSolanaSwapLeg(transaction, fromAddress);
+            shown,
+          });
           const baseFee = await solanaProvider.getFeeForMessage(
             transaction.message,
           );

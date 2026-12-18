@@ -33,6 +33,15 @@ const ACCESS_CALLS = {
   '959b8c3f': 'authorizeOperator',
   '62ad1b83': 'operatorSend',
 };
+// Calls that take tokens out of the wallet's positions or destroy them:
+// vault and lending withdrawals to a named receiver, and burns.
+const OUTFLOW_CALLS = {
+  ba087652: 'redeem',
+  b460af94: 'withdraw',
+  '69328dec': 'withdraw',
+  '42966c68': 'burn',
+  '79cc6790': 'burnFrom',
+};
 const TRANSFER = 'a9059cbb';
 // transfer(address,uint256): selector and two 32-byte words.
 const TRANSFER_HEX_LENGTH = 8 + 2 * 64;
@@ -122,6 +131,11 @@ const checkCall = ({
       `it calls ${ACCESS_CALLS[selector]}, which gives access to your tokens. The app asks for approvals in its own step.`,
     );
   }
+  if (OUTFLOW_CALLS[selector]) {
+    refuse(
+      `it calls ${OUTFLOW_CALLS[selector]}, which takes tokens out of your wallet or its positions.`,
+    );
+  }
   const isToken = Boolean(contractAddress);
   const limit = toUnits(amount, isToken ? decimal : coinDecimals);
   if (limit === null) {
@@ -192,6 +206,41 @@ export const refuseUnsafeEvmSwap = ({
   });
 };
 
+// What a node's simulation of the swap says leaves the wallet: a SimResult
+// (helper/walletConnectAssetChanges) for the wallet's account, or null. Only
+// the coin or token shown may leave, and no more than the amount shown.
+// Without a readable successful run (no node, reverted, unreadable) the call
+// checks above are the only ones.
+export const refuseSwapOutflows = ({
+  result,
+  amount,
+  contractAddress,
+  decimal,
+}) => {
+  if (result?.status !== 'success' || !Array.isArray(result.changes)) {
+    return;
+  }
+  const isToken = Boolean(contractAddress);
+  const limit = toUnits(amount, isToken ? decimal : 18);
+  for (const {asset, delta} of result.changes) {
+    const moved = BigInt(delta);
+    if (moved >= 0n) {
+      continue;
+    }
+    const isShown = isToken
+      ? asset?.type === 'erc20' && sameEvm(asset.contract, contractAddress)
+      : asset?.type === 'native';
+    if (!isShown) {
+      refuse(
+        'it would also move a coin or token other than the one shown out of your wallet.',
+      );
+    }
+    if (limit === null || -moved > limit) {
+      refuse('it would move more than the amount shown out of your wallet.');
+    }
+  }
+};
+
 // call = the TriggerSmartContract value: {owner_address, contract_address,
 // data, call_value, call_token_value, token_id}.
 export const refuseUnsafeTronSwapCall = ({
@@ -232,11 +281,32 @@ export const refuseUnsafeTronRawSwap = ({decoded, ...shown}) => {
   if (!Array.isArray(contracts) || contracts.length !== 1) {
     refuse('its transaction cannot be read.');
   }
+  if (contracts[0]?.type !== 'TriggerSmartContract') {
+    refuse('it is not a contract call.');
+  }
   const feeLimit = readUnits(decoded.fee_limit);
   if (feeLimit === null || feeLimit > MAX_TRON_FEE_LIMIT_SUN) {
     refuse('its fee limit is above 1,000 TRX.');
   }
   refuseUnsafeTronSwapCall({call: contracts[0]?.parameter?.value, ...shown});
+};
+
+// The transaction a node built (wallet/triggersmartcontract) from the checked
+// call `call`; it is what gets signed. It must pass the raw checks above and
+// be that call: same account, contract, data and coin value. Its TRC-10 value
+// is zero by the raw checks, as the checked call's is.
+export const refuseChangedTronSwap = ({transaction, call, ...shown}) => {
+  const decoded = transaction?.raw_data;
+  refuseUnsafeTronRawSwap({decoded, ...shown});
+  const built = decoded.contract[0].parameter?.value;
+  const isSame =
+    sameTron(built?.owner_address, call?.owner_address) &&
+    sameTron(built?.contract_address, call?.contract_address) &&
+    readCallData(built?.data) === readCallData(call?.data) &&
+    readUnits(built?.call_value) === readUnits(call?.call_value);
+  if (!isSame) {
+    refuse('the transaction the node built is not the swap that was checked.');
+  }
 };
 
 // Uniswap swaps give the router access through Permit2. Only the Permit2

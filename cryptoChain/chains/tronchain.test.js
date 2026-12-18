@@ -634,6 +634,53 @@ describe('TronChain', () => {
       expect(tronWeb.fullNode.request).not.toHaveBeenCalled();
     });
 
+    // A Relay swap is built by the node from the checked call; that answer is
+    // what gets signed.
+    describe('a swap the node builds', () => {
+      const nodeBuilds = value =>
+        tronWeb.fullNode.request.mockImplementation(async path =>
+          path === 'wallet/triggerconstantcontract'
+            ? {result: {result: true}}
+            : {
+                transaction: {
+                  txID: 'txid1',
+                  raw_data: {
+                    fee_limit: 1000000000,
+                    contract: [
+                      {
+                        type: 'TriggerSmartContract',
+                        parameter: {
+                          value: {
+                            owner_address:
+                              '415a52e96bacdabb82fd05763e25335261b270efcb',
+                            contract_address:
+                              '41a614f803b6fd780986a42c78ec9c7f77e6ded13c',
+                            data: `12aa3caf${'0'.repeat(64)}`,
+                            ...value,
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+        );
+
+      it('signs it when it is the call that was checked', async () => {
+        nodeBuilds({});
+        await expect(swap(relaySwap())).resolves.toMatchObject({result: true});
+        expect(tronWeb.trx.sign).toHaveBeenCalled();
+      });
+
+      it('refuses to sign a different transaction', async () => {
+        nodeBuilds({data: `12aa3caf${'0'.repeat(63)}1`});
+        await expect(swap(relaySwap())).rejects.toThrow(
+          /The swap was stopped: .*not the swap that was checked/,
+        );
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+      });
+    });
+
     it('refuses to price a swap that approves a token', async () => {
       const approve = `095ea7b3${'0'.repeat(128)}`;
       await expect(

@@ -210,9 +210,11 @@ const formatSol = lamports => {
 };
 
 // One instruction → {program, accounts, data}; accounts from address lookup
-// tables cannot be resolved offline and come back as null.
-const instructionsOf = tx => {
-  const keys = tx.message.staticAccountKeys.map(key => key.toBase58());
+// tables cannot be resolved offline and come back as null, unless the caller
+// read the tables and passes every account of the message (`accountKeys`).
+const instructionsOf = (tx, accountKeys) => {
+  const keys =
+    accountKeys ?? tx.message.staticAccountKeys.map(key => key.toBase58());
   return tx.message.compiledInstructions.map(ix => ({
     program: keys[ix.programIdIndex] ?? null,
     accounts: ix.accountKeyIndexes.map(index => keys[index] ?? null),
@@ -359,26 +361,173 @@ export const getSolanaTakeoverReason = (base64Tx, walletAddress) => {
   return null;
 };
 
-// In-app swaps: besides a takeover, a swap is refused when it lets another
-// address spend from one of the wallet's token accounts; a swap never needs
-// that. Null when neither is in the transaction.
-export const getSolanaSwapRefusal = (base64Tx, walletAddress) => {
-  const tx = decode(base64Tx);
-  if (!tx) {
+const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
+// SOL a swap may send besides the amount shown: rent for the accounts it
+// opens (about 0.002 SOL each) and a small tip.
+export const SWAP_SOL_ALLOWANCE_LAMPORTS = 10000000n;
+const TOKEN_INITIALIZE_ACCOUNT = [1, 16, 18];
+
+const associatedAccountOf = (owner, mint, tokenProgram) => {
+  try {
+    return PublicKey.findProgramAddressSync(
+      [
+        new PublicKey(owner).toBuffer(),
+        new PublicKey(tokenProgram).toBuffer(),
+        new PublicKey(mint).toBuffer(),
+      ],
+      new PublicKey(ASSOCIATED_TOKEN_PROGRAM),
+    )[0].toBase58();
+  } catch (e) {
+    return null;
+  }
+};
+
+// The token of each account whose token the swap can tell: the wallet's
+// associated accounts of the token being swapped, and the accounts the swap
+// itself opens (the programs check the token they are opened for).
+const knownTokenAccounts = (instructions, wallet, mint) => {
+  const mints = new Map();
+  const remember = (account, tokenMint) => {
+    if (account && tokenMint) {
+      mints.set(account, tokenMint);
+    }
+  };
+  TOKEN_PROGRAMS.forEach(program => {
+    remember(associatedAccountOf(wallet, mint, program), mint);
+  });
+  instructions.forEach(ix => {
+    if (
+      ix.program === ASSOCIATED_TOKEN_PROGRAM &&
+      [undefined, ATA_CREATE, ATA_CREATE_IDEMPOTENT].includes(ix.data[0])
+    ) {
+      remember(ix.accounts[1], ix.accounts[3]);
+    } else if (
+      TOKEN_PROGRAMS.includes(ix.program) &&
+      TOKEN_INITIALIZE_ACCOUNT.includes(ix.data[0])
+    ) {
+      remember(ix.accounts[0], ix.accounts[1]);
+    }
+  });
+  return mints;
+};
+
+// A token transfer: {source, mint, amount}. Plain Transfer does not name its
+// token (mint null); amount is null when the data is too short.
+const tokenTransferOf = ix => {
+  const op = ix.data[0];
+  if (op === TOKEN_TRANSFER) {
+    return {
+      source: ix.accounts[0],
+      mint: null,
+      amount: readLamports(ix.data, 1),
+    };
+  }
+  if (op === TOKEN_TRANSFER_CHECKED) {
+    return {
+      source: ix.accounts[0],
+      mint: ix.accounts[1],
+      amount: readLamports(ix.data, 1),
+    };
+  }
+  if (isFeeTransfer(ix)) {
+    return {
+      source: ix.accounts[0],
+      mint: ix.accounts[1],
+      amount: readLamports(ix.data, 2),
+    };
+  }
+  return null;
+};
+
+// What a swap may never do with what the wallet holds, one instruction at a
+// time; null when the instruction is none of it.
+const swapInstructionRefusal = (ix, wallet) => {
+  const takeover = takeoverOf(ix, wallet);
+  if (takeover) {
+    return takeover;
+  }
+  if (
+    ix.program === SYSTEM_PROGRAM &&
+    !SYSTEM_READ.includes(readU32(ix.data, 0)) &&
+    ix.accounts.includes(wallet)
+  ) {
+    return 'It has a System instruction for your wallet that the wallet cannot read.';
+  }
+  if (
+    !TOKEN_PROGRAMS.includes(ix.program) ||
+    tokenRoleOf(ix, wallet) === null
+  ) {
+    return null;
+  }
+  const op = ix.data[0];
+  if (op === TOKEN_APPROVE || op === TOKEN_APPROVE_CHECKED) {
+    return 'This request lets another address spend tokens from one of your token accounts.';
+  }
+  if (op === TOKEN_CLOSE_ACCOUNT && ix.accounts[1] !== wallet) {
+    return 'It closes one of your token accounts and sends what is in it to another address.';
+  }
+  if (op === TOKEN_BURN || op === TOKEN_BURN_CHECKED) {
+    return 'It burns tokens from one of your token accounts.';
+  }
+  return null;
+};
+
+/**
+ * In-app swaps: every transaction of one swap ([{transaction (base64),
+ * accountKeys}], accountKeys = every account of the message, lookup tables
+ * read) is checked together against what the swap screen shows: `mint` (null
+ * for SOL) and `units` (the amount in its smallest unit, a BigInt). Refused:
+ * a takeover; letting another address spend, closing a token account to
+ * another address, or burning from the wallet's token accounts; a System
+ * instruction for the wallet that cannot be read; sending more of the coin or
+ * token than shown, any other token, or SOL on a token swap beyond
+ * SWAP_SOL_ALLOWANCE_LAMPORTS. Returns the reason, or null.
+ * Not seen here: what a program moves inside its own instruction.
+ */
+export const getSolanaSwapRefusal = (legs, walletAddress, {mint, units}) => {
+  const decoded = legs.map(leg => decode(leg.transaction));
+  if (decoded.includes(null)) {
     return 'This transaction could not be read.';
   }
-  for (const ix of instructionsOf(tx)) {
-    const takeover = takeoverOf(ix, walletAddress);
-    if (takeover) {
-      return takeover;
+  const instructions = decoded.flatMap((tx, i) =>
+    instructionsOf(tx, legs[i].accountKeys),
+  );
+  const swapMint = mint || WRAPPED_SOL_MINT;
+  const tokenAccounts = knownTokenAccounts(
+    instructions,
+    walletAddress,
+    swapMint,
+  );
+  let tokens = 0n;
+  for (const ix of instructions) {
+    const refusal = swapInstructionRefusal(ix, walletAddress);
+    if (refusal) {
+      return refusal;
     }
-    if (
+    const transfer =
       TOKEN_PROGRAMS.includes(ix.program) &&
-      (ix.data[0] === TOKEN_APPROVE || ix.data[0] === TOKEN_APPROVE_CHECKED) &&
       tokenRoleOf(ix, walletAddress) !== null
-    ) {
-      return 'This request lets another address spend tokens from one of your token accounts.';
+        ? tokenTransferOf(ix)
+        : null;
+    if (transfer) {
+      const transferMint = transfer.mint ?? tokenAccounts.get(transfer.source);
+      if (transfer.amount === null || transferMint !== swapMint) {
+        return 'It sends a token other than the one shown.';
+      }
+      tokens += transfer.amount;
     }
+  }
+  if (typeof units !== 'bigint') {
+    return 'The swap amount cannot be read.';
+  }
+  const lamports = lamportsSentBy(instructions, walletAddress);
+  if (lamports > (mint ? 0n : units) + SWAP_SOL_ALLOWANCE_LAMPORTS) {
+    return mint
+      ? 'It also sends SOL that the swap screen does not show. Choose another provider.'
+      : 'It sends more SOL than the amount shown. Choose another provider.';
+  }
+  if (tokens > units) {
+    return 'It sends more of the token than the amount shown. Choose another provider.';
   }
   return null;
 };

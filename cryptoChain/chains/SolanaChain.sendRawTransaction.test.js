@@ -8,6 +8,7 @@
  */
 import {Buffer} from 'buffer';
 import {
+  AddressLookupTableAccount,
   Connection,
   Keypair,
   PublicKey,
@@ -134,12 +135,12 @@ describe('SolanaChain swap checks', () => {
     'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
   );
   // As LI.FI sends it: co-signed, so the wallet does not refresh it.
-  const providerTx = instruction => {
+  const providerTx = (instructions, lookupTables = []) => {
     const message = new TransactionMessage({
       payerKey: coSigner.publicKey,
       recentBlockhash,
-      instructions: [instruction],
-    }).compileToV0Message();
+      instructions: [].concat(instructions),
+    }).compileToV0Message(lookupTables);
     const tx = new VersionedTransaction(message);
     tx.sign([coSigner]);
     return {data: Buffer.from(tx.serialize()).toString('base64')};
@@ -196,6 +197,182 @@ describe('SolanaChain swap checks', () => {
         fromAddress: wallet.publicKey.toBase58(),
       }),
     ).rejects.toThrow(/The swap was stopped: .*spend tokens/);
+  });
+
+  // Each swap may send at most the amount shown of the coin or token being
+  // swapped, counted over all its transactions.
+  describe('amounts', () => {
+    const fromAddress = wallet.publicKey.toBase58();
+    const MINT = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+    const OTHER_MINT = new PublicKey(
+      'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY4wQEHw2ZcV6cS',
+    );
+    const destination = new PublicKey(Uint8Array.from({length: 32}, () => 5));
+    // The wallet's associated account of MINT.
+    const [ownAccount] = PublicKey.findProgramAddressSync(
+      [wallet.publicKey.toBuffer(), TOKEN_PROGRAM.toBuffer(), MINT.toBuffer()],
+      new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'),
+    );
+    const tokenSwap = {
+      amount: '2',
+      contractAddress: MINT.toBase58(),
+      decimal: 6,
+    };
+    const solSwap = {amount: '1'};
+    const u64 = value => {
+      const bytes = Buffer.alloc(8);
+      bytes.writeBigUInt64LE(BigInt(value));
+      return bytes;
+    };
+    const key = pubkey => ({pubkey, isSigner: false, isWritable: true});
+    const walletSigns = {pubkey: wallet.publicKey, isSigner: true};
+    const tokenIx = (accounts, data) => ({
+      programId: TOKEN_PROGRAM,
+      keys: [...accounts.map(key), walletSigns],
+      data: Buffer.from(data),
+    });
+    const sendSol = lamports =>
+      SystemProgram.transfer({
+        fromPubkey: wallet.publicKey,
+        toPubkey: recipient,
+        lamports,
+      });
+    // TransferChecked (source, mint, destination, wallet) and plain Transfer.
+    const sendToken = (mint, raw) =>
+      tokenIx([recipient, mint, destination], [12, ...u64(raw), 6]);
+    const sendFrom = (source, raw) =>
+      tokenIx([source, destination], [3, ...u64(raw)]);
+    const closeTo = to => tokenIx([recipient, to], [9]);
+    const estimate = (swapData, shown) =>
+      SolanaChain().getEstimateSwapFee({swapData, fromAddress, ...shown});
+
+    beforeEach(() => {
+      jest
+        .spyOn(Connection.prototype, 'getFeeForMessage')
+        .mockResolvedValue({value: 5000});
+    });
+
+    it.each([
+      [
+        'sends more SOL than shown',
+        [sendSol(1100000000)],
+        solSwap,
+        /stopped: it sends more SOL than the amount shown/,
+      ],
+      [
+        'sends SOL on a token swap',
+        [sendSol(20000000)],
+        tokenSwap,
+        /stopped: it also sends SOL that the swap screen does not show/,
+      ],
+      [
+        'sends more of the token than shown',
+        [sendToken(MINT, 2000001)],
+        tokenSwap,
+        /stopped: it sends more of the token than the amount shown/,
+      ],
+      [
+        'sends another token',
+        [sendToken(OTHER_MINT, 1)],
+        tokenSwap,
+        /stopped: it sends a token other than the one shown/,
+      ],
+      [
+        'sends a token from an account it cannot tell',
+        [sendFrom(recipient, 1)],
+        tokenSwap,
+        /stopped: it sends a token other than the one shown/,
+      ],
+      [
+        'closes a token account to another address',
+        [closeTo(destination)],
+        solSwap,
+        /stopped: it closes one of your token accounts/,
+      ],
+      [
+        'burns tokens',
+        [tokenIx([recipient, MINT], [8, ...u64(1)])],
+        tokenSwap,
+        /stopped: it burns tokens from one of your token accounts/,
+      ],
+      [
+        'has a System instruction it cannot read',
+        [SystemProgram.allocate({accountPubkey: wallet.publicKey, space: 1})],
+        solSwap,
+        /stopped: it has a System instruction for your wallet/,
+      ],
+      [
+        'has an amount it cannot read',
+        [sendSol(1)],
+        {amount: 'all'},
+        /stopped: the swap amount cannot be read/,
+      ],
+    ])('refuses a swap that %s', async (_, instructions, shown, error) => {
+      await expect(estimate(providerTx(instructions), shown)).rejects.toThrow(
+        error,
+      );
+    });
+
+    it.each([
+      [
+        'the SOL shown plus rent for a new account',
+        [sendSol(1000000000), sendSol(2039280)],
+        solSwap,
+      ],
+      ['the token shown', [sendToken(MINT, 2000000)], tokenSwap],
+      [
+        'the token shown from its own account',
+        [sendFrom(ownAccount, 2000000)],
+        tokenSwap,
+      ],
+      [
+        'a token account closed back to the wallet',
+        [closeTo(wallet.publicKey)],
+        tokenSwap,
+      ],
+    ])('prices a swap that sends %s', async (_, instructions, shown) => {
+      await expect(
+        estimate(providerTx(instructions), shown),
+      ).resolves.toMatchObject({fee: 5000});
+    });
+
+    it('counts every transaction of the swap against the one amount', async () => {
+      const leg = providerTx(sendSol(600000000));
+      await expect(
+        estimate({svmTransactions: [leg, leg]}, solSwap),
+      ).rejects.toThrow(/stopped: it sends more SOL than the amount shown/);
+    });
+
+    it('reads the accounts a swap takes from its lookup tables', async () => {
+      const table = new AddressLookupTableAccount({
+        key: new PublicKey(Uint8Array.from({length: 32}, () => 6)),
+        state: {
+          deactivationSlot: 2n ** 64n - 1n,
+          lastExtendedSlot: 0,
+          lastExtendedSlotStartIndex: 0,
+          addresses: [MINT],
+        },
+      });
+      jest
+        .spyOn(Connection.prototype, 'getAddressLookupTable')
+        .mockResolvedValue({value: table});
+      const swapData = providerTx([sendToken(MINT, 2000000)], [table]);
+      await expect(estimate(swapData, tokenSwap)).resolves.toMatchObject({
+        fee: 5000,
+      });
+    });
+
+    it('checks the amount before signing the swap', async () => {
+      await expect(
+        SolanaChain().swap({
+          swapData: providerTx(sendSol(2000000000)),
+          from: fromAddress,
+          privateKey,
+          ...solSwap,
+        }),
+      ).rejects.toThrow(/stopped: it sends more SOL than the amount shown/);
+      expect(simulate).not.toHaveBeenCalled();
+    });
   });
 
   it('refuses a swap of more than 4 transactions', async () => {

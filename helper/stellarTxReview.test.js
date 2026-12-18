@@ -10,6 +10,8 @@ import {
   Asset,
   Claimant,
   Keypair,
+  LiquidityPoolAsset,
+  LiquidityPoolFeeV18,
   Memo,
   Networks,
   Operation,
@@ -37,6 +39,7 @@ const xdrOf = (...operations) => build(...operations).toXDR();
 const row = (r, label) => r.rows.find(x => x.label === label)?.value;
 
 const BALANCE_ID = `00000000${'ab'.repeat(32)}`;
+const BEFORE_2027 = Date.UTC(2026, 11, 1);
 
 // Every operation the wallet signs says what it does.
 describe('operations with a row of their own', () => {
@@ -343,6 +346,8 @@ describe('reviewStellarTransaction amounts and fee', () => {
           ),
         ),
       ),
+      undefined,
+      BEFORE_2027,
     );
     expect(row(r, 'Sends (to be claimed)')).toBe(
       `250.5000000 XLM, claimable by ${other} (before 2027-01-01 00:00 UTC), ${wallet.publicKey()} (1 day after sending or (within 1 day of sending and any time))`,
@@ -359,6 +364,58 @@ describe('reviewStellarTransaction amounts and fee', () => {
     expect(row(r, 'Sends (to be claimed)')).toMatch(/\(never\)$/);
     expect(r.level).toBe('danger');
     expect(r.reasons.join(' ')).toMatch(/can never claim/);
+  });
+
+  it('needs an acknowledgement when the claim time has already passed', () => {
+    const past = Claimant.predicateBeforeAbsoluteTime('1798761600');
+    const r = reviewStellarTransaction(
+      xdrOf(claimable(new Claimant(other, past))),
+      undefined,
+      Date.UTC(2027, 0, 2),
+    );
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/can never claim/);
+  });
+
+  it('counts the reserve of the trust lines, offers, data entries and pool shares it creates', () => {
+    const pool = new LiquidityPoolAsset(
+      Asset.native(),
+      USDC,
+      LiquidityPoolFeeV18,
+    );
+    const offer = {selling: Asset.native(), buying: USDC, price: '1'};
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.changeTrust({asset: USDC}),
+        Operation.changeTrust({asset: pool}),
+        Operation.manageData({name: 'key', value: 'hello'}),
+        Operation.manageSellOffer({...offer, amount: '1'}),
+        Operation.manageBuyOffer({...offer, buyAmount: '1'}),
+        Operation.createPassiveSellOffer({...offer, amount: '1'}),
+        // Removing or changing an entry locks nothing new.
+        Operation.changeTrust({asset: USDC, limit: '0'}),
+        Operation.manageData({name: 'old', value: null}),
+        Operation.manageSellOffer({...offer, amount: '2', offerId: '77'}),
+      ),
+      wallet.publicKey(),
+    );
+    expect(row(r, 'Reserve locked')).toBe('up to 3.5 XLM');
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/up to 3\.5 XLM .* reserve/);
+  });
+
+  it('needs an acknowledgement when new entries lock more than 5 XLM', () => {
+    const lines = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30].map(seed =>
+      Operation.changeTrust({
+        asset: new Asset(
+          'USD',
+          Keypair.fromRawEd25519Seed(Buffer.alloc(32, seed)).publicKey(),
+        ),
+      }),
+    );
+    const r = reviewStellarTransaction(xdrOf(...lines), wallet.publicKey());
+    expect(row(r, 'Reserve locked')).toBe('up to 5.5 XLM');
+    expect(r.level).toBe('danger');
   });
 
   it('needs an acknowledgement when more than 5 XLM of reserve is locked', () => {

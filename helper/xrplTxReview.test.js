@@ -103,6 +103,54 @@ describe('reviewXrplRequest', () => {
     ).toBe('none');
   });
 
+  describe('TrustSet', () => {
+    const USD = {currency: 'USD', issuer: OTHER, value: '100'};
+    const trustSet = extra =>
+      reviewXrplRequest(
+        request({TransactionType: 'TrustSet', LimitAmount: USD, ...extra}),
+      );
+
+    it('shows the settings, rates and reserve of a trust line', () => {
+      const r = trustSet({
+        Flags: 131072 + 2147483648,
+        QualityIn: 950000000,
+        QualityOut: 1000000000,
+      });
+      expect(row(r, 'Trust line')).toBe(`100 USD (issuer ${OTHER})`);
+      expect(row(r, 'Settings')).toBe(
+        'Blocks rippling through this trust line',
+      );
+      expect(row(r, 'Incoming rate')).toBe('0.95 (face value is 1)');
+      expect(row(r, 'Outgoing rate')).toBe('1 (face value is 1)');
+      expect(row(r, 'Reserve')).toMatch(/up to 0\.2 XRP/i);
+      expect(r.level).toBe('warn');
+    });
+
+    it('leaves a plain trust line without a warning', () => {
+      expect(trustSet({Flags: 131072}).level).toBe('none');
+      expect(trustSet({QualityIn: 0, QualityOut: 1000000000}).level).toBe(
+        'none',
+      );
+    });
+
+    it.each([
+      ['allows rippling', {Flags: 262144}, /rippling/],
+      ['freezes', {Flags: 1048576}, /freez/],
+      ['deep-freezes', {Flags: 4194304}, /freez/],
+      ['changes a rate', {QualityOut: 1100000000}, /rate/],
+      ['uses an unknown setting', {Flags: 16777216}, /settings/],
+    ])('warns when it %s', (_l, extra, reason) => {
+      const r = trustSet(extra);
+      expect(r.level).toBe('warn');
+      expect(r.reasons.join(' ')).toMatch(reason);
+    });
+
+    it('flags settings it cannot read as danger', () => {
+      expect(trustSet({Flags: 'abc'}).level).toBe('danger');
+      expect(trustSet({QualityIn: -1}).level).toBe('danger');
+    });
+  });
+
   it('shows the SendMax spending limit of a payment', () => {
     const r = reviewXrplRequest(
       request({

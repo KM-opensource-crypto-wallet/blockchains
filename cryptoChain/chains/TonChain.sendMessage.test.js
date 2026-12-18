@@ -2,12 +2,22 @@
  * TonChain.sendRawTransaction (WalletConnect ton_sendMessage): reads the TON
  * Connect sendTransaction request from signTypeData, rejects an expired
  * `valid_until`, and passes a future one as the wallet transfer timeout.
+ * Also: token sends and balances check the jetton wallet the node names.
  *
  * Runner: node-env jest config without the uuid mapper (like the Solana
  * suites). Network is stubbed at TonClient.prototype.open.
  */
 import {Buffer} from 'buffer';
-import {Cell, SendMode, TonClient, WalletContractV4} from '@ton/ton';
+import {
+  Address,
+  beginCell,
+  Cell,
+  JettonMaster,
+  SendMode,
+  TonClient,
+  TupleReader,
+  WalletContractV4,
+} from '@ton/ton';
 import {keyPairFromSeed} from '@ton/crypto';
 import {TonChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TonChain';
 import {convertToSmallAmount} from 'dok-wallet-blockchain-networks/helper';
@@ -257,5 +267,92 @@ describe('TonChain.send and the fee estimates', () => {
       keyPair.secretKey,
     );
     expect(estimate.mock.calls[0][1]).toMatchObject({ignoreSignature: true});
+  });
+});
+
+const addressOf = byte => new Address(0, Buffer.alloc(32, byte));
+const TOKEN = addressOf(1);
+const OTHER = addressOf(2);
+const JETTON_WALLET = addressOf(3);
+
+const walletData = ({owner = wallet.address, master = TOKEN} = {}) => ({
+  stack: new TupleReader([
+    {type: 'int', value: 5000000n},
+    {type: 'slice', cell: beginCell().storeAddress(owner).endCell()},
+    {type: 'slice', cell: beginCell().storeAddress(master).endCell()},
+    {type: 'cell', cell: beginCell().endCell()},
+  ]),
+});
+
+// Token sends and balances use the jetton wallet the node names only when its
+// own data (get_wallet_data) says it belongs to this wallet and to the token.
+describe('TonChain jetton wallet check', () => {
+  let opened;
+  let runMethod;
+  const stubNode = data => {
+    runMethod.mockImplementation(async (address, method) => {
+      expect(address.equals(JETTON_WALLET)).toBe(true);
+      expect(method).toBe('get_wallet_data');
+      return walletData(data);
+    });
+  };
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    convertToSmallAmount.mockReturnValue(1000000n);
+    opened = {
+      getSeqno: jest.fn(async () => 7),
+      send: jest.fn(async () => {}),
+      createTransfer: jest.fn(args => wallet.createTransfer(args)),
+    };
+    const master = {getWalletAddress: jest.fn(async () => JETTON_WALLET)};
+    jest
+      .spyOn(TonClient.prototype, 'open')
+      .mockImplementation(contract =>
+        contract instanceof JettonMaster ? master : opened,
+      );
+    runMethod = jest.spyOn(TonClient.prototype, 'runMethod');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const sendToken = () =>
+    TonChain().sendToken({
+      contractAddress: TOKEN.toString(),
+      to: RECIPIENT,
+      amount: '1',
+      decimal: 6,
+      privateKey,
+    });
+
+  it('sends through the jetton wallet that belongs to this wallet and token', async () => {
+    stubNode();
+    await sendToken();
+    expect(opened.send).toHaveBeenCalledTimes(1);
+    const [message] = opened.createTransfer.mock.calls[0][0].messages;
+    expect(message.info.dest.equals(JETTON_WALLET)).toBe(true);
+  });
+
+  it.each([
+    ['another owner', {owner: OTHER}],
+    ['another token', {master: OTHER}],
+  ])('sends nothing when the jetton wallet names %s', async (_l, data) => {
+    stubNode(data);
+    await expect(sendToken()).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+    });
+    expect(opened.send).not.toHaveBeenCalled();
+  });
+
+  it('shows a balance only from the jetton wallet of this wallet and token', async () => {
+    const balance = () =>
+      TonChain().getTokenBalance({
+        address: wallet.address.toString(),
+        contractAddress: TOKEN.toString(),
+      });
+    stubNode();
+    await expect(balance()).resolves.toBe('5000000');
+    stubNode({master: OTHER});
+    await expect(balance()).resolves.toBe('0');
   });
 });

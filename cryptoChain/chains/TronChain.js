@@ -1,5 +1,6 @@
 import {TronWeb, utils as tronUtils} from 'tronweb';
 import {
+  refuseChangedTronSwap,
   refuseUnsafeTronRawSwap,
   refuseUnsafeTronSwapCall,
 } from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
@@ -1841,6 +1842,16 @@ export const TronChain = () => {
             throw new Error(message);
           }
           return resp.transaction;
+        });
+        // The node's answer is what gets signed (trx.sign checks raw_data
+        // against raw_data_hex and the txID): it must be the checked call.
+        refuseChangedTronSwap({
+          transaction,
+          call: parameter,
+          from,
+          amount,
+          contractAddress,
+          decimal,
         });
         // Sign ONCE (offline) — txID fixed; only the broadcast retries.
         const signer = new TronWeb(buildTronProviders()[0]);

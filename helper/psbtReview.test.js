@@ -394,6 +394,22 @@ describe('reviewPsbt', () => {
       expect(review.reasons.join(' ')).toMatch(/Input #0 can be used/);
     });
 
+    it('flags pairs that leave little each but much together', () => {
+      // Each of #0-#2 leaves 0.00009 BTC open; #3 pays out the same amount
+      // more, so the inputs and outputs balance in all.
+      const review = pairs([
+        [19000, 10000, 0x83],
+        [19000, 10000, 0x83],
+        [19000, 10000, 0x83],
+        [10000, 37000, 0x83],
+      ]);
+      expect(review.level).toBe('danger');
+      expect(review.reasons.join(' ')).toMatch(
+        /Inputs #0, #1, #2 can each be used.*0\.00027 BTC/,
+      );
+      expect(review.moves.complete).toBe(false);
+    });
+
     it('needs no warning when every pair pays at least its input', () => {
       const review = pairs([
         [10000, 500000, 0x83],

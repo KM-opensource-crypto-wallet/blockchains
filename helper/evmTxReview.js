@@ -478,7 +478,7 @@ const reviewOwnBatch = (tx, knownTokens) => {
 export const FEE_SET_WHEN_SIGNING = 'Set by the wallet when signing';
 // Most transactions need far less gas than this; a contract can use up the
 // whole limit, and the sender pays for it.
-const HIGH_GAS_LIMIT = 2000000n;
+export const HIGH_GAS_LIMIT = 2000000n;
 
 const toBigIntOrNull = value => {
   try {

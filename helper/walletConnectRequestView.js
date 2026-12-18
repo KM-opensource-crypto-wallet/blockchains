@@ -6,11 +6,14 @@
  *   RequestView = {title, assets, details: {first, more}, calls, warning,
  *                  needsAcknowledgement, blocked, raw, canEditFees,
  *                  networkFee}
- *   networkFee (Tron, a single EVM transaction, Solana or Bitcoin, else null):
+ *   networkFee (Tron, an EVM transaction or wallet_sendCalls batch, Solana or
+ *     Bitcoin, else null):
  *     {state, native, note, problem} from `input.networkFee`
  *     (service/walletConnectNetworkFee); an EVM fee is priced here
  *     (helper/evmNetworkFee) with the saved Advanced settings
- *     (`input.customFee`, applied to the dApp's tx). Its problem is a danger
+ *     (`input.customFee`, applied to the dApp's tx; never to a batch, which
+ *     is priced as the one transaction its signer sends). A batch that uses
+ *     more gas than most transactions is a warning. Its problem is a danger
  *     reason in the warning, and the screen blocks Confirm through
  *     getWalletConnectNetworkFeeGate. Solana's "Network fee (max)" review row
  *     and a PSBT's "Network fee" row move into this card; a PSBT's fee comes
@@ -42,10 +45,14 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {trc10Id} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
-import {AMOUNT_OR_TOKEN_ID} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
+import {
+  AMOUNT_OR_TOKEN_ID,
+  HIGH_GAS_LIMIT,
+} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {
   computeEvmNetworkFee,
+  evmBatchFeeTx,
   EVM_FEE_PROBLEMS,
 } from 'dok-wallet-blockchain-networks/helper/evmNetworkFee';
 import {SOLANA_FEE_PROBLEMS} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
@@ -104,6 +111,7 @@ const SIGN_OPAQUE_REASON =
   'This request asks you to sign an unreadable code, not a message. It could approve something you cannot see here. Only continue if you trust this site and know why it needs this.';
 
 const EVM_TX_METHODS = ['eth_sendTransaction', 'eth_signTransaction'];
+const EVM_BATCH_METHOD = 'wallet_sendCalls';
 const TYPED_DATA_METHODS = [
   'eth_signTypedData',
   'eth_signTypedData_v3',
@@ -1025,7 +1033,7 @@ const feeChainOf = method => {
   if (TRON_TX_METHODS.includes(method)) {
     return 'tron';
   }
-  if (EVM_TX_METHODS.includes(method)) {
+  if (EVM_TX_METHODS.includes(method) || method === EVM_BATCH_METHOD) {
     return 'evm';
   }
   if (SOLANA_TX_METHODS.includes(method)) {
@@ -1041,8 +1049,14 @@ const networkFeeFor = ({method, requestId, networkFee}) =>
     : undefined;
 
 // The EVM transaction the fee is for: the dApp's, with the saved Advanced
-// settings applied.
-const evmFeeTx = input => {
+// settings applied; for a batch, the one transaction its signer sends, with
+// the signer's gas limit and price once `answer` has them.
+const evmFeeTx = (input, answer) => {
+  if (input.method === EVM_BATCH_METHOD) {
+    return input.batchReview?.error
+      ? null
+      : evmBatchFeeTx(input.batchReview?.batch, answer?.fee);
+  }
   const tx = input.evmReview?.tx;
   if (!tx || input.evmReview?.error) {
     return null;
@@ -1055,7 +1069,7 @@ const evmFeeTx = input => {
 // The priced EVM fee: with the network figures when they came, else from the
 // transaction's own limit and price (null when it has neither).
 const evmFeeOf = (input, answer) => {
-  const tx = evmFeeTx(input);
+  const tx = evmFeeTx(input, answer);
   if (!tx) {
     return null;
   }
@@ -1306,6 +1320,19 @@ const evmFeeWarning = (input, answer, symbol) => {
         WEI_DECIMALS,
         false,
       )} ${symbol}.`,
+    };
+  }
+  // A single transaction's own gas limit is checked by its review.
+  if (
+    input.method === EVM_BATCH_METHOD &&
+    fee?.gasNeeded != null &&
+    BigInt(fee.gasNeeded) > HIGH_GAS_LIMIT
+  ) {
+    return {
+      level: 'warn',
+      reason: `This batch uses about ${wholeNumber(
+        fee.gasNeeded,
+      )} gas, far more than most transactions need. You pay for the gas used.`,
     };
   }
   return null;

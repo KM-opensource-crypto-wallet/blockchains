@@ -7,6 +7,8 @@
  */
 import {
   PERMIT2_ADDRESS,
+  refuseChangedTronSwap,
+  refuseSwapOutflows,
   refuseUnsafeEvmSwap,
   requirePermit2,
   refuseUnsafeTronRawSwap,
@@ -73,6 +75,11 @@ describe('refuseUnsafeEvmSwap', () => {
     ['d8fbe994', 'transferFromAndCall'],
     ['c1d34b89', 'transferFromAndCall'],
     ['8fcbaf0c', 'permit'],
+    ['ba087652', 'redeem'],
+    ['b460af94', 'withdraw'],
+    ['69328dec', 'withdraw'],
+    ['42966c68', 'burn'],
+    ['79cc6790', 'burnFrom'],
   ])('refuses %s (%s) on any contract', (selector, name) => {
     const data = call(selector, addressWord(OTHER), word(1));
     expect(evm({to: OTHER, data})).toThrow(name);
@@ -97,6 +104,65 @@ describe('refuseUnsafeEvmSwap', () => {
     expect(evm({data: '0xzz'})).toThrow(/cannot be read/);
     expect(evm({value: '1e18'})).toThrow(/more than the amount/);
   });
+});
+
+// What a node's simulation says the swap moves (SimResult changes).
+describe('refuseSwapOutflows', () => {
+  const COIN = {type: 'native', contract: null};
+  const SHOWN_TOKEN = {type: 'erc20', contract: TOKEN.toLowerCase()};
+  const OTHER_TOKEN = {type: 'erc20', contract: OTHER.toLowerCase()};
+  const change = (asset, delta) => ({asset, delta: String(delta)});
+  const outflows =
+    (changes, extra = {}, status = 'success') =>
+    () =>
+      refuseSwapOutflows({
+        result: {status, changes},
+        amount: '1.5',
+        ...extra,
+      });
+
+  it('lets the coin or token shown leave, up to the amount shown', () => {
+    expect(
+      outflows([change(COIN, '-1500000000000000000'), change(OTHER_TOKEN, 5)]),
+    ).not.toThrow();
+    expect(outflows([change(SHOWN_TOKEN, -1500000)], ofToken)).not.toThrow();
+  });
+
+  it('refuses more of it than the amount shown', () => {
+    expect(outflows([change(COIN, '-1500000000000000001')])).toThrow(
+      /The swap was stopped: .*more than the amount shown/,
+    );
+    expect(outflows([change(SHOWN_TOKEN, -1500001)], ofToken)).toThrow(
+      /more than the amount shown/,
+    );
+  });
+
+  it.each([
+    ['another token', OTHER_TOKEN, {}],
+    ['an NFT', {type: 'erc721', contract: OTHER, tokenId: '1'}, ofToken],
+    ['the coin on a token swap', COIN, ofToken],
+  ])('refuses %s leaving the wallet', (_, asset, extra) => {
+    expect(outflows([change(asset, -1)], extra)).toThrow(
+      /The swap was stopped: .*other than the one shown/,
+    );
+  });
+
+  it.each(['reverted', 'unreadable'])(
+    'leaves a %s run to the call checks',
+    status => {
+      expect(outflows([change(OTHER_TOKEN, -1)], {}, status)).not.toThrow();
+    },
+  );
+
+  it('leaves the swap to the call checks without a run', () => {
+    expect(() => refuseSwapOutflows({result: null, amount: '1'})).not.toThrow();
+  });
+});
+
+// One TriggerSmartContract entry of raw_data.contract.
+const triggerContract = value => ({
+  type: 'TriggerSmartContract',
+  parameter: {value},
 });
 
 describe('refuseUnsafeTronSwapCall', () => {
@@ -146,17 +212,12 @@ describe('refuseUnsafeTronSwapCall', () => {
         decoded: {
           fee_limit: feeLimit,
           contract: contracts ?? [
-            {
-              type: 'TriggerSmartContract',
-              parameter: {
-                value: {
-                  owner_address: WALLET_HEX,
-                  contract_address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
-                  data: SWAP_CALL.slice(2),
-                  call_value: 0,
-                },
-              },
-            },
+            triggerContract({
+              owner_address: WALLET_HEX,
+              contract_address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+              data: SWAP_CALL.slice(2),
+              call_value: 0,
+            }),
           ],
         },
         from: WALLET,
@@ -171,12 +232,78 @@ describe('refuseUnsafeTronSwapCall', () => {
       expect(raw(1000000001)).toThrow(/fee limit/);
     });
 
+    it('refuses anything but a contract call', () => {
+      expect(
+        raw(1, [{type: 'TransferContract', parameter: {value: {}}}]),
+      ).toThrow(/not a contract call/);
+    });
+
     it('refuses a transaction it could not decode', () => {
       expect(raw(1, [])).toThrow(/cannot be read/);
       expect(() => refuseUnsafeTronRawSwap({decoded: null})).toThrow(
         /cannot be read/,
       );
     });
+  });
+});
+
+// The transaction a node built from the checked Relay call, as returned by
+// wallet/triggersmartcontract (hex addresses, call_value left out when 0).
+describe('refuseChangedTronSwap', () => {
+  const WALLET = 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo';
+  const TRON_ROUTER = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const DATA = SWAP_CALL.slice(2);
+  const checked = {
+    owner_address: WALLET,
+    contract_address: TRON_ROUTER,
+    data: DATA.toUpperCase(),
+    call_value: 0,
+  };
+  const built =
+    (value = {}, rawData = {}) =>
+    () =>
+      refuseChangedTronSwap({
+        transaction: {
+          raw_data: {
+            fee_limit: 1000000000,
+            contract: [
+              triggerContract({
+                owner_address: '415a52e96bacdabb82fd05763e25335261b270efcb',
+                contract_address: '41a614f803b6fd780986a42c78ec9c7f77e6ded13c',
+                data: DATA,
+                ...value,
+              }),
+            ],
+            ...rawData,
+          },
+        },
+        call: checked,
+        from: WALLET,
+        amount: '2',
+      });
+
+  it('accepts the call that was checked', () => {
+    expect(built()).not.toThrow();
+  });
+
+  it.each([
+    ['another contract', {contract_address: `41${'5'.repeat(40)}`}],
+    ['other call data', {data: `${DATA.slice(0, -1)}1`}],
+    ['a coin value', {call_value: 1}],
+  ])('refuses a transaction with %s', (_, value) => {
+    expect(built(value)).toThrow(
+      /The swap was stopped: .*not the swap that was checked/,
+    );
+  });
+
+  it('applies the raw transaction checks to it', () => {
+    expect(built({}, {fee_limit: 1000000001})).toThrow(/fee limit/);
+    expect(built({owner_address: `41${'5'.repeat(40)}`})).toThrow(
+      /another Tron account/,
+    );
+    expect(built({}, {contract: [{type: 'TransferContract'}]})).toThrow(
+      /not a contract call/,
+    );
   });
 });
 

@@ -5,7 +5,8 @@
  * account's own key; and a transaction that names another account as its
  * sender. AccountDelete (sends the whole balance away), NFT offers (the price
  * is not checked) and any type outside KNOWN_TYPES are danger. Payments, DEX
- * offers and trust lines are summarised; AMM deposits, burning an NFT,
+ * offers and trust lines are summarised (a trust line that allows rippling,
+ * freezes or changes its rate is a warning); AMM deposits, burning an NFT,
  * changing account settings and tickets (each locks a reserve) are summarised
  * with a warning. Every other known
  * type lists its own fields (FIELD_LABELS), so none is shown by name only.
@@ -344,6 +345,97 @@ const fieldRows = (tx, skip = []) =>
       value: describeField(name, tx[name]),
     }));
 
+// TrustSet flags, and whether the user should look twice at them.
+const TRUST_SET_FLAGS = [
+  [0x00010000, 'Authorizes the other account to hold your token', false],
+  [0x00020000, 'Blocks rippling through this trust line', false],
+  [0x00040000, 'Allows rippling through this trust line', true],
+  [0x00100000, 'Freezes this trust line', true],
+  [0x00200000, 'Ends the freeze of this trust line', false],
+  [0x00400000, 'Deep-freezes this trust line', true],
+  [0x00800000, 'Ends the deep freeze of this trust line', false],
+];
+// tfFullyCanonicalSig: how the signature is encoded, nothing more.
+const TF_FULLY_CANONICAL_SIG = 0x80000000;
+// A rate is in billionths; 0 and 1,000,000,000 both mean face value.
+const FACE_VALUE_RATE = 1000000000;
+const MAX_RATE = 0xffffffff;
+// A new trust line locks one owner reserve (0.2 XRP) while it exists.
+const TRUST_LINE_RESERVE = 'Up to 0.2 XRP, while the trust line exists';
+
+const reviewTrustSet = (tx, result, raise) => {
+  if (tx.LimitAmount) {
+    result.rows.push({
+      label: 'Trust line',
+      value: describeAmount(tx.LimitAmount),
+    });
+    result.rows.push({label: 'Reserve', value: TRUST_LINE_RESERVE});
+  }
+  const flags = uintOf(tx.Flags);
+  if (flags === null) {
+    raise('danger', 'The wallet could not read the trust line settings.');
+  } else if (flags) {
+    // eslint-disable-next-line no-bitwise
+    const known = TRUST_SET_FLAGS.filter(([bit]) => flags & bit);
+    const rest =
+      flags -
+      known.reduce((sum, [bit]) => sum + bit, 0) -
+      // eslint-disable-next-line no-bitwise
+      (flags & TF_FULLY_CANONICAL_SIG ? TF_FULLY_CANONICAL_SIG : 0);
+    const names = known.map(([, name]) => name);
+    if (rest) {
+      names.push(`Other settings (${rest})`);
+      raise(
+        'warn',
+        'This changes trust line settings the wallet does not know.',
+      );
+    }
+    if (names.length) {
+      result.rows.push({label: 'Settings', value: names.join('; ')});
+    }
+    if (known.some(([bit]) => bit === 0x00040000)) {
+      raise(
+        'warn',
+        'This allows rippling through this trust line: payments between other accounts can then move your balance of this token.',
+      );
+    }
+    if (known.some(([bit]) => bit === 0x00100000 || bit === 0x00400000)) {
+      raise(
+        'warn',
+        'This freezes a trust line. Usually only the issuer of a token does that.',
+      );
+    }
+  }
+  [
+    ['QualityIn', 'Incoming rate'],
+    ['QualityOut', 'Outgoing rate'],
+  ].forEach(([name, label]) => {
+    if (tx[name] === undefined) {
+      return;
+    }
+    const rate = uintOf(tx[name]);
+    // A rate is a 32-bit unsigned number.
+    if (rate === null || rate < 0 || rate > MAX_RATE) {
+      raise('danger', 'The wallet could not read the trust line rates.');
+      return;
+    }
+    const faceValue = rate === 0 || rate === FACE_VALUE_RATE;
+    result.rows.push({
+      label,
+      value: `${faceValue ? 1 : rate / FACE_VALUE_RATE} (face value is 1)`,
+    });
+    if (!faceValue) {
+      raise(
+        'warn',
+        'This values payments through this trust line at a rate other than face value.',
+      );
+    }
+  });
+  result.rows.push(
+    ...fieldRows(tx, ['LimitAmount', 'Flags', 'QualityIn', 'QualityOut']),
+  );
+};
+
 const describeAccountFlag = flag =>
   hasOwn(ACCOUNT_FLAG_NAMES, String(flag))
     ? ACCOUNT_FLAG_NAMES[String(flag)]
@@ -454,12 +546,7 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
         });
       }
     } else if (type === 'TrustSet') {
-      if (tx.LimitAmount) {
-        result.rows.push({
-          label: 'Trust line',
-          value: describeAmount(tx.LimitAmount),
-        });
-      }
+      reviewTrustSet(tx, result, raise);
     } else if (type === 'AMMDeposit') {
       const amounts = [tx.Amount, tx.Amount2].filter(
         amount => amount !== undefined,

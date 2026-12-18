@@ -7,6 +7,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {
+  isBitcoinChain,
   isEVMChain,
   isSwapApprovalChain,
   isNameSupportChain,
@@ -18,6 +19,7 @@ import {
   HEDERA_UNACTIVATED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper';
 import {requireShownSpender} from 'dok-wallet-blockchain-networks/helper/approvalSpender';
+import {getSwapMemoProblem} from 'dok-wallet-blockchain-networks/helper/swapMemo';
 import {applyApproveGasPrice} from 'dok-wallet-blockchain-networks/helper/approveFees';
 import {
   buildExchangePairKey,
@@ -299,6 +301,8 @@ export const calculateExchange = createAsyncThunk(
         }
       }
       assertHederaActivated(selectedFromAsset, selectedToAsset);
+      const withdrawalAddress =
+        finalCustomAddress || getHederaLedgerAddress(selectedToAsset);
       const payload = {
         ...buildQuoteBasePayload(selectedFromAsset, selectedToAsset, slippage),
         // String, not Number: the DEX adapters convert human-decimal strings
@@ -306,8 +310,7 @@ export const calculateExchange = createAsyncThunk(
         amount: amountFrom?.toString(),
         // Base payload quotes for the destination wallet; the create must
         // honour a validated custom address instead.
-        withdrawalAddress:
-          finalCustomAddress || getHederaLedgerAddress(selectedToAsset),
+        withdrawalAddress,
         validName,
         refundAddress: getHederaLedgerAddress(selectedFromAsset),
         extraData,
@@ -318,6 +321,15 @@ export const calculateExchange = createAsyncThunk(
       const resp = await createExchange(payload);
       if (resp?.status === 201 || resp?.status === 200) {
         const data = resp?.data;
+        // A swap memo the provider gives must pay out to this address.
+        const memoProblem = getSwapMemoProblem({
+          memo: data?.memo,
+          isHex: isBitcoinChain(selectedFromAsset?.chain_name),
+          destination: withdrawalAddress,
+        });
+        if (memoProblem) {
+          throw new Error(memoProblem);
+        }
         if (data) {
           // The provider may echo the amounts back as numbers, or omit them
           // entirely. Coerce through BigNumber (a Number would round-trip

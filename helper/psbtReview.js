@@ -330,9 +330,10 @@ const reviewFee = (psbt, indexes, fixedOutputs, ownsScript) => {
 // A SINGLE|ANYONECANPAY signature covers only its own input and the output at
 // the same index, so that pair can be put into a transaction on its own,
 // whatever the other inputs sign. What the input holds beyond its output is
-// then open. With one signed input the fee check above already says this.
+// then open; such pairs can also be used together, so their open amounts add
+// up. With one signed input the fee check above already says this.
 const SIGHASH_ANYONECANPAY = 0x80;
-const reviewSeparablePairs = (psbt, indexes) =>
+const separablePairs = (psbt, indexes) =>
   indexes.length < 2
     ? []
     : indexes.flatMap(index => {
@@ -352,16 +353,35 @@ const reviewSeparablePairs = (psbt, indexes) =>
           return [];
         }
         const left = spent.value - BigInt(output.value);
-        return left > HIGH_FEE_MIN_SATS
-          ? [
-              `Input #${index} can be used with only Output ${
-                index + 1
-              }, without the other inputs and outputs. Whoever completes the transaction can then take ${formatBtc(
-                left,
-              )} BTC of it.`,
-            ]
-          : [];
+        return left > 0n ? [{index, left}] : [];
       });
+
+const reviewSeparablePairs = (psbt, indexes) => {
+  const pairs = separablePairs(psbt, indexes);
+  const total = pairs.reduce((sum, pair) => sum + pair.left, 0n);
+  if (total <= HIGH_FEE_MIN_SATS) {
+    return [];
+  }
+  if (pairs.length === 1) {
+    const [{index}] = pairs;
+    return [
+      `Input #${index} can be used with only Output ${
+        index + 1
+      }, without the other inputs and outputs. Whoever completes the transaction can then take ${formatBtc(
+        total,
+      )} BTC of it.`,
+    ];
+  }
+  return [
+    `Inputs ${pairs
+      .map(pair => `#${pair.index}`)
+      .join(
+        ', ',
+      )} can each be used with only the output at the same position, without the other inputs and outputs. Whoever completes the transaction can then take ${formatBtc(
+      total,
+    )} BTC of them.`,
+  ];
+};
 
 // What the PSBT takes from and gives to the wallet's own addresses, network
 // fee included. Not `complete` when the wallet signs an input whose amount is

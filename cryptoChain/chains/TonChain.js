@@ -43,6 +43,27 @@ import {WL_APP_NAME} from 'utils/wlData';
 // eslint-disable-next-line no-undef
 const ESTIMATE_SECRET_KEY = Buffer.alloc(64);
 
+// A jetton (token) is held in a jetton wallet of its own, whose address the
+// token's master contract gives. That wallet's own data names its owner and
+// its token; it is used only when both are the ones expected.
+const JETTON_WALLET_MISMATCH_MESSAGE =
+  'The token account the network gave does not belong to this wallet and token. Nothing was sent.';
+
+const getOwnJettonWallet = async (client, masterAddress, ownerAddress) => {
+  const master = client.open(JettonMaster.create(masterAddress));
+  const address = await master.getWalletAddress(ownerAddress);
+  const {stack} = await client.runMethod(address, 'get_wallet_data');
+  const balance = stack.readBigNumber();
+  const owner = stack.readAddress();
+  const token = stack.readAddress();
+  if (!owner.equals(ownerAddress) || !token.equals(masterAddress)) {
+    throw Object.assign(new Error(JETTON_WALLET_MISMATCH_MESSAGE), {
+      userTitle: 'Transaction not sent',
+    });
+  }
+  return {address, balance};
+};
+
 const getNormalizedExtMessageHash = (walletAddress, transferBody) => {
   const message = external({to: walletAddress, body: transferBody});
   return beginCell()
@@ -288,19 +309,12 @@ export const TonChain = () => {
     },
     getTokenBalance: async ({address, contractAddress}) => {
       try {
-        const parseContractAddress = Address.parse(contractAddress);
-        const parseAddress = Address.parse(address);
-        const jettonMaster = tonClient().open(
-          JettonMaster.create(parseContractAddress),
+        const {balance} = await getOwnJettonWallet(
+          tonClient(),
+          Address.parse(contractAddress),
+          Address.parse(address),
         );
-        const myJettonWalletAddr = await jettonMaster.getWalletAddress(
-          parseAddress,
-        );
-        const jettonData = await tonClient().runMethod(
-          myJettonWalletAddr,
-          'get_wallet_data',
-        );
-        return jettonData?.stack?.pop()?.value?.toString() || '0';
+        return balance.toString();
       } catch (e) {
         console.error(`error getting token balance for ton ${e}`);
         return '0';
@@ -625,12 +639,10 @@ export const TonChain = () => {
           workchain: 0,
         });
         const walletContract = tonClient().open(wallet);
-        const jettonWalletAddress = Address.parse(contractAddress);
         const toParseAddress = Address.parse(to);
-        const jettonMaster = tonClient().open(
-          JettonMaster.create(jettonWalletAddress),
-        );
-        const myJettonWalletAddr = await jettonMaster.getWalletAddress(
+        const {address: myJettonWalletAddr} = await getOwnJettonWallet(
+          tonClient(),
+          Address.parse(contractAddress),
           wallet.address,
         );
         let seqno = await walletContract.getSeqno();

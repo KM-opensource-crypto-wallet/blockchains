@@ -44,9 +44,11 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {
   PERMIT2_ABI,
+  refuseSwapOutflows,
   refuseUnsafeEvmSwap,
   requirePermit2,
 } from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
+import {parseEvmSimulation} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import axios from 'axios';
 import {ErrorDecoder} from 'ethers-decode-error';
 import {
@@ -300,6 +302,9 @@ const DEFAULT_WAIT_INTERVAL_MS = 5000;
 // RPC URLs (per chain) that answered eth_simulateV1 with "method not
 // available": skipped for the rest of the session.
 const SIMULATE_UNSUPPORTED_URLS = new Set();
+// How long a swap waits for the nodes' simulation before it goes on with the
+// call checks only.
+const SWAP_SIMULATION_TIMEOUT_MS = 8000;
 const SIMULATE_UNSUPPORTED_MESSAGE =
   /not (available|supported|found)|does not exist|method .*not/i;
 
@@ -1175,6 +1180,90 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     };
   };
 
+  // eth_simulateV1 of `calls` from `from` over the chain's RPC list. Null
+  // when no node of the chain has the method, throws when nodes failed for
+  // other reasons (rate limit, timeout, an answer without calls), never shows
+  // a toast.
+  const simulateCalls = async ({from, calls}) => {
+    const params = [
+      {
+        blockStateCalls: [
+          {
+            calls: calls.map(call => ({
+              from,
+              to: call.to,
+              data: call.data,
+              value: call.value,
+            })),
+          },
+        ],
+        traceTransfers: true,
+        validation: false,
+      },
+      'latest',
+    ];
+    let lastError = null;
+    for (const url of allRpcUrls) {
+      const key = `${chain_name}|${url}`;
+      if (SIMULATE_UNSUPPORTED_URLS.has(key)) {
+        continue;
+      }
+      try {
+        const answer = await createRpcProvider(url).send(
+          'eth_simulateV1',
+          params,
+        );
+        if (
+          Array.isArray(answer) &&
+          answer.length &&
+          answer.every(block => Array.isArray(block?.calls))
+        ) {
+          return answer;
+        }
+        lastError = new Error('eth_simulateV1 answer without calls');
+      } catch (e) {
+        if (isSimulateUnsupported(e)) {
+          SIMULATE_UNSUPPORTED_URLS.add(key);
+        } else {
+          lastError = e;
+        }
+      }
+    }
+    if (lastError) {
+      throw lastError;
+    }
+    return null;
+  };
+
+  // What a provider's swap would move, from the same simulation, for the
+  // wallet's account. Null when no node can run it, the nodes fail or do not
+  // answer within 8 s: the call checks still apply.
+  const simulateSwap = async ({from, swapData}) => {
+    let timer;
+    try {
+      const answer = await Promise.race([
+        simulateCalls({
+          from,
+          calls: [
+            {
+              to: swapData.to,
+              data: swapData.data,
+              value: ethers.toQuantity(BigInt(swapData.value || 0)),
+            },
+          ],
+        }),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(null), SWAP_SIMULATION_TIMEOUT_MS);
+        }),
+      ]);
+      return answer ? parseEvmSimulation(answer, {account: from}) : null;
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   return {
     isValidAddress: ({address}) => {
       return ethers.isAddress(address);
@@ -1931,60 +2020,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     // when the node could not provide it; null when no node answered at all.
     // Nothing here is signed.
     // Read-only preview of a WalletConnect request (eth_simulateV1 with
-    // traced coin transfers, no nonce or fee checks). Display only. Answers
-    // null when no node of the chain has the method, throws when nodes
-    // failed for other reasons (rate limit, timeout, an answer without calls),
-    // never shows a toast.
-    simulateWalletConnectCalls: async ({from, calls}) => {
-      const params = [
-        {
-          blockStateCalls: [
-            {
-              calls: calls.map(call => ({
-                from,
-                to: call.to,
-                data: call.data,
-                value: call.value,
-              })),
-            },
-          ],
-          traceTransfers: true,
-          validation: false,
-        },
-        'latest',
-      ];
-      let lastError = null;
-      for (const url of allRpcUrls) {
-        const key = `${chain_name}|${url}`;
-        if (SIMULATE_UNSUPPORTED_URLS.has(key)) {
-          continue;
-        }
-        try {
-          const answer = await createRpcProvider(url).send(
-            'eth_simulateV1',
-            params,
-          );
-          if (
-            Array.isArray(answer) &&
-            answer.length &&
-            answer.every(block => Array.isArray(block?.calls))
-          ) {
-            return answer;
-          }
-          lastError = new Error('eth_simulateV1 answer without calls');
-        } catch (e) {
-          if (isSimulateUnsupported(e)) {
-            SIMULATE_UNSUPPORTED_URLS.add(key);
-          } else {
-            lastError = e;
-          }
-        }
-      }
-      if (lastError) {
-        throw lastError;
-      }
-      return null;
-    },
+    // traced coin transfers, no nonce or fee checks; see simulateCalls).
+    // Display only.
+    simulateWalletConnectCalls: simulateCalls,
     estimateWalletConnectTx: async ({tx}) =>
       retryFunc(async evmProvider => {
         const request = toEthersTransactionRequest(tx);
@@ -2046,6 +2084,49 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           balanceWei: text(balance),
         };
       }, null),
+    // The same figures for a WalletConnect wallet_sendCalls batch, the one
+    // execute() transaction the wallet sends to its own account: the gas of
+    // estimateBatchGas (nothing signed with the user's key) and, under
+    // `signer`, the gas limit and price sendBatchTransaction sets, so the
+    // balance check uses what is sent. Null when no node priced it.
+    estimateWalletConnectBatchFee: async ({batch}) => {
+      if (!BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name]) {
+        return null;
+      }
+      const calls = batch.calls.map(call => ({
+        ...call,
+        value: BigInt(call.value),
+      }));
+      return retryFunc(async evmProvider => {
+        const gas = await estimateBatchGas(evmProvider, batch.from, calls);
+        const feeData = await evmProvider.getFeeData();
+        const price = await getEtherGasPrice(undefined, evmProvider);
+        const balance = await evmProvider
+          .getBalance(batch.from)
+          .catch(() => null);
+        const text = value => (value == null ? null : value.toString());
+        const gasLimit = text(gas + extraEstimate);
+        return {
+          gasNeeded: text(gas),
+          gasPrice: text(feeData?.gasPrice),
+          maxFeePerGas: text(feeData?.maxFeePerGas),
+          maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          balanceWei: text(balance),
+          signer: isEip1559NotSupported(chain_name)
+            ? {gasLimit, gasPrice: text(price.gasPrice)}
+            : {
+                gasLimit,
+                maxFeePerGas: text(price.gasPrice),
+                maxPriorityFeePerGas: text(
+                  validatePriorityFee(
+                    price.maxPriorityFeePerGas,
+                    price.gasPrice,
+                  ),
+                ),
+              },
+        };
+      }, null);
+    },
     personalSign: async ({signTypeData, privateKey}) =>
       retryFunc(async evmProvider => {
         try {
@@ -3358,6 +3439,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       // Outside the try: the error decoder below would rewrite the reason.
       if (swapData) {
         refuseUnsafeEvmSwap({swapData, from, amount, contractAddress, decimal});
+        // Only at signing: before the approval a token swap cannot run, and
+        // the fee estimate is polled.
+        refuseSwapOutflows({
+          result: await simulateSwap({from, swapData}),
+          amount,
+          contractAddress,
+          decimal,
+        });
       }
       try {
         const tx = await retryFunc(async evmProvider => {

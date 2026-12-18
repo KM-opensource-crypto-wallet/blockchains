@@ -9,7 +9,9 @@
  * wallet's. The most the transaction can pay in network fees is always shown.
  * A claimable balance locks a reserve per claimant until it is claimed, so it
  * is a warning, and danger when a claimant can never claim it or the reserve
- * is large.
+ * is large. New trust lines, offers, data entries and pool shares of the
+ * wallet's account lock reserves too (until removed): shown, a warning above
+ * 1 XLM and danger above 5 XLM.
  */
 import {MuxedAccount, Networks, TransactionBuilder} from '@stellar/stellar-sdk';
 import {Buffer} from 'buffer';
@@ -75,9 +77,37 @@ const STROOPS_PER_XLM = 10000000n;
 const HIGH_FEE_STROOPS = 1n * STROOPS_PER_XLM;
 const VERY_HIGH_FEE_STROOPS = 100n * STROOPS_PER_XLM;
 // Each claimant of a claimable balance locks one base reserve (0.5 XLM) in the
-// sending account until the balance is claimed.
-const CLAIMANT_RESERVE_STROOPS = STROOPS_PER_XLM / 2n;
+// sending account until the balance is claimed; each new entry of the account
+// (trust line, offer, data entry) one, pool shares two, until it is removed.
+const BASE_RESERVE_STROOPS = STROOPS_PER_XLM / 2n;
+const ENTRY_RESERVE_WARN_STROOPS = 1n * STROOPS_PER_XLM;
 const HIGH_RESERVE_STROOPS = 5n * STROOPS_PER_XLM;
+
+const isZero = amount => Number(amount) === 0;
+const isNewOffer = (amount, offerId) =>
+  !isZero(amount) && String(offerId ?? '0') === '0';
+
+// Base reserves an operation can lock in its own account. Changing an entry
+// that already exists locks nothing new, so the total is "up to".
+const newEntryReserves = op => {
+  switch (op.type) {
+    case 'changeTrust':
+      if (isZero(op.limit)) {
+        return 0;
+      }
+      return op.line?.getAssetType?.() === 'liquidity_pool_shares' ? 2 : 1;
+    case 'manageData':
+      return op.value === undefined || op.value === null ? 0 : 1;
+    case 'manageSellOffer':
+      return isNewOffer(op.amount, op.offerId) ? 1 : 0;
+    case 'manageBuyOffer':
+      return isNewOffer(op.buyAmount, op.offerId) ? 1 : 0;
+    case 'createPassiveSellOffer':
+      return isZero(op.amount) ? 0 : 1;
+    default:
+      return 0;
+  }
+};
 
 const formatXlm = stroops => {
   const fraction = (stroops % STROOPS_PER_XLM)
@@ -191,19 +221,21 @@ const describeTime = seconds => {
 const SOME_CONDITIONS = {text: 'has conditions', never: false, always: false};
 
 // When a claimant may claim, in plain words (`negated`: the same condition
-// turned around), and whether that can never or always be the case.
-const readClaimPredicate = predicate => {
+// turned around), and whether that can never or always be the case. `now` is
+// in milliseconds: a time that has passed can no longer be met.
+const readClaimPredicate = (predicate, now) => {
   try {
     const value = predicate.value();
     switch (predicate.switch().name) {
       case 'claimPredicateUnconditional':
         return {text: 'any time', negated: 'never', never: false, always: true};
       case 'claimPredicateBeforeAbsoluteTime': {
-        const time = describeTime(BigInt(value.toString()));
+        const seconds = BigInt(value.toString());
+        const time = describeTime(seconds);
         return {
           text: `before ${time}`,
           negated: `after ${time}`,
-          never: false,
+          never: Number(seconds) * 1000 <= now,
           always: false,
         };
       }
@@ -223,7 +255,7 @@ const readClaimPredicate = predicate => {
         if (!value) {
           return SOME_CONDITIONS;
         }
-        const inner = readClaimPredicate(value);
+        const inner = readClaimPredicate(value, now);
         return {
           text: inner.negated ?? `not (${inner.text})`,
           never: inner.always,
@@ -232,7 +264,7 @@ const readClaimPredicate = predicate => {
       }
       case 'claimPredicateAnd':
       case 'claimPredicateOr': {
-        const parts = (value || []).map(readClaimPredicate);
+        const parts = (value || []).map(part => readClaimPredicate(part, now));
         if (!parts.length) {
           return SOME_CONDITIONS;
         }
@@ -270,7 +302,37 @@ const memoOf = transaction => {
   return `${value} (${memo.type})`;
 };
 
-export const reviewStellarTransaction = (xdr, walletAddress) => {
+const reviewReserve = (result, raise, claimantCount, entryReserves) => {
+  const reserve = BigInt(claimantCount + entryReserves) * BASE_RESERVE_STROOPS;
+  if (!reserve) {
+    return;
+  }
+  const amount = entryReserves
+    ? `up to ${formatXlm(reserve)}`
+    : formatXlm(reserve);
+  result.rows.push({label: 'Reserve locked', value: amount});
+  let level = 'none';
+  if (reserve > HIGH_RESERVE_STROOPS) {
+    level = 'danger';
+  } else if (claimantCount || reserve > ENTRY_RESERVE_WARN_STROOPS) {
+    level = 'warn';
+  }
+  if (level === 'none') {
+    return;
+  }
+  raise(
+    level,
+    entryReserves
+      ? `This locks ${amount} in your account as reserve: 0.5 XLM for each claimant and each new trust line, offer or data entry, 1 XLM for pool shares. Claimable balances keep theirs until claimed, the others until removed.`
+      : `This locks ${amount} in your account as reserve (0.5 XLM for each claimant) until the balance is claimed.`,
+  );
+};
+
+export const reviewStellarTransaction = (
+  xdr,
+  walletAddress,
+  now = Date.now(),
+) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -326,8 +388,12 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
   }
   const outerSource = (transaction?.innerTransaction ?? transaction)?.source;
   let claimantCount = 0;
+  let entryReserves = 0;
   operations.forEach(op => {
     const actsFor = baseAccount(op.source ?? outerSource);
+    if (!walletAddress || actsFor === walletAddress) {
+      entryReserves += newEntryReserves(op);
+    }
     if (walletAddress && actsFor && actsFor !== walletAddress) {
       result.rows.push({label: 'Acts for', value: actsFor});
       // A sign-in challenge (SEP-10) stores data for the site's own account.
@@ -469,7 +535,7 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
         // The amount leaves the account now and waits for its claimants.
         const claimants = (op.claimants || []).map(claimant => ({
           destination: claimant?.destination,
-          ...readClaimPredicate(claimant?.predicate),
+          ...readClaimPredicate(claimant?.predicate, now),
         }));
         claimantCount += claimants.length;
         result.rows.push({
@@ -584,15 +650,6 @@ export const reviewStellarTransaction = (xdr, walletAddress) => {
         );
     }
   });
-  if (claimantCount) {
-    const reserve = BigInt(claimantCount) * CLAIMANT_RESERVE_STROOPS;
-    result.rows.push({label: 'Reserve locked', value: formatXlm(reserve)});
-    raise(
-      reserve > HIGH_RESERVE_STROOPS ? 'danger' : 'warn',
-      `This locks ${formatXlm(
-        reserve,
-      )} in your account as reserve (0.5 XLM for each claimant) until the balance is claimed.`,
-    );
-  }
+  reviewReserve(result, raise, claimantCount, entryReserves);
   return result;
 };

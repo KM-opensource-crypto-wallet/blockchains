@@ -1767,6 +1767,89 @@ describe('EVM network fee', () => {
   });
 });
 
+// wallet_sendCalls is one execute() the wallet sends to its own account,
+// priced with the gas limit and price the batch signer sets; the balance must
+// cover the calls' values and the fee.
+describe('wallet_sendCalls network fee', () => {
+  const GWEI = 1000000000n;
+  const BNB = 10n ** 18n;
+  const oneBnb = {to: TO, value: '0x' + BNB.toString(16)};
+  const batchReview = reviewWalletSendCalls(
+    {from: FROM, chainId: '0x38', calls: [oneBnb, oneBnb]},
+    {chainId: CHAIN, account: FROM},
+  );
+  const fee = {
+    gasNeeded: '100000',
+    gasPrice: String(3n * GWEI),
+    balanceWei: String(3n * BNB),
+    signer: {gasLimit: '200000', gasPrice: String(3n * GWEI)},
+  };
+  const input = networkFee => ({
+    ...base,
+    method: 'wallet_sendCalls',
+    batchReview,
+    networkFee,
+  });
+  const answer = (changes = {}) => ({
+    requestId: 7,
+    state: 'ready',
+    fee: {...fee, ...changes},
+  });
+  const viewOf = networkFee => buildWalletConnectRequestView(input(networkFee));
+  const gateOf = networkFee =>
+    getWalletConnectNetworkFeeGate(input(networkFee));
+
+  it('shows the fee of the one batch transaction', () => {
+    const view = viewOf(answer());
+    expect(view.networkFee).toEqual({
+      state: 'ready',
+      native: '0.0003',
+      note: 'Up to 0.0006 BNB',
+      problem: null,
+    });
+    expect(view.canEditFees).toBe(false);
+    expect(gateOf(answer())).toEqual({pending: false, blocked: false});
+  });
+
+  it('blocks a wallet that cannot pay the calls and the fee', () => {
+    const low = answer({balanceWei: String(2n * BNB)});
+    const view = viewOf(low);
+    expect(view.networkFee.problem).toBe('balance');
+    expect(view.warning.reasons).toContain(
+      'Not enough BNB: this transaction needs up to 2.0006 BNB with its network fee, and this wallet has 2 BNB.',
+    );
+    expect(gateOf(low)).toEqual({pending: false, blocked: true});
+  });
+
+  it('warns when the batch uses far more gas than most transactions', () => {
+    const view = viewOf(
+      answer({
+        gasNeeded: '2500000',
+        signer: {...fee.signer, gasLimit: '2600000'},
+      }),
+    );
+    expect(view.warning).toEqual({
+      level: 'warn',
+      reasons: [
+        'This batch uses about 2,500,000 gas, far more than most transactions need. You pay for the gas used.',
+      ],
+    });
+  });
+
+  it('waits for the answer, and blocks nothing when there is none', () => {
+    expect(viewOf(undefined).networkFee.state).toBe('loading');
+    expect(gateOf(undefined)).toEqual({pending: true, blocked: false});
+    const failed = {requestId: 7, state: 'failed', fee: null};
+    expect(viewOf(failed).networkFee).toEqual({
+      state: 'failed',
+      native: null,
+      note: 'Could not be worked out',
+      problem: null,
+    });
+    expect(gateOf(failed)).toEqual({pending: false, blocked: false});
+  });
+});
+
 describe('Solana network fee', () => {
   const WALLET = 'H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS';
   const solanaFee = overrides => ({

@@ -12,6 +12,7 @@ import {
   isSamePendingPayment,
   needsSpeedUpCheck,
   rememberLocallySignedEvmTransaction,
+  SPEED_UP_BATCH_NOTICE,
   toPendingPaymentRecord,
 } from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 
@@ -340,5 +341,18 @@ describe('getSpeedUpCheck', () => {
       getSpeedUpCheck(tx({to: undefined, value: '1', data: '0x'}), false)
         .blocked,
     ).toBe(true);
+  });
+
+  it("refuses a Speed up of a batch (a call to the wallet's own account), also from the app's own record, but not a Cancel", () => {
+    const batch = {to: FROM.toUpperCase().replace('0X', '0x'), value: '0'};
+    const own = tx({...batch, data: '0x3593564c', isLocallyVerified: true});
+    expect(getSpeedUpCheck(own, false)).toMatchObject({
+      blocked: true,
+      message: SPEED_UP_BATCH_NOTICE,
+    });
+    expect(getSpeedUpCheck(own, true)).toBeNull();
+    // A plain payment to the wallet itself is still a plain payment.
+    const self = tx({...batch, data: '0x', isLocallyVerified: true});
+    expect(getSpeedUpCheck(self, false)).toBeNull();
   });
 });
