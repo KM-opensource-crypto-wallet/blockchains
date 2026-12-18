@@ -4,38 +4,71 @@
  * weight or a threshold (that is how an account is handed to another key).
  * An account merge (sends the whole balance away and closes the account) and
  * Soroban contract calls are danger; classic payment, DEX and trustline
- * operations are shown with their amounts, without a warning. The most the
- * transaction can pay in network fees is always shown.
+ * operations are shown with their amounts, without a warning. Every operation
+ * has a row of its own, also the account it acts for when that is not the
+ * wallet's. The most the transaction can pay in network fees is always shown.
+ * A claimable balance locks a reserve per claimant until it is claimed, so it
+ * is a warning, and danger when a claimant can never claim it or the reserve
+ * is large. New trust lines, offers, data entries and pool shares of the
+ * wallet's account lock reserves too (until removed): shown, a warning above
+ * 1 XLM and danger above 5 XLM.
  */
-import {Networks, TransactionBuilder} from '@stellar/stellar-sdk';
+import {MuxedAccount, Networks, TransactionBuilder} from '@stellar/stellar-sdk';
 import {Buffer} from 'buffer';
+import {isPrintable} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
-const KNOWN_OPERATIONS = [
-  'createAccount',
-  'payment',
-  'pathPaymentStrictReceive',
-  'pathPaymentStrictSend',
-  'manageSellOffer',
-  'manageBuyOffer',
-  'createPassiveSellOffer',
-  'setOptions',
-  'changeTrust',
-  'allowTrust',
-  'accountMerge',
-  'manageData',
-  'bumpSequence',
-  'createClaimableBalance',
-  'claimClaimableBalance',
-  'beginSponsoringFutureReserves',
-  'endSponsoringFutureReserves',
-  'revokeSponsorship',
-  'setTrustLineFlags',
-  'liquidityPoolDeposit',
-  'liquidityPoolWithdraw',
-  'extendFootprintTtl',
-  'restoreFootprint',
+// revokeSponsorship as the SDK names it, with what it is about.
+const REVOKED_SPONSORSHIPS = Object.freeze({
+  revokeAccountSponsorship: 'an account',
+  revokeTrustlineSponsorship: 'a trust line',
+  revokeOfferSponsorship: 'an offer',
+  revokeDataSponsorship: 'a data entry',
+  revokeClaimableBalanceSponsorship: 'a claimable balance',
+  revokeLiquidityPoolSponsorship: 'pool shares',
+  revokeSignerSponsorship: 'a signer',
+});
+
+// Which one, for the kinds an account can have several of.
+const sponsoredEntryOf = op => {
+  if (op.type === 'revokeTrustlineSponsorship') {
+    return assetName(op.asset);
+  }
+  if (op.type === 'revokeOfferSponsorship') {
+    return `#${op.offerId}`;
+  }
+  if (op.type === 'revokeDataSponsorship') {
+    return String(op.name);
+  }
+  if (op.type === 'revokeSignerSponsorship') {
+    return Object.values(op.signer || {}).join(', ');
+  }
+  return null;
+};
+
+// allowTrust: 2 leaves open offers in place and nothing else.
+const ALLOW_TRUST_STATES = Object.freeze({
+  1: 'may hold',
+  2: 'may only keep the open offers for',
+});
+
+// setOptions account flags.
+const ACCOUNT_FLAGS = [
+  [1, 'your approval is needed to hold your assets'],
+  [2, 'you can freeze the assets you issued'],
+  [4, 'these settings can never change again'],
+  [8, 'you can take back the assets you issued'],
 ];
+const describeAccountFlags = flags =>
+  // eslint-disable-next-line no-bitwise
+  ACCOUNT_FLAGS.filter(([bit]) => Number(flags) & bit)
+    .map(([, name]) => name)
+    .join(', ') || String(flags);
+
+// Account sequence numbers grow by one per transaction (they start at ledger
+// number x 2^32). A jump into the upper half of what the network can count
+// leaves an account that can never send again.
+const FINAL_SEQUENCE = 2n ** 62n;
 
 const STROOPS_PER_XLM = 10000000n;
 // A normal fee is a few hundred stroops; Soroban calls can need a fraction of
@@ -43,6 +76,38 @@ const STROOPS_PER_XLM = 10000000n;
 // request needs.
 const HIGH_FEE_STROOPS = 1n * STROOPS_PER_XLM;
 const VERY_HIGH_FEE_STROOPS = 100n * STROOPS_PER_XLM;
+// Each claimant of a claimable balance locks one base reserve (0.5 XLM) in the
+// sending account until the balance is claimed; each new entry of the account
+// (trust line, offer, data entry) one, pool shares two, until it is removed.
+const BASE_RESERVE_STROOPS = STROOPS_PER_XLM / 2n;
+const ENTRY_RESERVE_WARN_STROOPS = 1n * STROOPS_PER_XLM;
+const HIGH_RESERVE_STROOPS = 5n * STROOPS_PER_XLM;
+
+const isZero = amount => Number(amount) === 0;
+const isNewOffer = (amount, offerId) =>
+  !isZero(amount) && String(offerId ?? '0') === '0';
+
+// Base reserves an operation can lock in its own account. Changing an entry
+// that already exists locks nothing new, so the total is "up to".
+const newEntryReserves = op => {
+  switch (op.type) {
+    case 'changeTrust':
+      if (isZero(op.limit)) {
+        return 0;
+      }
+      return op.line?.getAssetType?.() === 'liquidity_pool_shares' ? 2 : 1;
+    case 'manageData':
+      return op.value === undefined || op.value === null ? 0 : 1;
+    case 'manageSellOffer':
+      return isNewOffer(op.amount, op.offerId) ? 1 : 0;
+    case 'manageBuyOffer':
+      return isNewOffer(op.buyAmount, op.offerId) ? 1 : 0;
+    case 'createPassiveSellOffer':
+      return isZero(op.amount) ? 0 : 1;
+    default:
+      return 0;
+  }
+};
 
 const formatXlm = stroops => {
   const fraction = (stroops % STROOPS_PER_XLM)
@@ -94,9 +159,194 @@ const receiverOf = (op, transaction) => {
   return op.destination === (op.source ?? source) ? 'You get' : 'Receiver gets';
 };
 
+// The plain account behind a muxed (M…) address.
+const baseAccount = address => {
+  if (typeof address !== 'string' || !address.startsWith('M')) {
+    return address;
+  }
+  try {
+    return MuxedAccount.fromAddress(address, '0').baseAccount().accountId();
+  } catch (e) {
+    return address;
+  }
+};
+
+const textOf = value => {
+  const bytes = Buffer.from(value);
+  const text = bytes.toString('utf8');
+  return Buffer.from(text, 'utf8').equals(bytes) && isPrintable(text)
+    ? text
+    : `0x${bytes.toString('hex')}`;
+};
+
+const describeTrustLineFlags = flags =>
+  [
+    ['authorized', 'may hold and send it', 'may not hold or send it'],
+    [
+      'authorizedToMaintainLiabilities',
+      'may keep its open offers',
+      'may not keep its open offers',
+    ],
+    ['clawbackEnabled', 'can be taken back', 'can no longer be taken back'],
+  ]
+    .filter(([name]) => typeof flags?.[name] === 'boolean')
+    .map(([name, on, off]) => (flags[name] ? on : off))
+    .join(', ') || 'no change';
+
 const shortId = id => {
   const text = String(id ?? '');
   return text.length > 16 ? `${text.slice(0, 8)}…${text.slice(-8)}` : text;
+};
+
+const describeSeconds = seconds => {
+  const [size, name] = [
+    [86400n, 'day'],
+    [3600n, 'hour'],
+    [60n, 'minute'],
+  ].find(([unit]) => seconds >= unit && seconds % unit === 0n) ?? [
+    1n,
+    'second',
+  ];
+  const count = seconds / size;
+  return `${count} ${name}${count === 1n ? '' : 's'}`;
+};
+
+const describeTime = seconds => {
+  const date = new Date(Number(seconds) * 1000);
+  return Number.isNaN(date.getTime())
+    ? `${seconds} (Unix time)`
+    : `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+};
+
+// When a claimant may claim, as times counted from the ledger that creates
+// the balance (also the earliest it can be claimed): a sorted list of
+// [from, to) spans in seconds, or null when the wallet cannot tell.
+const ALL_TIMES = [[0, Infinity]];
+const timesBefore = end => (end > 0 ? [[0, end]] : []);
+const joinSpans = spans =>
+  [...spans]
+    .sort((a, b) => a[0] - b[0])
+    .reduce((joined, [from, to]) => {
+      const last = joined[joined.length - 1];
+      if (last && from <= last[1]) {
+        last[1] = Math.max(last[1], to);
+      } else {
+        joined.push([from, to]);
+      }
+      return joined;
+    }, []);
+const invertTimes = spans => {
+  const inverted = [];
+  let from = 0;
+  spans.forEach(([start, end]) => {
+    if (start > from) {
+      inverted.push([from, start]);
+    }
+    from = end;
+  });
+  if (from < Infinity) {
+    inverted.push([from, Infinity]);
+  }
+  return inverted;
+};
+const intersectTimes = (a, b) =>
+  joinSpans(
+    a.flatMap(([from, to]) =>
+      b
+        .map(([start, end]) => [Math.max(from, start), Math.min(to, end)])
+        .filter(([start, end]) => start < end),
+    ),
+  );
+const isAllTimes = times =>
+  times?.length === 1 && times[0][0] <= 0 && times[0][1] === Infinity;
+// AND: no time when the known parts leave none, whatever the others say.
+// OR: every time when the known parts cover it.
+const combineTimes = (parts, isAnd) => {
+  const known = parts.filter(part => part.times).map(part => part.times);
+  const combined = known.reduce(
+    (acc, times) =>
+      isAnd ? intersectTimes(acc, times) : joinSpans([...acc, ...times]),
+    isAnd ? ALL_TIMES : [],
+  );
+  if (known.length === parts.length) {
+    return combined;
+  }
+  if (isAnd ? !combined.length : isAllTimes(combined)) {
+    return combined;
+  }
+  return null;
+};
+
+const withTimes = (reading, times) => ({
+  ...reading,
+  times,
+  never: !!times && !times.length,
+  always: isAllTimes(times),
+});
+
+const SOME_CONDITIONS = withTimes({text: 'has conditions'}, null);
+
+// When a claimant may claim, in plain words (`negated`: the same condition
+// turned around), and whether that can never or always be the case. `now` is
+// in milliseconds: a time that has passed can no longer be met.
+const readClaimPredicate = (predicate, now) => {
+  try {
+    const value = predicate.value();
+    switch (predicate.switch().name) {
+      case 'claimPredicateUnconditional':
+        return withTimes({text: 'any time', negated: 'never'}, ALL_TIMES);
+      case 'claimPredicateBeforeAbsoluteTime': {
+        const seconds = BigInt(value.toString());
+        const time = describeTime(seconds);
+        return withTimes(
+          {text: `before ${time}`, negated: `after ${time}`},
+          timesBefore(Number(seconds) - now / 1000),
+        );
+      }
+      case 'claimPredicateBeforeRelativeTime': {
+        const seconds = BigInt(value.toString());
+        const span = describeSeconds(seconds);
+        return withTimes(
+          {
+            text: `within ${span} of sending`,
+            negated: `${span} after sending`,
+          },
+          timesBefore(Number(seconds)),
+        );
+      }
+      case 'claimPredicateNot': {
+        if (!value) {
+          return SOME_CONDITIONS;
+        }
+        const inner = readClaimPredicate(value, now);
+        return withTimes(
+          {text: inner.negated ?? `not (${inner.text})`},
+          inner.times && invertTimes(inner.times),
+        );
+      }
+      case 'claimPredicateAnd':
+      case 'claimPredicateOr': {
+        const parts = (value || []).map(part => readClaimPredicate(part, now));
+        if (!parts.length) {
+          return SOME_CONDITIONS;
+        }
+        const isAnd = predicate.switch().name === 'claimPredicateAnd';
+        return withTimes(
+          {
+            text: parts
+              .map(part => (part.joined ? `(${part.text})` : part.text))
+              .join(isAnd ? ' and ' : ' or '),
+            joined: true,
+          },
+          combineTimes(parts, isAnd),
+        );
+      }
+      default:
+        return SOME_CONDITIONS;
+    }
+  } catch (e) {
+    return SOME_CONDITIONS;
+  }
 };
 
 const memoOf = transaction => {
@@ -111,7 +361,37 @@ const memoOf = transaction => {
   return `${value} (${memo.type})`;
 };
 
-export const reviewStellarTransaction = xdr => {
+const reviewReserve = (result, raise, claimantCount, entryReserves) => {
+  const reserve = BigInt(claimantCount + entryReserves) * BASE_RESERVE_STROOPS;
+  if (!reserve) {
+    return;
+  }
+  const amount = entryReserves
+    ? `up to ${formatXlm(reserve)}`
+    : formatXlm(reserve);
+  result.rows.push({label: 'Reserve locked', value: amount});
+  let level = 'none';
+  if (reserve > HIGH_RESERVE_STROOPS) {
+    level = 'danger';
+  } else if (claimantCount || reserve > ENTRY_RESERVE_WARN_STROOPS) {
+    level = 'warn';
+  }
+  if (level === 'none') {
+    return;
+  }
+  raise(
+    level,
+    entryReserves
+      ? `This locks ${amount} in your account as reserve: 0.5 XLM for each claimant and each new trust line, offer or data entry, 1 XLM for pool shares. Claimable balances keep theirs until claimed, the others until removed.`
+      : `This locks ${amount} in your account as reserve (0.5 XLM for each claimant) until the balance is claimed.`,
+  );
+};
+
+export const reviewStellarTransaction = (
+  xdr,
+  walletAddress,
+  now = Date.now(),
+) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -165,7 +445,26 @@ export const reviewStellarTransaction = xdr => {
     result.blocked = true;
     raise('danger', `${takeover} It cannot be signed.`);
   }
+  const outerSource = (transaction?.innerTransaction ?? transaction)?.source;
+  let claimantCount = 0;
+  let entryReserves = 0;
   operations.forEach(op => {
+    const actsFor = baseAccount(op.source ?? outerSource);
+    // Reserves are paid by the account an operation acts for.
+    const isOwn = !walletAddress || actsFor === walletAddress;
+    if (isOwn) {
+      entryReserves += newEntryReserves(op);
+    }
+    if (walletAddress && actsFor && actsFor !== walletAddress) {
+      result.rows.push({label: 'Acts for', value: actsFor});
+      // A sign-in challenge (SEP-10) stores data for the site's own account.
+      if (op.type !== 'manageData') {
+        raise(
+          'warn',
+          `This transaction also acts for another account (${actsFor}).`,
+        );
+      }
+    }
     switch (op.type) {
       case 'payment':
         result.rows.push({
@@ -213,18 +512,111 @@ export const reviewStellarTransaction = xdr => {
           });
           raise('danger', 'This removes a signer from your Stellar account.');
         }
+        if (op.homeDomain !== undefined) {
+          result.rows.push({
+            label: 'Home domain',
+            value: String(op.homeDomain) || 'removed',
+          });
+        }
+        if (op.inflationDest !== undefined) {
+          result.rows.push({
+            label: 'Inflation receiver',
+            value: String(op.inflationDest),
+          });
+        }
+        [
+          ['Turns on', op.setFlags],
+          ['Turns off', op.clearFlags],
+        ].forEach(([label, flags]) => {
+          if (flags) {
+            result.rows.push({label, value: describeAccountFlags(flags)});
+            raise('warn', 'This changes the settings of your Stellar account.');
+          }
+        });
         break;
-      case 'createClaimableBalance':
+      case 'allowTrust':
+        result.rows.push({
+          label: 'Changes trust line',
+          value: `${op.trustor} ${
+            ALLOW_TRUST_STATES[Number(op.authorize)] ?? 'may not hold or send'
+          } your ${op.assetCode}`,
+        });
+        break;
+      case 'setTrustLineFlags':
+        result.rows.push({
+          label: 'Changes trust line',
+          value: `${assetName(op.asset)} of ${
+            op.trustor
+          }: ${describeTrustLineFlags(op.flags)}`,
+        });
+        break;
+      case 'manageData':
+        result.rows.push(
+          op.value === undefined || op.value === null
+            ? {label: 'Removes data', value: String(op.name)}
+            : {label: 'Stores data', value: `${op.name} = ${textOf(op.value)}`},
+        );
+        break;
+      case 'bumpSequence':
+        result.rows.push({
+          label: 'Sequence number jumps to',
+          value: String(op.bumpTo),
+        });
+        if (BigInt(op.bumpTo) >= FINAL_SEQUENCE) {
+          raise(
+            'danger',
+            'This can make your Stellar account unable to send anything ever again.',
+          );
+        } else {
+          raise(
+            'warn',
+            'This skips sequence numbers of your Stellar account. Transactions you signed before stop working.',
+          );
+        }
+        break;
+      case 'endSponsoringFutureReserves':
+        result.rows.push({
+          label: 'Sponsoring',
+          value: 'Ends here; later entries pay their own reserves',
+        });
+        break;
+      case 'extendFootprintTtl':
+        result.rows.push({
+          label: 'Keeps contract data for',
+          value: `${op.extendTo} more ledgers`,
+        });
+        break;
+      case 'restoreFootprint':
+        result.rows.push({
+          label: 'Contract data',
+          value: 'Restores archived contract data',
+        });
+        break;
+      case 'createClaimableBalance': {
         // The amount leaves the account now and waits for its claimants.
+        const claimants = (op.claimants || []).map(claimant => ({
+          destination: claimant?.destination,
+          ...readClaimPredicate(claimant?.predicate, now),
+        }));
+        if (isOwn) {
+          claimantCount += claimants.length;
+        }
         result.rows.push({
           label: 'Sends (to be claimed)',
           value: `${op.amount} ${assetName(op.asset)}, claimable by ${
-            (op.claimants || [])
-              .map(claimant => claimant?.destination)
+            claimants
+              .map(claimant => `${claimant.destination} (${claimant.text})`)
               .join(', ') || 'nobody'
           }`,
         });
+        if (claimants.some(claimant => claimant.never)) {
+          raise(
+            'danger',
+            'A claimant of this balance can never claim it. If nobody else does, the amount and its reserve stay locked for good.',
+          );
+        }
         break;
+      }
       case 'claimClaimableBalance':
         result.rows.push({
           label: 'Claims balance',
@@ -287,6 +679,10 @@ export const reviewStellarTransaction = xdr => {
         );
         break;
       case 'accountMerge':
+        result.rows.push({
+          label: 'Sends',
+          value: `everything in the account to ${op.destination}`,
+        });
         raise(
           'danger',
           `This closes your Stellar account and sends all of its XLM to ${op.destination}.`,
@@ -299,13 +695,24 @@ export const reviewStellarTransaction = xdr => {
         );
         break;
       default:
-        if (!KNOWN_OPERATIONS.includes(op.type)) {
-          raise(
-            'danger',
-            `This Stellar operation (${op.type}) is not checked by the wallet.`,
-          );
+        if (REVOKED_SPONSORSHIPS[op.type]) {
+          const owner =
+            op.account ?? op.seller ?? op.balanceId ?? op.liquidityPoolId;
+          const entry = sponsoredEntryOf(op);
+          result.rows.push({
+            label: 'Stops paying reserves for',
+            value: `${REVOKED_SPONSORSHIPS[op.type]}${
+              entry ? ` ${entry}` : ''
+            } (${owner})`,
+          });
+          break;
         }
+        raise(
+          'danger',
+          `This Stellar operation (${op.type}) is not checked by the wallet.`,
+        );
     }
   });
+  reviewReserve(result, raise, claimantCount, entryReserves);
   return result;
 };

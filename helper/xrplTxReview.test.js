@@ -103,6 +103,54 @@ describe('reviewXrplRequest', () => {
     ).toBe('none');
   });
 
+  describe('TrustSet', () => {
+    const USD = {currency: 'USD', issuer: OTHER, value: '100'};
+    const trustSet = extra =>
+      reviewXrplRequest(
+        request({TransactionType: 'TrustSet', LimitAmount: USD, ...extra}),
+      );
+
+    it('shows the settings, rates and reserve of a trust line', () => {
+      const r = trustSet({
+        Flags: 131072 + 2147483648,
+        QualityIn: 950000000,
+        QualityOut: 1000000000,
+      });
+      expect(row(r, 'Trust line')).toBe(`100 USD (issuer ${OTHER})`);
+      expect(row(r, 'Settings')).toBe(
+        'Blocks rippling through this trust line',
+      );
+      expect(row(r, 'Incoming rate')).toBe('0.95 (face value is 1)');
+      expect(row(r, 'Outgoing rate')).toBe('1 (face value is 1)');
+      expect(row(r, 'Reserve')).toMatch(/up to 0\.2 XRP/i);
+      expect(r.level).toBe('warn');
+    });
+
+    it('leaves a plain trust line without a warning', () => {
+      expect(trustSet({Flags: 131072}).level).toBe('none');
+      expect(trustSet({QualityIn: 0, QualityOut: 1000000000}).level).toBe(
+        'none',
+      );
+    });
+
+    it.each([
+      ['allows rippling', {Flags: 262144}, /rippling/],
+      ['freezes', {Flags: 1048576}, /freez/],
+      ['deep-freezes', {Flags: 4194304}, /freez/],
+      ['changes a rate', {QualityOut: 1100000000}, /rate/],
+      ['uses an unknown setting', {Flags: 16777216}, /settings/],
+    ])('warns when it %s', (_l, extra, reason) => {
+      const r = trustSet(extra);
+      expect(r.level).toBe('warn');
+      expect(r.reasons.join(' ')).toMatch(reason);
+    });
+
+    it('flags settings it cannot read as danger', () => {
+      expect(trustSet({Flags: 'abc'}).level).toBe('danger');
+      expect(trustSet({QualityIn: -1}).level).toBe('danger');
+    });
+  });
+
   it('shows the SendMax spending limit of a payment', () => {
     const r = reviewXrplRequest(
       request({
@@ -226,6 +274,129 @@ describe('reviewXrplRequest', () => {
 
   it('flags a request without a transaction type as danger', () => {
     expect(reviewXrplRequest({}).level).toBe('danger');
+  });
+
+  it.each([4, '4', '4x', ['4'], null])(
+    'refuses an AccountSet that can switch off the main key (SetFlag %p)',
+    SetFlag => {
+      const r = reviewXrplRequest(
+        request({TransactionType: 'AccountSet', SetFlag}),
+      );
+      expect(r.blocked).toBe(true);
+      expect(r.level).toBe('danger');
+    },
+  );
+
+  it('names the account settings a request changes, with a warning', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'AccountSet',
+        SetFlag: 10,
+        NFTokenMinter: OTHER,
+        ClearFlag: 9,
+        Domain: '6578',
+        Flags: 0,
+      }),
+    );
+    expect(r.blocked).toBe(false);
+    expect(r.level).toBe('warn');
+    expect(row(r, 'Turns on')).toMatch(/create NFTs in your name/);
+    expect(row(r, 'Turns off')).toMatch(/Only payments you approved/);
+    expect(row(r, 'May create NFTs in your name')).toBe(OTHER);
+    expect(row(r, 'Domain (hex)')).toBe('6578');
+    expect(row(r, 'Flags')).toBeUndefined();
+  });
+
+  it.each(['Payment', 'AccountDelete', 'OfferCancel'])(
+    'refuses a %s for another account',
+    TransactionType => {
+      const tx = request({
+        TransactionType,
+        Account: OTHER,
+        Destination: ACCOUNT,
+        Amount: '1',
+      });
+      const r = reviewXrplRequest(tx, ACCOUNT);
+      expect(r.blocked).toBe(true);
+      expect(r.reasons.join(' ')).toContain(OTHER);
+      expect(reviewXrplRequest(tx, OTHER).blocked).toBe(false);
+    },
+  );
+
+  it('accepts a request that names no account', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'Payment',
+        Account: undefined,
+        Destination: OTHER,
+        Amount: '1',
+      }),
+      ACCOUNT,
+    );
+    expect(r.blocked).toBe(false);
+  });
+
+  it.each([
+    ['OfferCancel', {OfferSequence: 5}],
+    ['SetRegularKey', {}],
+    ['SignerListSet', {SignerQuorum: 0}],
+    ['CheckCash', {CheckID: 'AA', Amount: '1000000'}],
+    ['CheckCancel', {CheckID: 'AA'}],
+    ['EscrowFinish', {Owner: OTHER, OfferSequence: 1}],
+    ['EscrowCancel', {Owner: OTHER, OfferSequence: 1}],
+    ['NFTokenMint', {NFTokenTaxon: 0, URI: '6578'}],
+    ['NFTokenCancelOffer', {NFTokenOffers: ['AA', 'BB']}],
+    [
+      'AMMWithdraw',
+      {
+        Asset: {currency: 'XRP'},
+        Asset2: {currency: 'USD', issuer: OTHER},
+        Amount: '1000000',
+      },
+    ],
+    ['DepositPreauth', {Authorize: OTHER}],
+  ])('says what a %s does, not only its type', (TransactionType, fields) => {
+    const r = reviewXrplRequest(request({TransactionType, ...fields}));
+    const own = r.rows.filter(
+      item => !['Type', 'Network fee'].includes(item.label),
+    );
+    expect(own.length).toBeGreaterThan(0);
+    expect(r.level).toBe('none');
+    expect(own.map(item => item.value).join(' ')).not.toMatch(/undefined/);
+  });
+
+  it('shows the XRP that tickets lock as reserve, with a warning', () => {
+    const tickets = TicketCount =>
+      reviewXrplRequest(
+        request({TransactionType: 'TicketCreate', TicketCount}),
+      );
+    const r = tickets(3);
+    expect(row(r, 'Tickets')).toBe('3');
+    expect(row(r, 'Reserve')).toBe(
+      'Locks 0.6 XRP as reserve (freed only as each ticket is used)',
+    );
+    expect(r.level).toBe('warn');
+    expect(tickets(10).level).toBe('warn');
+    expect(tickets(11).level).toBe('danger');
+    expect(row(tickets(11), 'Reserve')).toMatch(/^Locks 2\.2 XRP /);
+    for (const count of [0, '3x', undefined]) {
+      expect(tickets(count).level).toBe('danger');
+    }
+  });
+
+  it('shows the amount and the pool of an AMM withdrawal', () => {
+    const r = reviewXrplRequest(
+      request({
+        TransactionType: 'AMMWithdraw',
+        Asset: {currency: 'XRP'},
+        Asset2: {currency: 'USD', issuer: OTHER},
+        Amount: '1000000',
+        Flags: 524288,
+      }),
+    );
+    expect(row(r, 'Pool')).toBe(`XRP / USD (issuer ${OTHER})`);
+    expect(row(r, 'Amount')).toBe('1 XRP');
+    expect(row(r, 'Flags')).toBe('524288');
   });
 });
 

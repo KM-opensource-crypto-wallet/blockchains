@@ -1,5 +1,8 @@
 import BigNumber from 'bignumber.js';
-import {getPolkadotTxPayload} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
+import {
+  getPolkadotTxPayload,
+  readPolkadotTip,
+} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
 import {
   convertToSmallAmount,
   getExplorerTxUrl,
@@ -260,8 +263,8 @@ export const PolkadotChain = () => {
     },
     // WalletConnect polkadot_signTransaction: signs only, the dApp broadcasts.
     // Refuses (business error: no eviction, no other endpoint) a payload whose
-    // genesis is not this chain's, or whose `method` is not exactly one call,
-    // before the key is touched.
+    // genesis is not this chain's, whose `method` is not exactly one call, or
+    // whose tip is not a plain number, before the key is touched.
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         return await retryFunc(async api => {
@@ -269,7 +272,8 @@ export const PolkadotChain = () => {
           if (!isConnectedGenesis(api, transactionPayload?.genesisHash)) {
             throw new Error(POLKADOT_OTHER_NETWORK_MESSAGE);
           }
-          if (!readExactCall(api, transactionPayload?.method)) {
+          const tip = readPolkadotTip(transactionPayload);
+          if (tip === null || !readExactCall(api, transactionPayload?.method)) {
             throw new Error(POLKADOT_UNREADABLE_CALL_MESSAGE);
           }
           const keyring = new Keyring({ss58Format: 0});
@@ -281,7 +285,8 @@ export const PolkadotChain = () => {
           // they say which fields, the tip among them, the signature covers.
           const payload = api.registry.createType(
             'ExtrinsicPayload',
-            transactionPayload,
+            // The tip as it was read above, the number the screen shows.
+            {...transactionPayload, tip: tip.toString()},
             {version: transactionPayload?.version ?? 4},
           );
           const {signature} = payload.sign(keypair);

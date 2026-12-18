@@ -44,7 +44,6 @@ const initialState = {
     isRefreshing: false,
     isSubmitting: false,
     currentCoin: null,
-    selectedNFT: null,
     isSendFunds: false,
     initialAmount: 0,
     amount: 0,
@@ -146,12 +145,7 @@ export const calculateEstimateFee = createAsyncThunk(
       }
 
       let respData;
-      if (payload?.isNFT) {
-        respData = await nativeCoin?.getNFTEstimateFee({
-          ...payload,
-          additionalL1FeePercentage: additionalL1FeePercentage[chain_name],
-        });
-      } else if (payload?.isCreateStaking) {
+      if (payload?.isCreateStaking) {
         respData = await nativeCoin?.getEstimateFeeForStaking({
           ...payload,
           contractAddress:
@@ -249,7 +243,6 @@ export const calculateEstimateFee = createAsyncThunk(
         // maxPriorityFeePerGas up to maxFeePerGas when the swap is signed.
         dispatch(setCurrentTransferData({isMax: false}));
       } else if (
-        !payload?.isNFT &&
         !payload.isWithdrawStaking &&
         !payload.isDeactivateStaking &&
         !payload.isCreateVote

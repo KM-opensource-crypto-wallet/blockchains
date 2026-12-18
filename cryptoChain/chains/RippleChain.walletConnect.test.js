@@ -92,6 +92,31 @@ describe('RippleChain WalletConnect signing', () => {
     },
   );
 
+  it.each(['signRawTransaction', 'sendRawTransaction'])(
+    '%s refuses another account and switching off the main key',
+    async method => {
+      await expect(
+        RippleChain()[method]({
+          payload: payload({
+            TransactionType: 'Payment',
+            Account: OTHER,
+            Destination: OTHER,
+            Amount: '1',
+          }),
+          privateKey,
+        }),
+      ).rejects.toThrow(/another XRP account/);
+      await expect(
+        RippleChain()[method]({
+          payload: payload({TransactionType: 'AccountSet', SetFlag: '4'}),
+          privateKey,
+        }),
+      ).rejects.toThrow(/switches off the key/);
+      expect(mockClient.connect).not.toHaveBeenCalled();
+      expect(mockClient.autofill).not.toHaveBeenCalled();
+    },
+  );
+
   it('refuses a type that is neither a name nor a known code', async () => {
     for (const TransactionType of [9999, ['Payment'], {name: 'Payment'}]) {
       await expect(

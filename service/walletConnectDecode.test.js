@@ -19,6 +19,15 @@ jest.mock(
   }),
 );
 
+const mockMovedTokens = jest.fn();
+const mockTokenFees = jest.fn();
+jest.mock('dok-wallet-blockchain-networks/helper/hederaWalletConnect', () => ({
+  getHederaMovedTokens: (...args) => mockMovedTokens(...args),
+}));
+jest.mock('dok-wallet-blockchain-networks/service/Hedera', () => ({
+  HEDERA: {getTokenFees: (...args) => mockTokenFees(...args)},
+}));
+
 const DATA = {transactionPayload: {method: '0x0a03'}};
 const DECODED = {section: 'balances', method: 'transferKeepAlive', args: []};
 
@@ -36,6 +45,30 @@ describe('fetchWalletConnectDecodedRequest', () => {
       }),
     ).resolves.toEqual(DECODED);
     expect(mockDescribe).toHaveBeenCalledWith({signTypeData: DATA});
+  });
+
+  it('reads the fees of the tokens a Hedera request moves', async () => {
+    const request = {
+      method: 'hedera_signAndExecuteTransaction',
+      signTypeData: {transactionList: 'AA=='},
+    };
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    mockMovedTokens.mockReturnValue(['0.0.1', '0.0.2']);
+    mockTokenFees.mockImplementation(async id => {
+      if (id === '0.0.2') {
+        throw new Error('no node');
+      }
+      return {fixed_fees: []};
+    });
+    await expect(fetchWalletConnectDecodedRequest(request)).resolves.toEqual({
+      tokenFees: {'0.0.1': {fixed_fees: []}},
+    });
+
+    mockMovedTokens.mockReturnValue([]);
+    mockTokenFees.mockClear();
+    await expect(fetchWalletConnectDecodedRequest(request)).resolves.toBeNull();
+    expect(mockTokenFees).not.toHaveBeenCalled();
+    console.warn.mockRestore();
   });
 
   it('asks nothing for other methods', async () => {

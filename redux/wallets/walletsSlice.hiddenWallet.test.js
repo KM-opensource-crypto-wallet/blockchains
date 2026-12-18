@@ -102,6 +102,9 @@ const makeStore = allWallets =>
     },
   });
 
+// Real key stretching: slow when many suites run at once.
+jest.setTimeout(30000);
+
 describe('hidden wallet thunks', () => {
   beforeEach(() => resetHiddenWalletVault());
 
@@ -240,12 +243,13 @@ describe('hidden wallet thunks', () => {
     while (answers.length < 2) {
       await new Promise(resolve => setTimeout(resolve, 5));
     }
+    // Either tap can be the first to ask: the two unlocks run side by side.
     answers[0]();
-    await taps[0];
+    await Promise.race(taps);
     // The wallet is hidden again before the second rebuild is done.
     store.dispatch(setWalletRevealed({clientId: 'h', isHidden: true}));
     answers[1]();
-    await taps[1];
+    await Promise.all(taps);
     fetchCoinByChainAPI.mockReset();
 
     const listed = store

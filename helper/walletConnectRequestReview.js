@@ -8,8 +8,9 @@
  * The request is {method, chainId, signTypeData, walletAddress} plus, for the
  * reviews that use them, `verifyContext` and `peerUrl` (the site a signature
  * is bound to), `decoded` (what fetchWalletConnectDecodedRequest read over
- * the network; undefined until it answers) and `bitcoinAddresses` (bip122:
- * getBitcoinAccountAddresses, the connected address first).
+ * the network; undefined until it answers), `knownTokens` (EVM:
+ * getKnownTokenContracts of the signing wallet) and `bitcoinAddresses`
+ * (bip122: getBitcoinAccountAddresses, the connected address first).
  */
 import {reviewEvmTypedData} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
@@ -39,13 +40,13 @@ const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
     ? [{address: walletAddress}]
     : [];
 
+const reviewTypedData = ({signTypeData, chainId, walletAddress, knownTokens}) =>
+  reviewEvmTypedData(signTypeData, {chainId, walletAddress, knownTokens});
+
 const REVIEWERS = {
-  eth_signTypedData: ({signTypeData, chainId}) =>
-    reviewEvmTypedData(signTypeData, {chainId}),
-  eth_signTypedData_v3: ({signTypeData, chainId}) =>
-    reviewEvmTypedData(signTypeData, {chainId}),
-  eth_signTypedData_v4: ({signTypeData, chainId}) =>
-    reviewEvmTypedData(signTypeData, {chainId}),
+  eth_signTypedData: reviewTypedData,
+  eth_signTypedData_v3: reviewTypedData,
+  eth_signTypedData_v4: reviewTypedData,
   signPsbt: request =>
     reviewPsbt(request.signTypeData, {
       chainId: request.chainId,
@@ -60,8 +61,10 @@ const REVIEWERS = {
     reviewBitcoinAddressRequest(bitcoinAddressesOf(request)),
   signMessage: request =>
     reviewBitcoinSignMessage(request.signTypeData, bitcoinAddressesOf(request)),
-  tron_signTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
-  tron_sendTransaction: ({signTypeData}) => reviewTronTransaction(signTypeData),
+  tron_signTransaction: ({signTypeData, walletAddress}) =>
+    reviewTronTransaction(signTypeData, walletAddress),
+  tron_sendTransaction: ({signTypeData, walletAddress}) =>
+    reviewTronTransaction(signTypeData, walletAddress),
   solana_signTransaction: ({signTypeData, walletAddress}) =>
     reviewSolanaRequest(signTypeData, walletAddress, 'solana_signTransaction'),
   solana_signAndSendTransaction: ({signTypeData, walletAddress}) =>
@@ -76,12 +79,17 @@ const REVIEWERS = {
       walletAddress,
       'solana_signAllTransactions',
     ),
-  stellar_signXDR: ({signTypeData}) => reviewStellarTransaction(signTypeData),
-  stellar_signAndSubmitXDR: ({signTypeData}) =>
-    reviewStellarTransaction(signTypeData),
-  xrpl_signTransaction: ({signTypeData}) => reviewXrplRequest(signTypeData),
-  xrpl_submitTransaction: ({signTypeData}) => reviewXrplRequest(signTypeData),
-  hedera_signAndExecuteTransaction: ({method, signTypeData}) =>
+  stellar_signXDR: ({signTypeData, walletAddress}) =>
+    reviewStellarTransaction(signTypeData, walletAddress),
+  stellar_signAndSubmitXDR: ({signTypeData, walletAddress}) =>
+    reviewStellarTransaction(signTypeData, walletAddress),
+  xrpl_signTransaction: ({signTypeData, walletAddress}) =>
+    reviewXrplRequest(signTypeData, walletAddress),
+  xrpl_submitTransaction: ({signTypeData, walletAddress}) =>
+    reviewXrplRequest(signTypeData, walletAddress),
+  hedera_signAndExecuteTransaction: ({method, signTypeData, decoded}) =>
+    reviewHederaRequest(method, signTypeData, decoded),
+  hedera_signAndExecuteQuery: ({method, signTypeData}) =>
     reviewHederaRequest(method, signTypeData),
   ton_sendMessage: ({signTypeData}) => reviewTonTransaction(signTypeData),
   ton_signData: ({signTypeData, verifyContext, peerUrl}) =>

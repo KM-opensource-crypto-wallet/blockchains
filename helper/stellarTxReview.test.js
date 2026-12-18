@@ -10,6 +10,8 @@ import {
   Asset,
   Claimant,
   Keypair,
+  LiquidityPoolAsset,
+  LiquidityPoolFeeV18,
   Memo,
   Networks,
   Operation,
@@ -35,6 +37,186 @@ const buildWith = ({fee = '100', memo} = {}, ...operations) => {
 const build = (...operations) => buildWith({}, ...operations);
 const xdrOf = (...operations) => build(...operations).toXDR();
 const row = (r, label) => r.rows.find(x => x.label === label)?.value;
+
+const BALANCE_ID = `00000000${'ab'.repeat(32)}`;
+const BEFORE_2027 = Date.UTC(2026, 11, 1);
+
+// Every operation the wallet signs says what it does.
+describe('operations with a row of their own', () => {
+  const asset = new Asset('USD', wallet.publicKey());
+  const own = r =>
+    r.rows.filter(
+      item => !['Operations', 'Network fee (max)'].includes(item.label),
+    );
+  it.each([
+    [
+      'allowTrust',
+      Operation.allowTrust({trustor: other, assetCode: 'USD', authorize: 0}),
+      other,
+      'none',
+    ],
+    [
+      'allowTrust (authorize)',
+      Operation.allowTrust({trustor: other, assetCode: 'USD', authorize: 1}),
+      `${other} may hold your USD`,
+      'none',
+    ],
+    [
+      'allowTrust (open offers only)',
+      Operation.allowTrust({trustor: other, assetCode: 'USD', authorize: 2}),
+      `${other} may only keep the open offers for your USD`,
+      'none',
+    ],
+    [
+      'revokeOfferSponsorship',
+      Operation.revokeOfferSponsorship({seller: other, offerId: '42'}),
+      `an offer #42 (${other})`,
+      'none',
+    ],
+    [
+      'revokeDataSponsorship',
+      Operation.revokeDataSponsorship({account: other, name: 'config'}),
+      `a data entry config (${other})`,
+      'none',
+    ],
+    [
+      'revokeTrustlineSponsorship',
+      Operation.revokeTrustlineSponsorship({account: other, asset}),
+      `a trust line USD (issuer ${wallet.publicKey()}) (${other})`,
+      'none',
+    ],
+    [
+      'revokeSignerSponsorship',
+      Operation.revokeSignerSponsorship({
+        account: other,
+        signer: {ed25519PublicKey: wallet.publicKey()},
+      }),
+      `a signer ${wallet.publicKey()} (${other})`,
+      'none',
+    ],
+    [
+      'setTrustLineFlags',
+      Operation.setTrustLineFlags({
+        trustor: other,
+        asset,
+        flags: {authorized: false},
+      }),
+      'may not hold or send it',
+      'none',
+    ],
+    [
+      'manageData',
+      Operation.manageData({name: 'key', value: 'hello'}),
+      'key = hello',
+      'none',
+    ],
+    [
+      'manageData (bytes)',
+      Operation.manageData({name: 'key', value: Buffer.from([1, 255])}),
+      'key = 0x01ff',
+      'none',
+    ],
+    [
+      'manageData (removal)',
+      Operation.manageData({name: 'key', value: null}),
+      'key',
+      'none',
+    ],
+    ['bumpSequence', Operation.bumpSequence({bumpTo: '99'}), '99', 'warn'],
+    [
+      'bumpSequence (to the end)',
+      Operation.bumpSequence({bumpTo: '9223372036854775807'}),
+      '9223372036854775807',
+      'danger',
+    ],
+    [
+      'setOptions (home domain)',
+      Operation.setOptions({homeDomain: 'example.com'}),
+      'example.com',
+      'none',
+    ],
+    [
+      'setOptions (flags)',
+      Operation.setOptions({setFlags: 5}),
+      'can never change again',
+      'warn',
+    ],
+    [
+      'revokeAccountSponsorship',
+      Operation.revokeAccountSponsorship({account: other}),
+      other,
+      'none',
+    ],
+    [
+      'revokeClaimableBalanceSponsorship',
+      Operation.revokeClaimableBalanceSponsorship({balanceId: BALANCE_ID}),
+      BALANCE_ID,
+      'none',
+    ],
+    [
+      'extendFootprintTtl',
+      Operation.extendFootprintTtl({extendTo: 100}),
+      '100',
+      'none',
+    ],
+    [
+      'restoreFootprint',
+      Operation.restoreFootprint({}),
+      'Restores archived',
+      'none',
+    ],
+    [
+      'endSponsoringFutureReserves',
+      Operation.endSponsoringFutureReserves({}),
+      'Ends here',
+      'none',
+    ],
+    [
+      'accountMerge',
+      Operation.accountMerge({destination: other}),
+      `everything in the account to ${other}`,
+      'danger',
+    ],
+  ])('%s', (_, operation, text, level) => {
+    const r = reviewStellarTransaction(xdrOf(operation), wallet.publicKey());
+    expect(
+      own(r)
+        .map(item => item.value)
+        .join(' '),
+    ).toContain(text);
+    expect(own(r).some(item => item.label === 'Acts for')).toBe(false);
+    expect(r.level).toBe(level);
+    expect(r.blocked).toBe(false);
+  });
+
+  it('names the other account an operation acts for', () => {
+    const payment = Operation.payment({
+      destination: wallet.publicKey(),
+      asset: Asset.native(),
+      amount: '1',
+      source: other,
+    });
+    const r = reviewStellarTransaction(xdrOf(payment), wallet.publicKey());
+    expect(row(r, 'Acts for')).toBe(other);
+    expect(r.level).toBe('warn');
+  });
+
+  it('shows but does not warn about the second account of a sign-in challenge', () => {
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.manageData({name: 'example.com auth', value: 'abc'}),
+        Operation.manageData({
+          name: 'web_auth_domain',
+          value: 'example.com',
+          source: other,
+        }),
+      ),
+      wallet.publicKey(),
+    );
+    expect(row(r, 'Acts for')).toBe(other);
+    expect(r.level).toBe('none');
+  });
+});
 
 describe('reviewStellarTransaction', () => {
   it('shows a payment without a warning', () => {
@@ -126,20 +308,192 @@ describe('reviewStellarTransaction amounts and fee', () => {
     amount: '1',
   });
 
-  it('shows the amount and the claimants of a claimable balance', () => {
+  const claimable = (...claimants) =>
+    Operation.createClaimableBalance({
+      asset: Asset.native(),
+      amount: '250.5',
+      claimants,
+    });
+
+  it('shows the amount, the claimants and the reserve of a claimable balance', () => {
+    const r = reviewStellarTransaction(xdrOf(claimable(new Claimant(other))));
+    expect(row(r, 'Sends (to be claimed)')).toBe(
+      `250.5000000 XLM, claimable by ${other} (any time)`,
+    );
+    expect(row(r, 'Reserve locked')).toBe('0.5 XLM');
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/0\.5 XLM .* reserve/);
+  });
+
+  it('says when each claimant may claim', () => {
+    const {
+      predicateAnd,
+      predicateBeforeAbsoluteTime,
+      predicateNot,
+      predicateOr,
+    } = Claimant;
+    const within = Claimant.predicateBeforeRelativeTime('86400');
+    const r = reviewStellarTransaction(
+      xdrOf(
+        claimable(
+          new Claimant(other, predicateBeforeAbsoluteTime('1798761600')),
+          new Claimant(
+            wallet.publicKey(),
+            predicateOr(
+              predicateNot(within),
+              predicateAnd(within, Claimant.predicateUnconditional()),
+            ),
+          ),
+        ),
+      ),
+      undefined,
+      BEFORE_2027,
+    );
+    expect(row(r, 'Sends (to be claimed)')).toBe(
+      `250.5000000 XLM, claimable by ${other} (before 2027-01-01 00:00 UTC), ${wallet.publicKey()} (1 day after sending or (within 1 day of sending and any time))`,
+    );
+    expect(row(r, 'Reserve locked')).toBe('1 XLM');
+    expect(r.level).toBe('warn');
+  });
+
+  it('needs an acknowledgement when a claimant can never claim', () => {
+    const never = Claimant.predicateNot(Claimant.predicateUnconditional());
+    const r = reviewStellarTransaction(
+      xdrOf(claimable(new Claimant(other, never))),
+    );
+    expect(row(r, 'Sends (to be claimed)')).toMatch(/\(never\)$/);
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/can never claim/);
+  });
+
+  it('needs an acknowledgement when two time rules leave no time to claim', () => {
+    const {
+      predicateAnd,
+      predicateBeforeAbsoluteTime,
+      predicateBeforeRelativeTime,
+      predicateNot,
+      predicateOr,
+    } = Claimant;
+    const review = predicate =>
+      reviewStellarTransaction(
+        xdrOf(claimable(new Claimant(other, predicate))),
+        undefined,
+        BEFORE_2027,
+      );
+    // Within 1 minute, and also not within 2 minutes.
+    const relative = review(
+      predicateAnd(
+        predicateBeforeRelativeTime('60'),
+        predicateNot(predicateBeforeRelativeTime('120')),
+      ),
+    );
+    expect(relative.level).toBe('danger');
+    expect(relative.reasons.join(' ')).toMatch(/can never claim/);
+    // Before 1 Jan 2027, and also after 2 Jan 2027.
+    const absolute = review(
+      predicateAnd(
+        predicateBeforeAbsoluteTime('1798761600'),
+        predicateNot(predicateBeforeAbsoluteTime('1798848000')),
+      ),
+    );
+    expect(absolute.reasons.join(' ')).toMatch(/can never claim/);
+    // Between 1 and 2 minutes after sending, or the same turned around: a
+    // time is left.
+    const window = predicateAnd(
+      predicateNot(predicateBeforeRelativeTime('60')),
+      predicateBeforeRelativeTime('120'),
+    );
+    for (const predicate of [
+      window,
+      predicateOr(window, predicateNot(window)),
+    ]) {
+      const r = review(predicate);
+      expect(r.level).toBe('warn');
+      expect(r.reasons.join(' ')).not.toMatch(/can never claim/);
+    }
+  });
+
+  it('counts only the reserve the wallet pays', () => {
     const r = reviewStellarTransaction(
       xdrOf(
         Operation.createClaimableBalance({
           asset: Asset.native(),
-          amount: '250.5',
-          claimants: [new Claimant(other)],
+          amount: '1',
+          claimants: [new Claimant(wallet.publicKey())],
+          source: other,
         }),
       ),
+      wallet.publicKey(),
     );
-    expect(row(r, 'Sends (to be claimed)')).toBe(
-      `250.5000000 XLM, claimable by ${other}`,
+    expect(row(r, 'Acts for')).toBe(other);
+    expect(row(r, 'Reserve locked')).toBeUndefined();
+    expect(r.reasons.join(' ')).not.toMatch(/in your account/);
+  });
+
+  it('needs an acknowledgement when the claim time has already passed', () => {
+    const past = Claimant.predicateBeforeAbsoluteTime('1798761600');
+    const r = reviewStellarTransaction(
+      xdrOf(claimable(new Claimant(other, past))),
+      undefined,
+      Date.UTC(2027, 0, 2),
     );
-    expect(r.level).toBe('none');
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/can never claim/);
+  });
+
+  it('counts the reserve of the trust lines, offers, data entries and pool shares it creates', () => {
+    const pool = new LiquidityPoolAsset(
+      Asset.native(),
+      USDC,
+      LiquidityPoolFeeV18,
+    );
+    const offer = {selling: Asset.native(), buying: USDC, price: '1'};
+    const r = reviewStellarTransaction(
+      xdrOf(
+        Operation.changeTrust({asset: USDC}),
+        Operation.changeTrust({asset: pool}),
+        Operation.manageData({name: 'key', value: 'hello'}),
+        Operation.manageSellOffer({...offer, amount: '1'}),
+        Operation.manageBuyOffer({...offer, buyAmount: '1'}),
+        Operation.createPassiveSellOffer({...offer, amount: '1'}),
+        // Removing or changing an entry locks nothing new.
+        Operation.changeTrust({asset: USDC, limit: '0'}),
+        Operation.manageData({name: 'old', value: null}),
+        Operation.manageSellOffer({...offer, amount: '2', offerId: '77'}),
+      ),
+      wallet.publicKey(),
+    );
+    expect(row(r, 'Reserve locked')).toBe('up to 3.5 XLM');
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/up to 3\.5 XLM .* reserve/);
+  });
+
+  it('needs an acknowledgement when new entries lock more than 5 XLM', () => {
+    const lines = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30].map(seed =>
+      Operation.changeTrust({
+        asset: new Asset(
+          'USD',
+          Keypair.fromRawEd25519Seed(Buffer.alloc(32, seed)).publicKey(),
+        ),
+      }),
+    );
+    const r = reviewStellarTransaction(xdrOf(...lines), wallet.publicKey());
+    expect(row(r, 'Reserve locked')).toBe('up to 5.5 XLM');
+    expect(r.level).toBe('danger');
+  });
+
+  it('needs an acknowledgement when more than 5 XLM of reserve is locked', () => {
+    const claimants = [10, 11, 12, 13, 14, 15].map(
+      seed =>
+        new Claimant(
+          Keypair.fromRawEd25519Seed(Buffer.alloc(32, seed)).publicKey(),
+        ),
+    );
+    const r = reviewStellarTransaction(
+      xdrOf(claimable(...claimants), claimable(...claimants)),
+    );
+    expect(row(r, 'Reserve locked')).toBe('6 XLM');
+    expect(r.level).toBe('danger');
   });
 
   // Anyone can issue an asset called USDC: the issuer tells them apart.

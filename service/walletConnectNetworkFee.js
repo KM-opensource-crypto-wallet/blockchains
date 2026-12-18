@@ -12,6 +12,11 @@
  *                              (EVMChain.estimateWalletConnectFee), priced by
  *                              the screen with helper/evmNetworkFee so a
  *                              saved Advanced setting is priced too;
+ *                            EVM wallet_sendCalls: the same figures for the
+ *                              one batch transaction, with the gas limit and
+ *                              price its signer sets
+ *                              (EVMChain.estimateWalletConnectBatchFee),
+ *                              priced over helper/evmNetworkFee evmBatchFeeTx;
  *                            Solana: a SolanaNetworkFee
  *                              (SolanaChain.estimateWalletConnectFee,
  *                              helper/solanaNetworkFee);
@@ -26,16 +31,27 @@
  * Never throws.
  */
 import {logger} from 'services/logger';
-import {computeEvmNetworkFee} from 'dok-wallet-blockchain-networks/helper/evmNetworkFee';
+import {
+  computeEvmNetworkFee,
+  evmBatchFeeTx,
+} from 'dok-wallet-blockchain-networks/helper/evmNetworkFee';
 
 export const WALLET_CONNECT_NETWORK_FEE_TIMEOUT_MS = 8000;
 const TRON_METHODS = ['tron_signTransaction', 'tron_sendTransaction'];
 const EVM_METHODS = ['eth_sendTransaction', 'eth_signTransaction'];
+const EVM_BATCH_METHOD = 'wallet_sendCalls';
 const SOLANA_METHODS = [
   'solana_signTransaction',
   'solana_signAndSendTransaction',
   'solana_signAllTransactions',
 ];
+
+const evmChainOf = chainName => {
+  const {
+    EVMChain,
+  } = require('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain');
+  return EVMChain(chainName);
+};
 
 // Resolves the fee, null when the request cannot be priced; throws when the
 // nodes failed. `failedWhenNull`: a null answer means no node answered.
@@ -44,6 +60,7 @@ const readerFor = ({
   chainName,
   transaction,
   evmTx,
+  evmBatch,
   account,
   bitcoinAddresses,
 }) => {
@@ -64,10 +81,20 @@ const readerFor = ({
         if (!evmTx || !chainName) {
           return undefined;
         }
-        const {
-          EVMChain,
-        } = require('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain');
-        return EVMChain(chainName).estimateWalletConnectFee({tx: evmTx});
+        return evmChainOf(chainName).estimateWalletConnectFee({tx: evmTx});
+      },
+      failedWhenNull: true,
+    };
+  }
+  if (method === EVM_BATCH_METHOD) {
+    return {
+      read: async () => {
+        if (!evmBatch || !chainName) {
+          return undefined;
+        }
+        return evmChainOf(chainName).estimateWalletConnectBatchFee({
+          batch: evmBatch,
+        });
       },
       failedWhenNull: true,
     };
@@ -113,12 +140,16 @@ const readerFor = ({
   return null;
 };
 
-const problemOf = (method, fee, evmTx) => {
+const problemOf = (method, fee, evmTx, evmBatch) => {
   if (!fee) {
     return null;
   }
   if (EVM_METHODS.includes(method)) {
     return computeEvmNetworkFee({tx: evmTx, ...fee})?.problem ?? null;
+  }
+  if (method === EVM_BATCH_METHOD) {
+    const tx = evmBatchFeeTx(evmBatch, fee);
+    return computeEvmNetworkFee({tx, ...fee})?.problem ?? null;
   }
   return fee.problem ?? null;
 };
@@ -129,6 +160,7 @@ export const fetchWalletConnectNetworkFee = async ({
   chainName,
   transaction,
   evmTx,
+  evmBatch,
   account,
   bitcoinAddresses,
 }) => {
@@ -137,6 +169,7 @@ export const fetchWalletConnectNetworkFee = async ({
     chainName,
     transaction,
     evmTx,
+    evmBatch,
     account,
     bitcoinAddresses,
   });
@@ -175,7 +208,7 @@ export const fetchWalletConnectNetworkFee = async ({
       chain: chainName,
       method,
       state: answer.state,
-      problem: problemOf(method, answer.fee, evmTx),
+      problem: problemOf(method, answer.fee, evmTx, evmBatch),
       ms: Date.now() - started,
     });
   } catch (e) {

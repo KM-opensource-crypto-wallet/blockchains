@@ -417,11 +417,28 @@ describe('parseSolanaSimulation', () => {
     expect(parseSolanaSimulation([ok, failed], {account: SOL_SENDER})).toEqual({
       ...alone,
       failed: [2],
+      lossesOnly: true,
     });
     expect(parseSolanaSimulation([failed, ok], {account: SOL_SENDER})).toEqual({
       ...alone,
       failed: [1],
+      lossesOnly: true,
     });
+  });
+
+  // The site can send any of several signed transactions on its own.
+  it('adds up what each transaction takes and never nets it against another one', () => {
+    const out = solanaItem(solUsdc);
+    const back = {...out, pre: out.post, post: out.pre, feePayer: SOL_RECEIVER};
+    const alone = parseSolanaSimulation([out], {account: SOL_SENDER});
+    expect(alone.lossesOnly).toBeUndefined();
+    expect(parseSolanaSimulation([out, back], {account: SOL_SENDER})).toEqual({
+      ...alone,
+      lossesOnly: true,
+    });
+    expect(
+      parseSolanaSimulation([back, back], {account: SOL_SENDER}).changes,
+    ).toEqual([]);
   });
 
   it('is reverted only when every transaction fails', () => {

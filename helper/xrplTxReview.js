@@ -1,10 +1,15 @@
 /*
  * Review of an XRPL WalletConnect transaction (pure, never throws). Refused:
  * SetRegularKey that sets a key and SignerListSet that adds signers, both of
- * which let another key sign for the account. AccountDelete (sends the whole
- * balance away), NFT offers (the price is not checked) and any type outside
- * KNOWN_TYPES are danger. Payments, DEX offers and trust lines are summarised;
- * AMM deposits and burning an NFT are summarised with a warning.
+ * which let another key sign for the account; AccountSet that switches off the
+ * account's own key; and a transaction that names another account as its
+ * sender. AccountDelete (sends the whole balance away), NFT offers (the price
+ * is not checked) and any type outside KNOWN_TYPES are danger. Payments, DEX
+ * offers and trust lines are summarised (a trust line that allows rippling,
+ * freezes or changes its rate is a warning); AMM deposits, burning an NFT,
+ * changing account settings and tickets (each locks a reserve) are summarised
+ * with a warning. Every other known
+ * type lists its own fields (FIELD_LABELS), so none is shown by name only.
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -33,6 +38,63 @@ const KNOWN_TYPES = [
 ];
 const NFT_OFFER_TYPES = ['NFTokenCreateOffer', 'NFTokenAcceptOffer'];
 const TF_SELL_NFTOKEN = 1;
+
+const ASF_DISABLE_MASTER = 4;
+// AccountSet switches (SetFlag / ClearFlag) in plain words.
+const ACCOUNT_FLAG_NAMES = Object.freeze({
+  1: 'A destination tag is needed for every payment to you',
+  2: 'Your approval is needed for every trust line to you',
+  3: 'Asks others not to send you XRP',
+  4: "The account's main key cannot sign",
+  5: 'Keeps the ID of your last transaction',
+  6: 'You can never freeze trust lines again (permanent)',
+  7: 'Freezes every token you issued',
+  8: 'Tokens can move through your trust lines',
+  9: 'Only payments you approved can reach you',
+  10: 'Another account can create NFTs in your name',
+  12: 'Blocks NFT offers to you',
+  13: 'Blocks checks to you',
+  14: 'Blocks payment channels to you',
+  15: 'Blocks new trust lines to you',
+  16: 'You can take back tokens you issued (permanent)',
+  17: 'Tokens you issued can be locked in escrow',
+});
+
+// The fields of the types without a summary of their own.
+const FIELD_LABELS = Object.freeze({
+  Amount: 'Amount',
+  Amount2: 'Second amount',
+  Authorize: 'Accepts payments from',
+  CheckID: 'Check',
+  DeliverMin: 'At least',
+  Destination: 'Only to',
+  Domain: 'Domain (hex)',
+  EPrice: 'Price limit',
+  Flags: 'Flags',
+  Issuer: 'Issued by',
+  LPTokenIn: 'Gives back pool tokens',
+  NFTokenMinter: 'May create NFTs in your name',
+  NFTokenOffers: 'NFT offers',
+  NFTokenTaxon: 'Collection number',
+  OfferSequence: 'Number',
+  Owner: 'Created by',
+  TicketCount: 'Transaction numbers set aside',
+  TransferFee: 'Resale fee (1 = 0.001%)',
+  TransferRate: 'Transfer fee rate (1000000000 = none)',
+  URI: 'Link (hex)',
+  Unauthorize: 'No longer accepts payments from',
+});
+// Shown elsewhere on the screen, or set by the wallet when signing.
+const COMMON_FIELDS = [
+  'Account',
+  'Fee',
+  'LastLedgerSequence',
+  'NetworkID',
+  'Sequence',
+  'SigningPubKey',
+  'TransactionType',
+  'TxnSignature',
+];
 
 // XRPL transaction type codes (ripple-binary-codec definitions). The ledger
 // format accepts a type as its code as well as its name, and both encode to
@@ -169,8 +231,42 @@ export const getXrplUnreadableTypeReason = tx => {
     : 'This request does not name its XRP Ledger transaction type.';
 };
 
+// A whole number as the ledger format reads it; undefined when the field is
+// not there, null when it is not a plain number (the format would read '4x' as
+// 4, so such a value is not trusted).
+const uintOf = value => {
+  if (value === undefined) {
+    return undefined;
+  }
+  return Number.isSafeInteger(value) ||
+    (typeof value === 'string' && /^\d+$/.test(value))
+    ? Number(value)
+    : null;
+};
+
+// The wallet signs for its own account only. Without `walletAddress` (the
+// screen before it knows the signer) nothing is compared.
+export const getXrplOtherAccountReason = (tx, walletAddress) =>
+  walletAddress &&
+  tx?.Account !== undefined &&
+  tx.Account !== null &&
+  tx.Account !== walletAddress
+    ? `This request acts for another XRP account (${
+        typeof tx.Account === 'string' ? tx.Account : 'unreadable'
+      }), not for yours.`
+    : null;
+
 export const getXrplTakeoverReason = tx => {
   const type = tx?.TransactionType;
+  if (type === 'AccountSet') {
+    const flag = uintOf(tx.SetFlag);
+    if (flag === null) {
+      return 'This request (AccountSet) changes a setting of your XRP account that the wallet cannot read.';
+    }
+    if (flag === ASF_DISABLE_MASTER) {
+      return 'This request (AccountSet) switches off the key of your XRP account, so this wallet could no longer sign for it.';
+    }
+  }
   const addsRegularKey = type === 'SetRegularKey' && !!tx.RegularKey;
   const addsSigners =
     type === 'SignerListSet' &&
@@ -185,6 +281,9 @@ export const getXrplTakeoverReason = tx => {
 // is a few drops; a few special transactions cost a fraction of an XRP.
 const HIGH_FEE_DROPS = 10000n; // 0.01 XRP
 const VERY_HIGH_FEE_DROPS = 1000000n; // 1 XRP
+// Each ticket locks the owner reserve (0.2 XRP) until it is used.
+const TICKET_RESERVE_DROPS = 200000n;
+const MANY_TICKETS = 10;
 
 // The stated fee in drops; undefined when the request leaves it to the
 // wallet, null when it is not a whole number.
@@ -213,7 +312,136 @@ const describeAmount = amount => {
   return `${amount?.value} ${describeAsset(amount)}`;
 };
 
-export const reviewXrplRequest = signTypeData => {
+const isAmountLike = value =>
+  !!value && typeof value === 'object' && 'value' in value;
+
+const describeField = (name, value) => {
+  if (/^(Amount2?|DeliverMin|EPrice|LPTokenIn)$/.test(name)) {
+    return describeAmount(value);
+  }
+  if (isAmountLike(value)) {
+    return describeAmount(value);
+  }
+  if (Array.isArray(value) && value.every(item => typeof item === 'string')) {
+    return value.join(', ');
+  }
+  return value && typeof value === 'object'
+    ? JSON.stringify(value)
+    : String(value);
+};
+
+// One row per field of a type that has no summary of its own.
+const fieldRows = (tx, skip = []) =>
+  Object.keys(tx)
+    .filter(
+      name =>
+        !COMMON_FIELDS.includes(name) &&
+        !skip.includes(name) &&
+        tx[name] !== undefined &&
+        !(name === 'Flags' && Number(tx[name]) === 0),
+    )
+    .map(name => ({
+      label: hasOwn(FIELD_LABELS, name) ? FIELD_LABELS[name] : name,
+      value: describeField(name, tx[name]),
+    }));
+
+// TrustSet flags, and whether the user should look twice at them.
+const TRUST_SET_FLAGS = [
+  [0x00010000, 'Authorizes the other account to hold your token', false],
+  [0x00020000, 'Blocks rippling through this trust line', false],
+  [0x00040000, 'Allows rippling through this trust line', true],
+  [0x00100000, 'Freezes this trust line', true],
+  [0x00200000, 'Ends the freeze of this trust line', false],
+  [0x00400000, 'Deep-freezes this trust line', true],
+  [0x00800000, 'Ends the deep freeze of this trust line', false],
+];
+// tfFullyCanonicalSig: how the signature is encoded, nothing more.
+const TF_FULLY_CANONICAL_SIG = 0x80000000;
+// A rate is in billionths; 0 and 1,000,000,000 both mean face value.
+const FACE_VALUE_RATE = 1000000000;
+const MAX_RATE = 0xffffffff;
+// A new trust line locks one owner reserve (0.2 XRP) while it exists.
+const TRUST_LINE_RESERVE = 'Up to 0.2 XRP, while the trust line exists';
+
+const reviewTrustSet = (tx, result, raise) => {
+  if (tx.LimitAmount) {
+    result.rows.push({
+      label: 'Trust line',
+      value: describeAmount(tx.LimitAmount),
+    });
+    result.rows.push({label: 'Reserve', value: TRUST_LINE_RESERVE});
+  }
+  const flags = uintOf(tx.Flags);
+  if (flags === null) {
+    raise('danger', 'The wallet could not read the trust line settings.');
+  } else if (flags) {
+    // eslint-disable-next-line no-bitwise
+    const known = TRUST_SET_FLAGS.filter(([bit]) => flags & bit);
+    const rest =
+      flags -
+      known.reduce((sum, [bit]) => sum + bit, 0) -
+      // eslint-disable-next-line no-bitwise
+      (flags & TF_FULLY_CANONICAL_SIG ? TF_FULLY_CANONICAL_SIG : 0);
+    const names = known.map(([, name]) => name);
+    if (rest) {
+      names.push(`Other settings (${rest})`);
+      raise(
+        'warn',
+        'This changes trust line settings the wallet does not know.',
+      );
+    }
+    if (names.length) {
+      result.rows.push({label: 'Settings', value: names.join('; ')});
+    }
+    if (known.some(([bit]) => bit === 0x00040000)) {
+      raise(
+        'warn',
+        'This allows rippling through this trust line: payments between other accounts can then move your balance of this token.',
+      );
+    }
+    if (known.some(([bit]) => bit === 0x00100000 || bit === 0x00400000)) {
+      raise(
+        'warn',
+        'This freezes a trust line. Usually only the issuer of a token does that.',
+      );
+    }
+  }
+  [
+    ['QualityIn', 'Incoming rate'],
+    ['QualityOut', 'Outgoing rate'],
+  ].forEach(([name, label]) => {
+    if (tx[name] === undefined) {
+      return;
+    }
+    const rate = uintOf(tx[name]);
+    // A rate is a 32-bit unsigned number.
+    if (rate === null || rate < 0 || rate > MAX_RATE) {
+      raise('danger', 'The wallet could not read the trust line rates.');
+      return;
+    }
+    const faceValue = rate === 0 || rate === FACE_VALUE_RATE;
+    result.rows.push({
+      label,
+      value: `${faceValue ? 1 : rate / FACE_VALUE_RATE} (face value is 1)`,
+    });
+    if (!faceValue) {
+      raise(
+        'warn',
+        'This values payments through this trust line at a rate other than face value.',
+      );
+    }
+  });
+  result.rows.push(
+    ...fieldRows(tx, ['LimitAmount', 'Flags', 'QualityIn', 'QualityOut']),
+  );
+};
+
+const describeAccountFlag = flag =>
+  hasOwn(ACCOUNT_FLAG_NAMES, String(flag))
+    ? ACCOUNT_FLAG_NAMES[String(flag)]
+    : `Setting ${flag}`;
+
+export const reviewXrplRequest = (signTypeData, walletAddress) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -267,7 +495,8 @@ export const reviewXrplRequest = signTypeData => {
         );
       }
     }
-    const takeover = getXrplTakeoverReason(tx);
+    const takeover =
+      getXrplOtherAccountReason(tx, walletAddress) || getXrplTakeoverReason(tx);
     if (takeover) {
       result.blocked = true;
       raise('danger', `${takeover} It cannot be signed.`);
@@ -317,12 +546,7 @@ export const reviewXrplRequest = signTypeData => {
         });
       }
     } else if (type === 'TrustSet') {
-      if (tx.LimitAmount) {
-        result.rows.push({
-          label: 'Trust line',
-          value: describeAmount(tx.LimitAmount),
-        });
-      }
+      reviewTrustSet(tx, result, raise);
     } else if (type === 'AMMDeposit') {
       const amounts = [tx.Amount, tx.Amount2].filter(
         amount => amount !== undefined,
@@ -367,11 +591,63 @@ export const reviewXrplRequest = signTypeData => {
         'danger',
         'The wallet cannot check the price of this NFT offer. Only continue if you trust this site.',
       );
+    } else if (type === 'AccountSet') {
+      const set = uintOf(tx.SetFlag);
+      const clear = uintOf(tx.ClearFlag);
+      if (set) {
+        result.rows.push({label: 'Turns on', value: describeAccountFlag(set)});
+      }
+      if (clear !== undefined && clear !== 0) {
+        result.rows.push({
+          label: 'Turns off',
+          value:
+            clear === null ? String(tx.ClearFlag) : describeAccountFlag(clear),
+        });
+      }
+      result.rows.push(...fieldRows(tx, ['SetFlag', 'ClearFlag']));
+      raise('warn', 'This changes the settings of your XRP account.');
+    } else if (type === 'AMMWithdraw') {
+      result.rows.push({
+        label: 'Pool',
+        value: `${describeAsset(tx.Asset)} / ${describeAsset(tx.Asset2)}`,
+      });
+      result.rows.push(...fieldRows(tx, ['Asset', 'Asset2']));
+    } else if (type === 'TicketCreate') {
+      const count = uintOf(tx.TicketCount);
+      result.rows.push({
+        label: 'Tickets',
+        value: String(tx.TicketCount ?? 'Not given'),
+      });
+      if (!count) {
+        raise(
+          'danger',
+          'The wallet could not read how many tickets this creates.',
+        );
+      } else {
+        const reserve = describeAmount(
+          String(BigInt(count) * TICKET_RESERVE_DROPS),
+        );
+        result.rows.push({
+          label: 'Reserve',
+          value: `Locks ${reserve} as reserve (freed only as each ticket is used)`,
+        });
+        raise(
+          count > MANY_TICKETS ? 'danger' : 'warn',
+          `This sets aside ${count} tickets and locks ${reserve} of your balance as reserve until each ticket is used.`,
+        );
+      }
+      result.rows.push(...fieldRows(tx, ['TicketCount']));
+    } else if (type === 'SetRegularKey') {
+      result.rows.push({label: 'Change', value: 'Removes the second key'});
+    } else if (type === 'SignerListSet') {
+      result.rows.push({label: 'Change', value: 'Removes the list of signers'});
     } else if (!KNOWN_TYPES.includes(type)) {
       raise(
         'danger',
         `This XRP Ledger transaction type (${type}) is not checked by the wallet.`,
       );
+    } else {
+      result.rows.push(...fieldRows(tx));
     }
   } catch (e) {
     raise('danger', 'This XRP Ledger transaction could not be read.');

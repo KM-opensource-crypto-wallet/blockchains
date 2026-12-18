@@ -43,7 +43,6 @@ import {
 import {
   canDeriveAddresses,
   getMasterClientId,
-  getSelectedNftData,
   isWalletHiddenAndLocked,
   selectAllCoinSymbol,
   selectAllWallets,
@@ -101,8 +100,6 @@ import {
   isSwapBlockingError,
   SWAP_QUOTE_EXPIRED_ERROR,
   SOLANA_PREFLIGHT_REJECTED_PREFIX,
-  MORALIS_CHAIN_TO_CHAIN,
-  NFT_SUPPORTED_CHAIN,
   HEDERA_USER_MESSAGES,
 } from 'dok-wallet-blockchain-networks/helper';
 import {derivePrivateKeyForPath} from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
@@ -139,15 +136,10 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {clearWalletConnectTransactionData} from 'dok-wallet-blockchain-networks/redux/walletConnect/walletConnectSlice';
 import {
-  fetchEVMNftApi,
-  fetchSolanaNftApi,
-} from 'dok-wallet-blockchain-networks/service/moralis';
-import {
   BATCH_DELEGATION_NOTICE_ADDRESSES,
   EVM_SIGN_REQUEST_HANDLERS,
   NON_EVM_METHOD_HANDLERS,
   OLD_BATCH_CONTRACT_ADDRESS,
-  config,
   isWalletConnectMethodForChain,
   WalletConnectMethods,
 } from 'dok-wallet-blockchain-networks/config/config';
@@ -2105,7 +2097,6 @@ const describeSendForLogs = txData => ({
   symbol: txData?.currentCoin?.symbol,
   is_token: !!(txData?.contractAddress || txData?.currentCoin?.contractAddress),
   is_exchange: !!txData?.isExchange,
-  is_nft: !!txData?.isNFT,
   is_staking: !!(txData?.isCreateStaking || txData?.isCreateVote),
 });
 
@@ -2190,24 +2181,7 @@ export const sendFunds = createAsyncThunk(
       }
 
       //
-      const res = txData?.isNFT
-        ? await nativeCoin?.sendNFT({
-            to: txData.to,
-            from: txData.from,
-            amount: txData.amount,
-            gasFee: transferData?.gasFee,
-            estimateGas: transferData?.estimateGas,
-            nonce: txData?.nonce ?? transferData?.nonce,
-            maxPriorityFeePerGas: transferData?.maxPriorityFeePerGas,
-            transactionFee: transferData?.transactionFee,
-            contract_type: txData?.contract_type,
-            tokenId: txData?.tokenId,
-            tokenAmount: txData.tokenAmount,
-            contractAddress: txData?.contractAddress,
-            mint: txData?.mint,
-            memo: txData?.memo,
-          })
-        : txData?.isCreateStaking
+      const res = txData?.isCreateStaking
         ? await nativeCoin.createStaking({
             from: txData?.from,
             amount: txData.amount,
@@ -2386,18 +2360,12 @@ export const sendFunds = createAsyncThunk(
           totalCourse: txData.totalCourse,
           url: getExplorerTxUrl(currentCoin?.chain_name, tx_hash),
           currentCoin: currentCoin,
-          isNFT: txData?.isNFT || false,
           isBatchTransaction: txData?.isBatchTransaction || false,
           isCreateStaking: txData?.isCreateStaking || false,
           isWithdrawStaking: txData?.isWithdrawStaking || false,
           isDeactivateStaking: txData?.isDeactivateStaking || false,
           isStakingRewards: txData?.isStakingRewards || false,
           isCreateVote: txData?.isCreateVote || false,
-          ...(txData?.isNFT && {
-            nftName: txData?.nftName,
-            nftTokenId: txData?.nftTokenId,
-            nftImage: txData?.nftImage,
-          }),
           ...(txData?.isBatchTransaction && {
             transactionsData: txData?.transactionsData,
           }),
@@ -2540,8 +2508,6 @@ export const sendFunds = createAsyncThunk(
                 ? 'Batch transactions are completed successfully.'
                 : txData?.isCreateStaking
                 ? `Your staking : ${txData?.amount} ${txData?.currentCoin?.symbol} will be reflects in couple of minutes.`
-                : txData?.isNFT
-                ? 'You just sent NFT'
                 : txData?.isCreateVote
                 ? 'Your Votes is submitted successfully'
                 : `You just sent: ${txData?.amount} ${txData?.currentCoin?.symbol}`
@@ -3001,76 +2967,6 @@ export const createIfNotExistsMasterClientId = createAsyncThunk(
     if (!masterClientId) {
       const clientId = v4();
       thunkAPI.dispatch(setMasterClientId(clientId));
-    }
-  },
-);
-
-export const fetchNft = createAsyncThunk(
-  'wallets/fetchNft',
-  async (payload, thunkAPI) => {
-    const currentState = thunkAPI.getState();
-    const currentWalletClientId = selectCurrentWalletClientId(currentState);
-    const {selectedNftChain, cursor: previousCursor} = payload;
-    const dispatch = thunkAPI.dispatch;
-    try {
-      if (!NFT_SUPPORTED_CHAIN.includes(selectedNftChain)) {
-        console.warn('Fetch nft chain not supported');
-        return;
-      }
-      const currentWallet = selectCurrentWallet(currentState);
-      const previousNftData = getSelectedNftData(currentState);
-      dispatch(
-        setNftLoading({
-          selectedNftChain,
-          isLoading: true,
-          clientId: currentWalletClientId,
-        }),
-      );
-      const our_chain = MORALIS_CHAIN_TO_CHAIN[selectedNftChain];
-      const foundCoin = currentWallet?.coins?.find(
-        item => item?.chain_name === our_chain && item?.type === 'coin',
-      );
-      let resp;
-      const isSolana = selectedNftChain === 'Solana';
-      if (isSolana) {
-        resp = await fetchSolanaNftApi(
-          foundCoin?.address,
-          config.MORALIS_CHAIN[selectedNftChain],
-        );
-      } else {
-        resp = await fetchEVMNftApi(
-          foundCoin?.address,
-          config.MORALIS_CHAIN[selectedNftChain],
-          previousCursor,
-        );
-      }
-      let data =
-        isSolana && Array.isArray(resp)
-          ? resp
-          : Array.isArray(resp?.result)
-          ? resp?.result
-          : [];
-      const cursor = resp?.cursor;
-      if (previousCursor) {
-        data = [...previousNftData, ...data];
-      }
-      dispatch(
-        setNft({
-          clientId: currentWalletClientId,
-          data,
-          selectedNftChain,
-          available: cursor,
-        }),
-      );
-    } catch (e) {
-      console.error('Error in fetch nft', e);
-      dispatch(
-        setNftLoading({
-          selectedNftChain,
-          isLoading: false,
-          clientId: currentWalletClientId,
-        }),
-      );
     }
   },
 );
@@ -3578,14 +3474,7 @@ export const walletsSlice = createSlice({
       const previousSession = currentWallet?.walletData;
       currentWallet.walletData = {...previousSession, ...payload};
     },
-    setNftSelectedChain(state, {payload}) {
-      if (NFT_SUPPORTED_CHAIN.includes(payload)) {
-        const currentWallet = getCurrentWallet(state);
-        currentWallet.selectedNftChain = payload;
-      } else {
-        console.error('setNftSelectedChain Invalid payload:', payload);
-      }
-    },
+    // Clears what versions with the NFT screens saved.
     resetNfts(state) {
       const allWallet = state.allWallets;
       state.allWallets = allWallet.map(item => ({
@@ -3594,35 +3483,6 @@ export const walletsSlice = createSlice({
         selectedNftChain: 'Ethereum',
         selectedNft: null,
       }));
-    },
-    setNftLoading(state, {payload}) {
-      const {clientId, isLoading, selectedNftChain} = payload;
-      const currentWallet = getWalletByClientId(state, clientId);
-      const nft = currentWallet.nft;
-      currentWallet.nft = {...nft, [`${selectedNftChain}_loading`]: isLoading};
-    },
-    setNft(state, {payload}) {
-      const {clientId, data, selectedNftChain, available} = payload;
-      if (Array.isArray(data)) {
-        const currentWallet = getWalletByClientId(state, clientId);
-        const nft = currentWallet.nft;
-        currentWallet.nft = {
-          ...nft,
-          [`${selectedNftChain}_data`]: data,
-          [`${selectedNftChain}_loading`]: false,
-          [`${selectedNftChain}_available`]: available,
-        };
-      }
-    },
-    setSelectedNft(state, {payload}) {
-      const currentWallet = getCurrentWallet(state);
-      const selectedChain = currentWallet.selectedNftChain;
-      const ownChain = MORALIS_CHAIN_TO_CHAIN[selectedChain];
-      const allCoins = currentWallet.coins;
-      const foundCoin = allCoins.find(
-        item => item?.chain_name === ownChain && item?.type === 'coin',
-      );
-      currentWallet.selectedNft = {...payload, coin: foundCoin};
     },
     // The session can belong to any wallet, not only the one that is open
     // (a dApp disconnects, or a session expires, while another wallet is
@@ -4809,10 +4669,6 @@ export const {
   removeWalletConnectSession,
   removeAllWalletConnectSession,
   resetNfts,
-  setNftSelectedChain,
-  setNft,
-  setNftLoading,
-  setSelectedNft,
   setIsAddMoreAddressPopupHidden,
   updateCurrentCoin,
   updateIsEVMAddressesAdded,

@@ -18,6 +18,7 @@ import {
   Query,
   ScheduleCreateTransaction,
   Status,
+  TopicMessageSubmitTransaction,
   Transaction,
   TransactionId,
   TransactionResponse,
@@ -261,6 +262,33 @@ describe('hedera_signAndExecuteTransaction → sendRawTransaction', () => {
     expect(executeSpy).not.toHaveBeenCalled();
   });
 
+  it('refuses a message whose parts are paid by different accounts', async () => {
+    executeSpy.mockImplementation(async () => {
+      throw new Error('must not execute');
+    });
+    const list = [ACCOUNT_ID, '0.0.77'].flatMap(payer => {
+      const part = new TopicMessageSubmitTransaction()
+        .setTopicId('0.0.42')
+        .setMessage('hi')
+        .setTransactionId(TransactionId.generate(payer))
+        .setNodeAccountIds([new AccountId(3)])
+        .freeze();
+      return proto.TransactionList.decode(part.toBytes()).transactionList;
+    });
+    await expect(
+      HederaChain().sendRawTransaction({
+        signTypeData: {
+          signerAccountId: SIGNER,
+          transactionList: b64(
+            proto.TransactionList.encode({transactionList: list}).finish(),
+          ),
+        },
+        privateKey,
+      }),
+    ).rejects.toThrow(/paid by different accounts/);
+    expect(executeSpy).not.toHaveBeenCalled();
+  });
+
   it('refuses a scheduled AccountUpdate that sets a new key', async () => {
     executeSpy.mockImplementation(async () => {
       throw new Error('must not execute');
@@ -409,6 +437,8 @@ describe('hedera_signAndExecuteQuery → signAndExecuteQuery', () => {
 
     expect(result).toEqual({response: b64(balance.toBytes())});
     expect(executed).toBeInstanceOf(AccountBalanceQuery);
+    // The query fee the signer pays is capped by the wallet, not the SDK.
+    expect(String(executed._maxQueryPayment)).toBe(String(new Hbar(1)));
     const [client] = clients;
     expect(String(client.setOperator.mock.calls[0][0])).toBe(ACCOUNT_ID);
     expect(client.close).toHaveBeenCalled();

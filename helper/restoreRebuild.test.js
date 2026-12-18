@@ -38,6 +38,9 @@ const tampered = {
   phrase: PHRASE,
   hideSettings: {isHidden: false},
   chain_existing_coin: {ethereum: {address: OTHER, privateKey: 'pk-other'}},
+  // Connected sites: which site gets which address.
+  session: {topic1: {name: 'Site'}},
+  walletData: {topic1: {address: OTHER, chain_name: 'ethereum'}},
   coins: [
     {
       _id: 'eth',
@@ -94,6 +97,8 @@ describe('rebuildWalletFromSecret', () => {
       hideSettings: {isHidden: false},
     });
     expect(wallet.chain_existing_coin).toBeUndefined();
+    expect(wallet.session).toBeUndefined();
+    expect(wallet.walletData).toBeUndefined();
     for (const [phrase, coin, walletData] of deriveCoin.mock.calls) {
       expect(phrase).toBe(PHRASE);
       expect(coin.address).toBeUndefined();

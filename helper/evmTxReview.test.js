@@ -5,6 +5,7 @@ import {
   EvmWalletConnectTxError,
   getEvmTxMaxFeeWei,
   getEvmWalletConnectTxDigest,
+  getKnownTokenContracts,
   isEvmFeeSetBySite,
   reviewEvmFeeEstimate,
   withEvmFeeEstimate,
@@ -20,6 +21,7 @@ import {decodeEvmCalldata} from 'dok-wallet-blockchain-networks/helper/evmCallda
 import erc20Abi from 'dok-wallet-blockchain-networks/abis/erc20.json';
 import erc721Abi from 'dok-wallet-blockchain-networks/abis/erc721.json';
 import erc1155Abi from 'dok-wallet-blockchain-networks/abis/erc1155.json';
+import batchAbi from 'dok-wallet-blockchain-networks/abis/contractABI.json';
 
 const FROM = '0x2222222222222222222222222222222222222222';
 const TO = '0x1111111111111111111111111111111111111111';
@@ -32,10 +34,16 @@ const erc1155 = new ethers.Interface(erc1155Abi);
 
 const baseParams = overrides => ({from: FROM, to: TO, ...overrides});
 
-const classify = (params0, chainId = CHAIN) => {
+const classify = (params0, {chainId = CHAIN, knownTokens} = {}) => {
   const tx = buildEvmWalletConnectTx(params0, {chainId});
-  return classifyEvmTxRisk({tx, decoded: decodeEvmCalldata(tx.data)});
+  return classifyEvmTxRisk({
+    tx,
+    decoded: decodeEvmCalldata(tx.data),
+    knownTokens,
+  });
 };
+// TO is one of the wallet's own tokens.
+const KNOWN = {knownTokens: [TO.toLowerCase()]};
 
 describe('parseEip155ChainId', () => {
   it('accepts CAIP-2, hex, decimal string, number and bigint forms', () => {
@@ -315,11 +323,34 @@ describe('classifyEvmTxRisk', () => {
     ]);
   });
 
-  it('treats a zero approval as a revoke', () => {
+  it("treats a zero approval of the wallet's own token as a revoke", () => {
     const data = erc20.encodeFunctionData('approve', [SPENDER, 0n]);
-    const risk = classify(baseParams({data}));
+    const risk = classify(baseParams({data}), KNOWN);
     expect(risk.level).toBe('none');
     expect(risk.kind).toBe('revoke');
+  });
+
+  it('shows a zero approval of any other contract as a possible NFT 0', () => {
+    const data = erc20.encodeFunctionData('approve', [SPENDER, 0n]);
+    const risk = classify(baseParams({data}));
+    expect(risk.level).toBe('warn');
+    expect(risk.kind).toBe('approve');
+    expect(risk.rows).toEqual([
+      {label: 'Spender', value: SPENDER},
+      {label: 'Amount / Token ID', value: '0'},
+    ]);
+    expect(risk.reasons.join(' ')).toMatch(/NFT number 0/);
+  });
+
+  it('says "amount" only for the wallet\'s own token', () => {
+    const data = erc20.encodeFunctionData('approve', [SPENDER, 7n]);
+    const own = classify(baseParams({data}), KNOWN);
+    expect(own.level).toBe('warn');
+    expect(own.rows[1]).toEqual({label: 'Amount', value: '7'});
+    expect(own.reasons.join(' ')).not.toMatch(/NFT/);
+    const other = classify(baseParams({data}));
+    expect(other.rows[1]).toEqual({label: 'Amount / Token ID', value: '7'});
+    expect(other.reasons.join(' ')).toMatch(/NFT/);
   });
 
   it('flags setApprovalForAll(true) as danger and (false) as a revoke', () => {
@@ -360,16 +391,48 @@ describe('classifyEvmTxRisk', () => {
       TO,
       5n,
     ]);
-    const t = classify(baseParams({data: transfer}));
+    const t = classify(baseParams({data: transfer}), KNOWN);
     expect(t.level).toBe('none');
     expect(t.kind).toBe('erc20Transfer');
     expect(t.rows).toEqual([
       {label: 'To', value: TO},
       {label: 'Amount', value: '5'},
     ]);
-    const tf = classify(baseParams({data: transferFrom}));
+    const tf = classify(baseParams({data: transferFrom}), KNOWN);
     expect(tf.level).toBe('warn');
     expect(tf.kind).toBe('tokenTransfer');
+    expect(tf.rows[2]).toEqual({label: 'Amount', value: '5'});
+  });
+
+  it('warns that a transfer on another contract can move an NFT', () => {
+    for (const [method, args, amountIndex] of [
+      ['transfer', [TO, 5n], 1],
+      ['transferFrom', [FROM, TO, 5n], 2],
+    ]) {
+      const data = erc20.encodeFunctionData(method, args);
+      const risk = classify(baseParams({data}));
+      expect(risk.level).toBe('warn');
+      expect(risk.rows[amountIndex]).toEqual({
+        label: 'Amount / Token ID',
+        value: '5',
+      });
+      expect(risk.reasons.join(' ')).toMatch(/ID of an NFT/);
+    }
+  });
+
+  it('shows the function and values of a call it only knows by name', () => {
+    const data = erc1155.encodeFunctionData('balanceOfBatch', [[FROM], [5n]]);
+    for (const options of [undefined, KNOWN]) {
+      const risk = classify(baseParams({data}), options);
+      expect(risk.level).toBe('danger');
+      expect(risk.kind).toBe('contractCall');
+      expect(risk.rows).toEqual([
+        {label: 'Function', value: 'balanceOfBatch'},
+        {label: 'accounts', value: JSON.stringify([FROM])},
+        {label: 'ids', value: JSON.stringify(['5'])},
+      ]);
+      expect(risk.reasons.join(' ')).toMatch(/balanceOfBatch/);
+    }
   });
 
   it('raises a decoded call that also sends native value to at least warn', () => {
@@ -377,6 +440,84 @@ describe('classifyEvmTxRisk', () => {
     const risk = classify(baseParams({data, value: '0x1'}));
     expect(risk.level).toBe('warn');
     expect(risk.reasons).toContain('Also sends native value to the contract.');
+  });
+});
+
+describe('getKnownTokenContracts', () => {
+  it('lists the token contracts of one chain, in lower case', () => {
+    const contractAddress = '0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD';
+    expect(
+      getKnownTokenContracts(
+        [
+          {type: 'coin', chain_name: 'polygon', contractAddress: TO},
+          {type: 'token', chain_name: 'polygon', contractAddress},
+          {type: 'token', chain_name: 'ethereum', contractAddress: SPENDER},
+          {type: 'token', chain_name: 'polygon'},
+          null,
+        ],
+        'polygon',
+      ),
+    ).toEqual([contractAddress.toLowerCase()]);
+    expect(getKnownTokenContracts(undefined, 'polygon')).toEqual([]);
+  });
+});
+
+describe("a batch on the wallet's own account", () => {
+  const batch = new ethers.Interface(batchAbi);
+  const execute = (...calls) =>
+    batch.encodeFunctionData('execute', [
+      calls.map(({to, value = 0n, data = '0x'}) => [to, value, data]),
+    ]);
+
+  it('opens up the calls and reviews each one', () => {
+    const data = execute(
+      {to: SPENDER, value: 5n},
+      {
+        to: TO,
+        data: erc20.encodeFunctionData('approve', [SPENDER, ethers.MaxUint256]),
+      },
+    );
+    const review = reviewEvmWalletConnectTx(baseParams({to: FROM, data}), {
+      chainId: CHAIN,
+    });
+    expect(review.error).toBeNull();
+    expect(review.risk.level).toBe('danger');
+    expect(review.risk.kind).toBe('ownBatch');
+    expect(review.risk.reasons[0]).toMatch(/2 actions/);
+    expect(review.risk.reasons.join(' ')).toMatch(
+      /unlimited access to this token/,
+    );
+    expect(review.calls.map(call => call.risk.kind)).toEqual([
+      'nativeTransfer',
+      'approve',
+    ]);
+    expect(review.calls[0].tx).toEqual({
+      from: FROM,
+      to: SPENDER,
+      value: '0x5',
+      data: '0x',
+    });
+    // What is signed stays the request itself.
+    expect(review.tx.data).toBe(data);
+  });
+
+  it('needs the tick even when every call is a plain payment', () => {
+    const review = reviewEvmWalletConnectTx(
+      baseParams({to: FROM, data: execute({to: SPENDER, value: 5n})}),
+      {chainId: CHAIN},
+    );
+    expect(review.risk.level).toBe('danger');
+    expect(review.risk.reasons[0]).toMatch(/1 action /);
+  });
+
+  it('leaves the same call to another contract undecoded', () => {
+    const review = reviewEvmWalletConnectTx(
+      baseParams({to: SPENDER, data: execute({to: TO, value: 5n})}),
+      {chainId: CHAIN},
+    );
+    expect(review.calls).toBeUndefined();
+    expect(review.risk.kind).toBe('unknown');
+    expect(review.risk.level).toBe('danger');
   });
 });
 
@@ -737,7 +878,10 @@ describe('wallet_sendCalls batch review', () => {
   });
 
   it('reviews every call and takes the highest level', () => {
-    const plain = reviewWalletSendCalls(sendCalls(), {chainId: CHAIN});
+    const plain = reviewWalletSendCalls(sendCalls(), {
+      chainId: CHAIN,
+      knownTokens: sendCalls().calls.map(call => call.to.toLowerCase()),
+    });
     expect(plain.error).toBeNull();
     expect(plain.level).toBe('none');
     expect(plain.calls.map(c => c.risk.kind)).toEqual([

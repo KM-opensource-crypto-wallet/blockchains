@@ -25,7 +25,11 @@ import {
   HEDERA_KEY_MISMATCH_MESSAGE,
   HEDERA_UNACTIVATED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper';
-import {getHederaTakeoverReason} from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
+import {
+  getHederaMixedPayersReason,
+  getHederaTakeoverReason,
+  HEDERA_MAX_QUERY_PAYMENT_HBAR,
+} from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
 
 /**
  * Account model (HIP-583).
@@ -598,9 +602,11 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         const key = PrivateKey.fromStringECDSA(privateKey);
         const transaction = Transaction.fromBytes(fromBase64(transactionList));
         // A transaction that replaces an account's key is never signed.
-        const takeover = getHederaTakeoverReason(transaction);
-        if (takeover) {
-          throw new Error(`${takeover} It was not signed.`);
+        const refusal =
+          getHederaTakeoverReason(transaction) ||
+          getHederaMixedPayersReason(transaction);
+        if (refusal) {
+          throw new Error(`${refusal} It was not signed.`);
         }
         client = newClient().setOperator(signerAccountId, key);
         if (!transaction.isFrozen()) {
@@ -638,7 +644,8 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
       }
     },
     // hedera_signAndExecuteQuery: {signerAccountId, query} → {response}. The
-    // signer pays the query fee, so it runs on an operator client.
+    // signer pays the query fee, so it runs on an operator client, with the
+    // cap the review screen shows set here rather than left to the SDK.
     signAndExecuteQuery: async ({signTypeData, privateKey, chainId}) => {
       let client;
       try {
@@ -649,6 +656,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         );
         const key = PrivateKey.fromStringECDSA(privateKey);
         const query = Query.fromBytes(fromBase64(queryBytes));
+        query.setMaxQueryPayment(new Hbar(HEDERA_MAX_QUERY_PAYMENT_HBAR));
         client = newClient().setOperator(signerAccountId, key);
         const result = await query.execute(client);
         return {
