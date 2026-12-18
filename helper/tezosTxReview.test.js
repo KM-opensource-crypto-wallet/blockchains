@@ -39,6 +39,15 @@ describe('reviewTezosSend', () => {
     expect(r.level).toBe('none');
   });
 
+  it('gives no total when an amount cannot be read', () => {
+    const r = reviewTezosSend({
+      operations: [transfer(), transfer({amount: '9007199254740992'})],
+    });
+    expect(row(r, 'Operations')).toBe('2');
+    expect(row(r, 'Total sent')).toBe('Unknown');
+    expect(r.level).toBe('danger');
+  });
+
   it('shows what is burned when the receiving addresses are new', () => {
     const one = reviewTezosSend({operations: [transfer()]});
     expect(row(one, 'New address fee')).toBe(

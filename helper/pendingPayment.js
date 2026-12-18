@@ -106,18 +106,22 @@ export const SPEED_UP_BLOCKED_NOTICE =
 export const SPEED_UP_BATCH_NOTICE =
   'This is a batch of payments. A Speed up would be sent without the batch setup it needs, so it is not offered. You can cancel it and send the batch again.';
 
+// execute((address,uint256,bytes)[]), the batch contract's only entry point
+const BATCH_EXECUTE_SELECTOR = '0x3f707e6b';
+
 /**
- * A batch is sent as a call to the wallet's own account with the calls as
- * data, signed together with its account setup (EIP-7702). A Speed up
- * would re-sign it as a plain transaction without that setup; a Cancel
- * sends nothing of it, so only a Cancel is offered.
+ * A batch is sent as an execute() call to the wallet's own account, signed
+ * together with its account setup (EIP-7702). A Speed up would re-sign it
+ * as a plain transaction without that setup; a Cancel sends nothing of it,
+ * so only a Cancel is offered. Other data sent to the wallet itself is a
+ * plain payment.
  */
 const isBatchCall = transaction => {
   const sent = transaction?.extraPendingTransactionData;
   return (
     !!lower(sent?.from) &&
     lower(sent?.from) === lower(sent?.to) &&
-    (lower(sent?.data) || '0x') !== '0x'
+    lower(sent?.data).startsWith(BATCH_EXECUTE_SELECTOR)
   );
 };
 

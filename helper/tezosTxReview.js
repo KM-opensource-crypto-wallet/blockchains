@@ -64,6 +64,8 @@ export const reviewTezosSend = signTypeData => {
       return result;
     }
     let total = 0n;
+    // The total is shown only when every amount could be read.
+    let isTotalKnown = true;
     const implicitDestinations = new Set();
     operations.forEach((op, index) => {
       const label = name =>
@@ -84,6 +86,7 @@ export const reviewTezosSend = signTypeData => {
           value: 'An amount or address the wallet cannot read',
         });
         raise('danger', 'This Tezos request could not be read.');
+        isTotalKnown = false;
         return;
       }
       result.rows.push({
@@ -108,7 +111,10 @@ export const reviewTezosSend = signTypeData => {
     if (operations.length > 1) {
       result.rows.push(
         {label: 'Operations', value: String(operations.length)},
-        {label: 'Total sent', value: formatTez(total)},
+        {
+          label: 'Total sent',
+          value: isTotalKnown ? formatTez(total) : 'Unknown',
+        },
       );
     }
     if (implicitDestinations.size) {

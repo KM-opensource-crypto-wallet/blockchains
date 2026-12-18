@@ -1213,10 +1213,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           'eth_simulateV1',
           params,
         );
+        // One block, with a result for every call sent.
         if (
           Array.isArray(answer) &&
-          answer.length &&
-          answer.every(block => Array.isArray(block?.calls))
+          answer.length === 1 &&
+          Array.isArray(answer[0]?.calls) &&
+          answer[0].calls.length === calls.length
         ) {
           return answer;
         }

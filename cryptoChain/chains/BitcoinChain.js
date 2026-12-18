@@ -1127,10 +1127,14 @@ const buildUTXO = async ({
     // Every coin with the value its own transaction proves, in this order:
     // the addInput index stays aligned with the signInput index below. The
     // sum above (and so the change) is made of the same, checked values.
+    // For a fee only the coins that got no answer at all are fetched: some
+    // servers answer once per transaction, also when two of its coins are
+    // spent.
     const inputData = await provePrevouts({
       requested: usedUTXOs,
       rows: resp?.data,
-      fetchRawTx: isGenerateFee ? null : fetchBitcoinRawTransaction,
+      fetchRawTx: fetchBitcoinRawTransaction,
+      isEstimate: isGenerateFee,
     });
     let keyPairs = {};
     const ECPair = ECPairFactory(ecc);

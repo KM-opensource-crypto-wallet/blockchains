@@ -115,6 +115,24 @@ describe('EVMChain swap checks', () => {
     expect(send).not.toHaveBeenCalledWith('eth_estimateGas', expect.anything());
   });
 
+  it('asks the next node when an answer has no result for the call', async () => {
+    const {
+      getFreeRPCUrl,
+    } = require('dok-wallet-blockchain-networks/rpcUrls/rpcUrls');
+    getFreeRPCUrl.mockReturnValueOnce(['http://127.0.0.1:10']);
+    const answers = [
+      [{calls: []}],
+      [{calls: [{status: '0x1', logs: [transferLog(SHARES, 5000)]}]}],
+    ];
+    const send = rpc(() => answers.shift());
+    await expect(swapCoin()).rejects.toThrow(
+      /The swap was stopped: .*other than the one shown/,
+    );
+    expect(
+      send.mock.calls.filter(([method]) => method === 'eth_simulateV1'),
+    ).toHaveLength(2);
+  });
+
   it.each([
     [
       'moves only the coin shown',

@@ -451,3 +451,49 @@ describe('getAccountAddresses and signMessage with the wallet’s other addresse
     ).toThrow(/does not belong to this wallet/);
   });
 });
+
+describe('getEstimateFee (Transfer screen)', () => {
+  it('works out the fee for two coins of one transaction when the server answers once for it', async () => {
+    const script = bitcoin.address.toOutputScript(walletAddress, network);
+    const previous = new bitcoin.Transaction();
+    // eslint-disable-next-line no-undef
+    previous.addInput(Buffer.alloc(32, 7), 0);
+    previous.addOutput(script, 60000);
+    previous.addOutput(script, 70000);
+    const txid = previous.getId();
+    fetchBitcoinUTXO.mockResolvedValue({
+      data: [
+        {
+          transaction_hash: txid,
+          index: 0,
+          value: 60000,
+          address: walletAddress,
+        },
+        {
+          transaction_hash: txid,
+          index: 1,
+          value: 70000,
+          address: walletAddress,
+        },
+      ],
+    });
+    // One row for the transaction, as the backend's fallback source gives.
+    fetchBitcoinTransactionDetails.mockResolvedValue({
+      data: [
+        {txid, vout: 0, value: 60000, scriptpubkey: script.toString('hex')},
+      ],
+    });
+    fetchBitcoinRawTransaction.mockResolvedValue(previous.toHex());
+    const result = await BitcoinChain().getEstimateFee({
+      fromAddress: walletAddress,
+      toAddress: recipient,
+      amount: '0.001',
+      privateKey: walletKey.toWIF(),
+      chain_name: 'bitcoin',
+      balance: '130000',
+    });
+    expect(Number(result.fee)).toBeGreaterThan(0);
+    expect(fetchBitcoinRawTransaction).toHaveBeenCalledTimes(1);
+    expect(fetchBitcoinRawTransaction).toHaveBeenCalledWith(txid);
+  });
+});
