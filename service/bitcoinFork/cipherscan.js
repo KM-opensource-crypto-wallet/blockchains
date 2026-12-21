@@ -68,8 +68,8 @@ const fetchTransactionDetails = async transactions => {
     const batch = transactions.slice(i, i + RATE_LIMIT_BATCH_SIZE);
     const batchDetails = await Promise.all(
       batch.map(tx =>
-        limitedRequest(() => CipherscanAPI.get(`/tx/${tx.txid}`)).then(
-          r => r?.data,
+        limitedRequest(() => CipherscanAPI.get(`/transactions/${tx.txid}`)).then(
+          r => r?.data?.data,
         ),
       ),
     );
@@ -83,12 +83,12 @@ const fetchAllTransactions = async address => {
   let page = 1;
   while (page <= MAX_PAGES) {
     const resp = await limitedRequest(() =>
-      CipherscanAPI.get(`/address/${address}`, {
+      CipherscanAPI.get(`/addresses/${address}`, {
         params: {limit: PAGE_LIMIT, page},
       }),
     );
-    const pageTransactions = Array.isArray(resp?.data?.transactions)
-      ? resp.data.transactions
+    const pageTransactions = Array.isArray(resp?.data?.data?.transactions)
+      ? resp.data.data.transactions
       : [];
     transactions.push(...pageTransactions);
     if (pageTransactions.length < PAGE_LIMIT) {
@@ -109,16 +109,16 @@ const fetchAllTransactions = async address => {
 
 export const Cipherscan = {
   getBalance: async ({address}) => {
-    const resp = await CipherscanAPI.get(`/address/${address}`);
-    return String(resp?.data?.balance ?? 0);
+    const resp = await CipherscanAPI.get(`/addresses/${address}`);
+    return String(resp?.data?.data?.balance ?? 0);
   },
 
   getTransactions: async ({address}) => {
-    const resp = await CipherscanAPI.get(`/address/${address}`, {
+    const resp = await CipherscanAPI.get(`/addresses/${address}`, {
       params: {limit: 25},
     });
-    const transactions = Array.isArray(resp?.data?.transactions)
-      ? resp.data.transactions
+    const transactions = Array.isArray(resp?.data?.data?.transactions)
+      ? resp.data.data.transactions
       : [];
     return transactions
       .map(tx => toParsedTransaction(tx, address))
@@ -153,8 +153,8 @@ export const Cipherscan = {
   },
 
   getTransaction: async ({transactionId, address}) => {
-    const resp = await CipherscanAPI.get(`/tx/${transactionId}`);
-    const tx = resp?.data;
+    const resp = await CipherscanAPI.get(`/transactions/${transactionId}`);
+    const tx = resp?.data?.data;
     if (!tx) return null;
     const inputs = Array.isArray(tx.inputs) ? tx.inputs : [];
     const outputs = Array.isArray(tx.outputs) ? tx.outputs : [];
@@ -180,23 +180,25 @@ export const Cipherscan = {
     };
   },
 
-  // `txid` field name confirmed against a live broadcast rejection (Cipherscan
-  // returns HTTP 400 + {success:false, error:"..."} for a rejected tx, which
+  // A successful broadcast returns {data: {txid}}. A rejected tx returns
+  // HTTP 400 + a problem+json body whose `detail` carries the reason, which
   // axios throws for -- caught below and re-thrown with that reason attached,
   // since the caller otherwise has no way to know why the network rejected
-  // the transaction).
+  // the transaction.
   createTransaction: async ({txHex}) => {
     try {
-      const resp = await CipherscanAPI.post('/tx/broadcast', {rawTx: txHex});
-      const txid = resp?.data?.txid;
+      const resp = await CipherscanAPI.post('/transactions/broadcast', {
+        rawTx: txHex,
+      });
+      const txid = resp?.data?.data?.txid;
       if (!txid) {
         throw new Error(
-          resp?.data?.error || 'Broadcast succeeded but no txid was returned',
+          resp?.data?.detail || 'Broadcast succeeded but no txid was returned',
         );
       }
       return txid;
     } catch (e) {
-      const reason = e?.response?.data?.error || e?.message;
+      const reason = e?.response?.data?.detail || e?.message;
       throw new Error(
         `Failed to broadcast zcash transaction${reason ? `: ${reason}` : ''}`,
       );

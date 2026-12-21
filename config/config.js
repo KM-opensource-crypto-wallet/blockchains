@@ -1747,8 +1747,8 @@ export const CHAIN_CONFIG = {
     supported: true,
     chain_loader: 'zcash',
     scan: {
-      sandbox: 'https://testnet.cipherscan.app',
-      production: 'https://cipherscan.app',
+      sandbox: 'https://testnet.zecblock.com',
+      production: 'https://zecblock.com',
       txPath: 'tx',
     },
     // Unlike Bitcoin's sat/vByte, ZIP-317's marginal fee is a network-defined
