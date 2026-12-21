@@ -787,7 +787,9 @@ export const TonChain = () => {
             if (currentSeqno > transaction?.seqno) {
               clearInterval(timer);
               return resolve(true);
-            } else if (numberOfRetries === 5) {
+            } else if (numberOfRetries >= 5) {
+              // At least: a slow answer can come back after the next check
+              // has already counted itself.
               clearInterval(timer);
               resolve('pending');
             }

@@ -272,6 +272,22 @@ describe('sendFunds onSent', () => {
     expect(result).toEqual({tx_hash: HASH, status: 3});
   });
 
+  // A transaction the ledger included but failed (an XRPL tec result) is
+  // reported when sent and then returns status 1, so the caller can undo
+  // what it did on the report.
+  it('returns status 1 after the report when the ledger failed it', async () => {
+    const onSent = jest.fn();
+    const result = await sendWith(onSent, {
+      send: jest.fn(async () => HASH),
+      waitForConfirmation: jest.fn(async () => ({
+        status: 'failed',
+        hash: HASH,
+      })),
+    });
+    expect(onSent).toHaveBeenCalledWith({tx_hash: HASH});
+    expect(result).toEqual({tx_hash: HASH, status: 1});
+  });
+
   it('reports a payment that may have been sent', async () => {
     const onSent = jest.fn();
     const result = await sendWith(onSent, {

@@ -128,15 +128,50 @@ describe('RippleChain.send', () => {
       expect(first.TxnSignature).toEqual(expect.any(String));
     });
 
-    it('reports the first attempt when it has landed, without submitting again', async () => {
+    it('says the payment is already sent, and sends nothing, when the first attempt has landed', async () => {
       const args = payment();
       mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
       await RippleChain().send(args);
-      const landed = validated('tesSUCCESS', 'LANDED');
-      mockClient.request.mockResolvedValueOnce(landed);
-      await expect(RippleChain().send(args)).resolves.toBe(landed);
+      mockClient.request.mockResolvedValueOnce(
+        validated('tesSUCCESS', 'LANDED'),
+      );
+      const error = await RippleChain()
+        .send(args)
+        .catch(e => e);
+      expect(error).toMatchObject({
+        userTitle: 'Already sent',
+        message:
+          'This payment is already in your history. Press Send again to make another one.',
+      });
+      expect(error.maybeSent).toBeUndefined();
       expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+    });
+
+    it('signs a new payment on the press after "Already sent"', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain().send(args);
+      mockClient.request.mockResolvedValueOnce(
+        validated('tesSUCCESS', 'LANDED'),
+      );
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        userTitle: 'Already sent',
+      });
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(2);
+    });
+
+    it('signs a new payment when the first attempt failed on the ledger', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain().send(args);
+      mockClient.request.mockResolvedValueOnce(
+        validated('tecUNFUNDED_PAYMENT', 'FAILED'),
+      );
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
     });
 
     it('lets a payment land only within 20 ledgers of the one it was signed at', async () => {

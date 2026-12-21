@@ -311,6 +311,14 @@ export const reopenScheduledPayment = createAsyncThunk(
     if (!walletClientId || !payment?.id || !change) {
       return false;
     }
+    // A reset or delete during the send has dropped the wallet's payments;
+    // putting one back would bring it back for a wallet that is gone.
+    const walletExists = (selectAllWallets(getState()) || []).some(
+      wallet => wallet?.clientId === walletClientId,
+    );
+    if (!walletExists) {
+      return false;
+    }
     const current = (
       getState().schedulePayment?.scheduledPayments?.[walletClientId] || []
     ).find(item => item?.id === payment.id);

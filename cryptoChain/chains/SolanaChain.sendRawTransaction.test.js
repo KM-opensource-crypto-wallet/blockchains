@@ -551,10 +551,10 @@ describe('SolanaChain swap checks', () => {
 
     it('takes the most the transaction can cost when the node has no fee', async () => {
       nodeFee.mockResolvedValue({value: null});
-      // 5,000 for the signature + 200,000 units (the default for its one
-      // instruction) x 5 lamports.
+      // 5,000 for the signature + 6,000 units (the default for its two
+      // built-in instructions) x 5 lamports.
       await expect(estimate(walletTx(null, 5000000))).resolves.toMatchObject({
-        fee: 1005000,
+        fee: 35000,
       });
     });
 

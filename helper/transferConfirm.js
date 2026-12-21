@@ -15,9 +15,12 @@ export const TRANSFER_CHANGED_MESSAGE =
   'The amount or fee changed. Check it and confirm again.';
 
 /**
- * The amount and network fee the Transfer screen shows, read from the store.
+ * The amount and network fees the Transfer screen shows, read from the store.
  * `sendsTransferAmount`: the screen sends transferData.amount (send, sell,
  * staking); `isExchange`: it sends the exchange amount; otherwise no amount.
+ * `fee` is the Network Fee (the Max Fee on EIP-1559 chains), `estimatedFee`
+ * the Estimated Fee of EIP-1559 chains, `maxNetworkFee` the Max Fee of Tron
+ * token sends.
  */
 export const getShownTransfer = (state, {sendsTransferAmount, isExchange}) => {
   const transferData = getTransferData(state);
@@ -28,6 +31,8 @@ export const getShownTransfer = (state, {sendsTransferAmount, isExchange}) => {
       ? selectExchangeAmountFrom(state)
       : '0',
     fee: transferData?.transactionFee,
+    estimatedFee: transferData?.estimatedFee,
+    maxNetworkFee: transferData?.maxNetworkFee,
   };
 };
 
@@ -40,9 +45,11 @@ const sameNumber = (a, b) => {
   return left.eq(right);
 };
 
-/** Whether the amount or fee now differ from what the user confirmed. */
+/** Whether the amount or a fee now differ from what the user confirmed. */
 export const hasTransferChanged = (confirmed, current) =>
   !confirmed ||
   !current ||
   !sameNumber(confirmed.amount, current.amount) ||
-  !sameNumber(confirmed.fee, current.fee);
+  !sameNumber(confirmed.fee, current.fee) ||
+  !sameNumber(confirmed.estimatedFee, current.estimatedFee) ||
+  !sameNumber(confirmed.maxNetworkFee, current.maxNetworkFee);

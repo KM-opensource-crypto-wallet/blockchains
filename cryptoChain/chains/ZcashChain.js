@@ -10,7 +10,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {
   buildZcashSigningTarget,
-  getZcashV5SignatureDigest,
+  createZcashV5SignatureDigests,
   getZcashV5Txid,
   serializeZcashV5Transaction,
   varSlice,
@@ -176,10 +176,11 @@ const buildAndSignZcashTransaction = ({
     value: BigInt(input.value),
     script: ownScript,
   }));
+  const digestOf = createZcashV5SignatureDigests(unsigned, spent);
   const tx = {
     ...unsigned,
     inputs: unsigned.inputs.map((input, idx) => {
-      const digest = getZcashV5SignatureDigest(unsigned, spent, idx);
+      const digest = digestOf(idx);
       const derSignature = bitcoin.script.signature.encode(
         // eslint-disable-next-line no-undef
         Buffer.from(keyPair.sign(digest)),

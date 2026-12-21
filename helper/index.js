@@ -158,6 +158,10 @@ function formatUnits(value, decimals) {
   return `${sign}${whole}.${fraction}`;
 }
 
+// No real amount reaches 1e100 (uint256 holds about 1.2e77). toFixed() on a
+// value like 1e5000000 from a payment link would write out millions of digits.
+const MAX_AMOUNT_EXPONENT = 100;
+
 // Decimals as a whole number, 0 included (a token whose smallest unit is one
 // token); null when missing or unreadable.
 const readDecimals = value => {
@@ -276,15 +280,15 @@ export function validateNumberInInput(text, decimals = 18) {
 // An amount from outside the app (a scanned code, a payment link) cut to the
 // coin's decimals, never rounded up: the smallest-unit conversion rounds half
 // up, so 0.5 of a 0-decimal token would otherwise be signed as 1. Returned
-// unchanged when it or the decimals cannot be read, so the form's own checks
-// still report it.
+// unchanged when it or the decimals cannot be read, or when it is far beyond
+// any balance, so the form's own checks still report it.
 export function truncateToCoinDecimals(amount, decimals) {
   const places = readDecimals(decimals);
   if (places === null || amount === undefined || amount === null) {
     return amount;
   }
   const value = new BigNumber(amount);
-  if (!value.isFinite()) {
+  if (!value.isFinite() || value.e > MAX_AMOUNT_EXPONENT) {
     return amount;
   }
   return value.decimalPlaces(places, BigNumber.ROUND_DOWN).toFixed();
@@ -672,9 +676,10 @@ export const getLastIndexOfDerivations = str => {
 
 export const multiplyBNWithFixed = (value, value2, fixed) => {
   if (!isNaN(Number(value)) && !isNaN(Number(value2))) {
-    return new BigNumber(value)
-      .multipliedBy(new BigNumber(value2))
-      .toFixed(fixed);
+    const product = new BigNumber(value).multipliedBy(new BigNumber(value2));
+    // A value far beyond any balance (a link amount of 1e5000000) is
+    // refused by the form; it gets no fiat value.
+    return product.e > MAX_AMOUNT_EXPONENT ? '0' : product.toFixed(fixed);
   }
   return '0';
 };

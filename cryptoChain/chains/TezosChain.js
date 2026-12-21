@@ -1,4 +1,4 @@
-import {RpcInjector, TezosToolkit} from '@taquito/taquito';
+import {getRevealFee, RpcInjector, TezosToolkit} from '@taquito/taquito';
 import {validateAddress, ValidationResult} from '@taquito/utils';
 import {InMemorySigner} from '@taquito/signer';
 import BigNumber from 'bignumber.js';
@@ -26,18 +26,30 @@ const hasNonMessageWatermark = payload =>
     payload.replace(/^0x/i, '').slice(0, 2).toLowerCase(),
   );
 
+// Taquito puts a reveal operation in front of the first send of an account
+// whose key is not on chain yet, at its own fixed fee (getRevealFee), and
+// estimate.transfer leaves it out. Read the way Taquito reads it: an account
+// without a manager key needs one.
+const getRevealFeeMutez = async (toolkit, signer) => {
+  const pkh = await signer.publicKeyHash();
+  const manager = await toolkit.rpc.getManagerKey(pkh);
+  const revealed =
+    manager && typeof manager === 'object' ? !!manager.key : !!manager;
+  return revealed ? 0 : getRevealFee(pkh);
+};
+
 // A send is estimated again when it is signed, and signed with exactly those
 // limits only when it costs at most the fee the user confirmed plus a small
-// margin (10 %, at least 100 mutez). What it can cost is its fee plus the
-// storage it may burn (a new account); the fee shown was worked out the same
-// way (getEstimateFee).
+// margin (10 %, at least 100 mutez). What it can cost is its fee, the storage
+// it may burn (a new account) and any reveal; the fee shown was worked out
+// the same way (getEstimateFee).
 const TEZOS_FEE_MARGIN = 0.1;
 const TEZOS_MIN_FEE_MARGIN_MUTEZ = 100;
-const refuseFeeAboveShown = (estimate, transactionFee) => {
+const refuseFeeAboveShown = (estimate, transactionFee, revealFee) => {
   const shown = new BigNumber(transactionFee).shiftedBy(6);
-  const cost = new BigNumber(estimate?.suggestedFeeMutez).plus(
-    estimate?.burnFeeMutez ?? 0,
-  );
+  const cost = new BigNumber(estimate?.suggestedFeeMutez)
+    .plus(estimate?.burnFeeMutez ?? 0)
+    .plus(revealFee);
   const limit = shown.plus(
     BigNumber.max(
       shown.multipliedBy(TEZOS_FEE_MARGIN),
@@ -174,10 +186,9 @@ export const TezosChain = () => {
           to: toAddress,
           amount: finalAmount,
         });
-        const finalFee = Math.max(
-          estimate?.suggestedFeeMutez,
-          estimate?.totalCost,
-        );
+        const finalFee =
+          Math.max(estimate?.suggestedFeeMutez, estimate?.totalCost) +
+          (await getRevealFeeMutez(tezosProvider(), signer));
         const fees = parseBalance(finalFee, 6) || '0';
 
         return {
@@ -199,7 +210,11 @@ export const TezosChain = () => {
           to,
           amount,
         });
-        refuseFeeAboveShown(estimate, transactionFee);
+        refuseFeeAboveShown(
+          estimate,
+          transactionFee,
+          await getRevealFeeMutez(tezosProvider(), signer),
+        );
         return await tezosProvider()
           .wallet.transfer({
             to: to,

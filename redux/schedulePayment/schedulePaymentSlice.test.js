@@ -561,6 +561,19 @@ describe('reopenScheduledPayment', () => {
     await store.dispatch(reopenScheduledPayment({completed: null}));
     expect(reconcileScheduledPaymentNotifications).not.toHaveBeenCalled();
   });
+
+  // A reset or delete during the send drops the wallet's payments too; the
+  // payment must not come back for a wallet that no longer exists.
+  it('puts nothing back once the wallet is gone', async () => {
+    const store = storeWith(oneTime);
+    const completed = await complete(store, oneTime);
+    store.dispatch(resetWallet());
+    reconcileScheduledPaymentNotifications.mockClear();
+    const {payload} = await store.dispatch(reopenScheduledPayment({completed}));
+    expect(payload).toBe(false);
+    expect(store.getState().schedulePayment.scheduledPayments).toEqual({});
+    expect(reconcileScheduledPaymentNotifications).not.toHaveBeenCalled();
+  });
 });
 
 describe('selectActiveScheduledPaymentsForCurrentWallet', () => {

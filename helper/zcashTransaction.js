@@ -168,16 +168,17 @@ const transparentDigest = tx =>
 export const getZcashV5Txid = tx =>
   rootDigest(tx, transparentDigest(tx)).reverse().toString('hex');
 
-// S.2 + signature_digest for transparent input `index`, SIGHASH_ALL only.
+// S.2 + signature_digest per transparent input, SIGHASH_ALL only.
 // `spent[i]` = {value: bigint, script: Buffer} of the coin input i spends:
 // v5 signatures commit to every spent amount and script, so a coin listed
 // with the wrong value makes the signature invalid instead of moving the
-// difference into the fee.
-export const getZcashV5SignatureDigest = (tx, spent, index) => {
+// difference into the fee. The digests every input shares are worked out
+// once; the returned function gives the digest of input `index`.
+export const createZcashV5SignatureDigests = (tx, spent) => {
   if (!Array.isArray(spent) || spent.length !== tx.inputs.length) {
     throw new Error('Every Zcash input needs the coin it spends');
   }
-  const input = tx.inputs[index];
+  const prevouts = prevoutsDigest(tx);
   const amounts = blake2b256(
     concatMap(spent, coin => int64LE(coin.value)),
     'ZTxTrAmountsHash',
@@ -186,29 +187,39 @@ export const getZcashV5SignatureDigest = (tx, spent, index) => {
     concatMap(spent, coin => varSlice(coin.script)),
     'ZTxTrScriptsHash',
   );
-  const txin = blake2b256(
-    Buffer.concat([
-      outpoint(input),
-      int64LE(spent[index].value),
-      varSlice(spent[index].script),
-      uint32LE(input.sequence),
-    ]),
-    'Zcash___TxInHash',
-  );
-  const transparentSig = blake2b256(
-    Buffer.concat([
-      Buffer.from([ZCASH_SIGHASH_ALL]),
-      prevoutsDigest(tx),
-      amounts,
-      scripts,
-      sequenceDigest(tx),
-      outputsDigest(tx),
-      txin,
-    ]),
-    'ZTxIdTranspaHash',
-  );
-  return rootDigest(tx, transparentSig);
+  const sequences = sequenceDigest(tx);
+  const outputs = outputsDigest(tx);
+  return index => {
+    const input = tx.inputs[index];
+    const txin = blake2b256(
+      Buffer.concat([
+        outpoint(input),
+        int64LE(spent[index].value),
+        varSlice(spent[index].script),
+        uint32LE(input.sequence),
+      ]),
+      'Zcash___TxInHash',
+    );
+    const transparentSig = blake2b256(
+      Buffer.concat([
+        Buffer.from([ZCASH_SIGHASH_ALL]),
+        prevouts,
+        amounts,
+        scripts,
+        sequences,
+        outputs,
+        txin,
+      ]),
+      'ZTxIdTranspaHash',
+    );
+    return rootDigest(tx, transparentSig);
+  };
 };
+
+// The digest of one input. Signing every input of a transaction goes
+// through createZcashV5SignatureDigests, which shares the common parts.
+export const getZcashV5SignatureDigest = (tx, spent, index) =>
+  createZcashV5SignatureDigests(tx, spent)(index);
 
 // ZIP 225 encoding of a transparent-only v5 transaction.
 export const serializeZcashV5Transaction = tx =>

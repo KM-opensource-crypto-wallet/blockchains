@@ -89,16 +89,37 @@ describe('StellarChain.send', () => {
     );
   });
 
-  it('reports the first attempt when it has landed, without submitting again', async () => {
+  const alreadySent = {
+    userTitle: 'Already sent',
+    message:
+      'This payment is already in your history. Press Send again to make another one.',
+  };
+
+  it('says the payment is already sent, and sends nothing, when the first attempt has landed', async () => {
     const args = payment();
     axios.post.mockRejectedValueOnce(new Error('timeout'));
     await StellarChain().send(args);
     axios.get.mockResolvedValueOnce({data: {id: 'LANDED', successful: true}});
-    await expect(StellarChain().send(args)).resolves.toBe('LANDED');
+    const error = await StellarChain()
+      .send(args)
+      .catch(e => e);
+    expect(error).toMatchObject(alreadySent);
+    expect(error.maybeSent).toBeUndefined();
     expect(axios.post).toHaveBeenCalledTimes(1);
   });
 
-  it('reports a landed first attempt even when the receiving account cannot be read now', async () => {
+  it('signs a new payment on the press after "Already sent"', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain().send(args);
+    axios.get.mockResolvedValueOnce({data: {id: 'LANDED', successful: true}});
+    await expect(StellarChain().send(args)).rejects.toMatchObject(alreadySent);
+    await expect(StellarChain().send(args)).resolves.toBe('TXID');
+    const [first, second] = submitted();
+    expect(second).not.toBe(first);
+  });
+
+  it('looks up a landed first attempt even when the receiving account cannot be read now', async () => {
     const args = payment();
     axios.post.mockRejectedValueOnce(new Error('timeout'));
     await StellarChain().send(args);
@@ -106,7 +127,7 @@ describe('StellarChain.send', () => {
       new Error('network error'),
     );
     axios.get.mockResolvedValueOnce({data: {id: 'LANDED', successful: true}});
-    await expect(StellarChain().send(args)).resolves.toBe('LANDED');
+    await expect(StellarChain().send(args)).rejects.toMatchObject(alreadySent);
     expect(axios.post).toHaveBeenCalledTimes(1);
   });
 

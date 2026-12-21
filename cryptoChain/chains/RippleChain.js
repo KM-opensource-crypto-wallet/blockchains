@@ -10,7 +10,10 @@ import {
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
-import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  alreadySentError,
+  notSentError,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   parseXrpDestinationTag,
   XRP_TAG_ERROR,
@@ -359,17 +362,18 @@ export const RippleChain = () => {
         let pending = pendingPayments.get(key);
         if (pending) {
           const landed = await findValidatedTransaction(pending.hash);
-          if (landed) {
+          if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
             pendingPayments.delete(key);
-            return landed;
+            throw alreadySentError();
           }
-          const ledgerIndex = await rippleProvider.getLedgerIndex();
-          if (
-            ledgerIndex > pending.tx.LastLedgerSequence &&
-            isLedgerWindowOverByClock(pending)
-          ) {
-            // Past its last ledger, by the node and by the clock: it can
-            // never be included any more.
+          // It failed on the ledger, or it is past its last ledger by the
+          // node and by the clock: it can never be included any more.
+          const isOver =
+            landed ||
+            ((await rippleProvider.getLedgerIndex()) >
+              pending.tx.LastLedgerSequence &&
+              isLedgerWindowOverByClock(pending));
+          if (isOver) {
             pendingPayments.delete(key);
             pending = undefined;
           }

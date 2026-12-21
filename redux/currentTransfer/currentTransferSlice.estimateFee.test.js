@@ -303,3 +303,78 @@ describe('calculateEstimateFee: answers that arrive late', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 });
+
+// Max (`sendsAll`, set by the send form) is the whole balance as it is when
+// the fee is worked out, not the balance when Max was tapped; a typed amount
+// stays a ceiling.
+describe('calculateEstimateFee: Max and a balance that grew', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  const estimateFor = async ({coin = trx, typed = '100', sendsAll}, answer) => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest.fn(async () => answer),
+    });
+    const store = configureStore({
+      reducer: {
+        currentTransfer: currentTransferSlice.reducer,
+        wallets: (state = {allWallets: []}) => state,
+        cryptoProvider: (state = {}) => state,
+      },
+      preloadedState: {
+        currentTransfer: {
+          ...initial,
+          transferData: {
+            ...initial.transferData,
+            currentCoin: coin,
+            amount: typed,
+            initialAmount: typed,
+            isSendFunds: true,
+            sendsAll,
+          },
+        },
+      },
+      middleware: getDefaultMiddleware =>
+        getDefaultMiddleware({serializableCheck: false, immutableCheck: false}),
+    });
+    await store.dispatch(
+      calculateEstimateFee({
+        fromAddress: 'from',
+        toAddress: 'to',
+        amount: typed,
+      }),
+    );
+    return store.getState().currentTransfer.transferData;
+  };
+
+  it('follows the balance up for Max', async () => {
+    const transfer = await estimateFor(
+      {sendsAll: true},
+      {fee: '2', spendableBalance: '200'},
+    );
+
+    expect(transfer.amount).toBe('198');
+    expect(transfer.isMax).toBe(true);
+  });
+
+  it('keeps a typed amount when the balance grew', async () => {
+    const transfer = await estimateFor(
+      {sendsAll: false},
+      {fee: '2', spendableBalance: '200'},
+    );
+
+    expect(transfer.amount).toBe('100');
+    expect(transfer.isMax).toBe(false);
+  });
+
+  it("leaves the coin's reserve for Max", async () => {
+    const transfer = await estimateFor(
+      {coin: {...trx, minimumBalance: '1'}, typed: '99', sendsAll: true},
+      {fee: '0.5', spendableBalance: '200'},
+    );
+
+    expect(transfer.amount).toBe('199');
+    expect(transfer.isMax).toBe(false);
+  });
+});

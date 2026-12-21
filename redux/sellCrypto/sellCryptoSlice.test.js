@@ -296,7 +296,8 @@ describe('fetchSellCryptoPaymentDetails', () => {
     expect(result).toEqual({ok: false, error: SELL_DETAILS_NOT_READY_MESSAGE});
   });
 
-  it('keeps the link details with a backend that has no MoonPay lookup', async () => {
+  // The return link alone is never trusted for where the coins go.
+  it('fails with a backend that has no MoonPay lookup', async () => {
     getSellCryptoPaymentDetails.mockRejectedValue(
       httpError(400, 'Invalid provider name: moonpay'),
     );
@@ -304,12 +305,67 @@ describe('fetchSellCryptoPaymentDetails', () => {
       ...link,
       depositWalletAddressTag: '9',
     });
-    expect(result).toEqual({ok: true});
+    expect(result).toEqual({ok: false, error: SELL_DETAILS_FAILED_MESSAGE});
     expect(details).toEqual({
-      depositAddress: link.depositWalletAddress,
-      depositAmount: '0.5',
-      memo: '9',
+      depositAddress: '',
+      depositAmount: '',
+      memo: null,
     });
+  });
+
+  it('refuses an order for another coin than the sale was started with', async () => {
+    getSellCryptoPaymentDetails.mockResolvedValue({status: 200, data: order});
+    const {result} = await runDetails(link, {
+      ...moonpayRequest,
+      currencyCode: 'usdt',
+    });
+    expect(result).toEqual({ok: false, error: SELL_DETAILS_MISMATCH_MESSAGE});
+  });
+
+  it('compares the coin without case, and skips it when a side is unknown', async () => {
+    getSellCryptoPaymentDetails.mockResolvedValue({status: 200, data: order});
+    const withCode = {...moonpayRequest, currencyCode: 'ETH'};
+    expect((await runDetails(link, withCode)).result).toEqual({ok: true});
+    getSellCryptoPaymentDetails.mockResolvedValue({
+      status: 200,
+      data: {...order, currency: undefined},
+    });
+    expect((await runDetails(link, withCode)).result).toEqual({ok: true});
+  });
+
+  // Only the newest lookup fills in the details: an older one that ends
+  // later neither replaces nor clears them.
+  it('keeps the newest lookup when an older one ends later', async () => {
+    jest.useFakeTimers();
+    const dispatched = [];
+    const getState = () => ({sellCrypto: {requestDetails: moonpayRequest}});
+    const lookup = () =>
+      fetchSellCryptoPaymentDetails(link)(
+        a => dispatched.push(a),
+        getState,
+        undefined,
+      );
+    getSellCryptoPaymentDetails
+      .mockResolvedValueOnce({status: 200, data: {ready: false}})
+      .mockResolvedValueOnce({status: 200, data: order})
+      .mockRejectedValueOnce(httpError(500, 'Server error'));
+    const older = lookup();
+    await jest.advanceTimersByTimeAsync(0);
+    const newer = await lookup();
+    const afterNewer = dispatched.length;
+    await jest.advanceTimersByTimeAsync(SELL_DETAILS_RETRY_MS);
+    const olderResult = (await older).payload;
+    expect(newer.payload).toEqual({ok: true});
+    expect(olderResult).toEqual({ok: false, superseded: true});
+    expect(dispatched.slice(afterNewer)).toEqual([
+      expect.objectContaining({
+        type: 'sellCrypto/fetchSellCryptoPaymentDetails/fulfilled',
+      }),
+    ]);
+    const details = dispatched
+      .filter(a => a.type === 'sellCrypto/setTransferDetails')
+      .pop()?.payload;
+    expect(details.depositAddress).toBe(order.depositAddress);
   });
 
   it.each([
@@ -317,7 +373,7 @@ describe('fetchSellCryptoPaymentDetails', () => {
     ['a server error', httpError(500, 'Invalid provider name: moonpay')],
     ['a rate limit', httpError(429, 'Too many requests')],
     ['another provider name', httpError(400, 'Invalid provider name: paybis')],
-  ])('never takes %s for an older backend', async (_, error) => {
+  ])('fails on %s', async (_, error) => {
     getSellCryptoPaymentDetails.mockRejectedValue(error);
     const {result} = await runDetails(link);
     expect(result.ok).toBe(false);
@@ -389,7 +445,10 @@ describe('fetchSellCryptoUrl', () => {
     );
     expect(dispatched).toContainEqual({
       type: 'sellCrypto/setRequestDetails',
-      payload: {externalTransactionId: '3f1c7a2e-0000-4000-8000-000000000001'},
+      payload: {
+        externalTransactionId: '3f1c7a2e-0000-4000-8000-000000000001',
+        currencyCode: 'eth',
+      },
     });
   });
 
@@ -406,7 +465,7 @@ describe('fetchSellCryptoUrl', () => {
     );
     expect(dispatched).toContainEqual({
       type: 'sellCrypto/setRequestDetails',
-      payload: {externalTransactionId: null},
+      payload: {externalTransactionId: null, currencyCode: null},
     });
   });
 });

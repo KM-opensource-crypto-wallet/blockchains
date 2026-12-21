@@ -15,6 +15,7 @@ import {CosmosScan} from 'dok-wallet-blockchain-networks/service/mintscan';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
+  alreadySentError,
   markMaybeSent,
   notSentError,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
@@ -298,7 +299,7 @@ export const CosmosChain = () => {
         }
         if (outcome === 'landed') {
           pendingPayments.delete(key);
-          return pending.hash;
+          throw alreadySentError();
         }
         if (outcome === 'over') {
           pendingPayments.delete(key);

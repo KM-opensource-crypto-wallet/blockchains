@@ -141,17 +141,35 @@ describe('CosmosChain send', () => {
     expect(hash).toBe(sha256(sentBytes(0)).slice(2).toUpperCase());
   });
 
-  it('reports the earlier payment, without sending anything, when it is already in a block', async () => {
+  it('says the payment is already sent, and sends nothing, when the earlier one is in a block', async () => {
     mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
     await send().catch(() => {});
     const earlier = sha256(sentBytes(0)).slice(2).toUpperCase();
     fetchRequest.mockResolvedValue({tx_response: {code: 0, txhash: earlier}});
-    await expect(send()).resolves.toBe(earlier);
+    const error = await send().catch(e => e);
+    expect(error).toMatchObject({
+      userTitle: 'Already sent',
+      message:
+        'This payment is already in your history. Press Send again to make another one.',
+    });
+    expect(error.maybeSent).toBeUndefined();
     expect(fetchRequest).toHaveBeenCalledWith(
       `https://cosmos_rest.test/cosmos/tx/v1beta1/txs/${earlier}`,
     );
     expect(mockClient.sign).toHaveBeenCalledTimes(1);
     expect(mockClient.broadcastTxSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs a new payment on the press after "Already sent"', async () => {
+    mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+    await send().catch(() => {});
+    const earlier = sha256(sentBytes(0)).slice(2).toUpperCase();
+    fetchRequest.mockResolvedValue({tx_response: {code: 0, txhash: earlier}});
+    await expect(send()).rejects.toMatchObject({userTitle: 'Already sent'});
+    const next = await send();
+    expect(mockClient.sign).toHaveBeenCalledTimes(2);
+    expect(next).not.toBe(earlier);
+    expect(next).toBe(sha256(sentBytes(1)).slice(2).toUpperCase());
   });
 
   it('signs a new payment only once the local clock and the node both say the earlier one can no longer be included', async () => {

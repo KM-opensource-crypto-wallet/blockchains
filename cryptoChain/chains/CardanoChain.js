@@ -261,14 +261,17 @@ const refuseSmallChange = ({tx, from, tokens, finalChange, maxSend}) => {
     canSend > 0n
       ? `You can send up to ${formatAda(canSend)} ADA.`
       : 'Add ADA to this address first.';
-  throw notSent(
-    tokens.length
-      ? `The tokens on this address need ${formatAda(
-          minChange,
-        )} ADA to stay with them. ${advice}`
-      : `The ADA left after this payment is below the network minimum of ${formatAda(
-          minChange,
-        )} ADA. ${advice}`,
+  throw Object.assign(
+    notSent(
+      tokens.length
+        ? `The tokens on this address need ${formatAda(
+            minChange,
+          )} ADA to stay with them. ${advice}`
+        : `The ADA left after this payment is below the network minimum of ${formatAda(
+            minChange,
+          )} ADA. ${advice}`,
+    ),
+    {smallChange: true},
   );
 };
 
@@ -287,15 +290,48 @@ const buildTransaction = async ({wallet, from, to, amount, transactionFee}) => {
   if (transactionFee) {
     fee = BigInt(convertToSmallAmount(transactionFee, 6));
   }
-  const totalNeeded = amountToSend + fee;
 
   // The same coins are chosen for the fee estimate and the send: the margin
-  // does not depend on the fee.
+  // does not depend on the fee. Many small ADA-only coins can cost more fee
+  // than the margin leaves for the change; the token coins then pay too (a
+  // higher fee only makes the ADA-only change smaller, so the send, given
+  // the estimate's fee, makes the same choice).
   const adaOnlyUtxos = utxos.filter(isAdaOnlyUtxo);
-  const inputs =
+  const build = inputs =>
+    buildFromInputs({
+      wallet,
+      from,
+      to,
+      inputs,
+      amountToSend,
+      fee,
+      transactionFee,
+    });
+  if (
+    adaOnlyUtxos.length < utxos.length &&
     sumLovelace(adaOnlyUtxos) >= amountToSend + ADA_ONLY_MARGIN
-      ? adaOnlyUtxos
-      : utxos;
+  ) {
+    try {
+      return await build(adaOnlyUtxos);
+    } catch (e) {
+      if (!e?.smallChange) {
+        throw e;
+      }
+    }
+  }
+  return build(utxos);
+};
+
+const buildFromInputs = async ({
+  wallet,
+  from,
+  to,
+  inputs,
+  amountToSend,
+  fee,
+  transactionFee,
+}) => {
+  const totalNeeded = amountToSend + fee;
   const totalAvailableLovelace = sumLovelace(inputs);
   const tokens = sumTokens(inputs);
 

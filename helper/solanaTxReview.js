@@ -36,11 +36,34 @@ const BUDGET_REQUEST_UNITS_DEPRECATED = 0;
 const BUDGET_SET_UNIT_LIMIT = 2;
 const BUDGET_SET_UNIT_PRICE = 3;
 // Network rules the fee follows: 5,000 lamports per signature; without a
-// SetComputeUnitLimit each instruction may use up to 200,000 units, and a
-// transaction never more than 1,400,000.
+// SetComputeUnitLimit an instruction of a built-in program may use up to
+// 3,000 units and any other up to 200,000, and a transaction never more than
+// 1,400,000. The built-in programs are those mainnet nodes price at 3,000
+// (the Stake, Vote, Config and Address Lookup Table programs are not).
 const LAMPORTS_PER_SIGNATURE = 5000n;
 const DEFAULT_UNITS_PER_INSTRUCTION = 200000n;
+const DEFAULT_UNITS_PER_BUILTIN_INSTRUCTION = 3000n;
+const BUILTIN_PROGRAMS = new Set([
+  '11111111111111111111111111111111',
+  'ComputeBudget111111111111111111111111111111',
+  'BPFLoaderUpgradeab1e11111111111111111111111',
+  'BPFLoader2111111111111111111111111111111111',
+  'BPFLoader1111111111111111111111111111111111',
+  'LoaderV411111111111111111111111111111111111',
+  'KeccakSecp256k11111111111111111111111111111',
+  'Ed25519SigVerify111111111111111111111111111',
+]);
 const MAX_UNITS_PER_TRANSACTION = 1400000n;
+// Precompiles charge 5,000 lamports for each signature they check; the first
+// data byte is the count. One that is too short to read counts as one, so the
+// fee is never too low.
+const PRECOMPILE_PROGRAMS = new Set([
+  'KeccakSecp256k11111111111111111111111111111',
+  'Ed25519SigVerify111111111111111111111111111',
+  'Secp256r1SigVerify1111111111111111111111111',
+]);
+const precompileSignatures = ix =>
+  PRECOMPILE_PROGRAMS.has(ix.program) ? BigInt(ix.data[0] ?? 1) : 0n;
 const MICRO_LAMPORTS = 1000000n;
 // A fee the wallet's own sends never come near (0.01 SOL), and one that is
 // only explained by a mistake or by a site spending the balance (0.1 SOL).
@@ -223,16 +246,21 @@ const instructionsOf = (tx, accountKeys) => {
 };
 
 // The most this transaction can cost its fee payer: the base fee for every
-// signature plus the priority fee its ComputeBudget instructions set (unit
-// limit x unit price). Without a unit limit the network's default applies.
+// signature (its own and those its precompiles check) plus the priority fee
+// its ComputeBudget instructions set (unit limit x unit price). Without a
+// unit limit the network's default applies.
 const maxNetworkFee = (tx, instructions = instructionsOf(tx)) => {
   let unitLimit = null;
   let unitPrice = 0n;
   let extra = 0n;
-  let others = 0n;
+  let defaultUnits = 0n;
+  let precompileSigs = 0n;
   instructions.forEach(ix => {
+    precompileSigs += precompileSignatures(ix);
+    defaultUnits += BUILTIN_PROGRAMS.has(ix.program)
+      ? DEFAULT_UNITS_PER_BUILTIN_INSTRUCTION
+      : DEFAULT_UNITS_PER_INSTRUCTION;
     if (ix.program !== COMPUTE_BUDGET_PROGRAM) {
-      others += 1n;
       return;
     }
     const op = ix.data[0];
@@ -247,13 +275,13 @@ const maxNetworkFee = (tx, instructions = instructionsOf(tx)) => {
       extra += BigInt(readU32(ix.data, 5));
     }
   });
-  const defaultUnits = others * DEFAULT_UNITS_PER_INSTRUCTION;
   let units = unitLimit === null ? defaultUnits : unitLimit;
   if (units > MAX_UNITS_PER_TRANSACTION) {
     units = MAX_UNITS_PER_TRANSACTION;
   }
   const priority = (units * unitPrice + MICRO_LAMPORTS - 1n) / MICRO_LAMPORTS;
-  const signatures = BigInt(tx.message.header?.numRequiredSignatures ?? 1);
+  const signatures =
+    BigInt(tx.message.header?.numRequiredSignatures ?? 1) + precompileSigs;
   return signatures * LAMPORTS_PER_SIGNATURE + priority + extra;
 };
 

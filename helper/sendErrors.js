@@ -19,6 +19,21 @@ export const MAYBE_SENT_MESSAGE =
 export const notSentError = message =>
   Object.assign(new Error(message), {userTitle: NOT_SENT_TITLE});
 
+export const ALREADY_SENT_TITLE = 'Already sent';
+export const ALREADY_SENT_MESSAGE =
+  'This payment is already in your history. Press Send again to make another one.';
+
+/**
+ * An earlier attempt at the same payment (same sender, receiver, amount and
+ * memo), whose answer was lost, is on the ledger. Nothing new is signed: the
+ * press may be a retry of it. The chain forgets that attempt, so the next
+ * press makes a new payment.
+ */
+export const alreadySentError = () =>
+  Object.assign(new Error(ALREADY_SENT_MESSAGE), {
+    userTitle: ALREADY_SENT_TITLE,
+  });
+
 /** Marks an error of the broadcast step (or later): it may have been sent. */
 export const markMaybeSent = error => {
   const marked =

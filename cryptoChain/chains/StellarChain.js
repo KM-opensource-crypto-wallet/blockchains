@@ -14,6 +14,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
+import {alreadySentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // A payment is valid for this long after it is built (its time bound).
 const SEND_TIMEOUT_SECONDS = 30;
@@ -361,7 +362,7 @@ export const StellarChain = () => {
           const landed = await findSubmittedTransaction(pending.hash);
           if (landed?.successful) {
             pendingPayments.delete(key);
-            return landed.id ?? pending.hash;
+            throw alreadySentError();
           }
           const now = Math.floor(Date.now() / 1000);
           if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
@@ -427,6 +428,10 @@ export const StellarChain = () => {
         console.error('Error in send stellar transaction', e);
         console.error('Error in send stellar transactions', e.stack);
         console.error('Error in send stellar transactions', JSON.stringify(e));
+        // A message written for the user reaches them.
+        if (e?.userTitle) {
+          throw e;
+        }
       }
     },
 

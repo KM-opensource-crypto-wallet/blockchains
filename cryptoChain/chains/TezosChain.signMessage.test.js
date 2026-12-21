@@ -5,7 +5,9 @@
  * messages use) and raw bytes are signed.
  *
  * TezosChain.send re-estimates the transfer and signs it with those limits
- * only when it costs at most the fee the user confirmed, plus a margin.
+ * only when it costs at most the fee the user confirmed, plus a margin. The
+ * reveal Taquito adds to an account's first send is counted in the fee shown
+ * and in that check.
  *
  * Runner: node-env jest config (image moduleNameMapper).
  */
@@ -90,8 +92,14 @@ describe('TezosChain.send', () => {
   let estimateTransfer;
   let walletTransfer;
   let operation;
+  let getManagerKey;
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
+    // The account's key is on chain (revealed) unless a test says otherwise.
+    getManagerKey = jest.fn(async () => 'edpkKey');
+    jest
+      .spyOn(TezosToolkit.prototype, 'rpc', 'get')
+      .mockReturnValue({getManagerKey});
     estimateTransfer = jest.fn();
     operation = {opHash: 'op1', status: jest.fn()};
     walletTransfer = jest.fn(() => ({send: jest.fn(async () => operation)}));
@@ -164,6 +172,33 @@ describe('TezosChain.send', () => {
     expect(walletTransfer).not.toHaveBeenCalled();
   });
 
+  // Taquito adds a reveal (334 mutez for tz1) in front of the first send of
+  // an account whose key is not on chain; estimate.transfer leaves it out.
+  describe('an account whose key is not on chain yet', () => {
+    beforeEach(() => {
+      getManagerKey.mockResolvedValue(null);
+    });
+
+    it('counts the reveal in the fee check', async () => {
+      estimateNow({fee: 400});
+      await expect(send('0.0004')).rejects.toMatchObject(feeChanged);
+      await expect(send('0.000734')).resolves.toBe(operation);
+      expect(walletTransfer).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts the reveal in the fee shown', async () => {
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 400,
+        totalCost: 380,
+      });
+      const estimate = () =>
+        TezosChain().getEstimateFee({toAddress: TO, amount: '2', privateKey});
+      await expect(estimate()).resolves.toEqual({fee: 734});
+      getManagerKey.mockResolvedValue({key: 'edpkKey'});
+      await expect(estimate()).resolves.toEqual({fee: 400});
+    });
+  });
+
   it('still reports an estimate the node could not give as not sent', async () => {
     estimateTransfer.mockRejectedValue(new Error('node down'));
     await expect(send('0.0004')).resolves.toBeUndefined();
@@ -176,7 +211,7 @@ describe('TezosChain.send', () => {
       injectOperation = jest.fn();
       jest
         .spyOn(TezosToolkit.prototype, 'rpc', 'get')
-        .mockReturnValue({injectOperation});
+        .mockReturnValue({injectOperation, getManagerKey});
       const setProvider = jest.spyOn(TezosToolkit.prototype, 'setProvider');
       // The signed operation goes out through the injector send() set.
       walletTransfer.mockImplementation(() => ({

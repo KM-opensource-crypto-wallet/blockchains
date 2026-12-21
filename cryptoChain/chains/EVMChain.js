@@ -3374,7 +3374,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       feesType,
     }) => {
       const tx = await retryFunc(async evmProvider => {
-        const finalEstimateGas = (BigInt(estimateGas) * 110n) / 100n;
+        // getEstimateFeeForStakingRewards already added the 10 % margin: the
+        // fee shown is for this limit.
+        const finalEstimateGas = BigInt(estimateGas);
 
         let finalGasPrice = gasFee;
         let finalMaxPriorityFeePerGas = maxPriorityFeePerGas;

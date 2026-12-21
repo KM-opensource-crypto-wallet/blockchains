@@ -37,6 +37,7 @@ import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.servi
 import {refreshCurrentCoin} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {ethers} from 'ethers';
+import bs58 from 'bs58';
 
 // Permit2's IAllowanceTransfer.approve(token, spender, uint160 amount, uint48 expiration)
 // caps amount at uint160 max, so "unlimited" must use that ceiling on the permit2
@@ -148,6 +149,16 @@ const getOwnRefundAddresses = asset =>
 // Lightning's address check needs the wallet's SDK session, which a chain
 // made here has not got; its send reads the address itself.
 const ADDRESS_CHECK_NEEDS_SESSION = new Set(['bitcoin_lightning']);
+// A Solana deposit address may be a program address (off the curve), which a
+// SOL payment can reach, so only its form is checked: base58 of 32 bytes.
+const SOLANA_KEY_BYTES = 32;
+const isSolanaKey = address => {
+  try {
+    return bs58.decode(address).length === SOLANA_KEY_BYTES;
+  } catch (e) {
+    return false;
+  }
+};
 
 const refuseInvalidDepositAddress = async (data, asset) => {
   if (data?.swapData) {
@@ -158,6 +169,8 @@ const refuseInvalidDepositAddress = async (data, asset) => {
   let isValid = typeof address === 'string' && address.trim() !== '';
   if (isValid && isEVMChain(chainName)) {
     isValid = ethers.isAddress(address);
+  } else if (isValid && chainName === 'solana') {
+    isValid = isSolanaKey(address);
   } else if (isValid && !ADDRESS_CHECK_NEEDS_SESSION.has(chainName)) {
     const chain = getChain(chainName);
     try {

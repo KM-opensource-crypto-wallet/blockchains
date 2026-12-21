@@ -610,4 +610,23 @@ describe('TonChain.waitForConfirmation', () => {
     await jest.advanceTimersByTimeAsync(2 * 10000);
     await expect(result).resolves.toBe(true);
   });
+
+  // Each check starts every 10 s. When the fifth answers after 15 s, the
+  // sixth has already started.
+  it('stays pending, and stops asking, when the node answers slowly', async () => {
+    const getSeqno = jest.fn(async () => SEQNO);
+    getSeqno.mockImplementation(() =>
+      getSeqno.mock.calls.length < 5
+        ? Promise.resolve(SEQNO)
+        : new Promise(resolve => setTimeout(() => resolve(SEQNO), 15000)),
+    );
+    const result = TonChain().waitForConfirmation({
+      transaction: {seqno: SEQNO, walletContract: {getSeqno}},
+    });
+    await jest.advanceTimersByTimeAsync(10 * 10000);
+    await expect(result).resolves.toBe('pending');
+    const calls = getSeqno.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(10 * 10000);
+    expect(getSeqno).toHaveBeenCalledTimes(calls);
+  });
 });

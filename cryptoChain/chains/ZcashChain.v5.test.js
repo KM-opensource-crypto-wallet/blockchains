@@ -4,9 +4,11 @@ import ECPairFactory from 'ecpair';
 import ecc from '@bitcoinerlab/secp256k1';
 import * as bitcoin from 'bitcoinjs-lib';
 import bs58 from 'bs58';
+import blakejs from 'blakejs';
 import {Buffer} from 'buffer';
 import {
   buildZcashSigningTarget,
+  createZcashV5SignatureDigests,
   getZcashV5SignatureDigest,
   getZcashV5Txid,
   serializeZcashV5Transaction,
@@ -67,6 +69,48 @@ describe('Zcash v5 digests against real Mainnet transactions', () => {
       });
     },
   );
+
+  it('gives the same digests when the shared parts are worked out once', () => {
+    for (const fixture of GOLDEN_V5_TXS) {
+      const {tx} = parseZcashV5(fixture.hex);
+      const spent = toSpent(fixture.spent);
+      const digestOf = createZcashV5SignatureDigests(tx, spent);
+      tx.inputs.forEach((_input, index) => {
+        expect(
+          digestOf(index).equals(getZcashV5SignatureDigest(tx, spent, index)),
+        ).toBe(true);
+        expect(verifyInput(tx, spent, index).valid).toBe(true);
+      });
+    }
+  });
+
+  // The prevouts, amounts, scripts, sequences and outputs digests are the
+  // same for every input: hashing them per input grows with the square of
+  // the input count.
+  it('hashes a number of bytes that grows in step with the inputs', () => {
+    const {tx: base} = parseZcashV5(GOLDEN_V5_TXS[0].hex);
+    const spent0 = toSpent(GOLDEN_V5_TXS[0].spent)[0];
+    const hashedBytes = count => {
+      const tx = {
+        ...base,
+        inputs: Array.from({length: count}, (_v, i) => ({
+          ...base.inputs[0],
+          vout: i,
+        })),
+      };
+      const spent = Array.from({length: count}, () => spent0);
+      const blake = jest.spyOn(blakejs, 'blake2b');
+      const digestOf = createZcashV5SignatureDigests(tx, spent);
+      tx.inputs.forEach((_input, index) => digestOf(index));
+      const bytes = blake.mock.calls.reduce(
+        (sum, [data]) => sum + data.length,
+        0,
+      );
+      blake.mockRestore();
+      return bytes;
+    };
+    expect(hashedBytes(400)).toBeLessThan(hashedBytes(100) * 5);
+  });
 
   it('commits to the branch id and to every spent amount', () => {
     const fixture = GOLDEN_V5_TXS[2];

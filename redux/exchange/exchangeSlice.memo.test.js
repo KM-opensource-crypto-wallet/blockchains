@@ -211,15 +211,35 @@ describe('calculateExchange deposit address', () => {
     expect(empty.result.payload).toMatch(/did not give a valid address/);
   });
 
+  // A provider may take SOL at a program address (off the curve), which a
+  // SOL payment can reach; only the form of the address is checked.
+  it('checks only the form of a Solana deposit address', async () => {
+    getChain.mockReturnValue({isValidAddress: () => false});
+    const sol = {chain_name: 'solana', symbol: 'SOL', address: 'Own'};
+    const programAddress = '6oAXZqiNqmSy5L6LsBcGMkQpC9nA4fqjKZAXKcdotjkR';
+    const good = await run(undefined, {
+      from: sol,
+      data: {amount: '1', depositAddress: programAddress},
+    });
+    expect(good.update.toAddress).toBe(programAddress);
+    for (const depositAddress of ['not-base58!', programAddress.slice(0, 40)]) {
+      const bad = await run(undefined, {
+        from: sol,
+        data: {amount: '1', depositAddress},
+      });
+      expect(bad.result.payload).toMatch(/did not give a valid address/);
+    }
+  });
+
   it('stops with its own message when the address check throws', async () => {
     getChain.mockReturnValue({
       isValidAddress: () => {
         throw new Error('Non-base58 character');
       },
     });
-    const sol = {chain_name: 'solana', symbol: 'SOL', address: 'Own'};
+    const tron = {chain_name: 'tron', symbol: 'TRX', address: 'TOwn'};
     const {result} = await run(undefined, {
-      from: sol,
+      from: tron,
       data: {amount: '1', depositAddress: 'not-base58'},
     });
     expect(result.payload).toMatch(

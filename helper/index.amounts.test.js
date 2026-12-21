@@ -10,6 +10,7 @@ import {
   convertToSmallAmount,
   getCoinDecimalsMessage,
   hasMoreDecimalsThan,
+  multiplyBNWithFixed,
   parseBalance,
   sumUtxoValues,
   truncateToCoinDecimals,
@@ -61,6 +62,29 @@ describe('truncateToCoinDecimals', () => {
     expect(truncateToCoinDecimals('1.23456', undefined)).toBe('1.23456');
     expect(truncateToCoinDecimals('', 6)).toBe('');
     expect(truncateToCoinDecimals(undefined, 6)).toBeUndefined();
+  });
+
+  // A link amount such as 1e5000000 would otherwise be written out as
+  // 5,000,001 digits; left as it is, the form refuses it.
+  it('leaves an amount far beyond any balance as it is', () => {
+    expect(truncateToCoinDecimals('1e5000000', 18)).toBe('1e5000000');
+    expect(truncateToCoinDecimals('1e101', 0)).toBe('1e101');
+  });
+
+  it('still writes out the largest real amounts in full', () => {
+    expect(truncateToCoinDecimals('1e100', 0)).toBe(`1${'0'.repeat(100)}`);
+    expect(truncateToCoinDecimals('1.5e21', 6)).toBe('1500000000000000000000');
+  });
+});
+
+describe('multiplyBNWithFixed', () => {
+  it('gives 0 for a value far beyond any balance', () => {
+    expect(multiplyBNWithFixed('1e5000000', '1234.5', 2)).toBe('0');
+  });
+
+  it('still multiplies real amounts', () => {
+    expect(multiplyBNWithFixed('1.5', '2', 2)).toBe('3.00');
+    expect(multiplyBNWithFixed('1e50', '2', 0)).toBe(`2${'0'.repeat(50)}`);
   });
 });
 

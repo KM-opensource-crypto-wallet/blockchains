@@ -52,6 +52,8 @@ const initialState = {
     currentCoin: null,
     isSendFunds: false,
     initialAmount: 0,
+    // The send form's Max: the whole available amount.
+    sendsAll: false,
     amount: 0,
     toAddress: '',
     transactionFee: 0,
@@ -108,7 +110,8 @@ const initialState = {
 // send form (`isSendFunds`) never signs more than was typed
 // (`initialAmount`): it is lowered to what the balance leaves after the fee,
 // and goes back up to the typed amount when the fee falls, never above it.
-// Max is a typed amount at or above the balance, so it follows the fee both
+// Max (`sendsAll`, the form's whole available amount) is the balance as it
+// is now, less the coin's reserve, so it follows the fee and the balance both
 // ways. Other flows keep their amount unless it no longer fits.
 // Returns {amount, isMax}; `amount` is null when it stays as it is.
 const fitCoinAmount = ({transfer, balanceBN, feeBN}) => {
@@ -117,12 +120,18 @@ const fitCoinAmount = ({transfer, balanceBN, feeBN}) => {
   if (transfer?.isSendFunds) {
     const typedBN = new BigNumber(transfer?.initialAmount);
     const hasTyped = typedBN.isFinite() && typedBN.gt(0);
-    const capBN = hasTyped ? typedBN : amountBN;
+    let capBN = hasTyped ? typedBN : amountBN;
+    const availableBN = balanceBN.minus(
+      new BigNumber(transfer?.currentCoin?.minimumBalance || 0),
+    );
+    if (transfer?.sendsAll && availableBN.gt(capBN)) {
+      capBN = availableBN;
+    }
     if (maxAmountBN.lt(capBN)) {
       return {amount: maxAmountBN, isMax: true};
     }
     return {
-      amount: hasTyped && !typedBN.eq(amountBN) ? typedBN : null,
+      amount: capBN.isFinite() && !capBN.eq(amountBN) ? capBN : null,
       isMax: false,
     };
   }

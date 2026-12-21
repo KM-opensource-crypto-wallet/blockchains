@@ -652,13 +652,26 @@ describe('reviewSolanaRequest network fee', () => {
     expect(r.level).toBe('none');
   });
 
+  // Without a unit limit the network gives each built-in program's
+  // instruction 3,000 units and any other 200,000 (the fees mainnet nodes
+  // answer for these same messages).
   it('uses the default unit limit when only a price is set', () => {
     const r = review([
       ComputeBudgetProgram.setComputeUnitPrice({microLamports: 1000000}),
       transfer,
     ]);
-    // One other instruction: 200,000 units x 1 lamport = 0.0002 SOL.
-    expect(row(r, 'Network fee (max)')).toBe('0.000205 SOL');
+    // Two built-in instructions: 6,000 units x 1 lamport.
+    expect(row(r, 'Network fee (max)')).toBe('0.000011 SOL');
+    const withProgram = review([
+      ComputeBudgetProgram.setComputeUnitPrice({microLamports: 1000000}),
+      new TransactionInstruction({
+        programId: new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'),
+        keys: [],
+        data: Buffer.from('x'),
+      }),
+    ]);
+    // 3,000 for the price instruction + 200,000 for the program.
+    expect(row(withProgram, 'Network fee (max)')).toBe('0.000208 SOL');
   });
 
   it('warns about a high fee and needs an acknowledgement for a very high one', () => {
@@ -681,6 +694,31 @@ describe('reviewSolanaRequest network fee', () => {
     expect(drain.level).toBe('danger');
     expect(drain.blocked).toBe(false);
     expect(drain.reasons.join(' ')).toMatch(/network fee of up to 5000/);
+  });
+
+  // Each signature a precompile instruction checks costs 5,000 lamports, as
+  // mainnet nodes charge; its first data byte is the count.
+  it('adds 5,000 lamports for each signature a precompile checks', () => {
+    const precompile = (programId, data) =>
+      new TransactionInstruction({
+        programId: new PublicKey(programId),
+        keys: [],
+        data: Buffer.from(data),
+      });
+    const fee = data => row(review([data, transfer]), 'Network fee (max)');
+    expect(
+      fee(precompile('Ed25519SigVerify111111111111111111111111111', [3, 0])),
+    ).toBe('0.00002 SOL');
+    expect(
+      fee(precompile('KeccakSecp256k11111111111111111111111111111', [1])),
+    ).toBe('0.00001 SOL');
+    expect(
+      fee(precompile('Secp256r1SigVerify1111111111111111111111111', [2])),
+    ).toBe('0.000015 SOL');
+    // Too short to read: counted as one, so the fee is never too low.
+    expect(
+      fee(precompile('Ed25519SigVerify111111111111111111111111111', [])),
+    ).toBe('0.00001 SOL');
   });
 
   it('caps the unit limit at what the network allows', () => {

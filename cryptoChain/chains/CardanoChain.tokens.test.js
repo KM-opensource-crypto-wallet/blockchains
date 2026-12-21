@@ -166,6 +166,21 @@ describe('CardanoChain payments with tokens', () => {
     expectBalanced(tx);
   });
 
+  // 300 coins of 1 ADA cover 298.5 ADA plus the 1.5 ADA margin, but their
+  // fee leaves less change than the network minimum.
+  it('spends the token coins too when the fee of many ADA-only coins leaves too little change', async () => {
+    mockUtxos = [
+      ...Array.from({length: 300}, (_, i) =>
+        utxo((i % 16).toString(16), i, 1000000),
+      ),
+      utxo('b', 300, 10000000, [[TOKEN_A, 100]]),
+    ];
+    const {tx} = await estimateAndSend('298.5');
+    expect(tx.inputs).toHaveLength(301);
+    expect(tx.outputs[1].tokens).toEqual({[TOKEN_A]: 100n});
+    expectBalanced(tx);
+  });
+
   it('returns every token in the change when the token coins must be spent', async () => {
     mockUtxos = [
       utxo('a', 0, 3000000),
