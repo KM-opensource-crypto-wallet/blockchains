@@ -2,14 +2,18 @@
  * Review of Solana WalletConnect transactions (pure, never throws). The bytes
  * are decoded exactly as SolanaChain signs them (base64 VersionedTransaction).
  * Refused: assigning the wallet account to another program (also by creating
- * an account on its address), and handing the owner or close authority of a token account the wallet controls to someone
- * else. SOL leaving the wallet (transfers, new accounts it funds, closed token
+ * an account on its address), and handing the owner or close authority of a
+ * token account the wallet controls (alone or as one of its signers) to
+ * someone else. SOL leaving the wallet (transfers, new accounts it funds, closed token
  * accounts) is shown; System instructions for the wallet that it cannot read
- * are danger. Token delegations are graded like EVM approvals; instructions
- * for programs the wallet cannot read are danger. The fee payer always comes
+ * are danger. Token delegations are graded like EVM approvals, and a plain
+ * Approve (it names neither the token nor its decimals) is danger for any
+ * amount; instructions for programs the wallet cannot read are danger. The fee payer always comes
  * from the transaction itself, and when the wallet pays, the most the network
  * fee can be (base fee plus the priority fee the transaction sets) is shown.
- * Token instructions for the wallet that the review cannot read are danger; a
+ * Token instructions for the wallet that the review cannot read are danger, as
+ * are those it signs for an account it shares with others (an SPL multisig)
+ * and a change of who holds a right on a mint; a
  * transaction on a durable nonce is flagged because it never expires.
  */
 import {PublicKey, VersionedTransaction} from '@solana/web3.js';
@@ -105,10 +109,50 @@ const TOKEN_READ = [
   TOKEN_MINT_TO_CHECKED,
   TOKEN_BURN_CHECKED,
 ];
+// Where each of them has its owner or authority. When that is an SPL multisig,
+// the signers it needs follow it.
+const TOKEN_AUTHORITY_INDEX = Object.freeze({
+  [TOKEN_TRANSFER]: 2,
+  [TOKEN_APPROVE]: 2,
+  [TOKEN_SET_AUTHORITY]: 1,
+  [TOKEN_MINT_TO]: 2,
+  [TOKEN_BURN]: 2,
+  [TOKEN_CLOSE_ACCOUNT]: 2,
+  [TOKEN_FREEZE_ACCOUNT]: 2,
+  [TOKEN_THAW_ACCOUNT]: 2,
+  [TOKEN_TRANSFER_CHECKED]: 3,
+  [TOKEN_APPROVE_CHECKED]: 3,
+  [TOKEN_MINT_TO_CHECKED]: 2,
+  [TOKEN_BURN_CHECKED]: 2,
+  [TOKEN_TRANSFER_FEE_EXTENSION]: 3,
+});
 // spl-token AuthorityType: AccountOwner = 2, CloseAccount = 3.
 const TOKEN_ACCOUNT_AUTHORITIES = [2, 3];
 const CLOSE_ACCOUNT_AUTHORITY = 3;
+const TOKEN_AUTHORITY_NAMES = Object.freeze({
+  0: 'Creating new tokens',
+  1: 'Freezing token accounts',
+  2: 'Owner of the token account',
+  3: 'Closing the token account',
+  4: 'Changing the transfer fee',
+  5: 'Withdrawing transfer fees',
+  6: 'Closing the token',
+  7: 'Changing the interest rate',
+  8: 'Moving tokens out of any account',
+  9: 'Confidential transfer settings',
+  10: 'Changing the transfer hook',
+  11: 'Confidential transfer fee settings',
+  12: 'Changing the token information',
+  13: 'Changing the token group',
+  14: 'Changing the token group member',
+  15: 'Changing the shown amounts',
+  16: 'Pausing the token',
+});
 const U64_MAX = 2n ** 64n - 1n;
+// A checked approval above either of these is far more than a site needs:
+// half of what the field holds, or a trillion whole tokens.
+const HUGE_APPROVAL_RAW = 2n ** 63n;
+const HUGE_APPROVAL_TOKENS = 10n ** 12n;
 
 // Accounts loaded from an address lookup table cannot be resolved offline.
 const LOOKUP_TABLE_ADDRESS = 'an address from a lookup table (not shown)';
@@ -166,9 +210,11 @@ const formatSol = lamports => {
 };
 
 // One instruction → {program, accounts, data}; accounts from address lookup
-// tables cannot be resolved offline and come back as null.
-const instructionsOf = tx => {
-  const keys = tx.message.staticAccountKeys.map(key => key.toBase58());
+// tables cannot be resolved offline and come back as null, unless the caller
+// read the tables and passes every account of the message (`accountKeys`).
+const instructionsOf = (tx, accountKeys) => {
+  const keys =
+    accountKeys ?? tx.message.staticAccountKeys.map(key => key.toBase58());
   return tx.message.compiledInstructions.map(ix => ({
     program: keys[ix.programIdIndex] ?? null,
     accounts: ix.accountKeyIndexes.map(index => keys[index] ?? null),
@@ -211,6 +257,27 @@ const maxNetworkFee = (tx, instructions) => {
   return signatures * LAMPORTS_PER_SIGNATURE + priority + extra;
 };
 
+// How the wallet signs a token instruction: 'own' when it is the owner or
+// authority itself, 'shared' when that is another account (an SPL multisig)
+// and the wallet is one of the signers listed behind it, null otherwise.
+const tokenRoleOf = (ix, wallet) => {
+  const at = TOKEN_AUTHORITY_INDEX[ix.data[0]];
+  if (at === undefined) {
+    return null;
+  }
+  if (ix.accounts[at] === wallet) {
+    return 'own';
+  }
+  return ix.accounts.slice(at + 1).includes(wallet) ? 'shared' : null;
+};
+
+const isFeeTransfer = ix =>
+  ix.data[0] === TOKEN_TRANSFER_FEE_EXTENSION &&
+  ix.data[1] === TRANSFER_CHECKED_WITH_FEE;
+
+const newAuthorityOf = data =>
+  data[2] === 1 ? new PublicKey(data.slice(3, 35)).toBase58() : null;
+
 const takeoverOf = (ix, wallet) => {
   if (
     ix.program === SYSTEM_PROGRAM &&
@@ -223,11 +290,10 @@ const takeoverOf = (ix, wallet) => {
   if (
     TOKEN_PROGRAMS.includes(ix.program) &&
     ix.data[0] === TOKEN_SET_AUTHORITY &&
-    ix.accounts[1] === wallet &&
+    tokenRoleOf(ix, wallet) !== null &&
     TOKEN_ACCOUNT_AUTHORITIES.includes(ix.data[1])
   ) {
-    const newAuthority =
-      ix.data[2] === 1 ? new PublicKey(ix.data.slice(3, 35)).toBase58() : null;
+    const newAuthority = newAuthorityOf(ix.data);
     // Clearing the close authority hands it back to the account owner.
     const clearsCloseAuthority =
       ix.data[1] === CLOSE_ACCOUNT_AUTHORITY && newAuthority === null;
@@ -242,20 +308,27 @@ const takeoverOf = (ix, wallet) => {
 // new accounts). Other ways SOL leaves (a program creating a token account
 // the wallet pays for) are not counted, so this is the least the transaction
 // takes from the wallet besides the fee.
+// SOL one System instruction sends from the wallet (to accounts[1]), or
+// null when it sends none.
+const systemLamportsOf = (ix, wallet) => {
+  if (ix.program !== SYSTEM_PROGRAM || ix.accounts[0] !== wallet) {
+    return null;
+  }
+  const index = readU32(ix.data, 0);
+  if (index === SYSTEM_TRANSFER || index === SYSTEM_CREATE_ACCOUNT) {
+    return readLamports(ix.data, 4);
+  }
+  if (index === SYSTEM_CREATE_ACCOUNT_WITH_SEED) {
+    return createWithSeedLamports(ix.data);
+  }
+  return null;
+};
+
 const lamportsSentBy = (instructions, wallet) =>
-  instructions.reduce((sum, ix) => {
-    if (ix.program !== SYSTEM_PROGRAM || ix.accounts[0] !== wallet) {
-      return sum;
-    }
-    const index = readU32(ix.data, 0);
-    let lamports = null;
-    if (index === SYSTEM_TRANSFER || index === SYSTEM_CREATE_ACCOUNT) {
-      lamports = readLamports(ix.data, 4);
-    } else if (index === SYSTEM_CREATE_ACCOUNT_WITH_SEED) {
-      lamports = createWithSeedLamports(ix.data);
-    }
-    return lamports === null ? sum : sum + lamports;
-  }, 0n);
+  instructions.reduce(
+    (sum, ix) => sum + (systemLamportsOf(ix, wallet) ?? 0n),
+    0n,
+  );
 
 /**
  * What the network fee check needs from one base64 transaction:
@@ -291,6 +364,206 @@ export const getSolanaTakeoverReason = (base64Tx, walletAddress) => {
     if (reason) {
       return reason;
     }
+  }
+  return null;
+};
+
+const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
+// SOL a swap may send besides the amount shown: rent for the accounts it
+// opens (about 0.002 SOL each) and a small tip.
+export const SWAP_SOL_ALLOWANCE_LAMPORTS = 10000000n;
+const TOKEN_INITIALIZE_ACCOUNT = [1, 16, 18];
+
+const associatedAccountOf = (owner, mint, tokenProgram) => {
+  try {
+    return PublicKey.findProgramAddressSync(
+      [
+        new PublicKey(owner).toBuffer(),
+        new PublicKey(tokenProgram).toBuffer(),
+        new PublicKey(mint).toBuffer(),
+      ],
+      new PublicKey(ASSOCIATED_TOKEN_PROGRAM),
+    )[0].toBase58();
+  } catch (e) {
+    return null;
+  }
+};
+
+// The owner a token InitializeAccount gives the account: an account of
+// InitializeAccount, in the data of InitializeAccount2 and 3.
+const initializedOwnerOf = ix => {
+  if (ix.data[0] === TOKEN_INITIALIZE_ACCOUNT[0]) {
+    return ix.accounts[2];
+  }
+  try {
+    return new PublicKey(ix.data.subarray(1, 33)).toBase58();
+  } catch (e) {
+    return null;
+  }
+};
+
+// The token and owner ({mint, owner}) of each account the swap can tell: the
+// wallet's associated accounts of the token being swapped, and the accounts
+// the swap itself opens (the programs check the token they are opened for).
+const knownTokenAccounts = (instructions, wallet, mint) => {
+  const accounts = new Map();
+  const remember = (account, tokenMint, owner) => {
+    if (account && tokenMint) {
+      accounts.set(account, {mint: tokenMint, owner});
+    }
+  };
+  TOKEN_PROGRAMS.forEach(program => {
+    remember(associatedAccountOf(wallet, mint, program), mint, wallet);
+  });
+  instructions.forEach(ix => {
+    if (
+      ix.program === ASSOCIATED_TOKEN_PROGRAM &&
+      [undefined, ATA_CREATE, ATA_CREATE_IDEMPOTENT].includes(ix.data[0])
+    ) {
+      remember(ix.accounts[1], ix.accounts[3], ix.accounts[2]);
+    } else if (
+      TOKEN_PROGRAMS.includes(ix.program) &&
+      TOKEN_INITIALIZE_ACCOUNT.includes(ix.data[0])
+    ) {
+      remember(ix.accounts[0], ix.accounts[1], initializedOwnerOf(ix));
+    }
+  });
+  return accounts;
+};
+
+// A token transfer: {source, mint, amount}. Plain Transfer does not name its
+// token (mint null); amount is null when the data is too short.
+const tokenTransferOf = ix => {
+  const op = ix.data[0];
+  if (op === TOKEN_TRANSFER) {
+    return {
+      source: ix.accounts[0],
+      mint: null,
+      amount: readLamports(ix.data, 1),
+    };
+  }
+  if (op === TOKEN_TRANSFER_CHECKED) {
+    return {
+      source: ix.accounts[0],
+      mint: ix.accounts[1],
+      amount: readLamports(ix.data, 1),
+    };
+  }
+  if (isFeeTransfer(ix)) {
+    return {
+      source: ix.accounts[0],
+      mint: ix.accounts[1],
+      amount: readLamports(ix.data, 2),
+    };
+  }
+  return null;
+};
+
+// What a swap may never do with what the wallet holds, one instruction at a
+// time; null when the instruction is none of it.
+const swapInstructionRefusal = (ix, wallet) => {
+  const takeover = takeoverOf(ix, wallet);
+  if (takeover) {
+    return takeover;
+  }
+  if (
+    ix.program === SYSTEM_PROGRAM &&
+    !SYSTEM_READ.includes(readU32(ix.data, 0)) &&
+    ix.accounts.includes(wallet)
+  ) {
+    return 'It has a System instruction for your wallet that the wallet cannot read.';
+  }
+  if (
+    !TOKEN_PROGRAMS.includes(ix.program) ||
+    tokenRoleOf(ix, wallet) === null
+  ) {
+    return null;
+  }
+  const op = ix.data[0];
+  if (op === TOKEN_APPROVE || op === TOKEN_APPROVE_CHECKED) {
+    return 'This request lets another address spend tokens from one of your token accounts.';
+  }
+  if (op === TOKEN_CLOSE_ACCOUNT && ix.accounts[1] !== wallet) {
+    return 'It closes one of your token accounts and sends what is in it to another address.';
+  }
+  if (op === TOKEN_BURN || op === TOKEN_BURN_CHECKED) {
+    return 'It burns tokens from one of your token accounts.';
+  }
+  return null;
+};
+
+/**
+ * In-app swaps: every transaction of one swap ([{transaction (base64),
+ * accountKeys}], accountKeys = every account of the message, lookup tables
+ * read) is checked together against what the swap screen shows: `mint` (null
+ * for SOL) and `units` (the amount in its smallest unit, a BigInt). Refused:
+ * a takeover; letting another address spend, closing a token account to
+ * another address, or burning from the wallet's token accounts; a System
+ * instruction for the wallet that cannot be read; sending more of the coin or
+ * token than shown, any other token, or SOL on a token swap beyond
+ * SWAP_SOL_ALLOWANCE_LAMPORTS. Returns the reason, or null.
+ * Not seen here: what a program moves inside its own instruction.
+ */
+export const getSolanaSwapRefusal = (legs, walletAddress, {mint, units}) => {
+  const decoded = legs.map(leg => decode(leg.transaction));
+  if (decoded.includes(null)) {
+    return 'This transaction could not be read.';
+  }
+  const instructions = decoded.flatMap((tx, i) =>
+    instructionsOf(tx, legs[i].accountKeys),
+  );
+  const swapMint = mint || WRAPPED_SOL_MINT;
+  const tokenAccounts = knownTokenAccounts(
+    instructions,
+    walletAddress,
+    swapMint,
+  );
+  let tokens = 0n;
+  for (const ix of instructions) {
+    const refusal = swapInstructionRefusal(ix, walletAddress);
+    if (refusal) {
+      return refusal;
+    }
+    const transfer =
+      TOKEN_PROGRAMS.includes(ix.program) &&
+      tokenRoleOf(ix, walletAddress) !== null
+        ? tokenTransferOf(ix)
+        : null;
+    if (transfer) {
+      const transferMint =
+        transfer.mint ?? tokenAccounts.get(transfer.source)?.mint;
+      if (transfer.amount === null || transferMint !== swapMint) {
+        return 'It sends a token other than the one shown.';
+      }
+      tokens += transfer.amount;
+    }
+  }
+  if (typeof units !== 'bigint') {
+    return 'The swap amount cannot be read.';
+  }
+  // SOL put into the wallet's own wrapped-SOL accounts can leave from there,
+  // as can wrapped SOL it already held; neither is counted twice.
+  let sent = 0n;
+  let wrapped = 0n;
+  for (const ix of instructions) {
+    const lamports = systemLamportsOf(ix, walletAddress);
+    const to = lamports === null ? null : tokenAccounts.get(ix.accounts[1]);
+    if (to?.mint === WRAPPED_SOL_MINT && to.owner === walletAddress) {
+      wrapped += lamports;
+    } else if (lamports !== null) {
+      sent += lamports;
+    }
+  }
+  const lamports = mint
+    ? sent + wrapped
+    : sent + (wrapped > tokens ? wrapped : tokens);
+  if (lamports > (mint ? 0n : units) + SWAP_SOL_ALLOWANCE_LAMPORTS) {
+    return mint
+      ? 'It also sends SOL that the swap screen does not show. Choose another provider.'
+      : 'It sends more SOL than the amount shown. Choose another provider.';
+  }
+  if (tokens > units) {
+    return 'It sends more of the token than the amount shown. Choose another provider.';
   }
   return null;
 };
@@ -403,11 +676,22 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
     }
     if (TOKEN_PROGRAMS.includes(ix.program)) {
       const op = ix.data[0];
+      const role = tokenRoleOf(ix, wallet);
+      if (role === 'shared' && (TOKEN_READ.includes(op) || isFeeTransfer(ix))) {
+        result.rows.push({
+          label: label('Acts for'),
+          value: shown(ix.accounts[TOKEN_AUTHORITY_INDEX[op]])[0],
+        });
+        raise(
+          'danger',
+          'You sign here for an account you share with others. Your signature helps to carry out what is shown.',
+        );
+      }
       if (op === TOKEN_TRANSFER || op === TOKEN_TRANSFER_CHECKED) {
         // Transfer: source, destination, owner. TransferChecked: source,
         // mint, destination, owner (+ decimals in the data).
         const checked = op === TOKEN_TRANSFER_CHECKED;
-        if (ix.accounts[checked ? 3 : 2] === wallet) {
+        if (role) {
           const amount = readU64(ix.data, 1);
           const [destination, mint] = shown(
             ix.accounts[checked ? 2 : 1],
@@ -426,17 +710,32 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
         return;
       }
       if (op === TOKEN_APPROVE || op === TOKEN_APPROVE_CHECKED) {
-        const delegate = ix.accounts[op === TOKEN_APPROVE ? 1 : 2];
-        const owner = ix.accounts[op === TOKEN_APPROVE ? 2 : 3];
-        if (owner !== wallet) {
+        // Approve: source, delegate, owner. ApproveChecked: source, mint,
+        // delegate, owner (+ decimals in the data).
+        const checked = op === TOKEN_APPROVE_CHECKED;
+        const delegate = ix.accounts[checked ? 2 : 1];
+        if (!role) {
           return;
         }
         const amount = readU64(ix.data, 1);
+        const decimals = ix.data[9] ?? 0;
+        const [source, shownDelegate, mint] = shown(
+          ix.accounts[0],
+          delegate,
+          ...(checked ? [ix.accounts[1]] : []),
+        );
         result.rows.push(
-          {label: label('Delegate'), value: shown(delegate)[0]},
+          {label: label('Token account'), value: source},
+          ...(checked ? [{label: label('Token'), value: mint}] : []),
+          {label: label('Delegate'), value: shownDelegate},
           {
             label: label('Amount'),
-            value: amount === U64_MAX ? 'Unlimited' : amount.toString(),
+            value:
+              amount === U64_MAX
+                ? 'Unlimited'
+                : checked
+                ? formatUnits(amount, decimals)
+                : `${amount} (smallest unit)`,
           },
         );
         if (amount === U64_MAX) {
@@ -444,18 +743,69 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
             'danger',
             `Gives ${delegate} unlimited access to one of your token accounts.`,
           );
+        } else if (amount > 0n && !checked) {
+          raise(
+            'danger',
+            `Lets ${delegate} spend from one of your token accounts. The wallet cannot tell which token or how much that is.`,
+          );
+        } else if (
+          amount >= HUGE_APPROVAL_RAW ||
+          amount >= HUGE_APPROVAL_TOKENS * 10n ** BigInt(decimals)
+        ) {
+          raise(
+            'danger',
+            `Lets ${delegate} spend a very large amount from one of your token accounts.`,
+          );
         } else if (amount > 0n) {
           raise(
             'warn',
             `Lets ${delegate} spend this amount from one of your token accounts.`,
           );
         }
-      } else if (op === TOKEN_SET_AUTHORITY && ix.accounts[1] === wallet) {
-        raise(
-          'warn',
-          'Changes an authority you hold on a token mint or account.',
+      } else if (op === TOKEN_SET_AUTHORITY && role) {
+        // SetAuthority: mint or token account, current authority.
+        const right = ix.data[1];
+        const newAuthority = newAuthorityOf(ix.data);
+        result.rows.push(
+          {
+            label: label('Changes who may'),
+            value: TOKEN_AUTHORITY_NAMES[right] ?? `Right #${right}`,
+          },
+          {
+            label: label(
+              TOKEN_ACCOUNT_AUTHORITIES.includes(right)
+                ? 'Token account'
+                : 'Token',
+            ),
+            value: shown(ix.accounts[0])[0],
+          },
+          {
+            label: label('New holder'),
+            value:
+              newAuthority ??
+              (right === CLOSE_ACCOUNT_AUTHORITY
+                ? 'The owner of the token account'
+                : 'Nobody, for good'),
+          },
         );
-      } else if (op === TOKEN_CLOSE_ACCOUNT && ix.accounts[2] === wallet) {
+        if (TOKEN_ACCOUNT_AUTHORITIES.includes(right)) {
+          // Handing it to someone else is refused above.
+          raise('warn', 'Changes a right on one of your token accounts.');
+        } else if (newAuthority === null) {
+          // Usual when a token is launched: nobody else gets the right.
+          raise(
+            'warn',
+            'Removes a right you hold on a token. It cannot be brought back.',
+          );
+        } else if (newAuthority !== wallet) {
+          raise(
+            'danger',
+            `Gives a right you hold on a token to ${newAuthority}. You lose it.`,
+          );
+        } else {
+          raise('warn', 'Changes a right you hold on a token.');
+        }
+      } else if (op === TOKEN_CLOSE_ACCOUNT && role) {
         // CloseAccount: account, destination, owner. The account's SOL (all
         // of it for wrapped SOL) goes to the destination.
         const [account, destination] = shown(ix.accounts[0], ix.accounts[1]);
@@ -469,10 +819,7 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
             'Closes one of your token accounts and sends the SOL it holds to another address.',
           );
         }
-      } else if (
-        (op === TOKEN_BURN || op === TOKEN_BURN_CHECKED) &&
-        ix.accounts[2] === wallet
-      ) {
+      } else if ((op === TOKEN_BURN || op === TOKEN_BURN_CHECKED) && role) {
         // Burn / BurnChecked: account, mint, owner (+ decimals in the data).
         const amount = readU64(ix.data, 1);
         const [account, mint] = shown(ix.accounts[0], ix.accounts[1]);
@@ -487,13 +834,10 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
               : `${amount} (smallest unit) from token account ${account}`,
         });
         raise('warn', 'Destroys tokens from one of your token accounts.');
-      } else if (
-        op === TOKEN_TRANSFER_FEE_EXTENSION &&
-        ix.data[1] === TRANSFER_CHECKED_WITH_FEE
-      ) {
+      } else if (isFeeTransfer(ix)) {
         // TransferCheckedWithFee: source, mint, destination, owner; data is
         // amount (u64), decimals (u8), fee (u64) after the two index bytes.
-        if (ix.accounts[3] === wallet) {
+        if (role) {
           const complete = ix.data.length >= 19;
           const decimals = ix.data[10] ?? 0;
           const [destination, mint] = shown(ix.accounts[2], ix.accounts[1]);
@@ -520,7 +864,7 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
         }
       } else if (
         (op === TOKEN_MINT_TO || op === TOKEN_MINT_TO_CHECKED) &&
-        ix.accounts[2] === wallet
+        role
       ) {
         // MintTo / MintToChecked: mint, destination account, mint authority.
         const [mint, account] = shown(ix.accounts[0], ix.accounts[1]);
@@ -534,7 +878,7 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
         raise('warn', 'Creates new tokens of a mint you control.');
       } else if (
         (op === TOKEN_FREEZE_ACCOUNT || op === TOKEN_THAW_ACCOUNT) &&
-        ix.accounts[2] === wallet
+        role
       ) {
         // FreezeAccount / ThawAccount: account, mint, freeze authority.
         const [account] = shown(ix.accounts[0]);

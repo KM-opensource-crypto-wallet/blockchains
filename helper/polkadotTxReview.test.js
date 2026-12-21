@@ -116,6 +116,35 @@ describe('reviewPolkadotTransaction', () => {
     expect(row(r, 'Tip')).toBe('1 DOT');
   });
 
+  it("grades a tip in the chain's own unit", () => {
+    const tipped = (tip, decoded = transfer()) =>
+      reviewPolkadotTransaction(request({tip}), decoded);
+    expect(tipped('1000000000').level).toBe('none');
+    expect(tipped('1000000001').level).toBe('warn');
+    expect(tipped('10000000000').level).toBe('warn');
+    expect(tipped('10000000001').level).toBe('danger');
+    expect(tipped('10000000001').reasons.join(' ')).toMatch(/tip/);
+    const kusama = {
+      ...transfer(),
+      args: [DEST, '15000000000000'],
+      decimals: 12,
+      symbol: 'KSM',
+    };
+    expect(tipped('10000000001', kusama).level).toBe('none');
+    expect(tipped('200000000000', kusama).level).toBe('warn');
+    expect(tipped('1000000000001', kusama).level).toBe('danger');
+  });
+
+  it('warns when the tip is more than the amount sent', () => {
+    const small = {...transfer(), args: [DEST, '500000000']};
+    const r = reviewPolkadotTransaction(request({tip: '600000000'}), small);
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/more than the amount/);
+    expect(
+      reviewPolkadotTransaction(request({tip: '500000000'}), small).level,
+    ).toBe('none');
+  });
+
   it('marks a request it cannot read as danger', () => {
     for (const data of [undefined, {}, {transactionPayload: {method: 7}}]) {
       expect(reviewPolkadotTransaction(data, transfer()).level).toBe('danger');

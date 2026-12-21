@@ -7,6 +7,7 @@ import {
   parseBalance,
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
+import {requireShownSpender} from 'dok-wallet-blockchain-networks/helper/approvalSpender';
 import {applyApproveGasPrice} from 'dok-wallet-blockchain-networks/helper/approveFees';
 import {
   selectCurrentCoin,
@@ -64,6 +65,8 @@ export const fetchStakingAllowance = createAsyncThunk(
       isApproved: result.isApproved,
       needsReset: result.needsReset,
       decimal: currentCoin?.decimal,
+      // Shown on the approval sheet; executeApprove approves only this.
+      spender: stakingProviderAddress,
     };
   },
 );
@@ -275,6 +278,7 @@ export const executeApprove = createAsyncThunk(
           contractAddress: currentCoin?.contractAddress,
           stakingProviderName: payload.stakingProviderName,
         });
+      requireShownSpender(allowanceData?.spender, stakingProviderAddress);
 
       const {confirmTransaction} = await chain.approve({
         from: currentCoin?.address,

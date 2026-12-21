@@ -10,6 +10,8 @@ import {
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
+import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
+import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
 import {toCashAddress} from 'bchaddrjs';
 
 const chainDetails = {
@@ -185,6 +187,10 @@ export const DogecoinOrLitecoinChain = chain_name => {
         }
       } catch (e) {
         console.error(`Error in send ${chain_name} transaction`, e);
+        // A refusal written for the user; any other error ends in no hash.
+        if (e?.userTitle) {
+          throw e;
+        }
       }
     },
     waitForConfirmation: async ({transaction}) => {
@@ -282,7 +288,20 @@ const buildUTXO = async ({
       transactionData: fetchTransactionData,
       address: changeAddress,
     });
-    const inputData = resp?.data;
+    // Every coin with the value its own transaction proves. Only Litecoin has
+    // segwit coins here; the others always come with their transaction.
+    const inputData = await provePrevouts({
+      requested: fetchTransactionData,
+      rows: resp?.data,
+      fetchRawTx:
+        chain_name === 'litecoin'
+          ? async txid =>
+              (
+                await Mempool.fetchTransactionHex({chain: 'ltc', txid})
+              )?.data
+          : null,
+      isEstimate: isGenerateFee,
+    });
     const isBitcoincash = chain_name === 'bitcoin_cash';
     let extraInput = {};
     if (isBitcoincash) {

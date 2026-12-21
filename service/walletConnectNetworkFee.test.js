@@ -4,7 +4,10 @@
  * Solana, a Bitcoin payment). Never throws, never waits more than 8 s.
  */
 const mockTron = {estimateWalletConnectFee: jest.fn()};
-const mockEvm = {estimateWalletConnectFee: jest.fn()};
+const mockEvm = {
+  estimateWalletConnectFee: jest.fn(),
+  estimateWalletConnectBatchFee: jest.fn(),
+};
 const mockSolana = {estimateWalletConnectFee: jest.fn()};
 const mockBitcoin = {estimateWalletConnectFee: jest.fn()};
 
@@ -70,7 +73,7 @@ describe('fetchWalletConnectNetworkFee', () => {
   });
 
   it('has nothing to read for other methods', async () => {
-    for (const method of ['personal_sign', 'wallet_sendCalls']) {
+    for (const method of ['personal_sign', 'eth_signTypedData_v4']) {
       await expect(
         fetchWalletConnectNetworkFee({
           requestId: 7,
@@ -142,6 +145,48 @@ describe('fetchWalletConnectNetworkFee', () => {
           evmTx: null,
         }),
       ).resolves.toEqual({requestId: 7, state: 'unavailable', fee: null});
+    });
+  });
+
+  // One execute() the wallet sends to its own account.
+  it('reads the figures of a wallet_sendCalls batch', async () => {
+    const evmBatch = {
+      from: '0x2222',
+      chainId: 8453,
+      calls: [{to: '0x1111', value: '0x5', data: '0x'}],
+    };
+    const batchFee = {
+      gasNeeded: '90000',
+      gasPrice: '30000000000',
+      balanceWei: '1',
+      signer: {gasLimit: '190000', gasPrice: '30000000000'},
+    };
+    const fetchBatch = batch =>
+      fetchWalletConnectNetworkFee({
+        requestId: 7,
+        method: 'wallet_sendCalls',
+        chainName: 'base',
+        evmBatch: batch,
+      });
+    mockEvm.estimateWalletConnectBatchFee.mockResolvedValue(batchFee);
+    await expect(fetchBatch(evmBatch)).resolves.toEqual({
+      requestId: 7,
+      state: 'ready',
+      fee: batchFee,
+    });
+    expect(mockEvm.estimateWalletConnectBatchFee).toHaveBeenCalledWith({
+      batch: evmBatch,
+    });
+    expect(logger.info).toHaveBeenCalledWith(
+      'walletconnect.network_fee',
+      expect.objectContaining({method: 'wallet_sendCalls', problem: 'balance'}),
+    );
+    mockEvm.estimateWalletConnectBatchFee.mockResolvedValue(null);
+    await expect(fetchBatch(evmBatch)).resolves.toMatchObject({
+      state: 'failed',
+    });
+    await expect(fetchBatch(null)).resolves.toMatchObject({
+      state: 'unavailable',
     });
   });
 

@@ -9,6 +9,7 @@ import ECPairFactory from 'ecpair';
 import ecc from '@bitcoinerlab/secp256k1';
 import * as bitcoin from 'bitcoinjs-lib';
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
+import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
 import {DogecoinOrLitecoinChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/DogecoinOrLitecoinChain';
 
 // The network is defined inside the factory: the chain module reads it while
@@ -45,6 +46,10 @@ jest.mock(
     },
   }),
 );
+
+jest.mock('dok-wallet-blockchain-networks/service/bitcoinFork/mempool', () => ({
+  Mempool: {fetchTransactionHex: jest.fn(async () => ({data: undefined}))},
+}));
 
 const {
   config: {LITECOIN_NETWORK_STRING: mockLitecoin},
@@ -109,11 +114,69 @@ describe('DogecoinOrLitecoinChain send fee', () => {
   it('does not send when the inputs would pay more in fees than shown', async () => {
     // Listed as 0.02 LTC, really 0.5 LTC: the difference would become fee.
     withCoin(2000000, 50000000);
-    await expect(send()).resolves.toBeUndefined();
+    await expect(send()).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+      message: expect.stringMatching(/does not match the blockchain/),
+    });
     expect(BitcoinFork.createTransaction).not.toHaveBeenCalled();
-    expect(console.error.mock.calls.flat().join(' ')).toMatch(
-      /higher fee than shown/,
-    );
+  });
+
+  it("does not send when the coin's own transaction says another value", async () => {
+    // Every answer says 0.02 LTC; the transaction itself says 0.5 LTC.
+    const previous = new bitcoin.Transaction();
+    // eslint-disable-next-line no-undef
+    previous.addInput(Buffer.alloc(32, 1), 0);
+    previous.addOutput(wallet.output, 50000000);
+    const txid = previous.getId();
+    const coin = {txid, vout: 0, value: 2000000};
+    BitcoinFork.getUTXO.mockResolvedValue([{...coin, hash: txid}]);
+    BitcoinFork.fetchTransactionDetails.mockResolvedValue({
+      data: [{...coin, scriptpubkey: wallet.output.toString('hex')}],
+    });
+    Mempool.fetchTransactionHex.mockResolvedValue({data: previous.toHex()});
+    await expect(send()).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+    });
+    expect(BitcoinFork.createTransaction).not.toHaveBeenCalled();
+    expect(Mempool.fetchTransactionHex).toHaveBeenCalledWith({
+      chain: 'ltc',
+      txid,
+    });
+  });
+
+  it('estimates and sends when two coins come from one transaction', async () => {
+    const previous = new bitcoin.Transaction();
+    // eslint-disable-next-line no-undef
+    previous.addInput(Buffer.alloc(32, 1), 0);
+    previous.addOutput(wallet.output, 600000);
+    previous.addOutput(wallet.output, 700000);
+    const txid = previous.getId();
+    BitcoinFork.getUTXO.mockResolvedValue([
+      {hash: txid, vout: 0, value: 600000},
+      {hash: txid, vout: 1, value: 700000},
+    ]);
+    // The server answers once per transaction.
+    BitcoinFork.fetchTransactionDetails.mockResolvedValue({
+      data: [
+        {
+          txid,
+          vout: 0,
+          value: 600000,
+          scriptpubkey: wallet.output.toString('hex'),
+        },
+      ],
+    });
+    BitcoinFork.getTransactionFees = jest.fn(async () => 10);
+    Mempool.fetchTransactionHex.mockResolvedValue({data: previous.toHex()});
+    const estimate = await DogecoinOrLitecoinChain('litecoin').getEstimateFee({
+      toAddress: recipient,
+      fromAddress: wallet.address,
+      amount: '0.01',
+      privateKey: key.toWIF(),
+    });
+    expect(Number(estimate.estimateGas)).toBeGreaterThan(0);
+    const tx = bitcoin.Transaction.fromHex(await send());
+    expect(tx.ins).toHaveLength(2);
   });
 
   it('still estimates the size of a transaction when no fee is set yet', async () => {

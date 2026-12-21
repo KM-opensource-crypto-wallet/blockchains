@@ -5,11 +5,15 @@
  *
  *   Change   = {asset: {type, contract, tokenId?, decimals?}, delta}
  *   SimResult = {status: 'success'|'reverted'|'unreadable', error,
- *                changes: Change[], failed?: number[]}
+ *                changes: Change[], failed?: number[], lossesOnly?: true}
  *
  * `failed`: which of several transactions (from 1) failed, when others did
  * not. `changes` are then those of the others: one that always fails must not
  * hide what the rest take.
+ *
+ * `lossesOnly`: several Solana transactions, which the site can send one by
+ * one. `changes` then add up what each of them takes from the account; what
+ * one brings in is never netted against what another takes.
  *
  * 'unreadable': the answer, or one of its events, could not be read. Never
  * reported as "nothing moved": an event a contract makes up must not hide the
@@ -290,19 +294,23 @@ const STAKED_SOL = {type: 'stake', contract: null, decimals: 9};
  * given to a program, is its whole balance leaving. SOL in a stake account
  * counts (as an asset of its own) while the account may withdraw it. The
  * network fee is added back when the account paid it (the fee card shows it).
+ * With several transactions only what each one takes is added up
+ * (`lossesOnly`): the site can send any of them on its own.
  */
 export const parseSolanaSimulation = (items, {account} = {}) => {
   try {
     if (!Array.isArray(items)) {
       return unreadable();
     }
-    const tally = createTally();
+    const lossesOnly = items.length > 1;
+    const total = createTally();
     const failed = [];
     for (const [index, item] of items.entries()) {
       if (item?.err) {
         failed.push(index + 1);
         continue;
       }
+      const tally = lossesOnly ? createTally() : total;
       const addresses = Array.isArray(item?.addresses) ? item.addresses : [];
       const pre = Array.isArray(item?.pre) ? item.pre : [];
       const post = Array.isArray(item?.post) ? item.post : [];
@@ -350,13 +358,22 @@ export const parseSolanaSimulation = (items, {account} = {}) => {
       if (item?.feeLamports != null && item.feePayer === account) {
         tally.add({type: 'native', contract: null}, toBigInt(item.feeLamports));
       }
+      if (lossesOnly) {
+        tally
+          .changes()
+          .filter(change => change.delta.startsWith('-'))
+          .forEach(change => total.add(change.asset, BigInt(change.delta)));
+      }
     }
     if (failed.length && failed.length === items.length) {
       const {err} = items[0];
       return reverted(typeof err === 'string' ? err : JSON.stringify(err));
     }
-    const result = success(tally.changes());
-    return failed.length ? {...result, failed} : result;
+    return {
+      ...success(total.changes()),
+      ...(failed.length ? {failed} : {}),
+      ...(lossesOnly ? {lossesOnly} : {}),
+    };
   } catch (e) {
     return unreadable();
   }

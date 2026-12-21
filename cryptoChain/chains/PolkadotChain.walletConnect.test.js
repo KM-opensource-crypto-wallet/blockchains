@@ -260,7 +260,7 @@ describe('sendRawTransaction: refuses a payload for another network', () => {
     ).resolves.toEqual({id: 1, signature: '0xsig'});
     expect(proxyApi.registry.createType).toHaveBeenCalledWith(
       'ExtrinsicPayload',
-      signTypeData.transactionPayload,
+      {...signTypeData.transactionPayload, tip: '0'},
       {version: 4},
     );
     expect(proxyApi.sign).toHaveBeenCalledTimes(1);

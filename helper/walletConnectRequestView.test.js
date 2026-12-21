@@ -9,8 +9,10 @@ import {ethers} from 'ethers';
 import {
   buildWalletConnectRequestView,
   getWalletConnectNetworkFeeGate,
+  getWalletConnectWarningKey,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectRequestView';
 import {
+  getKnownTokenContracts,
   reviewEvmWalletConnectTx,
   reviewWalletSendCalls,
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
@@ -23,6 +25,9 @@ const CHAIN = 'eip155:56';
 // A site can make a preview fail on purpose, so it is never stated as certain.
 const REVERTED_NOTE =
   'This transaction fails in the preview, but it could still go through when it is sent. You pay the network fee either way.';
+// The site can send any of several transactions on its own.
+const SEPARATE_TRANSACTIONS_NOTE =
+  'Each transaction can be sent on its own, so this adds up what each one takes from this wallet and leaves out what comes in.';
 const FROM = '0x8894E0a0c962CB723c1976a4421c95949bE2D4E3';
 const TO = '0x2222222222222222222222222222222222222222';
 const SPENDER = '0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af';
@@ -84,7 +89,10 @@ const base = {
 const txView = (params, extra = {}) => {
   const evmReview = reviewEvmWalletConnectTx(
     {from: FROM, gas: '0x5208', ...params},
-    {chainId: CHAIN},
+    {
+      chainId: CHAIN,
+      knownTokens: getKnownTokenContracts(coins, nativeCoin.chain_name),
+    },
   );
   return buildWalletConnectRequestView({
     ...base,
@@ -152,6 +160,30 @@ describe('title', () => {
     ['unknown call', {to: TO, data: '0x3593564c00'}, 'Transaction'],
   ])('names a %s', (_name, params, title) => {
     expect(txView(params).title).toBe(title);
+  });
+
+  it("shows a swap order's amounts in whole units for our own tokens only", () => {
+    const message = {
+      maker: FROM,
+      makerAsset: USDT,
+      takerAsset: FAKE,
+      makingAmount: (5n * 10n ** 18n).toString(),
+      takingAmount: '700',
+    };
+    const view = typedView(
+      JSON.stringify({
+        types: {
+          EIP712Domain: [],
+          Order: Object.keys(message).map(name => ({name, type: 'string'})),
+        },
+        primaryType: 'Order',
+        domain: {chainId: 56},
+        message,
+      }),
+    );
+    expect(view.title).toBe('Sign order');
+    expect(find(view.details.first, 'You give').value).toBe('5 USDT');
+    expect(find(view.details.first, 'You get').value).toBe(`700 of ${FAKE}`);
   });
 
   it('names typed data, messages and batches', () => {
@@ -285,8 +317,47 @@ describe('details', () => {
       verified: false,
       icon: null,
     });
-    expect(find(view.details.first, 'Amount').value).toBe('123 (raw)');
+    // ERC-721 transfer: the number can be the ID of an NFT.
+    expect(find(view.details.first, 'Amount / Token ID').value).toBe('123');
     expect(find(view.details.first, 'Your balance')).toBeUndefined();
+    expect(view.warning.level).toBe('warn');
+    expect(view.warning.reasons.join(' ')).toMatch(/ID of an NFT/);
+  });
+
+  it('never shows a zero approval of an unknown contract as a removal', () => {
+    const view = txView({
+      to: FAKE,
+      data: erc20.encodeFunctionData('approve', [SPENDER, 0n]),
+    });
+    expect(view.title).toBe('Approve');
+    expect(find(view.details.first, 'Amount / Token ID').value).toBe('0');
+    expect(view.warning.level).toBe('warn');
+  });
+
+  it("opens up a batch on the wallet's own account", () => {
+    const batch = new ethers.Interface([
+      'function execute((address to, uint256 value, bytes data)[] calls)',
+    ]);
+    const view = txView({
+      to: FROM,
+      data: batch.encodeFunctionData('execute', [
+        [
+          [TO, 10n ** 18n, '0x'],
+          [
+            USDT,
+            0n,
+            erc20.encodeFunctionData('transfer', [TO, 5n * 10n ** 18n]),
+          ],
+        ],
+      ]),
+    });
+    expect(view.title).toBe('Batch transaction');
+    expect(view.warning.level).toBe('danger');
+    expect(view.calls.map(call => call.title)).toEqual(['Call 1', 'Call 2']);
+    expect(find(view.calls[0].details.first, 'Amount').value).toBe('1 BNB');
+    expect(find(view.calls[1].details.first, 'Amount').value).toBe('5 USDT');
+    // Before the preview answers, Assets lists what the calls send.
+    expect(view.assets.items).toHaveLength(2);
   });
 
   it('shows an NFT transfer with its receiver and id up front', () => {
@@ -337,6 +408,36 @@ describe('details', () => {
       'Network',
     ]);
     expect(find(view.details.first, 'Amount / Token ID').value).toBe('42');
+  });
+
+  it('shows a token moved with transferFrom in whole units', () => {
+    const token = new ethers.Interface([
+      'function transferFrom(address from, address to, uint256 value)',
+    ]);
+    const view = txView({
+      to: USDT,
+      data: token.encodeFunctionData('transferFrom', [
+        FROM,
+        TO,
+        1500000000000000000n,
+      ]),
+    });
+    expect(find(view.details.first, 'Amount').value).toBe('1.5 USDT');
+  });
+
+  it.each([
+    ['transferFrom', [FROM, TO, 2n ** 200n + 1n]],
+    ['transfer', [TO, 2n ** 200n + 1n]],
+  ])('shows the full number of a large %s, never "Unlimited"', (name, args) => {
+    const nft = new ethers.Interface([
+      'function transferFrom(address from, address to, uint256 tokenId)',
+      'function transfer(address to, uint256 tokenId)',
+    ]);
+    const view = txView({to: FAKE, data: nft.encodeFunctionData(name, args)});
+    expect(find(view.details.first, 'Amount / Token ID')).toMatchObject({
+      value: String(2n ** 200n + 1n),
+      danger: false,
+    });
   });
 
   it('shows the id and amount of an ERC-1155 transfer', () => {
@@ -1508,6 +1609,7 @@ describe('Tron network fee', () => {
     expect(gate({requestId: 7, state: 'failed', fee: null})).toEqual({
       pending: false,
       blocked: false,
+      warning: expect.stringContaining('could not be worked out'),
     });
     expect(
       getWalletConnectNetworkFeeGate({
@@ -1662,6 +1764,89 @@ describe('EVM network fee', () => {
       problem: null,
     });
     expect(gateOf(answer(legacy, 8))).toEqual({pending: true, blocked: false});
+  });
+});
+
+// wallet_sendCalls is one execute() the wallet sends to its own account,
+// priced with the gas limit and price the batch signer sets; the balance must
+// cover the calls' values and the fee.
+describe('wallet_sendCalls network fee', () => {
+  const GWEI = 1000000000n;
+  const BNB = 10n ** 18n;
+  const oneBnb = {to: TO, value: '0x' + BNB.toString(16)};
+  const batchReview = reviewWalletSendCalls(
+    {from: FROM, chainId: '0x38', calls: [oneBnb, oneBnb]},
+    {chainId: CHAIN, account: FROM},
+  );
+  const fee = {
+    gasNeeded: '100000',
+    gasPrice: String(3n * GWEI),
+    balanceWei: String(3n * BNB),
+    signer: {gasLimit: '200000', gasPrice: String(3n * GWEI)},
+  };
+  const input = networkFee => ({
+    ...base,
+    method: 'wallet_sendCalls',
+    batchReview,
+    networkFee,
+  });
+  const answer = (changes = {}) => ({
+    requestId: 7,
+    state: 'ready',
+    fee: {...fee, ...changes},
+  });
+  const viewOf = networkFee => buildWalletConnectRequestView(input(networkFee));
+  const gateOf = networkFee =>
+    getWalletConnectNetworkFeeGate(input(networkFee));
+
+  it('shows the fee of the one batch transaction', () => {
+    const view = viewOf(answer());
+    expect(view.networkFee).toEqual({
+      state: 'ready',
+      native: '0.0003',
+      note: 'Up to 0.0006 BNB',
+      problem: null,
+    });
+    expect(view.canEditFees).toBe(false);
+    expect(gateOf(answer())).toEqual({pending: false, blocked: false});
+  });
+
+  it('blocks a wallet that cannot pay the calls and the fee', () => {
+    const low = answer({balanceWei: String(2n * BNB)});
+    const view = viewOf(low);
+    expect(view.networkFee.problem).toBe('balance');
+    expect(view.warning.reasons).toContain(
+      'Not enough BNB: this transaction needs up to 2.0006 BNB with its network fee, and this wallet has 2 BNB.',
+    );
+    expect(gateOf(low)).toEqual({pending: false, blocked: true});
+  });
+
+  it('warns when the batch uses far more gas than most transactions', () => {
+    const view = viewOf(
+      answer({
+        gasNeeded: '2500000',
+        signer: {...fee.signer, gasLimit: '2600000'},
+      }),
+    );
+    expect(view.warning).toEqual({
+      level: 'warn',
+      reasons: [
+        'This batch uses about 2,500,000 gas, far more than most transactions need. You pay for the gas used.',
+      ],
+    });
+  });
+
+  it('waits for the answer, and blocks nothing when there is none', () => {
+    expect(viewOf(undefined).networkFee.state).toBe('loading');
+    expect(gateOf(undefined)).toEqual({pending: true, blocked: false});
+    const failed = {requestId: 7, state: 'failed', fee: null};
+    expect(viewOf(failed).networkFee).toEqual({
+      state: 'failed',
+      native: null,
+      note: 'Could not be worked out',
+      problem: null,
+    });
+    expect(gateOf(failed)).toEqual({pending: false, blocked: false});
   });
 });
 
@@ -1848,7 +2033,7 @@ describe('network fee of a request that is only signed', () => {
 
   it('asks for the tick instead of blocking when the balance is too low', () => {
     const short = ready({...sol, problem: 'balance'});
-    expect(gateOf('solana_signTransaction', short)).toEqual({
+    expect(gateOf('solana_signTransaction', short)).toMatchObject({
       pending: false,
       blocked: false,
       needsAcknowledgement: true,
@@ -2015,6 +2200,24 @@ describe('a preview that fails', () => {
     );
   });
 
+  it('says that several Solana transactions are added up without what comes in', () => {
+    const out = {
+      status: 'success',
+      error: null,
+      changes: [
+        {asset: {type: 'native', contract: null}, delta: '-50000000000'},
+      ],
+      lossesOnly: true,
+    };
+    expect(solanaView(out).assets.note).toBe(SEPARATE_TRANSACTIONS_NOTE);
+    expect(solanaView({...out, failed: [2]}).assets.note).toBe(
+      `Transaction 2 fails in the preview, but it could still go through when it is sent. ${SEPARATE_TRANSACTIONS_NOTE}`,
+    );
+    expect(solanaView({...out, changes: []}).assets.note).toBe(
+      'Nothing leaves this wallet in these transactions. Approvals and permission changes are not shown here.',
+    );
+  });
+
   it('names staked SOL apart from the SOL in the wallet', () => {
     const view = solanaView({
       status: 'success',
@@ -2033,5 +2236,89 @@ describe('a preview that fails', () => {
       fiat: '$700.00',
       verified: true,
     });
+  });
+});
+
+describe('typed data without a domain or message', () => {
+  it.each([
+    ['Permit', {domain: null}],
+    ['TransferWithAuthorization', {domain: null}],
+    ['PermitSingle', {message: null}],
+  ])('still builds the screen for %s', (primaryType, missing) => {
+    const signTypeData = JSON.stringify({
+      types: {EIP712Domain: [], [primaryType]: []},
+      primaryType,
+      domain: {},
+      message: {},
+      ...missing,
+    });
+    expect(() => typedView(signTypeData)).not.toThrow();
+  });
+});
+
+describe('getWalletConnectWarningKey', () => {
+  const one = {requestReview: {reasons: ['Could not check the fee.']}};
+  it('stays the same while the warning does', () => {
+    expect(getWalletConnectWarningKey(one)).toBe(
+      getWalletConnectWarningKey({
+        requestReview: {reasons: [...one.requestReview.reasons], rows: [1]},
+      }),
+    );
+  });
+
+  it.each([
+    ['another reason', {requestReview: {reasons: ['It charges a fee.']}}],
+    [
+      'a Tron fee that could not be worked out',
+      {
+        ...one,
+        networkFeeGate: getWalletConnectNetworkFeeGate({
+          method: 'tron_signTransaction',
+          requestId: 1,
+          networkFee: {requestId: 1, state: 'unavailable'},
+        }),
+      },
+    ],
+    [
+      'a warning of the fee check',
+      {...one, evmReview: {risk: {reasons: ['x']}}},
+    ],
+    [
+      'a warning of a call in a batch',
+      {...one, batchReview: {calls: [{risk: {reasons: ['x']}}]}},
+    ],
+    [
+      'a balance that is too low',
+      {...one, networkFeeGate: {needsAcknowledgement: true}},
+    ],
+  ])('changes with %s', (_name, next) => {
+    expect(getWalletConnectWarningKey(next)).not.toBe(
+      getWalletConnectWarningKey(one),
+    );
+  });
+  it('changes when the amounts of a too-low balance change', () => {
+    const keyOf = fee =>
+      getWalletConnectWarningKey({
+        ...one,
+        networkFeeGate: getWalletConnectNetworkFeeGate({
+          method: 'solana_signTransaction',
+          requestId: 1,
+          networkFee: {requestId: 1, state: 'ready', fee},
+        }),
+      });
+    const short = {
+      feeLamports: '5200',
+      sendsLamports: '0',
+      totalLamports: '5200',
+      balanceLamports: '4000',
+      paidBySite: false,
+      problem: 'balance',
+    };
+    expect(keyOf(short)).toBe(keyOf({...short}));
+    expect(keyOf({...short, totalLamports: '9200'})).not.toBe(keyOf(short));
+    // The warning shows the total and the balance only.
+    expect(keyOf({...short, feeLamports: '200', sendsLamports: '5000'})).toBe(
+      keyOf(short),
+    );
   });
 });

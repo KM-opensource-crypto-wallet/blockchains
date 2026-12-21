@@ -6,10 +6,12 @@
  */
 import {
   getTronHiddenCallReason,
+  getTronOldFreezeReason,
   getTronTakeoverReason,
   readTronAmount,
   readTronCallData,
   reviewTronTransaction,
+  toTronAddress,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 
 const OWNER_HEX = '41' + '11'.repeat(20);
@@ -46,12 +48,47 @@ describe('reviewTronTransaction TRC-10 attached to a contract call', () => {
 });
 
 describe('reviewTronTransaction', () => {
+  it('shows the account and the permission, and refuses another account', () => {
+    const t = tx('TransferContract', {
+      owner_address: OWNER_HEX,
+      to_address: OTHER_HEX,
+      amount: 1000000,
+    });
+    t.raw_data.contract[0].Permission_id = 2;
+    const owner = toTronAddress(OWNER_HEX);
+    const mine = reviewTronTransaction(t, owner);
+    expect(mine.blocked).toBe(false);
+    expect(mine.level).toBe('none');
+    expect(row(mine, 'Account')).toBe(owner);
+    expect(row(mine, 'Signs with permission')).toBe('#2');
+
+    const other = reviewTronTransaction(t, toTronAddress(OTHER_HEX));
+    expect(other.blocked).toBe(true);
+    expect(other.reasons[0]).toContain(owner);
+  });
+
   it('blocks AccountPermissionUpdate', () => {
     const t = tx('AccountPermissionUpdateContract', {owner_address: OWNER_HEX});
     const review = reviewTronTransaction(t);
     expect(review.blocked).toBe(true);
     expect(review.level).toBe('danger');
     expect(getTronTakeoverReason(t)).toMatch(/controls your Tron account/);
+  });
+
+  it('blocks the old freeze Tron closed, not its unfreeze', () => {
+    const t = tx('FreezeBalanceContract', {
+      owner_address: OWNER_HEX,
+      frozen_balance: 5000000,
+      frozen_duration: 3,
+    });
+    const review = reviewTronTransaction(t);
+    expect(review.blocked).toBe(true);
+    expect(review.level).toBe('danger');
+    expect(getTronOldFreezeReason(t)).toMatch(/no longer accepts/);
+
+    const unfreeze = tx('UnfreezeBalanceContract', {owner_address: OWNER_HEX});
+    expect(reviewTronTransaction(unfreeze).blocked).toBe(false);
+    expect(getTronOldFreezeReason(undefined)).toBeNull();
   });
 
   it('shows a TRX transfer without a warning', () => {

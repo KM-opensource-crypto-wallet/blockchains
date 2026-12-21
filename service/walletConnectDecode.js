@@ -1,12 +1,48 @@
 /*
  * What the WalletConnect review screen can only learn over the network: for
  * polkadot_signTransaction, the call inside the payload decoded with the
- * chain's metadata. Read-only and time-limited; the result only feeds
+ * chain's metadata; for hedera_signAndExecuteTransaction, the fees the moved
+ * tokens charge ({tokenFees: {[tokenId]: fees}}, a token that could not be
+ * read is left out). Read-only and time-limited; the result only feeds
  * reviewWalletConnectRequest ({decoded}), never the request that is signed.
  */
 
+const decodePolkadot = signTypeData => {
+  const {
+    PolkadotChain,
+  } = require('dok-wallet-blockchain-networks/cryptoChain/chains/PolkadotChain');
+  return PolkadotChain().describeWalletConnectCall({signTypeData});
+};
+
+const readHederaTokenFees = async signTypeData => {
+  const {
+    getHederaMovedTokens,
+  } = require('dok-wallet-blockchain-networks/helper/hederaWalletConnect');
+  const tokenIds = getHederaMovedTokens(signTypeData);
+  if (!tokenIds.length) {
+    return null;
+  }
+  const {HEDERA} = require('dok-wallet-blockchain-networks/service/Hedera');
+  const tokenFees = {};
+  await Promise.all(
+    tokenIds.map(async tokenId => {
+      try {
+        tokenFees[tokenId] = await HEDERA.getTokenFees(tokenId);
+      } catch (e) {
+        console.warn('token fees not available', e?.message);
+      }
+    }),
+  );
+  return {tokenFees};
+};
+
+const DECODERS = {
+  polkadot_signTransaction: decodePolkadot,
+  hedera_signAndExecuteTransaction: readHederaTokenFees,
+};
+
 // Methods whose review improves with a decode fetched here.
-export const WALLET_CONNECT_DECODED_METHODS = ['polkadot_signTransaction'];
+export const WALLET_CONNECT_DECODED_METHODS = Object.keys(DECODERS);
 export const WALLET_CONNECT_DECODE_TIMEOUT_MS = 8000;
 
 /**
@@ -22,14 +58,11 @@ export const fetchWalletConnectDecodedRequest = async ({
   }
   let timer;
   try {
-    const {
-      PolkadotChain,
-    } = require('dok-wallet-blockchain-networks/cryptoChain/chains/PolkadotChain');
     const timeout = new Promise(resolve => {
       timer = setTimeout(() => resolve(null), WALLET_CONNECT_DECODE_TIMEOUT_MS);
     });
     const decoded = await Promise.race([
-      PolkadotChain().describeWalletConnectCall({signTypeData}),
+      DECODERS[method](signTypeData),
       timeout,
     ]);
     return decoded ?? null;

@@ -77,11 +77,6 @@ export const CHAIN_CONFIG = {
     unstaking_button: true,
     address_name_support: true,
     tx_list_limit_100: true,
-    moralis: {
-      key: 'Ethereum',
-      sandbox: 'SEPOLIA',
-      production: 'ETHEREUM',
-    },
     wallet_connect: {
       chain_display_name: 'Ethereum',
       symbol: 'ETH',
@@ -140,11 +135,6 @@ export const CHAIN_CONFIG = {
     },
     address_name_support: true,
     tx_list_limit_100: true,
-    moralis: {
-      key: 'BSC',
-      sandbox: 'BSC_TESTNET',
-      production: 'BSC',
-    },
     wallet_connect: {
       chain_display_name: 'Binance Smart Chain',
       symbol: 'BNB',
@@ -196,11 +186,6 @@ export const CHAIN_CONFIG = {
       order: 28,
     },
     tx_list_limit_100: true,
-    moralis: {
-      key: 'Polygon',
-      sandbox: 'POLYGON_AMOY',
-      production: 'POLYGON',
-    },
     wallet_connect: {
       chain_display_name: 'Polygon',
       symbol: 'POL',
@@ -253,11 +238,6 @@ export const CHAIN_CONFIG = {
       order: 4,
     },
     tx_list_limit_100: true,
-    moralis: {
-      key: 'Base',
-      sandbox: 'BASE_SEPOLIA',
-      production: 'BASE',
-    },
     wallet_connect: {
       chain_display_name: 'Base',
       symbol: 'ETH',
@@ -310,11 +290,6 @@ export const CHAIN_CONFIG = {
       order: 25,
     },
     tx_list_limit_100: true,
-    moralis: {
-      key: 'Optimism',
-      sandbox: 'OPTIMISM',
-      production: 'OPTIMISM',
-    },
     wallet_connect: {
       chain_display_name: 'Optimism',
       symbol: 'ETH',
@@ -365,11 +340,6 @@ export const CHAIN_CONFIG = {
       order: 1,
     },
     tx_list_limit_100: true,
-    moralis: {
-      key: 'Arbitrum',
-      sandbox: 'ARBITRUM_TESTNET',
-      production: 'ARBITRUM',
-    },
     wallet_connect: {
       chain_display_name: 'Arbitrum',
       symbol: 'ETH',
@@ -1141,11 +1111,6 @@ export const CHAIN_CONFIG = {
     staking_validators_screen: true,
     epoch_time: true,
     memo_support: true,
-    moralis: {
-      key: 'Solana',
-      sandbox: 'DEVNET',
-      production: 'MAINNET',
-    },
     wallet_connect: {
       chain_display_name: 'Solana',
       symbol: 'SOL',
@@ -1774,7 +1739,6 @@ export const SCAN_PROXY_SERVICES = [
   'etherscan',
   'blockscout',
   'coinmarketcap',
-  'moralis',
   'blockdaemon',
 ];
 export const CHAIN_ID = Object.fromEntries(
@@ -1848,7 +1812,6 @@ export const BATCH_DELEGATION_NOTICE_ADDRESSES = [
   '0x82e4df0e3963a1076c0465066f003a10a76d66fc',
   '0x896f54f95a65aaaa2c406a1efe5ae485813268e5',
 ];
-let moralisChain;
 export const config = {
   BLOCK_CYPHER_BASE_URL: 'https://api.blockcypher.com',
   ETHEREUM_SCAN_BASE_URL: 'https://api.etherscan.io/v2',
@@ -1873,23 +1836,6 @@ export const config = {
   ),
   WALLET_CONNECT_SUPPORTED_CHAIN,
   SOLANA_SCAN_URL: scanBase('solana'),
-  get MORALIS_CHAIN() {
-    if (!moralisChain) {
-      const {EvmChain} = require('@moralisweb3/common-evm-utils');
-      const {SolNetwork} = require('@moralisweb3/common-sol-utils');
-      moralisChain = Object.fromEntries(
-        Object.entries(CHAIN_CONFIG)
-          .filter(([, cfg]) => cfg.moralis)
-          .map(([chain_name, cfg]) => [
-            cfg.moralis.key,
-            chain_name === 'solana'
-              ? SolNetwork[forEnv(cfg.moralis)]
-              : EvmChain[forEnv(cfg.moralis)],
-          ]),
-      );
-    }
-    return moralisChain;
-  },
   get STELLAR_NETWORK() {
     const {Networks} = require('@stellar/stellar-sdk');
     return IS_SANDBOX ? Networks.TESTNET : Networks.PUBLIC;

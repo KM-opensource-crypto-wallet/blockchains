@@ -10,6 +10,7 @@ import {
   broadcastBitcoinTransaction,
   fetchBitcoinBalances,
   fetchBitcoinFeeRate,
+  fetchBitcoinRawTransaction,
   fetchBitcoinTransactionDetails,
   fetchBitcoinUTXO,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
@@ -45,6 +46,7 @@ jest.mock('dok-wallet-blockchain-networks/service/bitcoinDataSource', () => ({
   fetchBitcoinUTXO: jest.fn(),
   fetchBitcoinTransactions: jest.fn(),
   fetchBitcoinTransaction: jest.fn(),
+  fetchBitcoinRawTransaction: jest.fn(async () => undefined),
   broadcastBitcoinTransaction: jest.fn(),
   fetchBitcoinFeeRate: jest.fn(),
 }));
@@ -152,6 +154,7 @@ beforeEach(() => {
   jest.spyOn(console, 'error').mockImplementation(() => {});
   broadcastBitcoinTransaction.mockResolvedValue('txid-1');
   fetchBitcoinFeeRate.mockResolvedValue(10);
+  fetchBitcoinRawTransaction.mockResolvedValue(undefined);
 });
 afterEach(() => {
   console.error.mockRestore();
@@ -314,6 +317,41 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
     expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
   });
 
+  it.each(CHAIN_NAMES)(
+    'sends nothing when a coin is worth more than the server says (%s)',
+    async chain_name => {
+      const address = addressOf(walletKey, chain_name);
+      // Really 5,000,000 sats; every server answer says 100,000.
+      setCoins({[address]: [5000000]});
+      const [[txid, tx]] = [...prevTxs];
+      const listed = {value: 100000};
+      fetchBitcoinUTXO.mockResolvedValue({
+        data: [{transaction_hash: txid, index: 0, address, ...listed}],
+      });
+      const isLegacy = chain_name === 'bitcoin_legacy';
+      fetchBitcoinTransactionDetails.mockResolvedValue({
+        data: [
+          {
+            txid,
+            vout: 0,
+            ...listed,
+            ...(isLegacy
+              ? {txhash: tx.toHex()}
+              : {scriptpubkey: tx.outs[0].script.toString('hex')}),
+          },
+        ],
+      });
+      fetchBitcoinRawTransaction.mockResolvedValue(tx.toHex());
+      await expect(
+        sendTransfer(
+          {recipientAddress: recipient, amount: '20000'},
+          {chain_name},
+        ),
+      ).rejects.toThrow(/does not match the blockchain/);
+      expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     [{recipientAddress: 'nope', amount: '20000'}, /receiver/i],
     [{recipientAddress: recipient, amount: '2e4'}, /amount/i],
@@ -411,5 +449,51 @@ describe('getAccountAddresses and signMessage with the wallet’s other addresse
     expect(() =>
       call('signMessage', {message: 'hi', address: recipient}),
     ).toThrow(/does not belong to this wallet/);
+  });
+});
+
+describe('getEstimateFee (Transfer screen)', () => {
+  it('works out the fee for two coins of one transaction when the server answers once for it', async () => {
+    const script = bitcoin.address.toOutputScript(walletAddress, network);
+    const previous = new bitcoin.Transaction();
+    // eslint-disable-next-line no-undef
+    previous.addInput(Buffer.alloc(32, 7), 0);
+    previous.addOutput(script, 60000);
+    previous.addOutput(script, 70000);
+    const txid = previous.getId();
+    fetchBitcoinUTXO.mockResolvedValue({
+      data: [
+        {
+          transaction_hash: txid,
+          index: 0,
+          value: 60000,
+          address: walletAddress,
+        },
+        {
+          transaction_hash: txid,
+          index: 1,
+          value: 70000,
+          address: walletAddress,
+        },
+      ],
+    });
+    // One row for the transaction, as the backend's fallback source gives.
+    fetchBitcoinTransactionDetails.mockResolvedValue({
+      data: [
+        {txid, vout: 0, value: 60000, scriptpubkey: script.toString('hex')},
+      ],
+    });
+    fetchBitcoinRawTransaction.mockResolvedValue(previous.toHex());
+    const result = await BitcoinChain().getEstimateFee({
+      fromAddress: walletAddress,
+      toAddress: recipient,
+      amount: '0.001',
+      privateKey: walletKey.toWIF(),
+      chain_name: 'bitcoin',
+      balance: '130000',
+    });
+    expect(Number(result.fee)).toBeGreaterThan(0);
+    expect(fetchBitcoinRawTransaction).toHaveBeenCalledTimes(1);
+    expect(fetchBitcoinRawTransaction).toHaveBeenCalledWith(txid);
   });
 });

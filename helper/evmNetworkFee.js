@@ -119,3 +119,30 @@ export const computeEvmNetworkFee = ({
     return null;
   }
 };
+
+/**
+ * The transaction a wallet_sendCalls batch is priced as: the one execute()
+ * the wallet sends to its own account, which pays the calls' values from its
+ * balance (`value` is their sum), with the gas limit and price the batch
+ * signer sets (`fee.signer` from EVMChain.estimateWalletConnectBatchFee) once
+ * they are known. Null for a batch it cannot read.
+ */
+export const evmBatchFeeTx = (batch, fee) => {
+  try {
+    if (!batch?.from || !Array.isArray(batch.calls)) {
+      return null;
+    }
+    const value = batch.calls.reduce(
+      (sum, call) => sum + (big(call?.value) ?? 0n),
+      0n,
+    );
+    return {
+      from: batch.from,
+      to: batch.from,
+      value: String(value),
+      ...fee?.signer,
+    };
+  } catch (e) {
+    return null;
+  }
+};

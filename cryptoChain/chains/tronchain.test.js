@@ -307,7 +307,13 @@ describe('TronChain', () => {
         contract: [
           {
             type: 'TransferContract',
-            parameter: {value: {amount: 1, to_address: '41' + '22'.repeat(20)}},
+            parameter: {
+              value: {
+                owner_address: 'addressFromPrivateKey',
+                amount: 1,
+                to_address: '41' + '22'.repeat(20),
+              },
+            },
           },
         ],
       },
@@ -327,6 +333,37 @@ describe('TronChain', () => {
         expect(String(error?.message ?? error)).toMatch(
           /controls your Tron account/,
         );
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        console.error.mockRestore();
+      },
+    );
+
+    it.each(['signRawTransaction', 'sendRawTransaction'])(
+      '%s refuses the old freeze without signing',
+      async method => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        const error = await instance[method]({
+          payload: {
+            transactionData: {
+              ...permissionUpdate,
+              raw_data: {
+                contract: [
+                  {
+                    type: 'FreezeBalanceContract',
+                    parameter: {
+                      value: {owner_address: 'addressFromPrivateKey'},
+                    },
+                  },
+                ],
+              },
+            },
+          },
+          privateKey: 'aa'.repeat(32),
+        }).then(
+          () => null,
+          e => e,
+        );
+        expect(String(error?.message ?? error)).toMatch(/no longer accepts/);
         expect(tronWeb.trx.sign).not.toHaveBeenCalled();
         console.error.mockRestore();
       },
@@ -365,6 +402,37 @@ describe('TronChain', () => {
         expect(String(error?.message ?? error)).toMatch(/cannot show/);
         expect(tronWeb.trx.sign).not.toHaveBeenCalled();
         console.error.mockRestore();
+      },
+    );
+
+    it.each(['signRawTransaction', 'sendRawTransaction'])(
+      '%s refuses a transaction of another account',
+      async method => {
+        const [contract] = transfer.raw_data.contract;
+        const other = {
+          ...contract,
+          parameter: {
+            value: {
+              ...contract.parameter.value,
+              owner_address: '41' + '11'.repeat(20),
+            },
+          },
+        };
+        for (const contracts of [[other], [contract, other]]) {
+          const error = await instance[method]({
+            payload: {
+              transactionData: {...transfer, raw_data: {contract: contracts}},
+            },
+            privateKey: 'aa'.repeat(32),
+          }).then(
+            () => null,
+            e => e,
+          );
+          expect(String(error?.message ?? error)).toMatch(
+            /another Tron account/,
+          );
+        }
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
       },
     );
 
@@ -531,6 +599,97 @@ describe('TronChain', () => {
       ]) {
         expect(getTronFeeLimit(used, fee)).toBe(TRON_MAX_FEE_LIMIT_SUN);
       }
+    });
+  });
+
+  // The provider's swap is checked (helper/swapTxGuard) before anything is
+  // simulated, priced or signed.
+  describe('swap checks', () => {
+    const WALLET = 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo';
+    const ROUTER = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    const relaySwap = parameter => ({
+      type: 'TriggerSmartContract',
+      parameter: {
+        owner_address: WALLET,
+        contract_address: ROUTER,
+        data: `12aa3caf${'0'.repeat(64)}`,
+        call_value: 0,
+        ...parameter,
+      },
+    });
+    const swap = swapData =>
+      instance.swap({swapData, from: WALLET, amount: '1', privateKey: 'key'});
+
+    it('refuses a swap for another account before asking a node', async () => {
+      await expect(swap(relaySwap({owner_address: ROUTER}))).rejects.toThrow(
+        /The swap was stopped: it acts for another Tron account/,
+      );
+      expect(tronWeb.fullNode.request).not.toHaveBeenCalled();
+    });
+
+    it('refuses a raw transaction it cannot decode', async () => {
+      await expect(swap({data: '0x0a02abcd'})).rejects.toThrow(
+        /The swap was stopped: its transaction cannot be read/,
+      );
+      expect(tronWeb.fullNode.request).not.toHaveBeenCalled();
+    });
+
+    // A Relay swap is built by the node from the checked call; that answer is
+    // what gets signed.
+    describe('a swap the node builds', () => {
+      const nodeBuilds = value =>
+        tronWeb.fullNode.request.mockImplementation(async path =>
+          path === 'wallet/triggerconstantcontract'
+            ? {result: {result: true}}
+            : {
+                transaction: {
+                  txID: 'txid1',
+                  raw_data: {
+                    fee_limit: 1000000000,
+                    contract: [
+                      {
+                        type: 'TriggerSmartContract',
+                        parameter: {
+                          value: {
+                            owner_address:
+                              '415a52e96bacdabb82fd05763e25335261b270efcb',
+                            contract_address:
+                              '41a614f803b6fd780986a42c78ec9c7f77e6ded13c',
+                            data: `12aa3caf${'0'.repeat(64)}`,
+                            ...value,
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+        );
+
+      it('signs it when it is the call that was checked', async () => {
+        nodeBuilds({});
+        await expect(swap(relaySwap())).resolves.toMatchObject({result: true});
+        expect(tronWeb.trx.sign).toHaveBeenCalled();
+      });
+
+      it('refuses to sign a different transaction', async () => {
+        nodeBuilds({data: `12aa3caf${'0'.repeat(63)}1`});
+        await expect(swap(relaySwap())).rejects.toThrow(
+          /The swap was stopped: .*not the swap that was checked/,
+        );
+        expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+      });
+    });
+
+    it('refuses to price a swap that approves a token', async () => {
+      const approve = `095ea7b3${'0'.repeat(128)}`;
+      await expect(
+        instance.getEstimateSwapFee({
+          swapData: relaySwap({data: approve}),
+          fromAddress: WALLET,
+          amount: '1',
+        }),
+      ).rejects.toThrow(/The swap was stopped: it calls approve/);
     });
   });
 

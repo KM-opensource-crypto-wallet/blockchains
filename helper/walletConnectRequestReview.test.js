@@ -112,6 +112,15 @@ describe('reviewWalletConnectRequest', () => {
     ).toBe('none');
   });
 
+  it('reviews a Hedera query, which the signing account pays for', () => {
+    const review = reviewWalletConnectRequest({
+      method: 'hedera_signAndExecuteQuery',
+      signTypeData: {signerAccountId: 'hedera:testnet:0.0.1234', query: 'eA=='},
+    });
+    expect(review).toMatchObject({level: 'danger', blocked: false});
+    expect(review.reasons).toEqual(['This Hedera query could not be read.']);
+  });
+
   it('reviews every Bitcoin request with the addresses of the account', () => {
     const [own, second] = [
       'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu',

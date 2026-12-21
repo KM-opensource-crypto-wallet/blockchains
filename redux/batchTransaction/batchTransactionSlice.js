@@ -250,9 +250,7 @@ export const addBatchTransaction = createAsyncThunk(
       }
       const transferData = payload?.transferData;
       let calls;
-      if (payload?.isNFT) {
-        calls = await nativeCoin.createNFTCall(transferData);
-      } else if (payload?.isERC20Token) {
+      if (payload?.isERC20Token) {
         calls = await nativeCoin.createTokenCall(transferData);
       } else {
         calls = await nativeCoin.createCall(transferData);

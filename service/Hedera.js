@@ -46,6 +46,16 @@ export const HEDERA = {
     const resp = await fetchAccount(evmAddress);
     return resp?.data?.account || null;
   },
+  // What a token charges on each transfer, set by its issuer: {fixed_fees,
+  // fractional_fees, royalty_fees}. Throws when it cannot be read.
+  getTokenFees: async tokenId => {
+    const resp = await HEDERA_API.get(`/api/v1/tokens/${tokenId}`);
+    const fees = resp?.data?.custom_fees;
+    if (!fees) {
+      throw new Error('The fees of this Hedera token could not be read');
+    }
+    return fees;
+  },
   getExchangeFee: async () => {
     try {
       const resp = await HEDERA_API.get('/api/v1/network/exchangerate');

@@ -132,7 +132,11 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   isEip7702SupportedChain: jest.fn(() => true),
   isLayer2Chain: jest.fn(() => false),
   isSwapBlockingError: jest.fn(() => false),
+  parseBalance: jest.fn(() => '0'),
   sleep: jest.fn(() => Promise.resolve()),
+  validateNumber: jest.fn(value =>
+    Number.isFinite(Number(value)) ? Number(value) : null,
+  ),
 }));
 
 const loadChain = chainName => {
@@ -353,5 +357,56 @@ describe('EVMChain EIP-7702 authorizations', () => {
       .catch(() => {});
 
     expect(authorizeCalls).toEqual([{address: ZERO, nonce: 8, chainId: 84532}]);
+  });
+
+  // The request screen's fee for a WalletConnect batch: the same estimate,
+  // and the gas limit and price sendBatchTransaction sets.
+  describe('estimateWalletConnectBatchFee', () => {
+    const batch = {
+      from: FROM,
+      chainId: CHAIN_ID,
+      calls: [{to: TO, value: '0x1', data: '0x'}],
+    };
+    const estimate = chainName =>
+      loadChain(chainName).estimateWalletConnectBatchFee({batch});
+    beforeEach(() => {
+      provider.send = rpcSend(tx =>
+        tx.authorizationList ? '0x16e5a' : '0x10d0e',
+      );
+      provider.getFeeData = jest.fn(async () => ({
+        gasPrice: 20n,
+        maxFeePerGas: 30n,
+        maxPriorityFeePerGas: 2n,
+      }));
+      provider.getBalance = jest.fn(async () => 5n);
+    });
+    afterEach(() => {
+      delete provider.getFeeData;
+      delete provider.getBalance;
+    });
+
+    it('prices it as the signer sends it, signing nothing with the user key', async () => {
+      await expect(estimate('ethereum')).resolves.toEqual({
+        gasNeeded: '93786',
+        gasPrice: '20',
+        maxFeePerGas: '30',
+        maxPriorityFeePerGas: '2',
+        balanceWei: '5',
+        // Plus the chain's extra estimate gas, none on Ethereum.
+        signer: {
+          gasLimit: '93786',
+          maxFeePerGas: '30',
+          maxPriorityFeePerGas: '2',
+        },
+      });
+      expect(authorizeSigners).toEqual([THROWAWAY]);
+      expect(provider.getBalance).toHaveBeenCalledWith(FROM);
+    });
+
+    it('has no answer when no node priced it, or without a batch contract', async () => {
+      await expect(estimate('base')).resolves.toBeNull();
+      provider.send = rpcSend(() => '0x10d0e');
+      await expect(estimate('ethereum')).resolves.toBeNull();
+    });
   });
 });

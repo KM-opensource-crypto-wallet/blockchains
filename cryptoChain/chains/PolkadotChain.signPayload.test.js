@@ -152,6 +152,39 @@ describe('Polkadot WalletConnect payload', () => {
     await expect(sign(overrides)).rejects.toThrow(CANNOT_READ);
   });
 
+  // The codec finds 9,999 DOT in each of these; the screen would show none.
+  const TIP = `0x${(9999n * 10n ** 10n).toString(16)}`;
+  it.each([
+    ['an object', {_hex: TIP}],
+    ['an object with any key', {anything: 99990000000000}],
+    ['a list', [TIP]],
+    ['a text that is no number', '99.5'],
+    ['a negative number', -1],
+  ])('blocks and does not sign a tip given as %s', async (_, tip) => {
+    const review = await reviewOf({tip});
+    expect(review.blocked).toBe(true);
+    expect(review.reasons.join(' ')).toMatch(/tip/);
+    await expect(sign({tip})).rejects.toThrow(CANNOT_READ);
+  });
+
+  it.each([
+    ['hex', TIP, '9999 DOT'],
+    ['decimal text', '10000000000', '1 DOT'],
+    ['a number', 10000000000, '1 DOT'],
+    ['nothing', undefined, undefined],
+    ['null', null, undefined],
+    ['an empty hex', '0x', undefined],
+  ])('signs the tip it shows, given as %s', async (_, tip, shown) => {
+    const review = await reviewOf({tip});
+    expect(review.blocked).toBe(false);
+    expect(review.rows.find(row => row.label === 'Tip')?.value).toBe(shown);
+    const {signature} = await sign({tip});
+    expect(
+      signatureVerify(signedBytes({tip: tip ?? 0}), signature, signer.address)
+        .isValid,
+    ).toBe(true);
+  });
+
   it("signs with the chain's extensions, whatever list the site sends", async () => {
     for (const signedExtensions of [[], ['CheckNonce'], ['Nope'], undefined]) {
       const {signature} = await sign({signedExtensions});

@@ -6,11 +6,14 @@
  *   RequestView = {title, assets, details: {first, more}, calls, warning,
  *                  needsAcknowledgement, blocked, raw, canEditFees,
  *                  networkFee}
- *   networkFee (Tron, a single EVM transaction, Solana or Bitcoin, else null):
+ *   networkFee (Tron, an EVM transaction or wallet_sendCalls batch, Solana or
+ *     Bitcoin, else null):
  *     {state, native, note, problem} from `input.networkFee`
  *     (service/walletConnectNetworkFee); an EVM fee is priced here
  *     (helper/evmNetworkFee) with the saved Advanced settings
- *     (`input.customFee`, applied to the dApp's tx). Its problem is a danger
+ *     (`input.customFee`, applied to the dApp's tx; never to a batch, which
+ *     is priced as the one transaction its signer sends). A batch that uses
+ *     more gas than most transactions is a warning. Its problem is a danger
  *     reason in the warning, and the screen blocks Confirm through
  *     getWalletConnectNetworkFeeGate. Solana's "Network fee (max)" review row
  *     and a PSBT's "Network fee" row move into this card; a PSBT's fee comes
@@ -28,8 +31,10 @@
  * loading, not available on the network, the nodes failed, or the transaction
  * fails in it) what the request itself says it sends, marked as not
  * simulated. A site can make a preview fail on purpose, so a failing one
- * never empties the card. A Bitcoin transaction says itself what it moves, so
- * its card comes from the request's review and is never a simulation.
+ * never empties the card. Several Solana transactions can each be sent on
+ * their own, so their card adds up only what each one takes. A Bitcoin
+ * transaction says itself what it moves, so its card comes from the
+ * request's review and is never a simulation.
  */
 import BigNumber from 'bignumber.js';
 import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
@@ -40,9 +45,14 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {trc10Id} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+import {
+  AMOUNT_OR_TOKEN_ID,
+  HIGH_GAS_LIMIT,
+} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
 import {
   computeEvmNetworkFee,
+  evmBatchFeeTx,
   EVM_FEE_PROBLEMS,
 } from 'dok-wallet-blockchain-networks/helper/evmNetworkFee';
 import {SOLANA_FEE_PROBLEMS} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
@@ -59,6 +69,11 @@ export const ASSET_COPY = {
   // The preview reads balances only; it never says a request is harmless.
   noChanges:
     'No balance changes found. Approvals and permission changes are not shown here.',
+  // Several Solana transactions: only what each one takes, added up.
+  separateTransactions:
+    'Each transaction can be sent on its own, so this adds up what each one takes from this wallet and leaves out what comes in.',
+  nothingLeaves:
+    'Nothing leaves this wallet in these transactions. Approvals and permission changes are not shown here.',
   fallback: 'From the request, not simulated. Other tokens may also move.',
 };
 const COLLECTIBLES_NOTE =
@@ -76,6 +91,18 @@ const partFailedNote = failed =>
     : `Transactions ${failed.join(
         ', ',
       )} fail in the preview, but they could still go through when they are sent.`;
+const readyNote = (result, items) => {
+  const failedNote = result.failed?.length
+    ? partFailedNote(result.failed)
+    : null;
+  if (result.lossesOnly) {
+    const note = items.length
+      ? ASSET_COPY.separateTransactions
+      : ASSET_COPY.nothingLeaves;
+    return failedNote ? `${failedNote} ${note}` : note;
+  }
+  return failedNote || (items.length ? null : ASSET_COPY.noChanges);
+};
 export const PREVIEW_UNKNOWN_CALL_REASON =
   'The wallet could not read this call. The preview above is a simulation: it does not show approvals or permission changes, and a contract can act differently when the transaction is sent. Only continue if you trust this site.';
 const SIGN_BLOCKED_REASON =
@@ -84,6 +111,7 @@ const SIGN_OPAQUE_REASON =
   'This request asks you to sign an unreadable code, not a message. It could approve something you cannot see here. Only continue if you trust this site and know why it needs this.';
 
 const EVM_TX_METHODS = ['eth_sendTransaction', 'eth_signTransaction'];
+const EVM_BATCH_METHOD = 'wallet_sendCalls';
 const TYPED_DATA_METHODS = [
   'eth_signTypedData',
   'eth_signTypedData_v3',
@@ -523,17 +551,15 @@ const readAssets = (input, chain) => {
       state,
       items,
       totalFiat,
-      note: current.result.failed?.length
-        ? partFailedNote(current.result.failed)
-        : items.length
-        ? null
-        : ASSET_COPY.noChanges,
+      note: readyNote(current.result, items),
       simulated: true,
       canRetry: false,
     };
   }
   let fallback = [];
-  if (EVM_TX_METHODS.includes(method) && evmReview?.tx) {
+  if (evmReview?.calls) {
+    fallback = evmReview.calls.flatMap(evmCallChanges);
+  } else if (EVM_TX_METHODS.includes(method) && evmReview?.tx) {
     fallback = evmCallChanges(evmReview);
   } else if (method === 'wallet_sendCalls' && batchReview?.calls) {
     fallback = batchReview.calls.flatMap(evmCallChanges);
@@ -593,9 +619,11 @@ const tokenRow = (contract, chain) => {
   };
 };
 
-const amountRow = (raw, info) => {
+// Only an approval can be "Unlimited"; a transfer (`isTransfer`) moves exactly
+// the number it names, which for an NFT is often a very large ID.
+const amountRow = (raw, info, isTransfer = false) => {
   const amount = toBigInt(raw);
-  if (amount === null || amount >= UNLIMITED) {
+  if (amount === null || (!isTransfer && amount >= UNLIMITED)) {
     return {
       key: 'amount',
       label: 'Amount',
@@ -611,6 +639,20 @@ const amountRow = (raw, info) => {
     kind: 'amount',
     value: info.verified ? `${formatted} ${info.symbol}` : formatted,
     danger: false,
+  };
+};
+
+// The number of an approve / transfer. ERC-20 and ERC-721 share both calls, so
+// for a contract that is not known to be a token it can be an NFT's ID.
+const tokenAmountRow = (raw, info, isTransfer) => {
+  const row = amountRow(raw, info, isTransfer);
+  if (info.verified || Number.isInteger(info.decimals)) {
+    return row;
+  }
+  return {
+    ...row,
+    label: AMOUNT_OR_TOKEN_ID,
+    value: row.danger ? row.value : String(toBigInt(raw)),
   };
 };
 
@@ -662,9 +704,9 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     rows.push(addressRow('spender', 'Spender', arg(args, '_spender', 'to')));
     rows.push(tokenRow(tx.to, chain));
     if (kind === 'approve') {
-      rows.push(amountRow(arg(args, '_value', 'tokenId'), info));
+      rows.push(tokenAmountRow(arg(args, '_value', 'tokenId'), info));
     }
-    consumed.add('Spender').add('Amount / Token ID');
+    consumed.add('Spender').add('Amount').add(AMOUNT_OR_TOKEN_ID);
     balanceOf = info;
   } else if (kind === 'approveForAll' || kind === 'revoke') {
     rows.push(addressRow('operator', 'Operator', arg(args, 'operator')));
@@ -674,8 +716,8 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     const info = chain.tokenInfo(tx.to);
     rows.push(addressRow('to', 'To', arg(args, '_to', 'to')));
     rows.push(tokenRow(tx.to, chain));
-    rows.push(amountRow(arg(args, '_value'), info));
-    consumed.add('To').add('Amount');
+    rows.push(tokenAmountRow(arg(args, '_value'), info, true));
+    consumed.add('To').add('Amount').add(AMOUNT_OR_TOKEN_ID);
     balanceOf = info;
   } else if (kind === 'tokenTransfer') {
     // transferFrom / safeTransferFrom (ERC-20, 721, 1155): the review's
@@ -695,8 +737,16 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
       });
     }
     if (amount !== undefined) {
-      const label = id !== undefined ? 'Amount' : 'Amount / Token ID';
-      rows.push({key: 'amount', label, kind: 'text', value: String(amount)});
+      rows.push(
+        id === undefined
+          ? tokenAmountRow(amount, chain.tokenInfo(tx.to), true)
+          : {
+              key: 'amount',
+              label: 'Amount',
+              kind: 'text',
+              value: String(amount),
+            },
+      );
     }
     // Moving tokens out of another account that approved this one.
     if (
@@ -705,7 +755,7 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
     ) {
       rows.push(addressRow('owner', 'Token owner', owner));
     }
-    ['From', 'To', 'Token ID', 'Amount', 'Amount / Token ID'].forEach(label =>
+    ['From', 'To', 'Token ID', 'Amount', AMOUNT_OR_TOKEN_ID].forEach(label =>
       consumed.add(label),
     );
   } else if (kind === 'nativeTransfer') {
@@ -761,7 +811,10 @@ const typedDataToken = signTypeData => {
   if (!parsed || parsed.version !== 'V4') {
     return null;
   }
-  const {domain = {}, message = {}, primaryType} = parsed.data;
+  const {primaryType} = parsed.data;
+  // A site can also send null for these.
+  const domain = parsed.data.domain || {};
+  const message = parsed.data.message || {};
   switch (primaryType) {
     case 'Permit':
     case 'TransferWithAuthorization':
@@ -831,7 +884,15 @@ const reviewRowsDetails = (input, chain) => {
         ? amountRow(value, info)
         : {key: 'amount', label: 'Amount', kind: 'amount', value, danger: true};
     }
-    return genericRow(row, index, chain);
+    // A token amount in its smallest unit: whole units for our own tokens.
+    const asset = row.asset ? chain.tokenInfo(row.asset.contract) : null;
+    return asset?.verified
+      ? {
+          ...amountRow(row.asset.amount, asset),
+          key: `row-${index}`,
+          label: row.label,
+        }
+      : genericRow(row, index, chain);
   });
   // A Bitcoin payment spends the coin itself.
   return {
@@ -904,6 +965,8 @@ const titleOf = ({method, evmReview, signReview, requestReview}) => {
       case 'nativeTransfer':
       case 'erc20Transfer':
         return 'Send';
+      case 'ownBatch':
+        return 'Batch transaction';
       default:
         return 'Transaction';
     }
@@ -920,6 +983,8 @@ const titleOf = ({method, evmReview, signReview, requestReview}) => {
         return 'Remove approval';
       case 'order':
         return 'Sign order';
+      case 'safeTransaction':
+        return 'Approve Safe transaction';
       default:
         return 'Sign';
     }
@@ -968,7 +1033,7 @@ const feeChainOf = method => {
   if (TRON_TX_METHODS.includes(method)) {
     return 'tron';
   }
-  if (EVM_TX_METHODS.includes(method)) {
+  if (EVM_TX_METHODS.includes(method) || method === EVM_BATCH_METHOD) {
     return 'evm';
   }
   if (SOLANA_TX_METHODS.includes(method)) {
@@ -984,8 +1049,14 @@ const networkFeeFor = ({method, requestId, networkFee}) =>
     : undefined;
 
 // The EVM transaction the fee is for: the dApp's, with the saved Advanced
-// settings applied.
-const evmFeeTx = input => {
+// settings applied; for a batch, the one transaction its signer sends, with
+// the signer's gas limit and price once `answer` has them.
+const evmFeeTx = (input, answer) => {
+  if (input.method === EVM_BATCH_METHOD) {
+    return input.batchReview?.error
+      ? null
+      : evmBatchFeeTx(input.batchReview?.batch, answer?.fee);
+  }
   const tx = input.evmReview?.tx;
   if (!tx || input.evmReview?.error) {
     return null;
@@ -998,7 +1069,7 @@ const evmFeeTx = input => {
 // The priced EVM fee: with the network figures when they came, else from the
 // transaction's own limit and price (null when it has neither).
 const evmFeeOf = (input, answer) => {
-  const tx = evmFeeTx(input);
+  const tx = evmFeeTx(input, answer);
   if (!tx) {
     return null;
   }
@@ -1010,13 +1081,22 @@ const evmFeeOf = (input, answer) => {
 // 'balance' in every chain's fee problems: the wallet cannot pay the fee.
 const BALANCE_PROBLEM = BITCOIN_FEE_PROBLEMS.BALANCE;
 
+// The two amounts a "Not enough …" warning shows: what is needed, and the
+// balance.
+const SHOWN_SHORTFALL = {
+  evm: fee => [fee.totalWei, fee.balanceWei],
+  tron: fee => [fee.totalSun, fee.balanceSun],
+  bitcoin: fee => [fee.totalSats, fee.availableSats],
+  solana: fee => [fee.totalLamports, fee.balanceLamports],
+};
+
 /**
  * What the network fee does to Confirm: `pending` while the fee is being
  * worked out, `blocked` when the wallet cannot pay it (or, on EVM, the gas
  * limit / on Tron, the fee limit is too low). When the wallet cannot pay for
  * a request it only signs, `needsAcknowledgement` (the "I understand" tick)
  * instead: nothing is charged unless the site sends it. A fee that could not
- * be worked out blocks nothing. `input` is the view's input (method, requestId,
+ * be worked out blocks nothing; on Tron it adds a `warning`. `input` is the view's input (method, requestId,
  * networkFee; evmReview and customFee for EVM).
  */
 export const getWalletConnectNetworkFeeGate = input => {
@@ -1029,15 +1109,50 @@ export const getWalletConnectNetworkFeeGate = input => {
     return {pending: true, blocked: false};
   }
   if (answer.state !== 'ready' || !answer.fee) {
-    return {pending: false, blocked: false};
+    return {
+      pending: false,
+      blocked: false,
+      ...(chain === 'tron' && {warning: TRON_FEE_UNKNOWN_REASON}),
+    };
   }
   const problem =
     chain === 'evm' ? evmFeeOf(input, answer)?.problem : answer.fee.problem;
   if (problem === BALANCE_PROBLEM && isSignOnly(input)) {
-    return {pending: false, blocked: false, needsAcknowledgement: true};
+    // The amounts the warning shows: a tick counts only for these.
+    const shortfall = SHOWN_SHORTFALL[chain](
+      chain === 'evm' ? evmFeeOf(input, answer) : answer.fee,
+    )
+      .map(String)
+      .join('/');
+    return {
+      pending: false,
+      blocked: false,
+      needsAcknowledgement: true,
+      shortfall,
+    };
   }
   return {pending: false, blocked: !!problem};
 };
+
+/**
+ * What an "I understand" tick stands for. A warning can come later (the fee
+ * check, a token's fee) or change (an edited amount); the tick then no longer
+ * counts, because its key is another one.
+ */
+export const getWalletConnectWarningKey = ({
+  evmReview,
+  batchReview,
+  requestReview,
+  networkFeeGate,
+}) =>
+  JSON.stringify([
+    evmReview?.risk?.reasons,
+    batchReview?.calls?.map(call => call.risk.reasons),
+    requestReview?.reasons,
+    !!networkFeeGate?.needsAcknowledgement,
+    networkFeeGate?.shortfall,
+    networkFeeGate?.warning,
+  ]);
 
 const view = (state, native, note, problem = null) => ({
   state,
@@ -1228,6 +1343,19 @@ const evmFeeWarning = (input, answer, symbol) => {
       )} ${symbol}.`,
     };
   }
+  // A single transaction's own gas limit is checked by its review.
+  if (
+    input.method === EVM_BATCH_METHOD &&
+    fee?.gasNeeded != null &&
+    BigInt(fee.gasNeeded) > HIGH_GAS_LIMIT
+  ) {
+    return {
+      level: 'warn',
+      reason: `This batch uses about ${wholeNumber(
+        fee.gasNeeded,
+      )} gas, far more than most transactions need. You pay for the gas used.`,
+    };
+  }
   return null;
 };
 
@@ -1372,22 +1500,29 @@ export const buildWalletConnectRequestView = input => {
       networkRow(nativeCoin),
     ].filter(Boolean);
 
-  let details;
-  let calls = [];
-  if (evmReview?.tx) {
-    const call = evmCallDetails(evmReview, chain);
-    details = {
-      first: [site, ...call.rows, ...tail(call.balanceOf)],
-      more: call.more,
-    };
-  } else if (method === 'wallet_sendCalls') {
-    calls = (batchReview?.calls || []).map((call, index) => {
+  const callViews = reviewedCalls =>
+    (reviewedCalls || []).map((call, index) => {
       const callDetails = evmCallDetails(call, chain);
       return {
         title: `Call ${index + 1}`,
         details: {first: callDetails.rows, more: callDetails.more},
       };
     });
+
+  let details;
+  let calls = [];
+  if (evmReview?.tx && evmReview.calls) {
+    calls = callViews(evmReview.calls);
+    const call = evmCallDetails(evmReview, chain);
+    details = {first: [site, ...tail(null)], more: call.more};
+  } else if (evmReview?.tx) {
+    const call = evmCallDetails(evmReview, chain);
+    details = {
+      first: [site, ...call.rows, ...tail(call.balanceOf)],
+      more: call.more,
+    };
+  } else if (method === 'wallet_sendCalls') {
+    calls = callViews(batchReview?.calls);
     details = {
       first: [site, ...tail(null)],
       more: [methodRow(method)],

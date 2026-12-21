@@ -1,4 +1,9 @@
-import {TronWeb} from 'tronweb';
+import {TronWeb, utils as tronUtils} from 'tronweb';
+import {
+  refuseChangedTronSwap,
+  refuseUnsafeTronRawSwap,
+  refuseUnsafeTronSwapCall,
+} from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
 import {
   getPremiumRPCUrl,
   getRPCUrl,
@@ -17,6 +22,8 @@ import dayjs from 'dayjs';
 import trc20Abi from 'dok-wallet-blockchain-networks/abis/trc20.json';
 import {
   getTronHiddenCallReason,
+  getTronOldFreezeReason,
+  getTronOtherOwnerReason,
   getTronTakeoverReason,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {
@@ -25,15 +32,43 @@ import {
   tronTxBandwidthBytes,
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 
-// WalletConnect: a transaction that hands the account to other keys, or whose
-// contract call the screen cannot show, is never signed, whatever the dApp
-// sends.
-const refuseUnsafeTron = transaction => {
+// WalletConnect: a transaction of another account, one that hands the account
+// to other keys, one Tron no longer accepts, or whose contract call the screen
+// cannot show, is never signed, whatever the dApp sends.
+const refuseUnsafeTron = (transaction, walletAddress) => {
   const reason =
-    getTronTakeoverReason(transaction) || getTronHiddenCallReason(transaction);
+    getTronTakeoverReason(transaction) ||
+    getTronOldFreezeReason(transaction) ||
+    getTronHiddenCallReason(transaction) ||
+    getTronOtherOwnerReason(transaction, walletAddress || 'unknown');
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
+};
+
+// The contract call of a provider's swap, from its JSON or decoded from its
+// raw transaction, checked before it is simulated, priced or signed. A raw
+// transaction that is not one contract call cannot be read and is refused.
+// Returns the decoded raw_data, if any.
+const refuseUnsafeTronSwap = ({swapData, ...shown}) => {
+  if (swapData?.type === 'TriggerSmartContract' && swapData?.parameter) {
+    refuseUnsafeTronSwapCall({call: swapData.parameter, ...shown});
+    return null;
+  }
+  if (typeof swapData?.data !== 'string') {
+    throw new Error('Unsupported Tron swap payload');
+  }
+  let decoded = null;
+  try {
+    decoded = tronUtils.deserializeTx.deserializeTransaction(
+      'TriggerSmartContract',
+      swapData.data.replace(/^0x/, ''),
+    );
+  } catch (e) {
+    decoded = null;
+  }
+  refuseUnsafeTronRawSwap({decoded, ...shown});
+  return decoded;
 };
 
 let accountInfo = {};
@@ -119,6 +154,11 @@ export const TronChain = () => {
     }
     return defaultTronWebInstance;
   };
+
+  const ownAddressOf = privateKey =>
+    defaultTronWeb().address.fromPrivateKey(
+      removeSubstringFromPrivateKey(privateKey),
+    );
 
   const retryFunc = async (cb, defaultResponse) => {
     const providers = buildTronProviders();
@@ -1762,7 +1802,21 @@ export const TronChain = () => {
     // retryFunc, so a transient error after the node accepted the tx
     // rebuilt the Relay transaction with a fresh timestamp (new txID) and
     // could execute the swap twice.
-    swap: async ({swapData, from, privateKey}) => {
+    swap: async ({
+      swapData,
+      from,
+      privateKey,
+      amount,
+      contractAddress,
+      decimal,
+    }) => {
+      const decoded = refuseUnsafeTronSwap({
+        swapData,
+        from,
+        amount,
+        contractAddress,
+        decimal,
+      });
       const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
       if (swapData?.type === 'TriggerSmartContract' && swapData?.parameter) {
         const parameter = swapData.parameter;
@@ -1789,6 +1843,16 @@ export const TronChain = () => {
           }
           return resp.transaction;
         });
+        // The node's answer is what gets signed (trx.sign checks raw_data
+        // against raw_data_hex and the txID): it must be the checked call.
+        refuseChangedTronSwap({
+          transaction,
+          call: parameter,
+          from,
+          amount,
+          contractAddress,
+          decimal,
+        });
         // Sign ONCE (offline) — txID fixed; only the broadcast retries.
         const signer = new TronWeb(buildTronProviders()[0]);
         const signedTx = await signer.trx.sign(transaction, updatePrivateKey);
@@ -1810,20 +1874,10 @@ export const TronChain = () => {
         const rawDataHex = swapData.data.slice(2);
         // Expiry check + simulation via read-retry; nothing broadcast yet.
         await retryFunc(async tronWeb => {
-          let decodedExpiration = null;
-          let decodedContractValue = null;
-          try {
-            const decoded = tronWeb.utils.deserializeTx.deserializeTransaction(
-              'TriggerSmartContract',
-              rawDataHex,
-            );
-            decodedExpiration = decoded?.expiration;
-            decodedContractValue = decoded?.contract?.[0]?.parameter?.value;
-          } catch (e) {
-            // A decoder failure must not fake an "expired" quote — fall
-            // through and let the node judge the raw transaction.
-            console.error('Tron swap raw_data decode failed', e);
-          }
+          // Decoded and checked above; a transaction that cannot be decoded
+          // was refused there.
+          const decodedExpiration = decoded?.expiration;
+          const decodedContractValue = decoded?.contract?.[0]?.parameter?.value;
           // The provider baked a hard expiration (~60s) into raw_data; the
           // node rejects anything past it, so fail with the shared error
           // before signing. 5s margin covers broadcast latency.
@@ -1852,8 +1906,22 @@ export const TronChain = () => {
       }
       throw new Error('Unsupported Tron swap payload');
     },
-    getEstimateSwapFee: async ({swapData, fromAddress}) =>
-      retryFunc(async tronWeb => {
+    getEstimateSwapFee: async ({
+      swapData,
+      fromAddress,
+      amount,
+      contractAddress,
+      decimal,
+    }) => {
+      // Checked before pricing too, so the screen says why before Confirm.
+      refuseUnsafeTronSwap({
+        swapData,
+        from: fromAddress,
+        amount,
+        contractAddress,
+        decimal,
+      });
+      return retryFunc(async tronWeb => {
         const {transactionFee, energyFee} = await getChainData(tronWeb);
         const {bandwidth: availableBandwidth, energy: currentAccountEnergy} =
           await getAccountResourcesData(tronWeb, fromAddress);
@@ -1936,7 +2004,8 @@ export const TronChain = () => {
           estimateGas: null,
           nonce: null,
         };
-      }),
+      });
+    },
     createStaking: async ({from, amount, privateKey, resourceType}) => {
       try {
         const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
@@ -2045,7 +2114,7 @@ export const TronChain = () => {
         }
       }),
     signRawTransaction: async ({payload, privateKey}) => {
-      refuseUnsafeTron(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData, ownAddressOf(privateKey));
       return retryFunc(async tronWeb => {
         try {
           const transactionData = await tronWeb.trx.sign(
@@ -2060,7 +2129,7 @@ export const TronChain = () => {
       });
     },
     sendRawTransaction: async ({payload, privateKey}) => {
-      refuseUnsafeTron(payload?.transactionData);
+      refuseUnsafeTron(payload?.transactionData, ownAddressOf(privateKey));
       return retryFunc(async tronWeb => {
         try {
           const signedTransaction = await tronWeb.trx.sign(

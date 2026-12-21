@@ -30,7 +30,6 @@ import {
   buildRpcProxyUrl,
   rpcSessionAdapter,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
-import BigNumber from 'bignumber.js';
 import {TonScan} from 'dok-wallet-blockchain-networks/service/tonScan';
 import {WL_APP_NAME} from 'utils/wlData';
 
@@ -39,6 +38,32 @@ import {WL_APP_NAME} from 'utils/wlData';
 // (toncenter v3 /transactionsByMessage indexes it). Normalization strips the
 // stateInit and stores the body as a reference so the hash does not depend on
 // serialization or deployment details.
+// Fee estimates sign with this key and ask the node to skip the signature
+// check, so what the node receives can never be sent.
+// eslint-disable-next-line no-undef
+const ESTIMATE_SECRET_KEY = Buffer.alloc(64);
+
+// A jetton (token) is held in a jetton wallet of its own, whose address the
+// token's master contract gives. That wallet's own data names its owner and
+// its token; it is used only when both are the ones expected.
+const JETTON_WALLET_MISMATCH_MESSAGE =
+  'The token account the network gave does not belong to this wallet and token. Nothing was sent.';
+
+const getOwnJettonWallet = async (client, masterAddress, ownerAddress) => {
+  const master = client.open(JettonMaster.create(masterAddress));
+  const address = await master.getWalletAddress(ownerAddress);
+  const {stack} = await client.runMethod(address, 'get_wallet_data');
+  const balance = stack.readBigNumber();
+  const owner = stack.readAddress();
+  const token = stack.readAddress();
+  if (!owner.equals(ownerAddress) || !token.equals(masterAddress)) {
+    throw Object.assign(new Error(JETTON_WALLET_MISMATCH_MESSAGE), {
+      userTitle: 'Transaction not sent',
+    });
+  }
+  return {address, balance};
+};
+
 const getNormalizedExtMessageHash = (walletAddress, transferBody) => {
   const message = external({to: walletAddress, body: transferBody});
   return beginCell()
@@ -284,19 +309,12 @@ export const TonChain = () => {
     },
     getTokenBalance: async ({address, contractAddress}) => {
       try {
-        const parseContractAddress = Address.parse(contractAddress);
-        const parseAddress = Address.parse(address);
-        const jettonMaster = tonClient().open(
-          JettonMaster.create(parseContractAddress),
+        const {balance} = await getOwnJettonWallet(
+          tonClient(),
+          Address.parse(contractAddress),
+          Address.parse(address),
         );
-        const myJettonWalletAddr = await jettonMaster.getWalletAddress(
-          parseAddress,
-        );
-        const jettonData = await tonClient().runMethod(
-          myJettonWalletAddr,
-          'get_wallet_data',
-        );
-        return jettonData?.stack?.pop()?.value?.toString() || '0';
+        return balance.toString();
       } catch (e) {
         console.error(`error getting token balance for ton ${e}`);
         return '0';
@@ -316,7 +334,7 @@ export const TonChain = () => {
         const seqno = await walletContract.getSeqno();
         const transfer = walletContract.createTransfer({
           sendMode: SendMode.PAY_GAS_SEPARATELY,
-          secretKey: keyPair.secretKey,
+          secretKey: ESTIMATE_SECRET_KEY,
           seqno,
           messages: [
             internal({
@@ -331,7 +349,7 @@ export const TonChain = () => {
         });
         const fees = await tonClient().estimateExternalMessageFee(
           wallet.address,
-          {body: transfer},
+          {body: transfer, ignoreSignature: true},
         );
         const sourceFees = fees?.source_fees;
         const total =
@@ -398,7 +416,7 @@ export const TonChain = () => {
         // Send it
         const transfer = walletContract.createTransfer({
           seqno,
-          secretKey: keyPair.secretKey,
+          secretKey: ESTIMATE_SECRET_KEY,
           messages: [
             internal({
               value: toNano('0.2'),
@@ -410,7 +428,7 @@ export const TonChain = () => {
         transfer.hash();
         const fees = await tonClient().estimateExternalMessageFee(
           wallet.address,
-          {body: transfer},
+          {body: transfer, ignoreSignature: true},
         );
         const sourceFees = fees?.source_fees;
         const total =
@@ -565,7 +583,7 @@ export const TonChain = () => {
         return [];
       }
     },
-    send: async ({to, from, amount, privateKey, transactionFee, memo}) => {
+    send: async ({to, amount, privateKey, memo, isMax}) => {
       try {
         // eslint-disable-next-line no-undef
         const keyPair = keyPairFromSeed(Buffer.from(privateKey, 'hex'));
@@ -574,16 +592,13 @@ export const TonChain = () => {
           publicKey: keyPair.publicKey,
           workchain: 0,
         });
-        const totalAmount = new BigNumber(amount).plus(
-          new BigNumber(transactionFee),
-        );
-        const balance = await TonChain().getBalance({address: from});
-        const parsedBalance = new BigNumber(parseBalance(balance, 9));
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
 
+        // The whole balance leaves only when the user chose Max. A balance
+        // read here can fail or be stale, so it never decides this.
         const transfer = walletContract.createTransfer({
-          sendMode: totalAmount.gte(parsedBalance)
+          sendMode: isMax
             ? SendMode.CARRY_ALL_REMAINING_BALANCE
             : SendMode.PAY_GAS_SEPARATELY,
           secretKey: keyPair.secretKey,
@@ -624,12 +639,10 @@ export const TonChain = () => {
           workchain: 0,
         });
         const walletContract = tonClient().open(wallet);
-        const jettonWalletAddress = Address.parse(contractAddress);
         const toParseAddress = Address.parse(to);
-        const jettonMaster = tonClient().open(
-          JettonMaster.create(jettonWalletAddress),
-        );
-        const myJettonWalletAddr = await jettonMaster.getWalletAddress(
+        const {address: myJettonWalletAddr} = await getOwnJettonWallet(
+          tonClient(),
+          Address.parse(contractAddress),
           wallet.address,
         );
         let seqno = await walletContract.getSeqno();

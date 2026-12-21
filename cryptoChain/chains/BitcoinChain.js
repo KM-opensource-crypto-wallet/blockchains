@@ -43,6 +43,7 @@ import {
   readBitcoinTransfer,
 } from 'dok-wallet-blockchain-networks/helper/bitcoinTransfer';
 import {computeBitcoinTransferFee} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
+import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
 import {
   fetchBitcoinAddressUsage,
   fetchBitcoinBalances,
@@ -50,6 +51,7 @@ import {
   fetchBitcoinUTXO,
   fetchBitcoinTransactions,
   fetchBitcoinTransaction,
+  fetchBitcoinRawTransaction,
   broadcastBitcoinTransaction,
   fetchBitcoinFeeRate,
   isAddressUsageScanAvailable,
@@ -911,6 +913,10 @@ export const BitcoinChain = () => {
         }
       } catch (e) {
         console.error('Error in send bitcoin transaction', e);
+        // A refusal written for the user; any other error ends in no hash.
+        if (e?.userTitle) {
+          throw e;
+        }
       }
     },
     waitForConfirmation: async ({transaction}) => {
@@ -1118,22 +1124,25 @@ const buildUTXO = async ({
     const resp = await fetchBitcoinTransactionDetails({
       transaction_data: usedUTXOs,
     });
-    // Drop records that carry neither a scriptpubkey nor a raw txhash: they
-    // can't be added as PSBT inputs, and filtering up front keeps the
-    // addInput index aligned with the signInput index below.
-    const inputData = filterUTXOsBySelection(resp?.data).filter(
-      utxo => utxo.scriptpubkey || utxo.txhash,
-    );
+    // Every coin with the value its own transaction proves, in this order:
+    // the addInput index stays aligned with the signInput index below. The
+    // sum above (and so the change) is made of the same, checked values.
+    // For a fee only the coins that got no answer at all are fetched: some
+    // servers answer once per transaction, also when two of its coins are
+    // spent.
+    const inputData = await provePrevouts({
+      requested: usedUTXOs,
+      rows: resp?.data,
+      fetchRawTx: fetchBitcoinRawTransaction,
+      isEstimate: isGenerateFee,
+    });
     let keyPairs = {};
     const ECPair = ECPairFactory(ecc);
     const bip32 = BIP32Factory(ecc);
 
     // A single-address wallet already knows its one derivePath/privateKey;
-    // fall back to it when the transaction-details API doesn't echo the
-    // per-UTXO derivePath/privateKey we sent for every UTXO of that address
-    // (e.g. multiple UTXOs sharing a txid) rather than depending on
-    // extendedPrivateKey derivation, which isn't always available (e.g. the
-    // WalletConnect send flow).
+    // fall back to it rather than depending on extendedPrivateKey derivation,
+    // which isn't always available (e.g. the WalletConnect send flow).
     const singleDeriveAddress =
       usedDerivedAddress?.length === 1 ? usedDerivedAddress[0] : null;
     const resolveDerivePath = item =>
@@ -1231,6 +1240,15 @@ const buildUTXO = async ({
       throw new Error('Error in validation of bitcoin transaction');
     }
     tx.finalizeAllInputs();
+    // What it pays is fixed by its inputs and outputs: never more than shown.
+    if (fees && fees.lt(tx.getFee())) {
+      throw Object.assign(
+        new Error(
+          'This Bitcoin transaction would pay a higher fee than shown, so it was not sent.',
+        ),
+        {userTitle: 'Transaction not sent'},
+      );
+    }
     createdTx = tx.extractTransaction();
   }
   if (isGenerateFee) {

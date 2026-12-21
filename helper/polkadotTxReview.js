@@ -4,7 +4,9 @@
  * read with the chain's metadata, so the screen first shows it as unreadable
  * (danger) and then, when PolkadotChain.describeWalletConnectCall could decode
  * it over the wallet's own connection, shows the call. Plain balance
- * transfers are summarised; every other call stays danger.
+ * transfers are summarised; every other call stays danger. A tip is graded in
+ * the chain's own unit: above 0.1 (or above the amount sent) warns, above 1
+ * is danger.
  *   decoded: undefined / null – not decoded;
  *            {otherNetwork: true} – the payload is for another network;
  *            {unreadable: true} – its call is not exactly one call of this
@@ -28,6 +30,31 @@ const clip = text =>
 export const getPolkadotTxPayload = signTypeData =>
   signTypeData?.transactionPayload ?? signTypeData;
 
+/**
+ * The tip of a payload in the smallest unit, read the same way by the screen
+ * and the signer: 0n when there is none, null when it is not a plain whole
+ * number (the chain's codec would still find a number in an object or a list,
+ * so such a tip is never signed).
+ */
+export const readPolkadotTip = payload => {
+  const tip = payload?.tip;
+  if (tip === undefined || tip === null || tip === '') {
+    return 0n;
+  }
+  if (typeof tip === 'number') {
+    return Number.isSafeInteger(tip) && tip >= 0 ? BigInt(tip) : null;
+  }
+  if (typeof tip !== 'string') {
+    return null;
+  }
+  if (tip === '0x') {
+    return 0n;
+  }
+  return /^(\d+|0x[0-9a-f]+)$/i.test(tip) && !tip.startsWith('0X')
+    ? BigInt(tip)
+    : null;
+};
+
 const toBigIntOrNull = value => {
   try {
     return value === undefined || value === null || value === ''
@@ -37,6 +64,10 @@ const toBigIntOrNull = value => {
     return null;
   }
 };
+
+// One whole coin in the smallest unit, or null without readable decimals.
+const unitOf = decimals =>
+  Number.isInteger(decimals) && decimals >= 0 ? 10n ** BigInt(decimals) : null;
 
 const formatUnits = (amount, decimals, symbol) => {
   const places = Number.isInteger(decimals) && decimals >= 0 ? decimals : null;
@@ -67,12 +98,31 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
       raise('danger', 'This Polkadot transaction could not be read.');
       return result;
     }
-    const tip = toBigIntOrNull(payload.tip);
-    if (tip !== null && tip > 0n) {
-      result.rows.push({
-        label: 'Tip',
-        value: formatUnits(tip, decoded?.decimals, decoded?.symbol),
-      });
+    const tip = readPolkadotTip(payload);
+    if (tip === null) {
+      raise(
+        'danger',
+        'The wallet could not read the tip of this transaction, so it cannot be signed.',
+      );
+      result.blocked = true;
+      return result;
+    }
+    const shownTip = formatUnits(tip, decoded?.decimals, decoded?.symbol);
+    if (tip > 0n) {
+      result.rows.push({label: 'Tip', value: shownTip});
+      // Paid on top of the network fee and never refunded.
+      const unit = unitOf(decoded?.decimals);
+      if (unit !== null && tip > unit) {
+        raise(
+          'danger',
+          `This transaction adds a tip of ${shownTip}. That is far more than a normal tip, and it is not refunded.`,
+        );
+      } else if (unit !== null && tip * 10n > unit) {
+        raise(
+          'warn',
+          `This transaction adds a tip of ${shownTip}. That is higher than usual.`,
+        );
+      }
     }
     if (decoded?.otherNetwork) {
       result.rows.push({label: 'Call data', value: clip(payload.method)});
@@ -115,6 +165,12 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
           args[0]
         }`,
       });
+      if (tip > amount) {
+        raise(
+          'warn',
+          `The tip of this transaction (${shownTip}) is more than the amount it sends.`,
+        );
+      }
       return result;
     }
     if (decoded.section === 'balances' && decoded.method === 'transferAll') {
