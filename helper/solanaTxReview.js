@@ -225,7 +225,7 @@ const instructionsOf = (tx, accountKeys) => {
 // The most this transaction can cost its fee payer: the base fee for every
 // signature plus the priority fee its ComputeBudget instructions set (unit
 // limit x unit price). Without a unit limit the network's default applies.
-const maxNetworkFee = (tx, instructions) => {
+const maxNetworkFee = (tx, instructions = instructionsOf(tx)) => {
   let unitLimit = null;
   let unitPrice = 0n;
   let extra = 0n;
@@ -372,6 +372,19 @@ const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
 // SOL a swap may send besides the amount shown: rent for the accounts it
 // opens (about 0.002 SOL each) and a small tip.
 export const SWAP_SOL_ALLOWANCE_LAMPORTS = 10000000n;
+// The most the network fees of one swap may add up to, for the transactions
+// the wallet pays: 0.05 SOL.
+export const SWAP_MAX_FEE_LAMPORTS = 50000000n;
+// Programs that hold what the wallet stakes or lends (stake and vote
+// accounts, Kamino and marginfi lending positions) and can move it or hand
+// it over inside their own instruction, where the checks below cannot see
+// it. A swap never needs one.
+const SWAP_REFUSED_PROGRAMS = {
+  Stake11111111111111111111111111111111111111: 'the Stake program',
+  Vote111111111111111111111111111111111111111: 'the Vote program',
+  KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD: 'Kamino Lend',
+  MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA: 'marginfi',
+};
 const TOKEN_INITIALIZE_ACCOUNT = [1, 16, 18];
 
 const associatedAccountOf = (owner, mint, tokenProgram) => {
@@ -466,6 +479,11 @@ const swapInstructionRefusal = (ix, wallet) => {
   if (takeover) {
     return takeover;
   }
+  if (SWAP_REFUSED_PROGRAMS[ix.program]) {
+    return `It has an instruction for ${
+      SWAP_REFUSED_PROGRAMS[ix.program]
+    }, which can move or hand over what you stake or lend.`;
+  }
   if (
     ix.program === SYSTEM_PROGRAM &&
     !SYSTEM_READ.includes(readU32(ix.data, 0)) &&
@@ -499,15 +517,27 @@ const swapInstructionRefusal = (ix, wallet) => {
  * for SOL) and `units` (the amount in its smallest unit, a BigInt). Refused:
  * a takeover; letting another address spend, closing a token account to
  * another address, or burning from the wallet's token accounts; a System
- * instruction for the wallet that cannot be read; sending more of the coin or
- * token than shown, any other token, or SOL on a token swap beyond
+ * instruction for the wallet that cannot be read; an instruction for a
+ * program that holds what the wallet stakes or lends; network fees the wallet
+ * pays above SWAP_MAX_FEE_LAMPORTS in all; sending more of the coin or token
+ * than shown, any other token, or SOL on a token swap beyond
  * SWAP_SOL_ALLOWANCE_LAMPORTS. Returns the reason, or null.
- * Not seen here: what a program moves inside its own instruction.
+ * Not seen here: what other programs move inside their own instruction.
  */
 export const getSolanaSwapRefusal = (legs, walletAddress, {mint, units}) => {
   const decoded = legs.map(leg => decode(leg.transaction));
   if (decoded.includes(null)) {
     return 'This transaction could not be read.';
+  }
+  const fees = decoded
+    .filter(tx => tx.message.staticAccountKeys[0]?.toBase58() === walletAddress)
+    .reduce((sum, tx) => sum + maxNetworkFee(tx), 0n);
+  if (fees > SWAP_MAX_FEE_LAMPORTS) {
+    return `Its network fees can add up to ${formatSol(
+      fees,
+    )}, more than the ${formatSol(
+      SWAP_MAX_FEE_LAMPORTS,
+    )} a swap may cost. Choose another provider.`;
   }
   const instructions = decoded.flatMap((tx, i) =>
     instructionsOf(tx, legs[i].accountKeys),

@@ -6,10 +6,12 @@
  * to the wallet's tokens: the app asks for approvals in its own step.
  */
 import BigNumber from 'bignumber.js';
+import {AbiCoder} from 'ethers';
 import {toTronAddress} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 
-// Calls that give another address access to tokens, or move tokens in a way
-// the screen does not show. A swap never needs one.
+// Calls that give another address access to tokens or to the wallet's
+// lending positions, or move tokens in a way the screen does not show. A swap
+// never needs one.
 const ACCESS_CALLS = {
   '095ea7b3': 'approve',
   39509351: 'increaseAllowance',
@@ -32,16 +34,53 @@ const ACCESS_CALLS = {
   '9bd9bbc6': 'send',
   '959b8c3f': 'authorizeOperator',
   '62ad1b83': 'operatorSend',
+  // Aave credit delegation, Compound III managers, Morpho Blue and Balancer
+  // relayer rights.
+  c04a8a10: 'approveDelegation',
+  '110496e5': 'allow',
+  bb24d994: 'allowBySig',
+  eecea000: 'setAuthorization',
+  fa6e671d: 'setRelayerApproval',
 };
 // Calls that take tokens out of the wallet's positions or destroy them:
-// vault and lending withdrawals to a named receiver, and burns.
+// vault and lending withdrawals and borrows to a named receiver, collateral
+// moved to another account, liquidity taken out of a Uniswap V3 or V4
+// position, calls made for the wallet's lending accounts, and burns.
 const OUTFLOW_CALLS = {
   ba087652: 'redeem',
   b460af94: 'withdraw',
   '69328dec': 'withdraw',
   '42966c68': 'burn',
   '79cc6790': 'burnFrom',
+  // Compound III
+  c3b35a7e: 'withdrawTo',
+  26441318: 'withdrawFrom',
+  '439e2e45': 'transferAsset',
+  c1ee2c18: 'transferAssetFrom',
+  // Morpho Blue
+  '50d8cd4b': 'borrow',
+  '5c2bea49': 'withdraw',
+  '8720316d': 'withdrawCollateral',
+  // Uniswap V3 positions
+  '0c49ccbe': 'decreaseLiquidity',
+  fc6f7865: 'collect',
+  // Uniswap V4 PositionManager
+  dd46508f: 'modifyLiquidities',
+  // Euler EVC
+  c16ae7a4: 'batch',
+  '1f8b5215': 'call',
 };
+// multicall(bytes[]), multicall(uint256 deadline, bytes[]) and
+// multicall(bytes32 previousBlockhash, bytes[]): the contract runs each call
+// of the list as if the wallet called it directly, so each is checked like
+// the call itself.
+const MULTICALLS = {
+  ac9650d8: ['bytes[]'],
+  '5ae401dc': ['uint256', 'bytes[]'],
+  '1f0464d1': ['bytes32', 'bytes[]'],
+};
+// Multicalls inside a multicall are opened down to this depth.
+const MAX_MULTICALL_DEPTH = 3;
 const TRANSFER = 'a9059cbb';
 // transfer(address,uint256): selector and two 32-byte words.
 const TRANSFER_HEX_LENGTH = 8 + 2 * 64;
@@ -100,6 +139,67 @@ const readCallData = data => {
     : null;
 };
 
+const refuseListedCall = selector => {
+  if (ACCESS_CALLS[selector]) {
+    refuse(
+      `it calls ${ACCESS_CALLS[selector]}, which gives access to your tokens. The app asks for approvals in its own step.`,
+    );
+  }
+  if (OUTFLOW_CALLS[selector]) {
+    refuse(
+      `it calls ${OUTFLOW_CALLS[selector]}, which takes tokens out of your wallet or its positions.`,
+    );
+  }
+};
+
+// The calls a multicall lists (hex without 0x), or null when its data cannot
+// be read.
+const multicallCallsOf = (hex, selector) => {
+  try {
+    const decoded = AbiCoder.defaultAbiCoder().decode(
+      MULTICALLS[selector],
+      `0x${hex.slice(8)}`,
+    );
+    const calls = Array.from(decoded[decoded.length - 1], readCallData);
+    return calls.includes(null) ? null : calls;
+  } catch (e) {
+    return null;
+  }
+};
+
+const checkCallData = ({hex, depth, ...call}) => {
+  const {to, contractAddress, isToken, limit, same} = call;
+  const selector = hex.slice(0, 8);
+  // The only call allowed on the token being swapped is a transfer of at
+  // most the amount shown; a transfer of any other token is refused.
+  if (selector === TRANSFER || (isToken && same(to, contractAddress))) {
+    const sent =
+      selector === TRANSFER && hex.length === TRANSFER_HEX_LENGTH
+        ? BigInt(`0x${hex.slice(72)}`)
+        : null;
+    if (
+      !isToken ||
+      !same(to, contractAddress) ||
+      sent === null ||
+      sent > limit
+    ) {
+      refuse('it sends a token other than the one shown, or more of it.');
+    }
+  }
+  if (!MULTICALLS[selector]) {
+    return;
+  }
+  const calls =
+    depth < MAX_MULTICALL_DEPTH ? multicallCallsOf(hex, selector) : null;
+  if (calls === null) {
+    refuse('its call data cannot be read.');
+  }
+  calls.forEach(inner => {
+    refuseListedCall(inner.slice(0, 8));
+    checkCallData({...call, hex: inner, depth: depth + 1});
+  });
+};
+
 const checkCall = ({
   to,
   from,
@@ -125,38 +225,13 @@ const checkCall = ({
   if (hex === null) {
     refuse('its call data cannot be read.');
   }
-  const selector = hex.slice(0, 8);
-  if (ACCESS_CALLS[selector]) {
-    refuse(
-      `it calls ${ACCESS_CALLS[selector]}, which gives access to your tokens. The app asks for approvals in its own step.`,
-    );
-  }
-  if (OUTFLOW_CALLS[selector]) {
-    refuse(
-      `it calls ${OUTFLOW_CALLS[selector]}, which takes tokens out of your wallet or its positions.`,
-    );
-  }
+  refuseListedCall(hex.slice(0, 8));
   const isToken = Boolean(contractAddress);
   const limit = toUnits(amount, isToken ? decimal : coinDecimals);
   if (limit === null) {
     refuse('the swap amount cannot be read.');
   }
-  // The only call allowed on the token being swapped is a transfer of at
-  // most the amount shown; a transfer of any other token is refused.
-  if (selector === TRANSFER || (isToken && same(to, contractAddress))) {
-    const sent =
-      selector === TRANSFER && hex.length === TRANSFER_HEX_LENGTH
-        ? BigInt(`0x${hex.slice(72)}`)
-        : null;
-    if (
-      !isToken ||
-      !same(to, contractAddress) ||
-      sent === null ||
-      sent > limit
-    ) {
-      refuse('it sends a token other than the one shown, or more of it.');
-    }
-  }
+  checkCallData({hex, to, contractAddress, isToken, limit, same, depth: 0});
   const coins = readUnits(value);
   if (isToken && coins !== 0n) {
     refuse(
@@ -209,26 +284,35 @@ export const refuseUnsafeEvmSwap = ({
 // What a node's simulation of the swap says leaves the wallet: a SimResult
 // (helper/walletConnectAssetChanges) for the wallet's account, or null. Only
 // the coin or token shown may leave, and no more than the amount shown.
-// Without a readable successful run (no node, reverted, unreadable) the call
-// checks above are the only ones.
-export const refuseSwapOutflows = ({
+// Without a run (no node could run it) or after a reverted one, the call
+// checks above are the only ones; a run whose answer cannot be read is
+// refused, since what it moves is not known.
+const refuseOutflows = ({
   result,
   amount,
   contractAddress,
   decimal,
+  coinDecimals,
+  tokenType,
+  same,
 }) => {
-  if (result?.status !== 'success' || !Array.isArray(result.changes)) {
+  if (!result || result.status === 'reverted') {
     return;
   }
+  if (result.status !== 'success' || !Array.isArray(result.changes)) {
+    refuse(
+      'the simulation of it could not be read, so what it moves is not known. Choose another provider.',
+    );
+  }
   const isToken = Boolean(contractAddress);
-  const limit = toUnits(amount, isToken ? decimal : 18);
+  const limit = toUnits(amount, isToken ? decimal : coinDecimals);
   for (const {asset, delta} of result.changes) {
     const moved = BigInt(delta);
     if (moved >= 0n) {
       continue;
     }
     const isShown = isToken
-      ? asset?.type === 'erc20' && sameEvm(asset.contract, contractAddress)
+      ? asset?.type === tokenType && same(asset.contract, contractAddress)
       : asset?.type === 'native';
     if (!isShown) {
       refuse(
@@ -240,6 +324,24 @@ export const refuseSwapOutflows = ({
     }
   }
 };
+
+// EVM: `result` from parseEvmSimulation.
+export const refuseSwapOutflows = shown =>
+  refuseOutflows({
+    ...shown,
+    coinDecimals: 18,
+    tokenType: 'erc20',
+    same: sameEvm,
+  });
+
+// Tron: `result` from parseTronSimulation; TRX has 6 decimals.
+export const refuseTronSwapOutflows = shown =>
+  refuseOutflows({
+    ...shown,
+    coinDecimals: 6,
+    tokenType: 'trc20',
+    same: sameTron,
+  });
 
 // call = the TriggerSmartContract value: {owner_address, contract_address,
 // data, call_value, call_token_value, token_id}.

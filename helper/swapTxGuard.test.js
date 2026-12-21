@@ -5,10 +5,12 @@
  *
  *   npx jest dok-wallet-blockchain-networks/helper/swapTxGuard.test.js
  */
+import {Interface, id} from 'ethers';
 import {
   PERMIT2_ADDRESS,
   refuseChangedTronSwap,
   refuseSwapOutflows,
+  refuseTronSwapOutflows,
   refuseUnsafeEvmSwap,
   requirePermit2,
   refuseUnsafeTronRawSwap,
@@ -104,6 +106,143 @@ describe('refuseUnsafeEvmSwap', () => {
     expect(evm({data: '0xzz'})).toThrow(/cannot be read/);
     expect(evm({value: '1e18'})).toThrow(/more than the amount/);
   });
+
+  // Selectors worked out from the signatures, not copied.
+  const POSITION_CALLS = [
+    ['approveDelegation(address,uint256)', /approveDelegation/],
+    ['allow(address,bool)', /calls allow,/],
+    [
+      'allowBySig(address,address,bool,uint256,uint256,uint8,bytes32,bytes32)',
+      /allowBySig/,
+    ],
+    ['withdrawTo(address,address,uint256)', /withdrawTo/],
+    ['withdrawFrom(address,address,address,uint256)', /withdrawFrom/],
+    ['setAuthorization(address,bool)', /setAuthorization/],
+    [
+      'borrow((address,address,address,address,uint256),uint256,uint256,address,address)',
+      /calls borrow,/,
+    ],
+    [
+      'withdraw((address,address,address,address,uint256),uint256,uint256,address,address)',
+      /calls withdraw,/,
+    ],
+    [
+      'withdrawCollateral((address,address,address,address,uint256),uint256,address,address)',
+      /withdrawCollateral/,
+    ],
+    ['setRelayerApproval(address,address,bool)', /setRelayerApproval/],
+    [
+      'decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))',
+      /decreaseLiquidity/,
+    ],
+    ['collect((uint256,address,uint128,uint128))', /calls collect,/],
+    // Uniswap V4 PositionManager
+    ['modifyLiquidities(bytes,uint256)', /modifyLiquidities/],
+    // Compound III collateral moved to another account
+    ['transferAsset(address,address,uint256)', /transferAsset,/],
+    ['transferAssetFrom(address,address,address,uint256)', /transferAssetFrom/],
+    // Euler EVC: calls made for the wallet's accounts
+    ['batch((address,address,uint256,bytes)[])', /calls batch,/],
+    ['call(address,address,uint256,bytes)', /calls call,/],
+  ];
+  const selectorOf = signature => id(signature).slice(2, 10);
+
+  it.each(POSITION_CALLS)(
+    'refuses %s, which reaches the wallet’s positions',
+    (signature, name) => {
+      const data = call(selectorOf(signature), addressWord(OTHER), word(1));
+      expect(evm({to: OTHER, data})).toThrow(name);
+    },
+  );
+
+  describe('multicall', () => {
+    const SWAP_ROUTER = new Interface([
+      'function multicall(bytes[] data)',
+      'function multicall(uint256 deadline, bytes[] data)',
+      'function multicall(bytes32 previousBlockhash, bytes[] data)',
+    ]);
+    const exactInputSingle = call('04e45aaf', word(1), word(2));
+    const decrease = call(
+      selectorOf(
+        'decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))',
+      ),
+      word(7),
+      word(1),
+      word(0),
+      word(0),
+      word(1),
+    );
+    const collect = call(
+      selectorOf('collect((uint256,address,uint128,uint128))'),
+      word(7),
+      addressWord(OTHER),
+      word(1),
+      word(1),
+    );
+    const multicall = (inner, form = 'multicall(bytes[])', ...args) =>
+      SWAP_ROUTER.encodeFunctionData(form, [...args, inner]);
+
+    it('lets a swap through a multicall of swap calls', () => {
+      expect(evm({data: multicall([exactInputSingle])})).not.toThrow();
+      expect(
+        evm({
+          data: multicall(
+            [exactInputSingle, SWAP_CALL],
+            'multicall(uint256,bytes[])',
+            1700000000,
+          ),
+        }),
+      ).not.toThrow();
+    });
+
+    it.each([
+      ['multicall(bytes[])'],
+      ['multicall(uint256,bytes[])', 1700000000],
+      ['multicall(bytes32,bytes[])', `0x${'ab'.repeat(32)}`],
+    ])('checks every call inside %s', (form, ...args) => {
+      expect(
+        evm({data: multicall([decrease, collect], form, ...args)}),
+      ).toThrow(/The swap was stopped: it calls decreaseLiquidity/);
+    });
+
+    it('checks the calls of a position manager multicall', () => {
+      const modify = call(
+        selectorOf('modifyLiquidities(bytes,uint256)'),
+        word(64),
+        word(1700000000),
+        word(0),
+      );
+      expect(evm({data: multicall([modify])})).toThrow(/modifyLiquidities/);
+    });
+
+    it('checks a multicall inside a multicall', () => {
+      const nested = multicall([multicall([exactInputSingle, collect])]);
+      expect(evm({data: nested})).toThrow(/calls collect,/);
+      const approve = call('095ea7b3', addressWord(OTHER), word(1));
+      expect(evm({data: multicall([approve])})).toThrow(/approve/);
+    });
+
+    it('refuses a token transfer or more of the token inside a multicall', () => {
+      const send = units => call('a9059cbb', addressWord(OTHER), word(units));
+      expect(evm({data: multicall([send(1)])}, ofToken)).toThrow(
+        /other than the one shown/,
+      );
+      expect(evm({to: TOKEN, data: multicall([send(1)])}, ofToken)).toThrow(
+        /other than the one shown/,
+      );
+    });
+
+    it('refuses a multicall it cannot read', () => {
+      expect(
+        evm({data: `${multicall([exactInputSingle]).slice(0, 80)}`}),
+      ).toThrow(/cannot be read/);
+      let deep = exactInputSingle;
+      for (let i = 0; i < 4; i++) {
+        deep = multicall([deep]);
+      }
+      expect(evm({data: deep})).toThrow(/cannot be read/);
+    });
+  });
 });
 
 // What a node's simulation says the swap moves (SimResult changes).
@@ -147,15 +286,68 @@ describe('refuseSwapOutflows', () => {
     );
   });
 
-  it.each(['reverted', 'unreadable'])(
-    'leaves a %s run to the call checks',
-    status => {
-      expect(outflows([change(OTHER_TOKEN, -1)], {}, status)).not.toThrow();
-    },
-  );
+  it('leaves a reverted run to the call checks', () => {
+    expect(outflows([change(OTHER_TOKEN, -1)], {}, 'reverted')).not.toThrow();
+  });
+
+  it('refuses a run whose answer cannot be read', () => {
+    expect(outflows([], {}, 'unreadable')).toThrow(
+      /The swap was stopped: the simulation of it could not be read/,
+    );
+    expect(() =>
+      refuseSwapOutflows({result: {status: 'success'}, amount: '1'}),
+    ).toThrow(/could not be read/);
+  });
 
   it('leaves the swap to the call checks without a run', () => {
     expect(() => refuseSwapOutflows({result: null, amount: '1'})).not.toThrow();
+  });
+});
+
+// The same rules for a Tron swap: TRX has 6 decimals, tokens are TRC-20 and
+// their contracts are compared in any Tron address form.
+describe('refuseTronSwapOutflows', () => {
+  const USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  const USDT_HEX = '41a614f803b6fd780986a42c78ec9c7f77e6ded13c';
+  const TRX = {type: 'native', contract: null};
+  const outflows =
+    (changes, extra = {}, status = 'success') =>
+    () =>
+      refuseTronSwapOutflows({
+        result: {status, changes},
+        amount: '2',
+        ...extra,
+      });
+  const ofUsdt = {contractAddress: USDT_HEX, decimal: 6};
+
+  it('lets the TRX or token shown leave, up to the amount shown', () => {
+    expect(outflows([{asset: TRX, delta: '-2000000'}])).not.toThrow();
+    expect(
+      outflows(
+        [{asset: {type: 'trc20', contract: USDT}, delta: '-2000000'}],
+        ofUsdt,
+      ),
+    ).not.toThrow();
+  });
+
+  it('refuses more than the amount shown, or another token', () => {
+    expect(outflows([{asset: TRX, delta: '-2000001'}])).toThrow(
+      /more than the amount shown/,
+    );
+    expect(
+      outflows([{asset: {type: 'trc20', contract: USDT}, delta: '-1'}]),
+    ).toThrow(/other than the one shown/);
+    expect(outflows([{asset: TRX, delta: '-1'}], ofUsdt)).toThrow(
+      /other than the one shown/,
+    );
+  });
+
+  it('refuses an unreadable run and leaves a reverted one or none alone', () => {
+    expect(outflows([], {}, 'unreadable')).toThrow(/could not be read/);
+    expect(outflows([], {}, 'reverted')).not.toThrow();
+    expect(() =>
+      refuseTronSwapOutflows({result: null, amount: '2'}),
+    ).not.toThrow();
   });
 });
 
