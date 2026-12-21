@@ -273,6 +273,59 @@ export function validateNumberInInput(text, decimals = 18) {
   return '0';
 }
 
+// An amount from outside the app (a scanned code, a payment link) cut to the
+// coin's decimals, never rounded up: the smallest-unit conversion rounds half
+// up, so 0.5 of a 0-decimal token would otherwise be signed as 1. Returned
+// unchanged when it or the decimals cannot be read, so the form's own checks
+// still report it.
+export function truncateToCoinDecimals(amount, decimals) {
+  const places = readDecimals(decimals);
+  if (places === null || amount === undefined || amount === null) {
+    return amount;
+  }
+  const value = new BigNumber(amount);
+  if (!value.isFinite()) {
+    return amount;
+  }
+  return value.decimalPlaces(places, BigNumber.ROUND_DOWN).toFixed();
+}
+
+// True when `amount` has more decimal places than the coin can hold
+// (trailing zeros do not count). False when either cannot be read.
+export function hasMoreDecimalsThan(amount, decimals) {
+  const places = readDecimals(decimals);
+  if (places === null || amount === undefined || amount === null) {
+    return false;
+  }
+  const value = new BigNumber(String(amount));
+  return value.isFinite() && value.decimalPlaces() > places;
+}
+
+// The form message for an amount with too many decimals.
+export function getCoinDecimalsMessage(decimals) {
+  const places = readDecimals(decimals);
+  if (!places) {
+    return 'Whole numbers only';
+  }
+  return `Up to ${places} decimal${places === 1 ? '' : 's'}`;
+}
+
+// The total of UTXOs whose `value` is in whole coins (8 decimals), added in
+// satoshis and converted once. Adding the values as floats gives
+// 0.00030000000000000003 for 0.0001 + 0.0002, which the send form refuses.
+export function sumUtxoValues(utxos) {
+  const satoshis = (Array.isArray(utxos) ? utxos : []).reduce(
+    (total, utxo) =>
+      total.plus(
+        new BigNumber(String(utxo?.value ?? 0))
+          .shiftedBy(8)
+          .integerValue(BigNumber.ROUND_DOWN),
+      ),
+    new BigNumber(0),
+  );
+  return satoshis.shiftedBy(-8).toFixed();
+}
+
 export function isValidStringWithValue(str) {
   return typeof str === 'string' && str;
 }

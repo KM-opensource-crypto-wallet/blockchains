@@ -31,8 +31,12 @@ const initialUpdateTransactionData = {
   isLoading: false,
   success: false,
   transactionData: null,
-  transactionFee: 0,
-  fiatEstimateFee: 0,
+  // The most a Cancel / a Speed up of transactionData can cost (null: not
+  // available), and the gas limit and fee caps signed for it.
+  cancelFee: null,
+  speedUpFee: null,
+  cancelQuoted: null,
+  speedUpQuoted: null,
   error: '',
   isSubmitting: false,
 };
@@ -77,11 +81,16 @@ const initialState = {
     // the Transfer screen and sendFunds block past quoteCreatedAt + TTL.
     quoteCreatedAt: null,
     quoteTtlSeconds: null,
+    // The newest calculateEstimateFee for this transfer; older answers are
+    // dropped.
+    estimateRequestId: null,
   },
   pendingTransferData: {
     isLoading: false,
     success: false,
     transactionFee: 0,
+    // The gas limit and fee caps signed for transactionFee.
+    quoted: null,
     fiatEstimateFee: 0,
     error: '',
     isSubmitting: false,
@@ -89,12 +98,49 @@ const initialState = {
   updateTransactionData: initialUpdateTransactionData,
 };
 
+// The amount a coin send signs once the fee is known. A send typed on the
+// send form (`isSendFunds`) never signs more than was typed
+// (`initialAmount`): it is lowered to what the balance leaves after the fee,
+// and goes back up to the typed amount when the fee falls, never above it.
+// Max is a typed amount at or above the balance, so it follows the fee both
+// ways. Other flows keep their amount unless it no longer fits.
+// Returns {amount, isMax}; `amount` is null when it stays as it is.
+const fitCoinAmount = ({transfer, balanceBN, feeBN}) => {
+  const amountBN = new BigNumber(transfer?.amount);
+  const maxAmountBN = balanceBN.minus(feeBN);
+  if (transfer?.isSendFunds) {
+    const typedBN = new BigNumber(transfer?.initialAmount);
+    const hasTyped = typedBN.isFinite() && typedBN.gt(0);
+    const capBN = hasTyped ? typedBN : amountBN;
+    if (maxAmountBN.lt(capBN)) {
+      return {amount: maxAmountBN, isMax: true};
+    }
+    return {
+      amount: hasTyped && !typedBN.eq(amountBN) ? typedBN : null,
+      isMax: false,
+    };
+  }
+  if (amountBN.plus(feeBN).gt(balanceBN)) {
+    return {amount: maxAmountBN, isMax: true};
+  }
+  return {amount: null, isMax: false};
+};
+
+// Whether this estimate is still the newest one for the transfer on screen.
+// A newer estimate, or a new transfer (updateCurrentTransferData resets the
+// id), makes an older answer out of date: writing it would put the fee and
+// the amount of an earlier form under the screen the user confirms.
+const isCurrentEstimate = thunkAPI =>
+  getTransferData(thunkAPI.getState())?.estimateRequestId ===
+  thunkAPI.requestId;
+
 export const calculateEstimateFee = createAsyncThunk(
   'currentTransfer/calculateEstimateFee',
   async (payload, thunkAPI) => {
     const dispatch = thunkAPI.dispatch;
     try {
       dispatch(setCurrentTransferLoading(true));
+      dispatch(setEstimateRequestId(thunkAPI.requestId));
       const currentState = thunkAPI.getState();
       const transfer = payload?.transferData || getTransferData(currentState);
       const currentCoin =
@@ -140,7 +186,9 @@ export const calculateEstimateFee = createAsyncThunk(
         // setCurrentTransferLoading(true) already ran, so returning
         // without resolving it would pin Transfer on its spinner forever
         // and make the error view unreachable.
-        dispatch(setCurrentTransferSuccess(false));
+        if (isCurrentEstimate(thunkAPI)) {
+          dispatch(setCurrentTransferSuccess(false));
+        }
         return null;
       }
 
@@ -177,6 +225,9 @@ export const calculateEstimateFee = createAsyncThunk(
           feeMultiplier: multiplier[chain_name],
           additionalL1FeePercentage: additionalL1FeePercentage[chain_name],
         });
+      }
+      if (!isCurrentEstimate(thunkAPI)) {
+        return null;
       }
       // A chain that resolves without a fee has failed even though it did not
       // throw. Without this the thunk prices the transaction off
@@ -247,9 +298,12 @@ export const calculateEstimateFee = createAsyncThunk(
         !payload.isDeactivateStaking &&
         !payload.isCreateVote
       ) {
-        const transferAmountBN = new BigNumber(transfer?.amount);
-        const totalAmountBN = transferAmountBN.plus(feeAmountBN);
-        const selectedUTXOsValue = transfer?.selectedUTXOsValue;
+        // The transfer as it is now, not as it was when this estimate
+        // started: a fee edit may have changed the amount meanwhile.
+        const latest = payload?.transferData
+          ? transfer
+          : getTransferData(thunkAPI.getState()) ?? transfer;
+        const selectedUTXOsValue = latest?.selectedUTXOsValue;
         // A chain that reads the sender's balance while estimating (Tron)
         // returns it: the cached coin balance can predate a fee the previous
         // transaction burned, and Max would then overshoot
@@ -257,40 +311,35 @@ export const calculateEstimateFee = createAsyncThunk(
         const balanceBN = new BigNumber(
           selectedUTXOsValue ||
             respData?.spendableBalance ||
-            transfer?.currentCoin?.totalAmount,
+            latest?.currentCoin?.totalAmount,
         );
-        const initialAmountBN = new BigNumber(transfer?.initialAmount);
-        if (
-          transfer?.currentCoin?.type !== 'token' &&
-          (totalAmountBN.gt(balanceBN) ||
-            (transfer?.isSendFunds && !initialAmountBN.eq(transferAmountBN)))
-        ) {
-          const maxAmountBN = balanceBN.minus(feeAmountBN);
-          if (maxAmountBN.lte(0)) {
-            // The balance does not cover the fee, so there is nothing to
-            // send: report it (the catch below shows "Low Balance") rather
-            // than store a Max of zero or less.
-            throw new Error('Insufficient balance to pay the network fee');
-          }
-          dispatch(
-            setCurrentTransferData({
-              amount: maxAmountBN.toString(),
-              isMax: true,
-            }),
-          );
-        } else {
-          dispatch(
-            setCurrentTransferData({
-              isMax: false,
-            }),
-          );
+        const fitted =
+          latest?.currentCoin?.type !== 'token'
+            ? fitCoinAmount({transfer: latest, balanceBN, feeBN: feeAmountBN})
+            : {amount: null, isMax: false};
+        if (fitted.isMax && fitted.amount.lte(0)) {
+          // The balance does not cover the fee, so there is nothing to
+          // send: report it (the catch below shows "Low Balance") rather
+          // than store a Max of zero or less.
+          throw new Error('Insufficient balance to pay the network fee');
         }
+        dispatch(
+          setCurrentTransferData(
+            fitted.amount
+              ? {amount: fitted.amount.toString(), isMax: fitted.isMax}
+              : {isMax: fitted.isMax},
+          ),
+        );
       }
       dispatch(setCurrentTransferSuccess(true));
       return true;
     } catch (e) {
-      dispatch(setCurrentTransferSuccess(false));
       console.error('Error in calculateEstimateFee', e);
+      // A newer estimate owns the screen; its own answer reports.
+      if (!isCurrentEstimate(thunkAPI)) {
+        return null;
+      }
+      dispatch(setCurrentTransferSuccess(false));
       if (isSwapBlockingError(e?.message)) {
         // Expired quote caught by the fee simulation (e.g. the Transfer
         // screen's 10s poll while the user idles). Surface it on-screen and
@@ -326,6 +375,7 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
     const dispatch = thunkAPI.dispatch;
     try {
       dispatch(setPendingTransferLoading(true));
+      dispatch(setPendingTransferData({quoted: null}));
       const currentState = thunkAPI.getState();
       const selectedWallet = selectCurrentWallet(currentState);
       const selectedCoin = selectCurrentCoin(currentState);
@@ -338,9 +388,11 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
         return null;
       }
 
-      const respData = await nativeCoin?.getEstimateFeeForPendingTransaction(
-        payload,
-      );
+      const respData = await nativeCoin?.getEstimateFeeForPendingTransaction({
+        ...payload,
+        additionalL1FeePercentage:
+          getAdditionalL1FeePercentage(currentState)[selectedCoin?.chain_name],
+      });
       const fee = respData?.fee;
       const allUserCoins = selectUserCoins(currentState);
       const foundCoin = allUserCoins.find(
@@ -355,6 +407,7 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
       dispatch(
         setPendingTransferData({
           transactionFee: fee,
+          quoted: respData?.quoted ?? null,
           fiatEstimateFee: feeAmountBN.multipliedBy(currencyRateBN).toFixed(2),
           isLoading: false,
           error: null,
@@ -403,32 +456,45 @@ export const fetchTransactionData = createAsyncThunk(
         ...payload,
         saved,
       });
-      const txPayload = {
-        fromAddress: tx?.extraPendingTransactionData?.from,
-        toAddress: tx?.extraPendingTransactionData?.from,
-        value: tx?.extraPendingTransactionData?.value,
-        data: tx?.extraPendingTransactionData?.data,
-        nonce: tx?.extraPendingTransactionData?.nonce,
-      };
-      const respData = await nativeCoin?.getEstimateFeeForPendingTransaction(
-        txPayload,
-      );
-      const fee = respData?.fee;
-      const allUserCoins = selectUserCoins(currentState);
-      const foundCoin = allUserCoins.find(
-        item =>
-          item?.symbol === selectedCoin?.chain_symbol &&
-          item?.chain_name === selectedCoin?.chain_name,
-      );
-      const currencyRate = foundCoin?.currencyRate || '0';
-      const currencyRateBN = new BigNumber(currencyRate);
-      const feeAmountBN = new BigNumber(fee);
-
+      // The screen offers both: one fee for each, from the transaction each
+      // would sign.
+      const sent = tx?.extraPendingTransactionData;
+      const quote = isCancelTransaction =>
+        nativeCoin?.getEstimateFeeForPendingTransaction({
+          fromAddress: sent?.from,
+          toAddress: sent?.to,
+          value: sent?.value,
+          data: sent?.data,
+          nonce: sent?.nonce,
+          pendingTxHash: sent?.txHash,
+          isCancelTransaction,
+          additionalL1FeePercentage:
+            getAdditionalL1FeePercentage(currentState)[
+              selectedCoin?.chain_name
+            ],
+        });
+      const [cancelQuote, speedUpQuote] = await Promise.allSettled([
+        quote(true),
+        quote(false),
+      ]);
+      if (cancelQuote.status === 'rejected') {
+        throw cancelQuote.reason;
+      }
       dispatch(
         setUpdateTransactionData({
           transactionData: tx,
-          transactionFee: fee,
-          fiatEstimateFee: feeAmountBN.multipliedBy(currencyRateBN).toFixed(2),
+          cancelFee: cancelQuote.value?.fee ?? null,
+          cancelQuoted: cancelQuote.value?.quoted ?? null,
+          // A payment that would fail if sent again now has no Speed up fee;
+          // it can still be cancelled.
+          speedUpFee:
+            speedUpQuote.status === 'fulfilled'
+              ? speedUpQuote.value?.fee ?? null
+              : null,
+          speedUpQuoted:
+            speedUpQuote.status === 'fulfilled'
+              ? speedUpQuote.value?.quoted ?? null
+              : null,
           isLoading: false,
           error: null,
           success: true,
@@ -441,8 +507,10 @@ export const fetchTransactionData = createAsyncThunk(
           success: false,
           isLoading: false,
           error: e?.message,
-          transactionFee: 0,
-          fiatEstimateFee: 0,
+          cancelFee: null,
+          speedUpFee: null,
+          cancelQuoted: null,
+          speedUpQuoted: null,
         }),
       );
       console.error('Error in fetchTransactionData', e);
@@ -475,6 +543,9 @@ export const currentTransferSlice = createSlice({
     setCurrentTransferLoading(state, {payload}) {
       state.transferData.isLoading = payload;
       state.transferData.success = false;
+    },
+    setEstimateRequestId(state, {payload}) {
+      state.transferData.estimateRequestId = payload;
     },
     setCurrentTransferSuccess(state, {payload}) {
       state.transferData.isLoading = false;
@@ -590,24 +661,18 @@ export const currentTransferSlice = createSlice({
       const balanceBN = new BigNumber(
         selectedUTXOsValue || currentCoin.totalAmount || 0,
       );
-      const initialAmount = new BigNumber(
-        state.transferData?.initialAmount || 0,
-      );
-      const amountBN = new BigNumber(state.transferData?.amount || 0);
-      const isSendFunds = state.transferData?.isSendFunds;
-      const totalAmount = amountBN.plus(transactionFeeEtherBN);
-      if (
-        (totalAmount.gt(balanceBN) ||
-          (!initialAmount.eq(amountBN) && isSendFunds)) &&
+      const fitted =
         currentCoin?.type !== 'token'
-      ) {
-        state.transferData.amount = balanceBN
-          .minus(transactionFeeEtherBN)
-          .toString();
-        state.transferData.isMax = true;
-      } else {
-        state.transferData.isMax = false;
+          ? fitCoinAmount({
+              transfer: state.transferData,
+              balanceBN,
+              feeBN: transactionFeeEtherBN,
+            })
+          : {amount: null, isMax: false};
+      if (fitted.amount) {
+        state.transferData.amount = fitted.amount.toString();
       }
+      state.transferData.isMax = fitted.isMax;
     },
     setPendingTransferLoading(state, {payload}) {
       state.pendingTransferData.isLoading = payload;
@@ -638,6 +703,7 @@ export const {
   clearSelectedUTXOs,
   resetCurrentTransferData,
   setCurrentTransferLoading,
+  setEstimateRequestId,
   setCurrentTransferRefreshing,
   setCurrentTransferSubmitting,
   setEstimateFees,

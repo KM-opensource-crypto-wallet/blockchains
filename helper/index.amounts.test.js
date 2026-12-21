@@ -8,7 +8,11 @@
 import {
   calculatePrice,
   convertToSmallAmount,
+  getCoinDecimalsMessage,
+  hasMoreDecimalsThan,
   parseBalance,
+  sumUtxoValues,
+  truncateToCoinDecimals,
 } from 'dok-wallet-blockchain-networks/helper';
 
 describe('amounts and decimals', () => {
@@ -28,5 +32,75 @@ describe('amounts and decimals', () => {
       expect(convertToSmallAmount('1', decimals)).toBe('0');
       expect(parseBalance('1', decimals)).toBe('0');
     }
+  });
+});
+
+// An amount from a scanned code or a payment link is cut to the coin's
+// decimals before it is shown, so the form shows what will be signed.
+describe('truncateToCoinDecimals', () => {
+  it('cuts extra decimals and never rounds up', () => {
+    expect(truncateToCoinDecimals('0.5', 0)).toBe('0');
+    expect(truncateToCoinDecimals('0.05', 1)).toBe('0');
+    expect(truncateToCoinDecimals('1.999999', 2)).toBe('1.99');
+    expect(truncateToCoinDecimals('0.1234567891', '9')).toBe('0.123456789');
+    // The shown amount and the signed amount now agree.
+    expect(convertToSmallAmount(truncateToCoinDecimals('0.5', 0), 0)).toBe('0');
+    expect(convertToSmallAmount(truncateToCoinDecimals('0.05', 1), 1)).toBe(
+      '0',
+    );
+  });
+
+  it('keeps an amount that already fits', () => {
+    expect(truncateToCoinDecimals('12.5', 6)).toBe('12.5');
+    expect(truncateToCoinDecimals('7', 0)).toBe('7');
+    expect(truncateToCoinDecimals('1e-7', 8)).toBe('0.0000001');
+  });
+
+  it('leaves the value alone when it or the decimals cannot be read', () => {
+    expect(truncateToCoinDecimals('abc', 6)).toBe('abc');
+    expect(truncateToCoinDecimals('1.23456', undefined)).toBe('1.23456');
+    expect(truncateToCoinDecimals('', 6)).toBe('');
+    expect(truncateToCoinDecimals(undefined, 6)).toBeUndefined();
+  });
+});
+
+describe('hasMoreDecimalsThan', () => {
+  it('is true only when the amount has more decimals than the coin', () => {
+    expect(hasMoreDecimalsThan('0.5', 0)).toBe(true);
+    expect(hasMoreDecimalsThan('0.05', '1')).toBe(true);
+    expect(hasMoreDecimalsThan('1.123', 2)).toBe(true);
+    expect(hasMoreDecimalsThan('1.12', 2)).toBe(false);
+    expect(hasMoreDecimalsThan('1.10', 1)).toBe(false);
+    expect(hasMoreDecimalsThan('5', 0)).toBe(false);
+  });
+
+  it('is false when the amount or the decimals cannot be read', () => {
+    expect(hasMoreDecimalsThan('abc', 2)).toBe(false);
+    expect(hasMoreDecimalsThan('', 2)).toBe(false);
+    expect(hasMoreDecimalsThan(undefined, 2)).toBe(false);
+    expect(hasMoreDecimalsThan('1.123', undefined)).toBe(false);
+  });
+});
+
+describe('getCoinDecimalsMessage', () => {
+  it('says how many decimals the coin takes', () => {
+    expect(getCoinDecimalsMessage(6)).toBe('Up to 6 decimals');
+    expect(getCoinDecimalsMessage('1')).toBe('Up to 1 decimal');
+    expect(getCoinDecimalsMessage(0)).toBe('Whole numbers only');
+  });
+});
+
+describe('sumUtxoValues', () => {
+  it('adds the coin values exactly', () => {
+    expect(sumUtxoValues([{value: 0.0001}, {value: 0.0002}])).toBe('0.0003');
+    expect(sumUtxoValues([{value: 0.1}, {value: 0.2}])).toBe('0.3');
+    expect(sumUtxoValues([{value: 1e-8}, {value: '21000000'}])).toBe(
+      '21000000.00000001',
+    );
+  });
+
+  it('is 0 for no coins', () => {
+    expect(sumUtxoValues([])).toBe('0');
+    expect(sumUtxoValues(undefined)).toBe('0');
   });
 });

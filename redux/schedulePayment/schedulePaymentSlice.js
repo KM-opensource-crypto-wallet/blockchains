@@ -21,6 +21,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 import {
   requestLocalNotificationPermission,
+  cancelDisplayedRemindersForPayment,
   createScheduledPaymentNotification,
   getPaymentIdsWithDisplayedReminders,
   reconcileScheduledPaymentNotifications,
@@ -29,6 +30,7 @@ import {
   SCHEDULED_DATE_FORMAT,
   buildRecurrence,
   computeOccurrences,
+  getPaidScheduleChange,
   isScheduledPaymentStale,
 } from 'utils/scheduleRecurrence';
 
@@ -108,6 +110,10 @@ export const submitScheduledPayment = createAsyncThunk(
           scheduledAt,
           recurrence,
           walletClientId,
+          // Occurrences already paid get no reminder.
+          ...(isEditMode && editingPayment.paidThrough
+            ? {paidThrough: editingPayment.paidThrough}
+            : {}),
         },
         getState,
       );
@@ -197,8 +203,8 @@ export const submitScheduledPayment = createAsyncThunk(
 // Deletion is keyed on isScheduledPaymentStale, NOT isScheduledPaymentExpired:
 // a payment is expired from the millisecond its reminder fires, and deleting
 // it then is what left a tapped notification with nothing to prefill. A
-// payment's real end of life is the user acting on it - the reminder tap
-// prefills a transfer and removes it, or the user deletes it from the list -
+// payment's real end of life is the user acting on it - its send gets a
+// transaction hash (completeScheduledPayment), or the user deletes it -
 // and this thunk is only the backstop that stops ignored ones accumulating
 // forever.
 export const pruneExpiredScheduledPayments = createAsyncThunk(
@@ -233,6 +239,90 @@ export const pruneExpiredScheduledPayments = createAsyncThunk(
     stale.forEach(entry => dispatch(removeScheduledPayment(entry)));
     await reconcileScheduledPaymentNotifications(getState);
     return stale.map(entry => entry.id);
+  },
+);
+
+// Called by Transfer as soon as the send of a scheduled payment ("Send now"
+// or its reminder) has a transaction hash, before the confirmation wait. A
+// send whose answer was lost (`maybeSent`) counts too: offering the payment
+// again could pay it twice. A one-time payment is then removed; a repeating
+// one is marked paid up to the occurrence the transfer was opened for, so
+// that occurrence is not reminded again, and is removed once nothing is left.
+// A dropped or failed send (sendFunds status 1) changes nothing; as when the
+// user backs out of Transfer, the payment and its reminders stay. Returns
+// what reopenScheduledPayment needs to undo it.
+export const completeScheduledPayment = createAsyncThunk(
+  'schedulePayment/complete',
+  async ({id, occurrenceAt, sendResult} = {}, {dispatch, getState}) => {
+    if (
+      (!sendResult?.tx_hash && !sendResult?.maybeSent) ||
+      sendResult?.status === 1
+    ) {
+      return null;
+    }
+    const scheduledPayments =
+      getState().schedulePayment?.scheduledPayments || {};
+    let walletClientId = null;
+    let payment = null;
+    Object.entries(scheduledPayments).forEach(([clientId, list]) => {
+      const found = (Array.isArray(list) ? list : []).find(
+        item => id && item?.id === id,
+      );
+      if (found && !payment) {
+        walletClientId = clientId;
+        payment = found;
+      }
+    });
+    const change = getPaidScheduleChange(payment, occurrenceAt);
+    if (!change) {
+      return null;
+    }
+    if (change.remove) {
+      dispatch(removeScheduledPayment({id, walletClientId}));
+    } else {
+      dispatch(
+        updateScheduledPayment({
+          id,
+          walletClientId,
+          changes: {paidThrough: change.paidThrough},
+        }),
+      );
+    }
+    await cancelDisplayedRemindersForPayment(id);
+    await reconcileScheduledPaymentNotifications(getState);
+    return {walletClientId, payment, change};
+  },
+);
+
+// Undoes completeScheduledPayment (`completed` is its result) when the send
+// it counted turns out dropped or failed: a removed payment comes back, a
+// repeating one goes back to the occurrence it had paid before. A payment
+// the user deleted or changed since is left as it is.
+export const reopenScheduledPayment = createAsyncThunk(
+  'schedulePayment/reopen',
+  async ({completed} = {}, {dispatch, getState}) => {
+    const {walletClientId, payment, change} = completed || {};
+    if (!walletClientId || !payment?.id || !change) {
+      return false;
+    }
+    const current = (
+      getState().schedulePayment?.scheduledPayments?.[walletClientId] || []
+    ).find(item => item?.id === payment.id);
+    if (change.remove && !current) {
+      dispatch(addScheduledPayment({...payment, walletClientId}));
+    } else if (!change.remove && current?.paidThrough === change.paidThrough) {
+      dispatch(
+        updateScheduledPayment({
+          id: payment.id,
+          walletClientId,
+          changes: {paidThrough: payment.paidThrough},
+        }),
+      );
+    } else {
+      return false;
+    }
+    await reconcileScheduledPaymentNotifications(getState);
+    return true;
   },
 );
 

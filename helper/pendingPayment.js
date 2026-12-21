@@ -225,21 +225,48 @@ const formatUnits = (raw, decimals) => {
   return fraction ? `${whole}.${fraction}` : whole;
 };
 
+// The wallet's decimals for the token at `contract` when `coin` is that
+// token, else null.
+const tokenDecimalsOf = (coin, contract) => {
+  const decimals = Number(coin?.decimal);
+  const isThisToken =
+    typeof coin?.contractAddress === 'string' &&
+    lower(coin.contractAddress) === lower(contract) &&
+    Number.isInteger(decimals) &&
+    decimals >= 0 &&
+    decimals <= 36;
+  return isThisToken ? decimals : null;
+};
+
 const describeAmount = (payment, coin) => {
   if (payment.kind === 'coin') {
     const symbol = coin?.chain_symbol ? ` ${coin.chain_symbol}` : '';
     return `${formatUnits(payment.amountRaw, EVM_COIN_DECIMALS)}${symbol}`;
   }
-  const decimals = Number(coin?.decimal);
-  const isThisCoin =
-    typeof coin?.contractAddress === 'string' &&
-    lower(coin.contractAddress) === lower(payment.contract) &&
-    Number.isInteger(decimals) &&
-    decimals >= 0 &&
-    decimals <= 36;
-  return isThisCoin
+  const decimals = tokenDecimalsOf(coin, payment.contract);
+  return decimals !== null
     ? `${formatUnits(payment.amountRaw, decimals)} ${coin?.symbol ?? ''}`.trim()
     : `${payment.amountRaw} (in the smallest unit of the token)`;
+};
+
+/**
+ * How much of `coin` a signed record sends, in whole units, or null when the
+ * record is not a plain transfer of that coin. The success message uses it,
+ * so it names what was signed.
+ */
+export const getSignedPaymentAmount = (record, coin) => {
+  if (!isPendingPaymentRecord(record)) {
+    return null;
+  }
+  const payment = describePendingPayment(record);
+  if (payment.kind === 'coin') {
+    return coin?.contractAddress
+      ? null
+      : formatUnits(payment.amountRaw, EVM_COIN_DECIMALS);
+  }
+  const decimals =
+    payment.kind === 'token' ? tokenDecimalsOf(coin, payment.contract) : null;
+  return decimals !== null ? formatUnits(payment.amountRaw, decimals) : null;
 };
 
 // What this app itself signed, by transaction hash, for the running session:

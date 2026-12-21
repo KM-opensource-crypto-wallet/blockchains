@@ -15,6 +15,9 @@ const OTHER = '0x9999999999999999999999999999999999999999';
 const providers = {};
 // Exposed so tests can inspect what the Wallet was asked to populate / sign.
 const walletCalls = {populate: [], sign: []};
+// A rollup's gas oracle: the L1 data fee for the bytes it is given.
+let mockLayer2 = false;
+const mockGetL1Fee = jest.fn();
 
 jest.mock('ethers', () => {
   class FetchRequest {
@@ -62,19 +65,28 @@ jest.mock('ethers', () => {
       });
     }
   }
+  class Contract {
+    getL1Fee(bytes) {
+      return mockGetL1Fee(bytes);
+    }
+  }
+  class Transaction {
+    static from(raw) {
+      try {
+        return {hash: '0x' + 'ab'.repeat(32), ...JSON.parse(raw)};
+      } catch (e) {
+        return {hash: '0x' + 'ab'.repeat(32)};
+      }
+    }
+    get serialized() {
+      return JSON.stringify({to: this.to, data: this.data});
+    }
+  }
   return {
-    ethers: {Wallet},
+    ethers: {Wallet, Contract},
     FetchRequest,
     JsonRpcProvider,
-    Transaction: {
-      from: raw => {
-        try {
-          return {hash: '0x' + 'ab'.repeat(32), ...JSON.parse(raw)};
-        } catch (e) {
-          return {hash: '0x' + 'ab'.repeat(32)};
-        }
-      },
-    },
+    Transaction,
   };
 });
 // The pending list reports back to the store; only the calls matter here.
@@ -114,13 +126,13 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   getExplorerTxUrl: jest.fn(),
   isEip1559NotSupported: jest.fn(() => false),
   isEip7702SupportedChain: jest.fn(() => false),
-  isLayer2Chain: jest.fn(() => false),
+  isLayer2Chain: jest.fn(() => mockLayer2),
   isSwapBlockingError: jest.fn(() => false),
   isValidEVMTransactionHash: hash => /^0x[0-9a-fA-F]{64}$/.test(hash || ''),
   parseBalance: jest.fn(value => `formatted:${value}`),
   sleep: jest.fn(() => Promise.resolve()),
   SWAP_QUOTE_EXPIRED_ERROR: 'SWAP_QUOTE_EXPIRED',
-  validateNumber: jest.fn(),
+  validateNumber: jest.fn(value => Number(value) || 0),
 }));
 
 const loadChain = () => {
@@ -332,6 +344,231 @@ describe('EVMChain pending payment record', () => {
         to: TO,
         value: '1000',
         isLocallyVerified: false,
+      });
+    });
+  });
+
+  describe('Speed up and Cancel fee', () => {
+    const GWEI = 10n ** 9n;
+    const TOKEN_DATA = `0xa9059cbb${'0'.repeat(24)}${TO.slice(2)}${'0'.repeat(
+      63,
+    )}1`;
+    const setNode = () => {
+      for (const url of [PROXY_URL, FREE_1]) {
+        Object.assign(providers[url], {
+          // A Cancel sends nothing to the wallet itself; a Speed up sends
+          // the token transfer again.
+          estimateGas: jest.fn(async call =>
+            call.data === '0x' ? 21000n : 60000n,
+          ),
+          // The market fell after the payment was sent at 100 gwei.
+          getFeeData: jest.fn(async () => ({
+            gasPrice: 10n * GWEI,
+            maxFeePerGas: 12n * GWEI,
+            maxPriorityFeePerGas: GWEI,
+          })),
+          getTransaction: jest.fn(async () =>
+            nodeCopy({
+              to: OTHER,
+              value: 0n,
+              data: TOKEN_DATA,
+              maxFeePerGas: 100n * GWEI,
+              maxPriorityFeePerGas: 2n * GWEI,
+            }),
+          ),
+        });
+      }
+    };
+    const payment = {
+      from: FROM,
+      to: OTHER,
+      value: '0',
+      data: TOKEN_DATA,
+      nonce: 7,
+      pendingTxHash: HASH,
+    };
+    const signedCap = () => {
+      const signed = walletCalls.sign[0];
+      return `formatted:${
+        BigInt(signed.gasLimit) * BigInt(signed.maxFeePerGas)
+      }`;
+    };
+
+    it.each([
+      ['Speed up', false, 60000n],
+      ['Cancel', true, 21000n],
+    ])(
+      'quotes for a %s the most the signed replacement can cost',
+      async (_, isCancelTransaction, gasLimit) => {
+        setNode();
+        const {chain} = loadChain();
+        const quote = await chain.getEstimateFeeForPendingTransaction({
+          fromAddress: payment.from,
+          toAddress: payment.to,
+          value: payment.value,
+          data: payment.data,
+          nonce: payment.nonce,
+          pendingTxHash: payment.pendingTxHash,
+          isCancelTransaction,
+        });
+        if (isCancelTransaction) {
+          await chain.cancelTransaction({...payment, privateKey: '0xkey'});
+        } else {
+          await chain.accelerateTransaction({...payment, privateKey: '0xkey'});
+        }
+        // 12.5 % over the original 100 gwei, not twice the market.
+        const cap = gasLimit * 112500000000n;
+        expect(quote.fee).toBe(`formatted:${cap}`);
+        expect(signedCap()).toBe(quote.fee);
+        expect(walletCalls.sign[0]).toMatchObject(
+          isCancelTransaction
+            ? {to: FROM, data: '0x'}
+            : {to: OTHER, data: TOKEN_DATA},
+        );
+      },
+    );
+
+    describe('on a rollup', () => {
+      beforeEach(() => {
+        mockLayer2 = true;
+        mockGetL1Fee.mockResolvedValue(4000n);
+      });
+      afterEach(() => {
+        mockLayer2 = false;
+        mockGetL1Fee.mockReset();
+      });
+
+      it.each([
+        ['Speed up', false, 60000n, TOKEN_DATA],
+        ['Cancel', true, 21000n, '0x'],
+      ])(
+        'adds the L1 data fee for a %s to the signed cap, and signs the same fields',
+        async (_, isCancelTransaction, gasLimit, data) => {
+          setNode();
+          const {chain} = loadChain();
+          const quote = await chain.getEstimateFeeForPendingTransaction({
+            fromAddress: payment.from,
+            toAddress: payment.to,
+            value: payment.value,
+            data: payment.data,
+            nonce: payment.nonce,
+            pendingTxHash: payment.pendingTxHash,
+            isCancelTransaction,
+            additionalL1FeePercentage: 25,
+          });
+          // The oracle priced the bytes of the replacement itself.
+          expect(JSON.parse(mockGetL1Fee.mock.calls[0][0])).toEqual({
+            to: isCancelTransaction ? FROM : OTHER,
+            data,
+          });
+          const cap = gasLimit * 112500000000n;
+          // 4000 wei of L1 data fee, plus the 25 % margin.
+          expect(quote.fee).toBe(`formatted:${cap + 5000n}`);
+          if (isCancelTransaction) {
+            await chain.cancelTransaction({...payment, privateKey: '0xkey'});
+          } else {
+            await chain.accelerateTransaction({
+              ...payment,
+              privateKey: '0xkey',
+            });
+          }
+          expect(signedCap()).toBe(`formatted:${cap}`);
+        },
+      );
+    });
+
+    // The quote is what the user agreed to; the replacement is built again
+    // when it is signed.
+    describe('signing within the quote', () => {
+      const setMarket = maxFeePerGas => {
+        for (const url of [PROXY_URL, FREE_1]) {
+          providers[url].getFeeData = jest.fn(async () => ({
+            gasPrice: maxFeePerGas,
+            maxFeePerGas,
+            maxPriorityFeePerGas: GWEI,
+          }));
+        }
+      };
+      const quoteThenSign = async (
+        isCancelTransaction,
+        beforeSigning,
+        beforeQuote = () => {},
+      ) => {
+        setNode();
+        beforeQuote();
+        const {chain} = loadChain();
+        const quote = await chain.getEstimateFeeForPendingTransaction({
+          fromAddress: payment.from,
+          toAddress: payment.to,
+          value: payment.value,
+          data: payment.data,
+          nonce: payment.nonce,
+          pendingTxHash: payment.pendingTxHash,
+          isCancelTransaction,
+        });
+        beforeSigning();
+        const sign = isCancelTransaction
+          ? chain.cancelTransaction
+          : chain.accelerateTransaction;
+        const result = await sign({
+          ...payment,
+          privateKey: '0xkey',
+          quoted: quote.quoted,
+        }).catch(e => e);
+        return {quote, result};
+      };
+      const broadcasts = () =>
+        providers[PROXY_URL].broadcastTransaction.mock.calls.length +
+        providers[FREE_1].broadcastTransaction.mock.calls.length;
+
+      it.each([
+        ['Speed up', false],
+        ['Cancel', true],
+      ])(
+        'signs nothing for a %s whose fee cap went up since the quote',
+        async (_, isCancelTransaction) => {
+          const {result} = await quoteThenSign(isCancelTransaction, () =>
+            setMarket(200n * GWEI),
+          );
+          expect(result).toMatchObject({
+            userTitle: 'Transaction not sent',
+            message:
+              'The network fee went up. Check the new fee and try again.',
+          });
+          expect(walletCalls.sign).toHaveLength(0);
+          expect(broadcasts()).toBe(0);
+        },
+      );
+
+      it('signs nothing when the replacement now needs more gas', async () => {
+        const {result} = await quoteThenSign(false, () => {
+          for (const url of [PROXY_URL, FREE_1]) {
+            providers[url].estimateGas = jest.fn(async () => 65000n);
+          }
+        });
+        expect(result.userTitle).toBe('Transaction not sent');
+        expect(walletCalls.sign).toHaveLength(0);
+      });
+
+      it('signs the quoted gas limit and cap when the fee fell since', async () => {
+        const {result, quote} = await quoteThenSign(
+          false,
+          () => setMarket(12n * GWEI),
+          () => setMarket(150n * GWEI),
+        );
+        expect(result).toEqual({hash: HASH});
+        // Quoted at the 150 gwei market; signed at it, not at the 112.5 gwei
+        // the replacement would be built with now.
+        expect(quote.quoted).toMatchObject({
+          gasLimit: '60000',
+          maxFeePerGas: '150000000000',
+        });
+        expect(walletCalls.sign[0]).toMatchObject({
+          gasLimit: 60000n,
+          maxFeePerGas: 150000000000n,
+          maxPriorityFeePerGas: 2250000000n,
+        });
+        expect(signedCap()).toBe(quote.fee);
       });
     });
   });

@@ -1,0 +1,236 @@
+/**
+ * EVMChain send / sendToken sign what the user confirmed, or nothing:
+ * only Max follows the balance, the receiver must be an address, a token is
+ * scaled by the decimals the wallet shows, and a broadcast whose answer was
+ * lost is reported as maybe sent.
+ *
+ *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain.send.test.js
+ */
+import {ethers, JsonRpcProvider, Transaction} from 'ethers';
+import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
+
+jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
+  EvmServices: {},
+}));
+jest.mock('dok-wallet-blockchain-networks/service/stakingProvider', () => ({
+  EvmStakingProvider: {},
+}));
+let mockFreeUrls = [];
+jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
+  getPremiumRPCUrl: jest.fn(() => 'http://127.0.0.1:9'),
+  getFreeRPCUrl: jest.fn(() => mockFreeUrls),
+}));
+
+const KEY = `0x${'01'.repeat(32)}`;
+const FROM = new ethers.Wallet(KEY).address;
+const TO = '0x1111111111111111111111111111111111111111';
+const TOKEN = '0x3333333333333333333333333333333333333333';
+const GWEI = 10n ** 9n;
+const ETH = 10n ** 18n;
+const GAS = 21000n;
+const GAS_PRICE = 10n * GWEI;
+const FEE = GAS * GAS_PRICE;
+
+let broadcast;
+const signedTx = () => Transaction.from(broadcast.mock.calls[0][0]);
+
+const node = ({balance = ETH, decimals = 6n} = {}) => {
+  const proto = JsonRpcProvider.prototype;
+  jest.spyOn(proto, 'estimateGas').mockResolvedValue(GAS);
+  jest.spyOn(proto, 'getFeeData').mockResolvedValue({
+    gasPrice: GAS_PRICE,
+    maxFeePerGas: GAS_PRICE,
+    maxPriorityFeePerGas: GWEI,
+  });
+  jest.spyOn(proto, 'getBalance').mockResolvedValue(balance);
+  jest.spyOn(proto, 'getTransactionCount').mockResolvedValue(4);
+  jest.spyOn(proto, 'getTransaction').mockResolvedValue(null);
+  jest
+    .spyOn(proto, 'call')
+    .mockResolvedValue(
+      ethers.AbiCoder.defaultAbiCoder().encode(['uint8'], [decimals]),
+    );
+  broadcast = jest
+    .spyOn(proto, 'broadcastTransaction')
+    .mockImplementation(async raw => ({hash: Transaction.from(raw).hash}));
+};
+
+const sendCoin = fields =>
+  EVMChain('ethereum').send({
+    from: FROM,
+    to: TO,
+    amount: '1',
+    privateKey: KEY,
+    ...fields,
+  });
+
+const sendToken = fields =>
+  EVMChain('ethereum').sendToken({
+    from: FROM,
+    to: TO,
+    amount: '1.5',
+    privateKey: KEY,
+    contractAddress: TOKEN,
+    decimal: 6,
+    ...fields,
+  });
+
+describe('EVMChain send', () => {
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('signs the confirmed amount when the balance covers it and the fee', async () => {
+    node({balance: 2n * ETH});
+    await sendCoin({isMax: false});
+    expect(signedTx().value).toBe(ETH);
+  });
+
+  it('refuses, and signs nothing, when the balance no longer covers a typed amount', async () => {
+    node({balance: ETH});
+    await expect(sendCoin({isMax: false})).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+      message: expect.stringMatching(/Nothing was sent/),
+    });
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it('lets Max follow the balance', async () => {
+    node({balance: ETH});
+    await sendCoin({isMax: true});
+    expect(signedTx().value).toBe(ETH - FEE);
+  });
+
+  it.each([undefined, null, '', 'not-an-address', `${TO}00`])(
+    'refuses the receiver %p before anything is asked of a node',
+    async to => {
+      node();
+      await expect(sendCoin({to})).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+      });
+      expect(JsonRpcProvider.prototype.estimateGas).not.toHaveBeenCalled();
+      expect(broadcast).not.toHaveBeenCalled();
+    },
+  );
+
+  it('marks a broadcast whose answer was lost as maybe sent', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
+  });
+
+  it('does not mark a broadcast the node refused', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('insufficient funds for gas * price + value'), {
+        code: 'INSUFFICIENT_FUNDS',
+      }),
+    );
+    const error = await sendCoin().catch(e => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.maybeSent).toBeUndefined();
+  });
+
+  describe('premium and free nodes', () => {
+    const refusal = (message, code = 'UNKNOWN_ERROR') =>
+      Object.assign(new Error(message), {code});
+    const rateLimited = () =>
+      refusal('server response 429 Too Many Requests', 'SERVER_ERROR');
+    const answers = (...errors) => {
+      node({balance: 2n * ETH});
+      errors.forEach(error => broadcast.mockRejectedValueOnce(error));
+    };
+    beforeEach(() => {
+      mockFreeUrls = ['http://127.0.0.1:10'];
+    });
+    afterEach(() => {
+      mockFreeUrls = [];
+    });
+
+    it.each([
+      [
+        'a fee below the base fee, then a rate limit',
+        refusal('max fee per gas less than block base fee'),
+        rateLimited(),
+      ],
+      [
+        'a rate limit, then too little to pay',
+        rateLimited(),
+        refusal('insufficient funds for gas', 'INSUFFICIENT_FUNDS'),
+      ],
+      [
+        'a lost answer, then an underpriced replacement',
+        refusal('timeout', 'TIMEOUT'),
+        refusal('replacement fee too low', 'REPLACEMENT_UNDERPRICED'),
+      ],
+    ])(
+      'reports the refusal, not maybe sent, for %s',
+      async (_, premium, free) => {
+        answers(premium, free);
+        const thrown = premium.code === 'UNKNOWN_ERROR' ? premium : free;
+        const error = await sendCoin().catch(e => e);
+        expect(error.message).toBe(thrown.message);
+        expect(error.maybeSent).toBeUndefined();
+      },
+    );
+
+    it('keeps "nonce too low" after a lost answer for the "Already sent" notice', async () => {
+      answers(
+        refusal('timeout', 'TIMEOUT'),
+        refusal('nonce too low: next nonce 5, tx nonce 4', 'NONCE_EXPIRED'),
+      );
+      const error = await sendCoin().catch(e => e);
+      expect(error.message).toMatch(/nonce too low/);
+      expect(error.maybeSent).toBeUndefined();
+    });
+
+    it('marks it maybe sent when no node refused it and one answer was lost', async () => {
+      // A node's own trouble (not the transaction's) is not a refusal.
+      answers(refusal('rate limit exceeded'), refusal('timeout', 'TIMEOUT'));
+      await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
+    });
+  });
+});
+
+describe('EVMChain sendToken', () => {
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const transferAmount = () =>
+    new ethers.Interface([
+      'function transfer(address,uint256)',
+    ]).decodeFunctionData('transfer', signedTx().data)[1];
+
+  it('scales the amount by the decimals the wallet shows', async () => {
+    node({decimals: 6n});
+    await sendToken();
+    expect(transferAmount()).toBe(1500000n);
+  });
+
+  it.each([
+    ['the contract reports other decimals', {decimals: 18n}, {}],
+    [
+      'the wallet has no decimals for the token',
+      {decimals: 6n},
+      {decimal: undefined},
+    ],
+  ])('refuses, and signs nothing, when %s', async (_, chain, fields) => {
+    node(chain);
+    await expect(sendToken(fields)).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+    });
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+});

@@ -7,6 +7,7 @@ import {
   describePendingPayment,
   findSavedPendingPayment,
   getLocallySignedEvmTransaction,
+  getSignedPaymentAmount,
   getSpeedUpCheck,
   isPendingPaymentRecord,
   isSamePendingPayment,
@@ -370,5 +371,49 @@ describe('getSpeedUpCheck', () => {
       isLocallyVerified: true,
     });
     expect(getSpeedUpCheck(note, false)).toBeNull();
+  });
+});
+
+describe('getSignedPaymentAmount', () => {
+  const TOKEN = '0x3333333333333333333333333333333333333333';
+  const signed = fields => ({from: FROM, to: TO, nonce: 1, ...fields});
+  const tokenData = units =>
+    `0xa9059cbb${'0'.repeat(24)}${TO.slice(2)}${units
+      .toString(16)
+      .padStart(64, '0')}`;
+
+  it('reads the coin amount from what was signed', () => {
+    expect(
+      getSignedPaymentAmount(
+        signed({value: '979000000000000000', data: '0x'}),
+        {symbol: 'ETH'},
+      ),
+    ).toBe('0.979');
+  });
+
+  it('reads a token amount with the decimals of the coin that was sent', () => {
+    expect(
+      getSignedPaymentAmount(
+        signed({to: TOKEN, value: '0', data: tokenData(1500000n)}),
+        {symbol: 'USDT', contractAddress: TOKEN, decimal: 6},
+      ),
+    ).toBe('1.5');
+  });
+
+  it('has no amount for a call, another token, or no record', () => {
+    const coin = {symbol: 'USDT', contractAddress: TOKEN, decimal: 6};
+    expect(
+      getSignedPaymentAmount(signed({value: '0', data: '0x12345678'}), coin),
+    ).toBeNull();
+    expect(
+      getSignedPaymentAmount(
+        signed({to: TO, value: '0', data: tokenData(1n)}),
+        coin,
+      ),
+    ).toBeNull();
+    expect(
+      getSignedPaymentAmount(signed({value: '1', data: '0x'}), coin),
+    ).toBeNull();
+    expect(getSignedPaymentAmount(null, {symbol: 'ETH'})).toBeNull();
   });
 });
