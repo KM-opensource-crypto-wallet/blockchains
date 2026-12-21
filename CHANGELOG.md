@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - GPL-3.0-only license ([#121](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/121)).
 
 ### Changed
+- Zcash data and broadcasts through the Cipherscan provider use the ZecBlock `/v1` API (`api.zecblock.com/v1`, testnet `api.testnet.zecblock.com/v1`) instead of the deprecated `api.*.cipherscan.app/api` hosts; explorer links open zecblock.com ([#129](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/129)).
 - Bug bounty rewards are set by severity: $100 critical, $50 high, $20 medium, nothing for low. Issues that need a rare condition (an approved malicious dApp, a dishonest third party, someone with access to the device, an uncommon setup) are rated Low; an issue is rewarded once; rewards are paid in stablecoins. Applies to reports from 18 December 2026 ([#128](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/128)).
 - Wallet coins pick up name, icon and order changes from the coin catalog when coins are synced ([#121](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/121)).
 - The license exception for the WalletConnect / Reown SDK names exactly the packages it covers ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
