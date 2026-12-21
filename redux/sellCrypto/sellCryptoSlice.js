@@ -9,6 +9,7 @@ import {
   updateCurrentTransferData,
 } from '../currentTransfer/currentTransferSlice';
 import {validateBigNumberStr} from 'dok-wallet-blockchain-networks/helper';
+import BigNumber from 'bignumber.js';
 
 const initialState = {
   providers: [],
@@ -21,6 +22,9 @@ const initialState = {
   },
   requestDetails: {
     requestId: null,
+    // MoonPay: our id for the order, from the sell link. The backend gives the
+    // deposit details only to the wallet that names it.
+    externalTransactionId: null,
     providerName: null,
     providerDisplayName: null,
     selectedFromAsset: null,
@@ -130,30 +134,163 @@ const initiateTransfer = async (payload, thunkAPI) => {
   }
 };
 
-const getPaymentDetails = async (payload, thunkAPI) => {
+export const SELL_DETAILS_FAILED_MESSAGE =
+  'Could not load the payment details. Nothing was sent.';
+export const SELL_DETAILS_NOT_READY_MESSAGE =
+  'The provider has not confirmed this sale yet. Nothing was sent.';
+export const SELL_DETAILS_MISMATCH_MESSAGE =
+  'The payment details do not match the provider. Nothing was sent.';
+
+// MoonPay's webhook, which the backend answers from, can reach it a little
+// after the user is sent back, so "not ready" is asked again a few times.
+export const SELL_DETAILS_ATTEMPTS = 10;
+export const SELL_DETAILS_RETRY_MS = 2000;
+
+const MOONPAY = 'moonpay';
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// A backend from before the MoonPay lookup answers this, and only this, for
+// MoonPay. Any other failure (network, 5xx, rate limit) is not taken as it.
+const isLookupMissingOnBackend = (error, providerName) =>
+  error?.response?.status === 400 &&
+  error?.response?.data?.message === `Invalid provider name: ${providerName}`;
+
+const textOrNull = value =>
+  typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+
+// Hex (EVM) addresses compare without case; every other address exactly.
+const sameDepositAddress = (a, b) => {
+  const x = textOrNull(a);
+  const y = textOrNull(b);
+  if (!x || !y) {
+    return false;
+  }
+  return /^0x[0-9a-f]+$/i.test(x)
+    ? x.toLowerCase() === y.toLowerCase()
+    : x === y;
+};
+
+const sameAmount = (a, b) => {
+  try {
+    const x = new BigNumber(a);
+    const y = new BigNumber(b);
+    return x.isFinite() && y.isFinite() && x.isEqualTo(y);
+  } catch (e) {
+    return false;
+  }
+};
+
+const linkMatchesOrder = (link, order) =>
+  sameDepositAddress(link?.depositWalletAddress, order?.depositAddress) &&
+  textOrNull(link?.depositWalletAddressTag) === textOrNull(order?.memo) &&
+  sameAmount(link?.baseCurrencyAmount, order?.amount);
+
+const detailsFromLink = link => ({
+  depositAddress: link?.depositWalletAddress,
+  depositAmount: link?.baseCurrencyAmount,
+  memo: link?.depositWalletAddressTag || null,
+});
+
+/**
+ * A MoonPay return link names the order and repeats its deposit details. The
+ * details used are the backend's (from MoonPay's signed webhook); a link that
+ * says otherwise is refused. A backend without the lookup keeps the link's
+ * details, as before.
+ */
+const getMoonPayReturnDetails = async (link, requestDetails) => {
+  if (requestDetails?.providerName !== MOONPAY) {
+    throw new Error(SELL_DETAILS_FAILED_MESSAGE);
+  }
+  for (let attempt = 1; ; attempt++) {
+    let order;
+    try {
+      const resp = await getSellCryptoPaymentDetails({
+        providerName: MOONPAY,
+        transactionId: link.transactionId,
+        externalTransactionId: requestDetails?.externalTransactionId,
+      });
+      order = resp?.data;
+    } catch (e) {
+      if (isLookupMissingOnBackend(e, MOONPAY)) {
+        return detailsFromLink(link);
+      }
+      // A refusal from the backend (another wallet's order, one that no
+      // longer takes a deposit) is shown as it is.
+      const refusal =
+        e?.response?.status === 400 && textOrNull(e?.response?.data?.message);
+      throw new Error(
+        refusal
+          ? `${refusal.replace(/\.?$/, '.')} Nothing was sent.`
+          : SELL_DETAILS_FAILED_MESSAGE,
+      );
+    }
+    if (order?.ready === false) {
+      if (attempt >= SELL_DETAILS_ATTEMPTS) {
+        throw new Error(SELL_DETAILS_NOT_READY_MESSAGE);
+      }
+      await wait(SELL_DETAILS_RETRY_MS);
+      continue;
+    }
+    if (!textOrNull(order?.depositAddress) || !order?.amount) {
+      throw new Error(SELL_DETAILS_FAILED_MESSAGE);
+    }
+    if (!linkMatchesOrder(link, order)) {
+      throw new Error(SELL_DETAILS_MISMATCH_MESSAGE);
+    }
+    return {
+      depositAddress: order.depositAddress,
+      depositAmount: order.amount,
+      memo: order.memo || null,
+    };
+  }
+};
+
+const getBackendDetails = async requestDetails => {
+  const resp = await getSellCryptoPaymentDetails({
+    requestId: requestDetails?.requestId,
+    providerName: requestDetails?.providerName,
+  });
+  return {
+    depositAddress: resp?.data?.depositAddress,
+    depositAmount: resp?.data?.amount,
+    memo: resp?.data?.memo || null,
+  };
+};
+
+/**
+ * Fills transferDetails for the sale the user just finished on the provider's
+ * page. `link` is the return link's query for a MoonPay return (it names a
+ * transactionId), otherwise undefined. Resolves {ok, error}; nothing is filled
+ * in when ok is false.
+ */
+const getPaymentDetails = async (link, thunkAPI) => {
   const dispatch = thunkAPI.dispatch;
   const currentState = thunkAPI.getState();
   const requestDetails = currentState.sellCrypto.requestDetails;
   try {
     dispatch(setSellCryptoError(null));
     dispatch(setSellCryptoLoading(true));
-    const resp = await getSellCryptoPaymentDetails({
-      requestId: requestDetails?.requestId,
-      providerName: requestDetails?.providerName,
-    });
-    dispatch(
-      setTransferDetails({
-        depositAddress: resp?.data?.depositAddress,
-        depositAmount: resp?.data?.amount,
-        memo: resp?.data?.memo || null,
-      }),
-    );
+    const details = link?.transactionId
+      ? await getMoonPayReturnDetails(link, requestDetails)
+      : await getBackendDetails(requestDetails);
+    dispatch(setTransferDetails(details));
+    return {ok: true};
   } catch (e) {
-    console.error('Error in getPaymentDetails', e);
+    console.error('Error in getPaymentDetails', e?.message);
+    dispatch(setTransferDetails({...initialState.transferDetails}));
     dispatch(setSellCryptoError(e?.message));
+    return {ok: false, error: e?.message};
   } finally {
     dispatch(setSellCryptoLoading(false));
   }
+};
+
+// The id our backend puts in a MoonPay sell link (externalTransactionId).
+const externalTransactionIdOf = url => {
+  const match =
+    typeof url === 'string' && url.match(/[?&]externalTransactionId=([^&#]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
 };
 
 const getUrl = async (payload, thunkAPI) => {
@@ -161,6 +298,11 @@ const getUrl = async (payload, thunkAPI) => {
   try {
     dispatch(clearTransferAndRequestDetails());
     const resp = await getSellCryptoUrl(payload);
+    dispatch(
+      setRequestDetails({
+        externalTransactionId: externalTransactionIdOf(resp?.data),
+      }),
+    );
     return resp?.data;
   } catch (e) {
     console.error('Error in getSellCryptoUrl', e);

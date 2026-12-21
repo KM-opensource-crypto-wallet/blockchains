@@ -20,8 +20,19 @@ jest.mock(
 
 import {
   initiateSellCryptoTransfer,
+  fetchSellCryptoPaymentDetails,
+  fetchSellCryptoUrl,
   SELL_WALLET_MISSING_MESSAGE,
+  SELL_DETAILS_FAILED_MESSAGE,
+  SELL_DETAILS_MISMATCH_MESSAGE,
+  SELL_DETAILS_NOT_READY_MESSAGE,
+  SELL_DETAILS_ATTEMPTS,
+  SELL_DETAILS_RETRY_MS,
 } from 'dok-wallet-blockchain-networks/redux/sellCrypto/sellCryptoSlice';
+import {
+  getSellCryptoPaymentDetails,
+  getSellCryptoUrl,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
 
 const HEX = i => `0x${String(i).padStart(2, '0').repeat(32)}`;
 
@@ -131,5 +142,258 @@ describe('initiateSellCryptoTransfer', () => {
         {type: 'test/customError', payload: SELL_WALLET_MISSING_MESSAGE},
       ]),
     );
+  });
+});
+
+// A MoonPay return link names the order and repeats its deposit details. The
+// wallet sends to the details the backend has from MoonPay's signed webhook,
+// and refuses a link that says otherwise.
+describe('fetchSellCryptoPaymentDetails', () => {
+  const link = {
+    transactionId: 'tx-1',
+    baseCurrencyCode: 'eth',
+    baseCurrencyAmount: '0.5',
+    depositWalletAddress: '0xAbCdef0000000000000000000000000000000001',
+  };
+  const order = {
+    ready: true,
+    amount: '0.50',
+    depositAddress: '0xabcdef0000000000000000000000000000000001',
+    memo: null,
+    currency: 'eth',
+    network: 'ethereum',
+    status: 'waitingForDeposit',
+  };
+  const moonpayRequest = {
+    requestId: '',
+    externalTransactionId: 'ext-1',
+    providerName: 'moonpay',
+  };
+  const httpError = (status, message) =>
+    Object.assign(new Error(`Request failed with status code ${status}`), {
+      response: {status, data: {status: 'failure', message}},
+    });
+
+  const runDetails = async (arg, requestDetails = moonpayRequest) => {
+    const dispatched = [];
+    const action = await fetchSellCryptoPaymentDetails(arg)(
+      a => dispatched.push(a),
+      () => ({sellCrypto: {requestDetails}}),
+      undefined,
+    );
+    const details = dispatched
+      .filter(a => a.type === 'sellCrypto/setTransferDetails')
+      .pop()?.payload;
+    return {result: action.payload, details};
+  };
+
+  let errorSpy;
+  beforeEach(() => {
+    getSellCryptoPaymentDetails.mockReset();
+    errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    errorSpy.mockRestore();
+    jest.useRealTimers();
+  });
+
+  it('sends to the backend details when the link agrees with them', async () => {
+    getSellCryptoPaymentDetails.mockResolvedValue({status: 200, data: order});
+    const {result, details} = await runDetails(link);
+    expect(getSellCryptoPaymentDetails).toHaveBeenCalledWith({
+      providerName: 'moonpay',
+      transactionId: 'tx-1',
+      externalTransactionId: 'ext-1',
+    });
+    expect(result).toEqual({ok: true});
+    expect(details).toEqual({
+      depositAddress: order.depositAddress,
+      depositAmount: '0.50',
+      memo: null,
+    });
+  });
+
+  it.each([
+    [
+      'address',
+      {depositWalletAddress: '0xabcdef0000000000000000000000000000000002'},
+    ],
+    ['amount', {baseCurrencyAmount: '0.6'}],
+    ['tag', {depositWalletAddressTag: '7'}],
+    ['address (none)', {depositWalletAddress: undefined}],
+  ])('refuses a link with a different %s', async (_, change) => {
+    getSellCryptoPaymentDetails.mockResolvedValue({status: 200, data: order});
+    const {result, details} = await runDetails({...link, ...change});
+    expect(result).toEqual({ok: false, error: SELL_DETAILS_MISMATCH_MESSAGE});
+    expect(details).toEqual({
+      depositAddress: '',
+      depositAmount: '',
+      memo: null,
+    });
+  });
+
+  it('compares tags and non-hex addresses exactly', async () => {
+    const xrpOrder = {...order, depositAddress: 'rDeposit', memo: '42'};
+    getSellCryptoPaymentDetails.mockResolvedValue({
+      status: 200,
+      data: xrpOrder,
+    });
+    const same = {
+      ...link,
+      depositWalletAddress: 'rDeposit',
+      depositWalletAddressTag: '42',
+    };
+    expect((await runDetails(same)).details).toEqual({
+      depositAddress: 'rDeposit',
+      depositAmount: '0.50',
+      memo: '42',
+    });
+    const otherCase = {...same, depositWalletAddress: 'rdeposit'};
+    expect((await runDetails(otherCase)).result.ok).toBe(false);
+  });
+
+  it('asks again while the backend has not heard from MoonPay yet', async () => {
+    jest.useFakeTimers();
+    getSellCryptoPaymentDetails
+      .mockResolvedValueOnce({status: 200, data: {ready: false}})
+      .mockResolvedValueOnce({status: 200, data: {ready: false}})
+      .mockResolvedValue({status: 200, data: order});
+    const pending = runDetails(link);
+    await jest.advanceTimersByTimeAsync(SELL_DETAILS_RETRY_MS * 2);
+    const {result, details} = await pending;
+    expect(getSellCryptoPaymentDetails).toHaveBeenCalledTimes(3);
+    expect(result).toEqual({ok: true});
+    expect(details.depositAddress).toBe(order.depositAddress);
+  });
+
+  it('gives up when the order never shows up', async () => {
+    jest.useFakeTimers();
+    getSellCryptoPaymentDetails.mockResolvedValue({
+      status: 200,
+      data: {ready: false},
+    });
+    const pending = runDetails(link);
+    await jest.advanceTimersByTimeAsync(
+      SELL_DETAILS_RETRY_MS * SELL_DETAILS_ATTEMPTS,
+    );
+    const {result} = await pending;
+    expect(getSellCryptoPaymentDetails).toHaveBeenCalledTimes(
+      SELL_DETAILS_ATTEMPTS,
+    );
+    expect(result).toEqual({ok: false, error: SELL_DETAILS_NOT_READY_MESSAGE});
+  });
+
+  it('keeps the link details with a backend that has no MoonPay lookup', async () => {
+    getSellCryptoPaymentDetails.mockRejectedValue(
+      httpError(400, 'Invalid provider name: moonpay'),
+    );
+    const {result, details} = await runDetails({
+      ...link,
+      depositWalletAddressTag: '9',
+    });
+    expect(result).toEqual({ok: true});
+    expect(details).toEqual({
+      depositAddress: link.depositWalletAddress,
+      depositAmount: '0.5',
+      memo: '9',
+    });
+  });
+
+  it.each([
+    ['a network error', Object.assign(new Error('Network Error'), {})],
+    ['a server error', httpError(500, 'Invalid provider name: moonpay')],
+    ['a rate limit', httpError(429, 'Too many requests')],
+    ['another provider name', httpError(400, 'Invalid provider name: paybis')],
+  ])('never takes %s for an older backend', async (_, error) => {
+    getSellCryptoPaymentDetails.mockRejectedValue(error);
+    const {result} = await runDetails(link);
+    expect(result.ok).toBe(false);
+    expect(result.error).not.toBe(undefined);
+  });
+
+  it('shows the backend refusal', async () => {
+    getSellCryptoPaymentDetails.mockRejectedValue(
+      httpError(400, 'This sale was not started from this wallet.'),
+    );
+    const {result} = await runDetails(link);
+    expect(result).toEqual({
+      ok: false,
+      error: 'This sale was not started from this wallet. Nothing was sent.',
+    });
+  });
+
+  it('refuses a MoonPay return for a sale started with another provider', async () => {
+    const {result} = await runDetails(link, {
+      ...moonpayRequest,
+      providerName: 'paybis',
+    });
+    expect(getSellCryptoPaymentDetails).not.toHaveBeenCalled();
+    expect(result).toEqual({ok: false, error: SELL_DETAILS_FAILED_MESSAGE});
+  });
+
+  it('refuses a backend answer without a deposit address', async () => {
+    getSellCryptoPaymentDetails.mockResolvedValue({
+      status: 200,
+      data: {ready: true, amount: '0.5'},
+    });
+    const {result} = await runDetails(link);
+    expect(result).toEqual({ok: false, error: SELL_DETAILS_FAILED_MESSAGE});
+  });
+
+  it('asks the backend by request id for other providers, as before', async () => {
+    getSellCryptoPaymentDetails.mockResolvedValue({
+      status: 200,
+      data: {amount: '1', depositAddress: 'bc1qdeposit', memo: undefined},
+    });
+    const {result, details} = await runDetails(undefined, {
+      requestId: 'req-1',
+      providerName: 'paybis',
+    });
+    expect(getSellCryptoPaymentDetails).toHaveBeenCalledWith({
+      requestId: 'req-1',
+      providerName: 'paybis',
+    });
+    expect(result).toEqual({ok: true});
+    expect(details).toEqual({
+      depositAddress: 'bc1qdeposit',
+      depositAmount: '1',
+      memo: null,
+    });
+  });
+});
+
+describe('fetchSellCryptoUrl', () => {
+  it('keeps the order id our backend put in a MoonPay link', async () => {
+    getSellCryptoUrl.mockResolvedValue({
+      status: 200,
+      data: 'https://sell.moonpay.com?apiKey=pk&baseCurrencyCode=eth&externalTransactionId=3f1c7a2e-0000-4000-8000-000000000001',
+    });
+    const dispatched = [];
+    await fetchSellCryptoUrl({providerName: 'moonpay'})(
+      a => dispatched.push(a),
+      () => ({}),
+      undefined,
+    );
+    expect(dispatched).toContainEqual({
+      type: 'sellCrypto/setRequestDetails',
+      payload: {externalTransactionId: '3f1c7a2e-0000-4000-8000-000000000001'},
+    });
+  });
+
+  it('keeps none for a link without one', async () => {
+    getSellCryptoUrl.mockResolvedValue({
+      status: 200,
+      data: 'https://widget.paybis.com?requestId=abc',
+    });
+    const dispatched = [];
+    await fetchSellCryptoUrl({providerName: 'paybis'})(
+      a => dispatched.push(a),
+      () => ({}),
+      undefined,
+    );
+    expect(dispatched).toContainEqual({
+      type: 'sellCrypto/setRequestDetails',
+      payload: {externalTransactionId: null},
+    });
   });
 });
