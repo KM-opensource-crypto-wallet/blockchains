@@ -524,6 +524,59 @@ describe('reviewEvmTypedData', () => {
     expect(row(review, 'Token 2')).toBe(`${OWNER}: 7`);
   });
 
+  it('shows when each Permit2 allowance and the signature expire', () => {
+    const batch = reviewEvmTypedData(
+      typed('PermitBatch', {
+        details: [
+          {token: TOKEN, amount: '5', expiration: DEADLINE, nonce: 0},
+          {token: OWNER, amount: '7', expiration: 2 ** 48 - 1, nonce: 0},
+          {token: SPENDER, amount: '9', expiration: 0, nonce: 0},
+        ],
+        spender: SPENDER,
+        sigDeadline: DEADLINE,
+      }),
+      {chainId: 'eip155:1'},
+    );
+    expect(row(batch, 'Token 1 allowance expires')).toBe(
+      '2027-01-01 00:00 UTC',
+    );
+    expect(row(batch, 'Token 2 allowance expires')).toBe('No expiry');
+    // Permit2 stores 0 as the current block's time.
+    expect(row(batch, 'Token 3 allowance expires')).toBe(
+      'When it is used (same block)',
+    );
+    expect(row(batch, 'Signature valid until')).toBe('2027-01-01 00:00 UTC');
+
+    const single = reviewEvmTypedData(
+      typed('PermitSingle', {
+        details: {token: TOKEN, amount: '5', expiration: DEADLINE, nonce: 0},
+        spender: SPENDER,
+        sigDeadline: DEADLINE,
+      }),
+      {chainId: 'eip155:1'},
+    );
+    expect(row(single, 'Allowance expires')).toBe('2027-01-01 00:00 UTC');
+    expect(row(single, 'Signature valid until')).toBe('2027-01-01 00:00 UTC');
+  });
+
+  it('shows a DAI permit with expiry 0 as having no expiry', () => {
+    const review = reviewEvmTypedData(
+      typed(
+        'Permit',
+        {
+          holder: OWNER,
+          spender: SPENDER,
+          nonce: 0,
+          expiry: 0,
+          allowed: true,
+        },
+        {name: 'Dai Stablecoin', verifyingContract: TOKEN},
+      ),
+      {chainId: 'eip155:1'},
+    );
+    expect(row(review, 'Signature valid until')).toBe('No expiry');
+  });
+
   it('reads a Permit2 PermitTransferFrom (one-time transfer)', () => {
     const review = reviewEvmTypedData(
       typed('PermitTransferFrom', {

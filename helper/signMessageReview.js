@@ -14,18 +14,44 @@ const firstOf = data => (Array.isArray(data) ? data[0] : data);
 const withHexPrefix = value =>
   value.startsWith('0x') || value.startsWith('0X') ? value : `0x${value}`;
 
-const isReadableBytes = bytes => {
+// The UTF-8 text of `bytes` when it is all printable, else null.
+const readableText = bytes => {
   try {
-    return isPrintable(toUtf8String(bytes));
+    const text = toUtf8String(bytes);
+    return isPrintable(text) ? text : null;
   } catch (e) {
-    return false;
+    return null;
   }
 };
+
+const isReadableBytes = bytes => readableText(bytes) !== null;
 
 const unwrapPolkadotBytes = text =>
   text.startsWith('<Bytes>') && text.endsWith('</Bytes>')
     ? text.slice('<Bytes>'.length, -'</Bytes>'.length)
     : text;
+
+/**
+ * The text a tezos_sign payload carries: a Micheline-packed string
+ * (05 01 <4-byte length> <utf-8>) or plain UTF-8 bytes. Null when the payload
+ * is not printable text, so the screen shows it as sent.
+ */
+export const decodeTezosSignMessage = data => {
+  try {
+    const payload = firstOf(data)?.payload ?? firstOf(data);
+    const bytes = getBytes(withHexPrefix(payload));
+    if (bytes[0] === 0x05 && bytes[1] === 0x01 && bytes.length >= 6) {
+      const length =
+        bytes[2] * 2 ** 24 + bytes[3] * 2 ** 16 + bytes[4] * 2 ** 8 + bytes[5];
+      if (length === bytes.length - 6) {
+        return readableText(bytes.slice(6));
+      }
+    }
+    return readableText(bytes);
+  } catch (e) {
+    return null;
+  }
+};
 
 const readable = {
   solana_signMessage: message => isReadableBytes(bs58.decode(message)),
@@ -37,19 +63,7 @@ const readable = {
     const text = toUtf8String(bytes);
     return isPrintable(unwrapPolkadotBytes(text));
   },
-  tezos_sign: data => {
-    const payload = firstOf(data)?.payload ?? firstOf(data);
-    const bytes = getBytes(withHexPrefix(payload));
-    // Micheline-packed string: 05 01 <4-byte length> <utf-8>.
-    if (bytes[0] === 0x05 && bytes[1] === 0x01 && bytes.length >= 6) {
-      const length =
-        bytes[2] * 2 ** 24 + bytes[3] * 2 ** 16 + bytes[4] * 2 ** 8 + bytes[5];
-      if (length === bytes.length - 6) {
-        return isReadableBytes(bytes.slice(6));
-      }
-    }
-    return isReadableBytes(bytes);
-  },
+  tezos_sign: data => decodeTezosSignMessage(data) !== null,
   // AptosChain.signMessage signs both the message and the nonce (normalised
   // the same way here), so both must be readable.
   aptos_signMessage: data => {

@@ -163,6 +163,27 @@ describe('onSessionRequest: a request arriving while one is on screen', () => {
     });
   });
 
+  it('keeps the session the request came from, whatever the request says', async () => {
+    store.getState.mockImplementation(idle);
+    const request = sessionRequest('personal_sign', ['0x68', '0xa']);
+    // Extra fields a site adds next to method and params.
+    Object.assign(request.params.request, {
+      sessionId: 'pairing-of-another-wallet',
+      topic: 'topic-of-another-wallet',
+      sessionData: {pairingTopic: 'pairing-of-another-wallet'},
+    });
+    await handlers.session_request(request);
+
+    const saved = setWalletConnectTransactionData.mock.calls[0][0];
+    expect(saved).toMatchObject({
+      sessionId: 'pairing-1',
+      topic: 'topic-1',
+      method: 'personal_sign',
+      params: ['0x68', '0xa'],
+    });
+    expect(saved.sessionData.pairingTopic).toBe('pairing-1');
+  });
+
   it('tolerates a store without the walletConnect slice', async () => {
     store.getState.mockImplementation(() => ({}));
     await handlers.session_request(

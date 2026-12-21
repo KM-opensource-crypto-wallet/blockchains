@@ -322,15 +322,30 @@ export const selectWalletConnectData = createSelector(
 
 // The wallet a WalletConnect session belongs to (the one whose per-session
 // data holds `sessionId`). A request is signed with that wallet's key,
-// whichever wallet is open on screen.
-const findWalletConnectOwner = (state, sessionId) =>
-  sessionId
-    ? (state?.wallets?.allWallets || []).find(
-        wallet =>
-          wallet?.walletData &&
-          Object.prototype.hasOwnProperty.call(wallet.walletData, sessionId),
-      )
-    : undefined;
+// whichever wallet is open on screen. Installs from before one session per
+// pairing can have two holders: the last one counts, as in the merged
+// selectWalletConnectData, so the chain data, name, coins and key of a
+// request all come from the same wallet.
+export const findWalletConnectOwner = (state, sessionId) => {
+  if (!sessionId) {
+    return undefined;
+  }
+  const wallets = state?.wallets?.allWallets || [];
+  for (let i = wallets.length - 1; i >= 0; i--) {
+    const wallet = wallets[i];
+    if (
+      wallet?.walletData &&
+      Object.prototype.hasOwnProperty.call(wallet.walletData, sessionId)
+    ) {
+      return wallet;
+    }
+  }
+  return undefined;
+};
+
+// That wallet's chain data for the session (the stored array), or undefined.
+export const selectWalletConnectSessionChains = sessionId => state =>
+  findWalletConnectOwner(state, sessionId)?.walletData?.[sessionId];
 
 // That wallet's name, or null.
 export const selectWalletConnectSignerName = sessionId => state =>

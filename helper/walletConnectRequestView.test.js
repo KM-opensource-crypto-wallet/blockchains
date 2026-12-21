@@ -226,6 +226,7 @@ describe('details', () => {
       'Token',
       'Amount',
       'Allowance expires',
+      'Signature valid until',
       'From',
       'Your balance',
       'Network',
@@ -253,6 +254,10 @@ describe('details', () => {
       danger: true,
     });
     expect(find(first, 'Allowance expires')).toMatchObject({
+      kind: 'date',
+      value: '2027-01-01 00:00 UTC',
+    });
+    expect(find(first, 'Signature valid until')).toMatchObject({
       kind: 'date',
       value: '2027-01-01 00:00 UTC',
     });

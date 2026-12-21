@@ -10,6 +10,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/walletConnect/walletConnectSlice';
 import {removeWalletConnectSession} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
+import {findWalletConnectOwner} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {openWalletConnectStorage} from 'security/walletConnectStorage';
 import {getSdkError} from '@walletconnect/utils';
 import {
@@ -185,18 +186,10 @@ export const disconnectAllWalletConnectSessions = async ({
 };
 
 // The wallet a session belongs to (its per-session data holds the session
-// id, the pairing topic), or undefined.
-const findSessionWallet = (state, pairingTopic) => {
-  const sessionId = pairingTopic ? `${pairingTopic}` : null;
-  if (!sessionId) {
-    return undefined;
-  }
-  return (state?.wallets?.allWallets || []).find(
-    wallet =>
-      wallet?.walletData &&
-      Object.prototype.hasOwnProperty.call(wallet.walletData, sessionId),
-  );
-};
+// id, the pairing topic), or undefined. The same wallet the request screen
+// signs with (findWalletConnectOwner).
+const findSessionWallet = (state, pairingTopic) =>
+  pairingTopic ? findWalletConnectOwner(state, `${pairingTopic}`) : undefined;
 
 export const subscribeWalletConnect = async appSessions => {
   if (walletConnectSubscribe) {
@@ -229,18 +222,18 @@ export const getWalletConnect = () => {
 // the request is already gone (expired, or the session ended) and the dApp
 // has stopped waiting anyway, so there is nothing left to tell it. Callers
 // fire and forget; an unawaited rejection here was DOKWALLET-WALLET-WEB-1T.
-export const rejectSessionRequest = async ({id, topic}) => {
+export const rejectSessionRequest = async ({
+  id,
+  topic,
+  error = {code: 5000, message: 'User rejected.'},
+}) => {
   if (!walletConnect) {
     return;
   }
   try {
     await walletConnect.respondSessionRequest({
       topic,
-      response: {
-        id,
-        jsonrpc: '2.0',
-        error: {code: 5000, message: 'User rejected.'},
-      },
+      response: {id, jsonrpc: '2.0', error},
     });
   } catch (e) {
     logWalletConnectEvent('warn', 'session_request.reject_reply_failed', {
@@ -694,7 +687,11 @@ export const subscribeWalletConnectEvent = () => {
           setWalletConnectTransactionData({
             sessionId,
             topic,
-            ...request,
+            // Only method and params: other fields the site puts in the
+            // request (a `sessionId` or `topic` of its session with another
+            // wallet) must not pick the wallet that signs.
+            method: request?.method,
+            params: request?.params,
             sessionData: requestSessionData,
             peerMeta,
             id,

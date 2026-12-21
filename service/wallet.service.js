@@ -263,7 +263,8 @@ export const getSingleTransaction = async (state, coinDef, wallet, txHash) => {
     contractAddress:
       coinDef?.type === 'token' ? coinDef?.contractAddress : null,
   });
-  if (trx) {
+  // `{data: null}`: not a transfer of this coin; passed on as it is.
+  if (trx?.data) {
     const amount = trx?.data?.amount;
     trx = {
       ...trx,
