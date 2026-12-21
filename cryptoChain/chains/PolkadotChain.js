@@ -18,6 +18,7 @@ import {
   getPremiumRPCUrl,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {PolkadotHttpProvider} from 'dok-wallet-blockchain-networks/rpcUrls/polkadotHttpProvider';
+import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 export const POLKADOT_OTHER_NETWORK_MESSAGE =
   'This request is for another network than the one the wallet is connected to. Nothing was signed.';
@@ -34,6 +35,20 @@ const POLKADOT_BUSINESS_ERRORS = [
 ];
 const isPolkadotBusinessError = e =>
   POLKADOT_BUSINESS_ERRORS.includes(e?.message);
+
+// The pool's answers for a transaction it will not take: invalid (1010),
+// unknown validity (1011), priority too low (1014). Not a refusal: an
+// outdated (stale) nonce, or a transaction the pool has banned for now
+// (1012, as it does with one already included). A node that answered late
+// may have taken this very transaction, and the next node then answers so.
+const POLKADOT_POOL_REFUSAL = /^10(10|11|14):/;
+const POLKADOT_ALREADY_SEEN = /^1010:.*(outdated|stale)/i;
+const isPolkadotPoolRefusal = e => {
+  const message = e?.message ?? '';
+  return (
+    POLKADOT_POOL_REFUSAL.test(message) && !POLKADOT_ALREADY_SEEN.test(message)
+  );
+};
 
 // Whether a WalletConnect payload's genesisHash is the connected chain's.
 // Read through the same `Hash` codec the signed payload uses, so a JSON byte
@@ -507,7 +522,12 @@ export const PolkadotChain = () => {
             .signAsync(keypair);
           return {api: currentApi, signedTx: tx};
         });
-        return await api.rpc.author.submitExtrinsic(signedTx);
+        // "1010: Invalid Transaction" and the like: the node turned it down.
+        // Anything else from here may have reached the network.
+        return await broadcastStep(
+          () => api.rpc.author.submitExtrinsic(signedTx),
+          isPolkadotPoolRefusal,
+        );
       } catch (e) {
         console.error('Error in send polkadot transaction', e);
         throw e;

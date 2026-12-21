@@ -12,6 +12,10 @@ import {
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {Buffer} from 'buffer';
+import {
+  broadcastStep,
+  isMaybeSent,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // The dApp's origin, as a browser wallet reports `application`.
 const toOrigin = url => {
@@ -57,6 +61,21 @@ export const AptosChain = () => {
       privateKey: pk,
       legacy: true,
     });
+  };
+
+  // Signs here, then submits. An answer from the node (HTTP 4xx) turns the
+  // payment down; anything else from the submit may have reached the network.
+  const signAndSubmitPayment = async (signer, transaction) => {
+    const provider = aptosProvider();
+    const senderAuthenticator = provider.transaction.sign({
+      signer,
+      transaction,
+    });
+    return broadcastStep(
+      () =>
+        provider.transaction.submit.simple({transaction, senderAuthenticator}),
+      e => e?.status >= 400 && e?.status < 500,
+    );
   };
 
   const prepareTransaction = async ({
@@ -435,14 +454,16 @@ export const AptosChain = () => {
           estimateGas,
         });
 
-        const committedTransaction =
-          await aptosProvider().signAndSubmitTransaction({
-            signer: account,
-            transaction,
-          });
+        const committedTransaction = await signAndSubmitPayment(
+          account,
+          transaction,
+        );
         return committedTransaction?.hash;
       } catch (e) {
         console.error('Error in send aptos transaction', e);
+        if (isMaybeSent(e)) {
+          throw e;
+        }
       }
     },
     sendToken: async ({
@@ -465,14 +486,16 @@ export const AptosChain = () => {
           gasPrice: gasFee,
           estimateGas,
         });
-        const committedTransaction =
-          await aptosProvider().signAndSubmitTransaction({
-            signer: account,
-            transaction,
-          });
+        const committedTransaction = await signAndSubmitPayment(
+          account,
+          transaction,
+        );
         return committedTransaction?.hash;
       } catch (e) {
         console.error('Error in send aptos token transaction', e);
+        if (isMaybeSent(e)) {
+          throw e;
+        }
       }
     },
     waitForConfirmation: async ({transaction}) => {

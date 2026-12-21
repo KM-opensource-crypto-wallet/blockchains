@@ -16,26 +16,53 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/xrpTag';
 import {
   extractXrplTxJson as extractTxJson,
+  getXrplNetworkIdReason,
   getXrplOtherAccountReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
-// WalletConnect: a transaction for another account, one that hands over or
-// switches off the account's key, or one whose type cannot be read, is never
-// signed. Returns the tx JSON to sign (its type as a name, exactly as the
-// review screen read it, and the wallet's own account).
+// WalletConnect: a transaction for another account or another network, one
+// that hands over or switches off the account's key, or one whose type cannot
+// be read, is never signed. Returns the tx JSON to sign (its type as a name,
+// exactly as the review screen read it, and the wallet's own account).
 const checkedTxJson = (data, walletAddress) => {
   const txJson = extractTxJson(data);
   const reason =
     getXrplUnreadableTypeReason(txJson) ||
     getXrplOtherAccountReason(txJson, walletAddress) ||
+    getXrplNetworkIdReason(txJson) ||
     getXrplTakeoverReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
   return {...txJson, Account: walletAddress};
 };
+
+// xrpl.js autofill adds a NetworkID when the node reports a network above
+// 1024. The XRP Ledger never has one, so such a transaction is not signed.
+const refuseOtherNetwork = prepared => {
+  const reason = getXrplNetworkIdReason(prepared);
+  if (reason) {
+    throw new Error(`${reason} It was not signed.`);
+  }
+  return prepared;
+};
+
+// A payment the wallet signs may land only within this many ledgers after
+// the ledger it was signed at (its LastLedgerSequence).
+const XRPL_LEDGER_WINDOW = 20;
+// Ledgers close every 3 to 5 seconds. A stored payment counts as over only
+// once the local clock, too, says its last ledger must have closed: 5 s per
+// ledger plus a minute. A node cannot make it look over sooner.
+const XRPL_SLOWEST_LEDGER_MS = 5000;
+const XRPL_EXPIRY_MARGIN_MS = 60000;
+const isLedgerWindowOverByClock = pending =>
+  Date.now() >=
+  pending.signedAt +
+    (pending.tx.LastLedgerSequence - pending.ledgerAtSign + 1) *
+      XRPL_SLOWEST_LEDGER_MS +
+    XRPL_EXPIRY_MARGIN_MS;
 
 const XRPL_SUCCESS = 'tesSUCCESS';
 
@@ -268,7 +295,7 @@ export const RippleChain = () => {
         // the user reviews and approves in the WC modal it may already
         // have expired, so let autofill recompute it fresh relative to now.
         delete tx.LastLedgerSequence;
-        const prepared = await rippleProvider.autofill(tx);
+        const prepared = refuseOtherNetwork(await rippleProvider.autofill(tx));
         prepared.SigningPubKey = publicKey;
         const encoded = encodeForSigning(prepared);
         prepared.TxnSignature = sign(encoded, privateKey);
@@ -285,7 +312,7 @@ export const RippleChain = () => {
         const tx = checkedTxJson(finalPayload, deriveAddress(publicKey));
         await rippleProvider.connect();
         delete tx.LastLedgerSequence;
-        const prepared = await rippleProvider.autofill(tx);
+        const prepared = refuseOtherNetwork(await rippleProvider.autofill(tx));
         prepared.SigningPubKey = publicKey;
         const encoded = encodeForSigning(prepared);
         prepared.TxnSignature = sign(encoded, privateKey);
@@ -336,25 +363,31 @@ export const RippleChain = () => {
             return landed;
           }
           const ledgerIndex = await rippleProvider.getLedgerIndex();
-          if (ledgerIndex > pending.tx.LastLedgerSequence) {
-            // Past its last ledger: it can never be included any more.
+          if (
+            ledgerIndex > pending.tx.LastLedgerSequence &&
+            isLedgerWindowOverByClock(pending)
+          ) {
+            // Past its last ledger, by the node and by the clock: it can
+            // never be included any more.
             pendingPayments.delete(key);
             pending = undefined;
           }
         }
         if (!pending) {
+          const ledgerAtSign = await rippleProvider.getLedgerIndex();
           const transaction = {
             TransactionType: 'Payment',
             Account: from,
             Fee: convertToSmallAmount(gasFee, 6).toString(),
             Amount: convertToSmallAmount(amount, 6).toString(),
             Destination: to,
+            LastLedgerSequence: ledgerAtSign + XRPL_LEDGER_WINDOW,
           };
           if (tag !== null) {
             transaction.DestinationTag = tag;
           }
-          const preparedTransaction = await rippleProvider.autofill(
-            transaction,
+          const preparedTransaction = refuseOtherNetwork(
+            await rippleProvider.autofill(transaction),
           );
           preparedTransaction.SigningPubKey = publicKey;
           preparedTransaction.TxnSignature = sign(
@@ -365,6 +398,8 @@ export const RippleChain = () => {
           pending = {
             tx: preparedTransaction,
             hash: hashes.hashSignedTx(preparedTransaction),
+            signedAt: Date.now(),
+            ledgerAtSign,
           };
           pendingPayments.set(key, pending);
         }

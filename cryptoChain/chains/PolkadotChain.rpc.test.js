@@ -291,13 +291,67 @@ describe('PolkadotChain RPC selection', () => {
         amount: '2',
         privateKey: PRIVATE_KEY,
       }),
-    ).rejects.toThrow('network down');
+    ).rejects.toMatchObject({message: 'network down', maybeSent: true});
 
     const submits =
       proxyApi.rpc.author.submitExtrinsic.mock.calls.length +
       freeApi.rpc.author.submitExtrinsic.mock.calls.length;
     expect(submits).toBe(1);
     expect(ApiPromise.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('send leaves a refusal by the pool unmarked: nothing was sent', async () => {
+    const proxyApi = fakeApi();
+    proxyApi.rpc.author.submitExtrinsic.mockRejectedValue(
+      new Error('1010: Invalid Transaction: Inability to pay some fees'),
+    );
+    routeCreate({[PROXY_URL]: proxyApi, [FREE_1]: fakeApi()});
+    const chain = loadChain();
+
+    const error = await chain
+      .send({to: 'to', from: 'from', amount: '2', privateKey: PRIVATE_KEY})
+      .catch(e => e);
+    expect(error.message).toMatch(/^1010:/);
+    expect(error.maybeSent).toBeUndefined();
+  });
+
+  // A node that answers late can be followed by another node's answer for
+  // the same transaction: its nonce is used now, or the pool has seen it.
+  it.each([
+    '1010: Invalid Transaction: Transaction is outdated',
+    '1010: Invalid Transaction: Stale',
+    '1012: Transaction is temporarily banned',
+  ])('send marks "%s" as maybe sent', async message => {
+    const proxyApi = fakeApi();
+    proxyApi.rpc.author.submitExtrinsic.mockRejectedValue(new Error(message));
+    routeCreate({[PROXY_URL]: proxyApi, [FREE_1]: fakeApi()});
+    const chain = loadChain();
+
+    await expect(
+      chain.send({
+        to: 'to',
+        from: 'from',
+        amount: '2',
+        privateKey: PRIVATE_KEY,
+      }),
+    ).rejects.toMatchObject({message, maybeSent: true});
+  });
+
+  it.each([
+    '1010: Invalid Transaction: Transaction has a bad signature',
+    '1010: Invalid Transaction: Transaction has an ancient birth block',
+    '1014: Priority is too low: (100 vs 100)',
+  ])('send leaves "%s" unmarked', async message => {
+    const proxyApi = fakeApi();
+    proxyApi.rpc.author.submitExtrinsic.mockRejectedValue(new Error(message));
+    routeCreate({[PROXY_URL]: proxyApi, [FREE_1]: fakeApi()});
+    const chain = loadChain();
+
+    const error = await chain
+      .send({to: 'to', from: 'from', amount: '2', privateKey: PRIVATE_KEY})
+      .catch(e => e);
+    expect(error.message).toBe(message);
+    expect(error.maybeSent).toBeUndefined();
   });
 
   it('send rotates the signing step to a free endpoint when the proxy fails before broadcast', async () => {

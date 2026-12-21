@@ -20,6 +20,7 @@ import {
   TransferTransaction,
 } from '@hiero-ledger/sdk';
 import {proto} from '@hiero-ledger/proto';
+import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   getExplorerTxUrl,
   HEDERA_KEY_MISMATCH_MESSAGE,
@@ -789,7 +790,16 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         if (transactionFee) {
           transaction.setMaxTransactionFee(toMaxFeeHbar(transactionFee));
         }
-        const response = await transaction.execute(client);
+        // A node's precheck refusal means it was not taken; anything else
+        // from here may have reached the network. DUPLICATE_TRANSACTION is
+        // not a refusal: after a timeout the SDK sends the same transaction
+        // id to the next node, which answers so when an earlier node took it.
+        const response = await broadcastStep(
+          () => transaction.execute(client),
+          e =>
+            e instanceof PrecheckStatusError &&
+            e.status !== Status.DuplicateTransaction,
+        );
         return {
           transactionId: toMirrorTransactionId(response.transactionId),
           // eslint-disable-next-line no-undef

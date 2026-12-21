@@ -1,7 +1,8 @@
 /**
  * StellarChain.send: a payment is signed once, and a retry after an attempt
  * that got no answer submits the same signed transaction instead of a second
- * payment.
+ * payment. A payment without a memo to an account that says it needs one
+ * (SEP-29) is refused by the fee estimate and by the send.
  *
  * Runner: node-env jest config (image moduleNameMapper).
  */
@@ -139,5 +140,80 @@ describe('StellarChain.send', () => {
     const [first, second] = submitted();
     expect(second).not.toBe(first);
     expect(axios.get).not.toHaveBeenCalled();
+  });
+});
+
+// SEP-29: an account that needs a memo on every payment says so in its data
+// entry config.memo_required ("1", base64 "MQ==").
+describe('StellarChain memo required by the receiver', () => {
+  const flagged = id =>
+    Object.assign(new StellarSdk.Account(id, '1'), {
+      data_attr: {'config.memo_required': 'MQ=='},
+    });
+  let loadAccount;
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
+      .mockResolvedValue(100);
+    loadAccount = jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
+      .mockImplementation(async id =>
+        id === other ? flagged(id) : new StellarSdk.Account(id, '1'),
+      );
+    jest.spyOn(axios, 'post').mockResolvedValue({data: {id: 'TXID'}});
+    jest.spyOn(axios, 'get').mockRejectedValue(notFound());
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const needsMemo = {
+    userTitle: 'This address needs a memo',
+    message: expect.stringMatching(/^The receiving address needs a memo/),
+  };
+
+  it('refuses a send without a memo, before anything is signed', async () => {
+    for (const memo of [undefined, '']) {
+      await expect(StellarChain().send(payment({memo}))).rejects.toMatchObject(
+        needsMemo,
+      );
+    }
+    expect(axios.post).not.toHaveBeenCalled();
+  });
+
+  it('sends with a memo', async () => {
+    await expect(StellarChain().send(payment({memo: '12345'}))).resolves.toBe(
+      'TXID',
+    );
+  });
+
+  it('refuses the fee estimate without a memo, and gives it with one', async () => {
+    await expect(
+      StellarChain().getEstimateFee({toAddress: other}),
+    ).rejects.toMatchObject(needsMemo);
+    await expect(
+      StellarChain().getEstimateFee({toAddress: other, memo: '12345'}),
+    ).resolves.toEqual({fee: '0.00001'});
+  });
+
+  it('sends to an account Horizon does not know yet (a new account)', async () => {
+    loadAccount.mockImplementation(async id => {
+      if (id === other) {
+        throw new StellarSdk.NotFoundError('Not Found', {status: 404});
+      }
+      return new StellarSdk.Account(id, '1');
+    });
+    await expect(StellarChain().send(payment())).resolves.toBe('TXID');
+    await expect(
+      StellarChain().getEstimateFee({toAddress: other}),
+    ).resolves.toEqual({fee: '0.00001'});
+  });
+
+  it('gives no estimate while the receiving account cannot be read', async () => {
+    loadAccount.mockRejectedValue(new Error('network error'));
+    await expect(
+      StellarChain().getEstimateFee({toAddress: other}),
+    ).rejects.toThrow('network error');
   });
 });

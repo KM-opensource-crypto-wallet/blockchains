@@ -41,6 +41,36 @@ const findSubmittedTransaction = async hash => {
   }
 };
 
+// SEP-29: an account that needs a memo on every payment (an exchange's shared
+// deposit account, for example) says so in its data entry
+// config.memo_required = "1" (base64 "MQ=="). A payment without a memo to it
+// would arrive without saying whose deposit it is, so it is refused. An
+// account Horizon does not know yet has no such entry; any other failure to
+// read the account is thrown.
+const MEMO_REQUIRED_VALUE = 'MQ==';
+const refuseMissingMemo = async (server, to, memo) => {
+  if (!to || isValidStringWithValue(memo)) {
+    return;
+  }
+  let account;
+  try {
+    account = await server.loadAccount(to);
+  } catch (e) {
+    if (e instanceof StellarSdk.NotFoundError || e?.response?.status === 404) {
+      return;
+    }
+    throw e;
+  }
+  if (account?.data_attr?.['config.memo_required'] === MEMO_REQUIRED_VALUE) {
+    throw Object.assign(
+      new Error(
+        'The receiving address needs a memo. Add the memo the receiver gave you, then try again.',
+      ),
+      {userTitle: 'This address needs a memo'},
+    );
+  }
+};
+
 // WalletConnect: a transaction that changes who can sign for the account is
 // never signed.
 const refuseStellarTakeover = transaction => {
@@ -198,8 +228,9 @@ export const StellarChain = () => {
         throw e;
       }
     },
-    getEstimateFee: async () => {
+    getEstimateFee: async ({toAddress, memo} = {}) => {
       try {
+        await refuseMissingMemo(stellarProvider, toAddress, memo);
         const fee = await stellarProvider.fetchBaseFee();
         return {
           fee: new BigNumber(fee).dividedBy(10000000).toString(),
@@ -314,6 +345,9 @@ export const StellarChain = () => {
       }
     },
     send: async ({to, from, amount, privateKey, memo}) => {
+      // Outside the try below, which turns every error into "not sent", so
+      // the reason reaches the user.
+      await refuseMissingMemo(stellarProvider, to, memo);
       const key = pendingPayments.keyOf([from, to, amount, memo]);
       try {
         // An earlier attempt at this payment that ended without an answer:

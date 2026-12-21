@@ -7,6 +7,7 @@
  */
 import {
   extractXrplTxJson,
+  getXrplNetworkIdReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
   reviewXrplRequest,
@@ -354,7 +355,7 @@ describe('reviewXrplRequest', () => {
         Amount: '1000000',
       },
     ],
-    ['DepositPreauth', {Authorize: OTHER}],
+    ['DepositPreauth', {Unauthorize: OTHER}],
   ])('says what a %s does, not only its type', (TransactionType, fields) => {
     const r = reviewXrplRequest(request({TransactionType, ...fields}));
     const own = r.rows.filter(
@@ -523,5 +524,70 @@ describe('reviewXrplRequest network fee', () => {
       expect(row(r, 'Network fee')).toBe('Unknown');
       expect(r.level).toBe('danger');
     }
+  });
+});
+
+// The XRP Ledger (mainnet and testnet) never carries a NetworkID; a
+// transaction with one is meant for another network that the same key
+// controls, so it is never signed.
+describe('a transaction for another network', () => {
+  const payment = extra =>
+    request({
+      TransactionType: 'Payment',
+      Destination: OTHER,
+      Amount: '100000000',
+      ...extra,
+    });
+
+  it('blocks a request that names a network', () => {
+    for (const NetworkID of [21337, '21337', 0, 1, null, 'x']) {
+      const r = reviewXrplRequest(payment({NetworkID}), ACCOUNT);
+      expect(r.blocked).toBe(true);
+      expect(r.level).toBe('danger');
+      expect(r.reasons.join(' ')).toMatch(/another network/);
+    }
+    const xahau = reviewXrplRequest(payment({NetworkID: 21337}), ACCOUNT);
+    expect(xahau.reasons.join(' ')).toMatch(/network ID 21337/);
+  });
+
+  it('leaves a request without a network alone', () => {
+    const r = reviewXrplRequest(payment(), ACCOUNT);
+    expect(r.blocked).toBe(false);
+    expect(r.level).toBe('none');
+    expect(getXrplNetworkIdReason({TransactionType: 'Payment'})).toBeNull();
+    expect(getXrplNetworkIdReason(undefined)).toBeNull();
+  });
+});
+
+// DepositPreauth lets an account deliver payments even when this account
+// accepts only payments it approved.
+describe('DepositPreauth', () => {
+  const preauth = fields =>
+    reviewXrplRequest(request({TransactionType: 'DepositPreauth', ...fields}));
+
+  it('warns when it lets an account send to this wallet', () => {
+    const r = preauth({Authorize: OTHER});
+    expect(r.level).toBe('warn');
+    expect(r.blocked).toBe(false);
+    expect(row(r, 'Accepts payments from')).toBe(OTHER);
+    expect(r.reasons.join(' ')).toMatch(
+      new RegExp(`${OTHER} can then send payments to this wallet`),
+    );
+  });
+
+  it('warns when it lets holders of credentials send to this wallet', () => {
+    const r = preauth({
+      AuthorizeCredentials: [
+        {Credential: {Issuer: OTHER, CredentialType: '4B5943'}},
+      ],
+    });
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/credentials/);
+  });
+
+  it('takes a permission back without a warning', () => {
+    const r = preauth({Unauthorize: OTHER});
+    expect(r.level).toBe('none');
+    expect(row(r, 'No longer accepts payments from')).toBe(OTHER);
   });
 });

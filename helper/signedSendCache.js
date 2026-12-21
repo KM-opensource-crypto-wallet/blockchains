@@ -4,7 +4,10 @@
  * signed transaction instead of signing a second payment: a ledger applies
  * one sequence number once, so the same bytes can never pay twice.
  * The chain code decides when an entry is finished (landed, or can no longer
- * land) and removes it; this only stores, with a small cap.
+ * land) and removes it; this only stores, with a small cap. "Can no longer
+ * land" is read from the local clock, never from a node's ledger number
+ * alone: Stellar waits for the time bound, XRP for the time its last ledger
+ * takes to close (and the node must agree).
  */
 export const createSignedSendCache = (limit = 20) => {
   const entries = new Map();

@@ -31,7 +31,9 @@ import {
   rpcSessionAdapter,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
 import {TonScan} from 'dok-wallet-blockchain-networks/service/tonScan';
+import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {WL_APP_NAME} from 'utils/wlData';
+import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // Normalized external message hash (TEP-467): the stable identifier a wallet
 // can compute at broadcast time and later resolve to the on-chain transaction
@@ -63,6 +65,68 @@ const getOwnJettonWallet = async (client, masterAddress, ownerAddress) => {
   }
   return {address, balance};
 };
+
+const notSent = message =>
+  Object.assign(new Error(message), {userTitle: 'Transaction not sent'});
+
+// A wallet contract that turns a message down names its exit code in the
+// node's answer ("… External message was not accepted … exitcode=35, …").
+// Exit code 33 is a seqno already used: a node that answered late may have
+// taken this very message, and the next node then sees its seqno used. With
+// no readable exit code it may be the same, so only another exit code is a
+// refusal.
+const TON_NOT_ACCEPTED = /external message was not accepted/i;
+const TON_SEQNO_USED_EXIT_CODE = 33;
+const tonAnswerText = e =>
+  `${e?.message ?? ''} ${JSON.stringify(e?.response?.data ?? '')}`;
+const isTonContractRefusal = text => {
+  const exitCode = /exitcode=(-?\d+)/i.exec(text)?.[1];
+  return (
+    exitCode !== undefined && Number(exitCode) !== TON_SEQNO_USED_EXIT_CODE
+  );
+};
+
+// The node answers a message it will not take with an error ("Received
+// error: …" or an HTTP error). No answer, a gateway error, a rate limit
+// (the proxy passes a broadcast on to the next node after a timeout and
+// relays its answer) or an answer the client could not read may still mean
+// the message reached the network.
+const TON_RATE_LIMITED = 429;
+const isTonNodeRefusal = e => {
+  const text = tonAnswerText(e);
+  if (TON_NOT_ACCEPTED.test(text)) {
+    return isTonContractRefusal(text);
+  }
+  const status = e?.response?.status;
+  return (
+    (typeof status === 'number' &&
+      status < 502 &&
+      status !== TON_RATE_LIMITED) ||
+    /^Received error:/.test(e?.message ?? '')
+  );
+};
+const broadcastTransfer = (walletContract, transfer) =>
+  broadcastStep(() => walletContract.send(transfer), isTonNodeRefusal);
+
+// TEP-2 address flags. Mainnet software refuses an address marked test-only.
+// A bounceable address asks for the payment to come back when the receiving
+// contract fails; a raw address carries no flags. Returns the parsed flags.
+const readTonDestination = to => {
+  const friendly = Address.isFriendly(to) ? Address.parseFriendly(to) : null;
+  if (friendly?.isTestOnly && !IS_SANDBOX) {
+    throw notSent(
+      'The address is a TON testnet address. Use a mainnet address.',
+    );
+  }
+  return friendly ?? {address: Address.parse(to), isBounceable: false};
+};
+
+// Bounce only to an active account whose address asks for it: a payment that
+// bounces off an account that is not deployed yet comes back instead of
+// funding it.
+const shouldBounce = async (client, destination) =>
+  destination.isBounceable &&
+  (await client.getContractState(destination.address))?.state === 'active';
 
 const getNormalizedExtMessageHash = (walletAddress, transferBody) => {
   const message = external({to: walletAddress, body: transferBody});
@@ -322,6 +386,7 @@ export const TonChain = () => {
     },
     getEstimateFee: async ({toAddress, amount, privateKey, memo}) => {
       try {
+        readTonDestination(toAddress);
         // eslint-disable-next-line no-undef
         const keyPair = keyPairFromSeed(Buffer.from(privateKey, 'hex'));
 
@@ -384,7 +449,7 @@ export const TonChain = () => {
         });
         const walletContract = tonClient().open(wallet);
         const jettonWalletAddress = Address.parse(contractAddress);
-        const toParseAddress = Address.parse(toAddress);
+        const toParseAddress = readTonDestination(toAddress).address;
         const jettonMaster = tonClient().open(
           JettonMaster.create(jettonWalletAddress),
         );
@@ -583,8 +648,9 @@ export const TonChain = () => {
         return [];
       }
     },
-    send: async ({to, amount, privateKey, memo, isMax}) => {
+    send: async ({to, amount, privateKey, memo, isMax, transactionFee}) => {
       try {
+        const destination = readTonDestination(to);
         // eslint-disable-next-line no-undef
         const keyPair = keyPairFromSeed(Buffer.from(privateKey, 'hex'));
 
@@ -592,11 +658,26 @@ export const TonChain = () => {
           publicKey: keyPair.publicKey,
           workchain: 0,
         });
+        if (isMax) {
+          // Max sends the whole balance, so it must still be at least the
+          // amount and fee shown: a balance that dropped since the screen
+          // read it would send less than the user confirmed.
+          const balance = await tonClient().getBalance(wallet.address);
+          const shown =
+            BigInt(convertToSmallAmount(amount, 9)) +
+            BigInt(convertToSmallAmount(transactionFee, 9));
+          if (balance < shown) {
+            throw notSent(
+              'Your balance changed. Check the amount and try again.',
+            );
+          }
+        }
+        const bounce = await shouldBounce(tonClient(), destination);
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
 
-        // The whole balance leaves only when the user chose Max. A balance
-        // read here can fail or be stale, so it never decides this.
+        // The whole balance leaves only when the user chose Max; the balance
+        // check above can only refuse it, never turn it on.
         const transfer = walletContract.createTransfer({
           sendMode: isMax
             ? SendMode.CARRY_ALL_REMAINING_BALANCE
@@ -610,13 +691,13 @@ export const TonChain = () => {
               body: isValidStringWithValue(memo)
                 ? memo
                 : `Transfer from ${WL_APP_NAME}`,
-              bounce: false,
+              bounce,
             }),
           ],
         });
 
         const hash = getNormalizedExtMessageHash(wallet.address, transfer);
-        await walletContract.send(transfer);
+        await broadcastTransfer(walletContract, transfer);
         return {hash, seqno, walletContract};
       } catch (e) {
         console.error('Error in send ton transaction', e);
@@ -639,7 +720,7 @@ export const TonChain = () => {
           workchain: 0,
         });
         const walletContract = tonClient().open(wallet);
-        const toParseAddress = Address.parse(to);
+        const toParseAddress = readTonDestination(to).address;
         const {address: myJettonWalletAddr} = await getOwnJettonWallet(
           tonClient(),
           Address.parse(contractAddress),
@@ -678,15 +759,21 @@ export const TonChain = () => {
           ],
         });
         const hash = getNormalizedExtMessageHash(wallet.address, transfer);
-        await walletContract.send(transfer);
+        await broadcastTransfer(walletContract, transfer);
         return {hash, seqno, walletContract};
       } catch (e) {
         console.error('Error in send ton transaction', e);
         throw e;
       }
     },
+    // `transaction.seqno` is the seqno the send was signed with (0 for the
+    // first send of a new wallet). The wallet keeps it until the network has
+    // processed the transfer, then moves to the next one.
     waitForConfirmation: async ({transaction}) => {
-      if (!transaction?.seqno || !transaction?.walletContract) {
+      if (
+        typeof transaction?.seqno !== 'number' ||
+        !transaction?.walletContract
+      ) {
         console.error('No transaction id found for ton');
         return null;
       }
@@ -697,7 +784,7 @@ export const TonChain = () => {
             numberOfRetries += 1;
             const currentSeqno = await transaction?.walletContract?.getSeqno();
 
-            if (currentSeqno >= transaction?.seqno) {
+            if (currentSeqno > transaction?.seqno) {
               clearInterval(timer);
               return resolve(true);
             } else if (numberOfRetries === 5) {

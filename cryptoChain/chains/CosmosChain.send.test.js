@@ -1,0 +1,219 @@
+/**
+ * CosmosChain.send signs a payment once, with a last block it can be
+ * included in, and knows its hash before sending it. Sending the same
+ * payment again after a lost answer re-sends those bytes, or reports the
+ * earlier payment when it is already in a block: it never signs a second
+ * one while the first can still land.
+ *
+ *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/CosmosChain.send.test.js
+ */
+import {sha256} from 'ethers';
+import {TxRaw} from 'cosmjs-types/cosmos/tx/v1beta1/tx';
+
+const mockClient = {
+  getHeight: jest.fn(),
+  sign: jest.fn(),
+  broadcastTxSync: jest.fn(),
+};
+jest.mock('@cosmjs/stargate', () => ({
+  coins: (amount, denom) => [{amount: String(amount), denom}],
+  SigningStargateClient: {connectWithSigner: jest.fn(async () => mockClient)},
+}));
+jest.mock('@cosmjs/proto-signing', () => ({
+  DirectSecp256k1Wallet: {
+    fromKey: jest.fn(async () => ({
+      getAccounts: async () => [{address: 'cosmos1sender'}],
+    })),
+  },
+}));
+jest.mock('@cosmjs/encoding', () => ({fromBech32: jest.fn()}));
+jest.mock('dok-wallet-blockchain-networks/service/mintscan', () => ({
+  CosmosScan: {},
+}));
+jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
+  getRPCUrl: jest.fn(key => `https://${key}.test`),
+}));
+jest.mock('dok-wallet-blockchain-networks/helper', () => ({
+  convertToSmallAmount: jest.fn((value, decimals) =>
+    String(Math.round(Number(value) * 10 ** decimals)),
+  ),
+  parseBalance: jest.fn(),
+  fetchRequest: jest.fn(),
+  getExplorerTxUrl: jest.fn(),
+  isValidStringWithValue: value => typeof value === 'string' && !!value,
+}));
+
+const TO = 'cosmos1receiver';
+const GAS_FEE = {amount: [{amount: '5000', denom: 'uatom'}], gas: '100000'};
+const notFound = () =>
+  Promise.reject(
+    Object.assign(new Error('tx not found'), {response: {status: 404}}),
+  );
+const lostAnswer = () =>
+  Promise.reject(
+    Object.assign(new Error('socket hang up'), {code: 'ECONNRESET'}),
+  );
+const refusal = (code, log) =>
+  Object.assign(
+    new Error(`Broadcasting transaction failed with code ${code}`),
+    {
+      code,
+      codespace: 'sdk',
+      log,
+    },
+  );
+
+let signCount;
+let fetchRequest;
+let chain;
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+  signCount = 0;
+  mockClient.getHeight.mockResolvedValue(1000);
+  // Each signature is different, like a real one over a new body.
+  mockClient.sign.mockImplementation(async () => {
+    signCount += 1;
+    return {
+      bodyBytes: new Uint8Array([1, signCount]),
+      authInfoBytes: new Uint8Array([2]),
+      signatures: [new Uint8Array([3, signCount])],
+    };
+  });
+  mockClient.broadcastTxSync.mockImplementation(async bytes =>
+    sha256(bytes).slice(2).toUpperCase(),
+  );
+  // A fresh module: the payments waiting for an answer start empty.
+  jest.isolateModules(() => {
+    fetchRequest =
+      require('dok-wallet-blockchain-networks/helper').fetchRequest;
+    chain =
+      require('dok-wallet-blockchain-networks/cryptoChain/chains/CosmosChain').CosmosChain();
+  });
+  fetchRequest.mockImplementation(notFound);
+});
+afterEach(() => {
+  console.error.mockRestore();
+});
+
+const send = () =>
+  chain.send({
+    to: TO,
+    amount: '1.5',
+    privateKey: '11'.repeat(32),
+    gasFee: GAS_FEE,
+    memo: 'note',
+  });
+const sentBytes = call => mockClient.broadcastTxSync.mock.calls[call][0];
+
+describe('CosmosChain send', () => {
+  it('signs once with a last block a few minutes ahead and returns the hash of the bytes sent', async () => {
+    const hash = await send();
+    expect(mockClient.sign).toHaveBeenCalledWith(
+      'cosmos1sender',
+      [
+        {
+          typeUrl: '/cosmos.bank.v1beta1.MsgSend',
+          value: {
+            fromAddress: 'cosmos1sender',
+            toAddress: TO,
+            amount: [{amount: '1500000', denom: 'uatom'}],
+          },
+        },
+      ],
+      GAS_FEE,
+      'note',
+      undefined,
+      1060n,
+    );
+    const signed = await mockClient.sign.mock.results[0].value;
+    expect(sentBytes(0)).toEqual(TxRaw.encode(signed).finish());
+    expect(hash).toBe(sha256(sentBytes(0)).slice(2).toUpperCase());
+  });
+
+  it('reports a lost answer as maybe sent and re-sends the same bytes on the next try', async () => {
+    mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+    await expect(send()).rejects.toMatchObject({maybeSent: true});
+    const hash = await send();
+    expect(mockClient.sign).toHaveBeenCalledTimes(1);
+    expect(sentBytes(1)).toEqual(sentBytes(0));
+    expect(hash).toBe(sha256(sentBytes(0)).slice(2).toUpperCase());
+  });
+
+  it('reports the earlier payment, without sending anything, when it is already in a block', async () => {
+    mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+    await send().catch(() => {});
+    const earlier = sha256(sentBytes(0)).slice(2).toUpperCase();
+    fetchRequest.mockResolvedValue({tx_response: {code: 0, txhash: earlier}});
+    await expect(send()).resolves.toBe(earlier);
+    expect(fetchRequest).toHaveBeenCalledWith(
+      `https://cosmos_rest.test/cosmos/tx/v1beta1/txs/${earlier}`,
+    );
+    expect(mockClient.sign).toHaveBeenCalledTimes(1);
+    expect(mockClient.broadcastTxSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs a new payment only once the local clock and the node both say the earlier one can no longer be included', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    mockClient.broadcastTxSync.mockImplementation(lostAnswer);
+    await send().catch(() => {}); // last block 1060
+    const resend = () => send().catch(() => {});
+
+    // The node says block 1061, but not enough time has passed.
+    mockClient.getHeight.mockResolvedValue(1061);
+    now.mockReturnValue(1_000_000 + 60 * 6000 - 1);
+    await resend();
+    // Enough time has passed, but the node is still at the last block.
+    mockClient.getHeight.mockResolvedValue(1060);
+    now.mockReturnValue(1_000_000 + 60 * 6000);
+    await resend();
+    expect(mockClient.sign).toHaveBeenCalledTimes(1);
+    expect(sentBytes(1)).toEqual(sentBytes(0));
+    expect(sentBytes(2)).toEqual(sentBytes(0));
+
+    mockClient.getHeight.mockResolvedValue(1061);
+    await resend();
+    expect(mockClient.sign).toHaveBeenCalledTimes(2);
+    expect(sentBytes(3)).not.toEqual(sentBytes(0));
+  });
+
+  it('signs nothing new while the earlier payment cannot be looked up', async () => {
+    mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+    await send().catch(() => {});
+    fetchRequest.mockRejectedValue(new Error('Network Error'));
+    await expect(send()).rejects.toMatchObject({maybeSent: true});
+    expect(mockClient.sign).toHaveBeenCalledTimes(1);
+    expect(mockClient.broadcastTxSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts a payment the node already holds as sent', async () => {
+    mockClient.broadcastTxSync.mockRejectedValueOnce(
+      refusal(19, 'tx already in mempool'),
+    );
+    const hash = await send();
+    expect(hash).toBe(sha256(sentBytes(0)).slice(2).toUpperCase());
+  });
+
+  it('says nothing was sent when the node refuses the payment, and signs anew next time', async () => {
+    mockClient.broadcastTxSync.mockRejectedValueOnce(
+      refusal(5, 'insufficient funds'),
+    );
+    const error = await send().catch(e => e);
+    expect(error).toMatchObject({
+      userTitle: 'Transaction not sent',
+      message: expect.stringMatching(/insufficient funds.*Nothing was sent/),
+    });
+    expect(error.maybeSent).toBeUndefined();
+    await send();
+    expect(mockClient.sign).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a re-sent payment refused for its sequence as maybe sent', async () => {
+    mockClient.broadcastTxSync
+      .mockImplementationOnce(lostAnswer)
+      .mockRejectedValueOnce(refusal(32, 'account sequence mismatch'));
+    await send().catch(() => {});
+    await expect(send()).rejects.toMatchObject({maybeSent: true});
+  });
+});
