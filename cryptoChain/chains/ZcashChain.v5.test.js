@@ -504,7 +504,42 @@ describe('ZcashChain.send broadcast answer', () => {
           require('dok-wallet-blockchain-networks/cryptoChain/chains/ZcashChain')
             .ZCASH_BROADCAST_UNCONFIRMED_MESSAGE,
         userTitle: 'Transaction not confirmed',
+        // The server answered the broadcast: the payment may be on its way.
+        maybeSent: true,
       });
     },
   );
+
+  const sendWith = async error => {
+    const {zcash, BitcoinFork} = loadZcashChain();
+    const {privateKey, address} = fixedWallet(zcash);
+    BitcoinFork.getUTXO.mockResolvedValue(UTXOS);
+    BitcoinFork.createTransaction.mockRejectedValue(error);
+    return zcash
+      .send({to: TO_ADDRESS, from: address, amount: '0.001', privateKey})
+      .catch(e => e);
+  };
+
+  it.each([
+    ['no answer', Object.assign(new Error('timeout'), {code: 'ECONNABORTED'})],
+    [
+      'a server error',
+      Object.assign(new Error('Bad Gateway'), {response: {status: 502}}),
+    ],
+    [
+      'a rate limit',
+      Object.assign(new Error('Too Many Requests'), {response: {status: 429}}),
+    ],
+  ])('reports %s from the broadcast as maybe sent', async (_, error) => {
+    expect(await sendWith(error)).toMatchObject({maybeSent: true});
+  });
+
+  it('keeps a transaction the server refused as not sent', async () => {
+    const error = Object.assign(new Error('Request failed'), {
+      response: {status: 400, data: {context: {error: 'Invalid transaction'}}},
+    });
+    const thrown = await sendWith(error);
+    expect(thrown).toBe(error);
+    expect(thrown.maybeSent).toBeUndefined();
+  });
 });

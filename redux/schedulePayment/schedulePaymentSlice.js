@@ -310,6 +310,17 @@ export const reopenScheduledPayment = createAsyncThunk(
     ).find(item => item?.id === payment.id);
     if (change.remove && !current) {
       dispatch(addScheduledPayment({...payment, walletClientId}));
+      // The add takes a new payment's fields only: give a series back the
+      // occurrences it had paid before, or they would come due again.
+      if (payment.paidThrough != null) {
+        dispatch(
+          updateScheduledPayment({
+            id: payment.id,
+            walletClientId,
+            changes: {paidThrough: payment.paidThrough},
+          }),
+        );
+      }
     } else if (!change.remove && current?.paidThrough === change.paidThrough) {
       dispatch(
         updateScheduledPayment({

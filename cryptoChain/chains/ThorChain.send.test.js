@@ -56,14 +56,24 @@ describe('ThorChain send', () => {
     await expect(send()).rejects.toMatchObject({maybeSent: true});
   });
 
-  it('keeps a refusal by the node, or an error before the broadcast, unmarked', async () => {
-    mockTransfer.mockRejectedValueOnce(
-      Object.assign(new Error('Broadcasting transaction failed'), {code: 5}),
+  // xchain's roundRobinBroadcast catches every node error, the lost answer
+  // with its txId included, and throws this one instead: the signed
+  // transaction may have reached the node.
+  it('reports a failed broadcast as maybe sent', async () => {
+    mockTransfer.mockRejectedValue(
+      new Error('No clients available. Can not broadcast transaction'),
     );
-    const refused = await send().catch(e => e);
-    expect(refused.maybeSent).toBeUndefined();
+    await expect(send()).rejects.toMatchObject({maybeSent: true});
+  });
+
+  it('keeps an error before the broadcast unmarked', async () => {
     mockTransfer.mockRejectedValueOnce(new Error('account not found'));
     const early = await send().catch(e => e);
     expect(early.maybeSent).toBeUndefined();
+    mockTransfer.mockRejectedValueOnce(
+      new Error('No clients available. Can not retrieve account'),
+    );
+    const lookup = await send().catch(e => e);
+    expect(lookup.maybeSent).toBeUndefined();
   });
 });

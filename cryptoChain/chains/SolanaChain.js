@@ -2256,15 +2256,20 @@ export const SolanaChain = () => {
           const nodeFee = await solanaProvider.getFeeForMessage(
             transaction.message,
           );
-          totalLamports +=
-            typeof nodeFee?.value === 'number'
-              ? nodeFee.value
-              : Number(
-                  getSolanaFeeFacts(
-                    Buffer.from(transaction.serialize()).toString('base64'),
-                    fromAddress,
-                  ).feeLamports,
-                );
+          if (typeof nodeFee?.value === 'number') {
+            totalLamports += nodeFee.value;
+            continue;
+          }
+          const feeLamports = getSolanaFeeFacts(
+            Buffer.from(transaction.serialize()).toString('base64'),
+            fromAddress,
+          )?.feeLamports;
+          if (feeLamports == null) {
+            throw new Error(
+              'The swap was stopped: its network fee could not be worked out. Try again.',
+            );
+          }
+          totalLamports += Number(feeLamports);
         }
         return {
           fee: parseBalance(totalLamports, 9),

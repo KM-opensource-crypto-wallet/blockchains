@@ -20,6 +20,7 @@ import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bi
 import {CipherscanAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/cipherscan';
 import {BlockChairAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/blockChair';
 import {ZecBlockAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/zecblock';
+import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 const CHAIN_CODE = 'zec';
 const ZEC_DECIMALS = 8;
@@ -300,15 +301,21 @@ const getTipHeight = async () => {
 };
 
 // Only our own txid counts as a successful broadcast: an answer that differs
-// means the server did not confirm the transaction we signed.
+// means the server did not confirm the transaction we signed. It did answer
+// the broadcast, so the payment may still be on its way.
 const requireOwnTxid = (answer, txid) => {
   if (typeof answer !== 'string' || answer.toLowerCase() !== txid) {
     throw Object.assign(new Error(ZCASH_BROADCAST_UNCONFIRMED_MESSAGE), {
       userTitle: 'Transaction not confirmed',
+      maybeSent: true,
     });
   }
   return txid;
 };
+
+// The broadcast server turns a transaction it will not take down with HTTP
+// 400. No answer, a rate limit or a server error may still mean it went out.
+const isZcashBroadcastRefusal = e => e?.response?.status === 400;
 
 export const ZcashChain = () => {
   return {
@@ -524,10 +531,14 @@ export const ZcashChain = () => {
           expiryHeight,
         });
 
-        const answer = await BitcoinFork.createTransaction({
-          chain: CHAIN_CODE,
-          txHex: rawTransaction,
-        });
+        const answer = await broadcastStep(
+          () =>
+            BitcoinFork.createTransaction({
+              chain: CHAIN_CODE,
+              txHex: rawTransaction,
+            }),
+          isZcashBroadcastRefusal,
+        );
         return requireOwnTxid(answer, txid);
       } catch (e) {
         console.error('Error in send zcash transaction', e);

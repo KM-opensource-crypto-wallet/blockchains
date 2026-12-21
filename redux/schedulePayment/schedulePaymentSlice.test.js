@@ -469,6 +469,25 @@ describe('reopenScheduledPayment', () => {
     reconcileScheduledPaymentNotifications.mockClear();
   });
 
+  // Paying a series' last occurrence removes it; undoing that must keep the
+  // occurrences paid before, or they would be shown and reminded again.
+  it('puts back a removed series with the occurrences paid before', async () => {
+    const store = storeWith();
+    const paidThrough = series.scheduledAt;
+    await store.dispatch(
+      reopenScheduledPayment({
+        completed: {
+          walletClientId: WALLET.clientId,
+          payment: {...series, paidThrough},
+          change: {remove: true},
+        },
+      }),
+    );
+    expect(stored(store, series.id)).toEqual(
+      expect.objectContaining({id: series.id, paidThrough}),
+    );
+  });
+
   it('puts back a one-time payment', async () => {
     const store = storeWith(oneTime);
     const completed = await complete(store, oneTime);

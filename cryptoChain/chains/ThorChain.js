@@ -9,6 +9,8 @@ import {
 import {WL_APP_NAME} from 'utils/wlData';
 import {markMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
+const THOR_BROADCAST_FAILED = /can not broadcast transaction/i;
+
 export const ThorChain = () => {
   return {
     isValidAddress: ({address}) => {
@@ -62,11 +64,15 @@ export const ThorChain = () => {
             resolve(txid);
           } catch (e) {
             console.error('Error in send ThorChain transaction', e);
-            // The library signs and broadcasts in one call. An error that
-            // carries the transaction id came after the node took it (it was
-            // not seen in a block in time): it may have been sent. A node
-            // refusal (a code) or an error before that keeps its meaning.
-            reject(typeof e?.txId === 'string' ? markMaybeSent(e) : e);
+            // The library signs and broadcasts in one call, and its
+            // roundRobinBroadcast catches every node error (a refusal, or a
+            // lost answer with its txId) and throws "Can not broadcast
+            // transaction" instead. Either way the signed transaction may
+            // have reached the node. An error before that keeps its meaning.
+            const broadcastFailed =
+              typeof e?.txId === 'string' ||
+              THOR_BROADCAST_FAILED.test(e?.message ?? '');
+            reject(broadcastFailed ? markMaybeSent(e) : e);
           }
         }, 600);
       });

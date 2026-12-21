@@ -193,6 +193,24 @@ describe('calculateExchange deposit address', () => {
     expect(good.update.toAddress).toBe('TValid');
   });
 
+  // Lightning's address check needs the wallet's SDK session, which a chain
+  // made here has not got; its send reads the address itself.
+  it('goes on from Lightning with a deposit address, without its session check', async () => {
+    const check = jest.fn(() => {
+      throw new Error('Lightning wallet is not connected');
+    });
+    getChain.mockReturnValue({isValidAddress: check});
+    const ln = {chain_name: 'bitcoin_lightning', symbol: 'BTC', address: 'Own'};
+    const {update} = await run(undefined, {
+      from: ln,
+      data: {amount: '1', depositAddress: 'bc1qdeposit'},
+    });
+    expect(update.toAddress).toBe('bc1qdeposit');
+    expect(check).not.toHaveBeenCalled();
+    const empty = await run(undefined, {from: ln, data: {amount: '1'}});
+    expect(empty.result.payload).toMatch(/did not give a valid address/);
+  });
+
   it('stops with its own message when the address check throws', async () => {
     getChain.mockReturnValue({
       isValidAddress: () => {

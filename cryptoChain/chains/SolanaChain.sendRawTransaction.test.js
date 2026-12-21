@@ -558,6 +558,21 @@ describe('SolanaChain swap checks', () => {
       });
     });
 
+    it('stops the swap when neither the node nor the transaction gives a fee', async () => {
+      nodeFee.mockResolvedValue({value: null});
+      const review = require('dok-wallet-blockchain-networks/helper/solanaTxReview');
+      const facts = jest
+        .spyOn(review, 'getSolanaFeeFacts')
+        .mockReturnValue(null);
+      try {
+        await expect(estimate(walletTx(null, 5000000))).rejects.toThrow(
+          /The swap was stopped: its network fee could not be worked out/,
+        );
+      } finally {
+        facts.mockRestore();
+      }
+    });
+
     it('refuses a swap whose fees can add up to more than 0.05 SOL', async () => {
       nodeFee.mockResolvedValue({value: 5000});
       // 1,400,000 units x 20 lamports, twice.

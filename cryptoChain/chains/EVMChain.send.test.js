@@ -181,9 +181,19 @@ describe('EVMChain send', () => {
       },
     );
 
-    it('keeps "nonce too low" after a lost answer for the "Already sent" notice', async () => {
+    // "Nonce too low" is what the next node says once this very transaction,
+    // taken by a node whose answer was lost, is in a block.
+    it('marks "nonce too low" after a lost answer as maybe sent', async () => {
       answers(
         refusal('timeout', 'TIMEOUT'),
+        refusal('nonce too low: next nonce 5, tx nonce 4', 'NONCE_EXPIRED'),
+      );
+      await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
+    });
+
+    it('keeps "nonce too low" alone for the "Already sent" notice', async () => {
+      answers(
+        refusal('nonce too low: next nonce 5, tx nonce 4', 'NONCE_EXPIRED'),
         refusal('nonce too low: next nonce 5, tx nonce 4', 'NONCE_EXPIRED'),
       );
       const error = await sendCoin().catch(e => e);

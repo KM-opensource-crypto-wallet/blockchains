@@ -145,6 +145,10 @@ const getOwnRefundAddresses = asset =>
 // address, which must be a valid address of the chain the swap pays from (an
 // EVM send without one would create a contract holding the funds). Throws
 // with the reason.
+// Lightning's address check needs the wallet's SDK session, which a chain
+// made here has not got; its send reads the address itself.
+const ADDRESS_CHECK_NEEDS_SESSION = new Set(['bitcoin_lightning']);
+
 const refuseInvalidDepositAddress = async (data, asset) => {
   if (data?.swapData) {
     return;
@@ -154,7 +158,7 @@ const refuseInvalidDepositAddress = async (data, asset) => {
   let isValid = typeof address === 'string' && address.trim() !== '';
   if (isValid && isEVMChain(chainName)) {
     isValid = ethers.isAddress(address);
-  } else if (isValid) {
+  } else if (isValid && !ADDRESS_CHECK_NEEDS_SESSION.has(chainName)) {
     const chain = getChain(chainName);
     try {
       isValid = chain?.isValidAddress

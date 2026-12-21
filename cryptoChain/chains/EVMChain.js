@@ -335,13 +335,14 @@ const BROADCAST_TRANSPORT_ERROR_CODES = new Set([
 ]);
 // A node turned the signed transaction itself down: every node judges the
 // same bytes the same way, so it was not sent, whatever another node did.
+// "Nonce too low" is not one of them: it is also what a node says once this
+// very transaction, taken by a node whose answer was lost, is in a block.
 const BROADCAST_REFUSAL_CODES = new Set([
   'INSUFFICIENT_FUNDS',
-  'NONCE_EXPIRED',
   'REPLACEMENT_UNDERPRICED',
 ]);
 const BROADCAST_REFUSAL_RE =
-  /insufficient funds|underpriced|less than block base fee|intrinsic gas too low|nonce too low|tip higher than fee cap|higher than max fee per gas|exceeds block gas limit|invalid sender|invalid chain id/;
+  /insufficient funds|underpriced|less than block base fee|intrinsic gas too low|tip higher than fee cap|higher than max fee per gas|exceeds block gas limit|invalid sender|invalid chain id/;
 const isBroadcastRefusal = (error, message) =>
   BROADCAST_REFUSAL_CODES.has(error?.code) ||
   BROADCAST_REFUSAL_RE.test(message);
