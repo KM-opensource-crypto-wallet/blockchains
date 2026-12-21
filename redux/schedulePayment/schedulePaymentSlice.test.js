@@ -416,6 +416,43 @@ describe('completeScheduledPayment', () => {
     );
     expect(stored(store, oneTime.id)).toBeUndefined();
   });
+
+  // Reminder clean-up is housekeeping (it runs again at start and
+  // foreground): when it fails, the caller still gets what it needs to undo
+  // the change if the send turns out dropped.
+  it('still returns the change when the reminder clean-up fails', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const store = storeWith(oneTime, series);
+    cancelDisplayedRemindersForPayment.mockRejectedValueOnce(
+      new Error('notifee unavailable'),
+    );
+    const once = await store.dispatch(
+      completeScheduledPayment({
+        id: oneTime.id,
+        occurrenceAt: oneTime.scheduledAt,
+        sendResult: SENT,
+      }),
+    );
+    reconcileScheduledPaymentNotifications.mockRejectedValueOnce(
+      new Error('notifee unavailable'),
+    );
+    const repeating = await store.dispatch(
+      completeScheduledPayment({
+        id: series.id,
+        occurrenceAt: series.scheduledAt,
+        sendResult: SENT,
+      }),
+    );
+    console.warn.mockRestore();
+    expect(once.payload).toEqual(
+      expect.objectContaining({change: {remove: true}}),
+    );
+    expect(repeating.payload).toEqual(
+      expect.objectContaining({change: {paidThrough: series.scheduledAt}}),
+    );
+    await store.dispatch(reopenScheduledPayment({completed: once.payload}));
+    expect(stored(store, oneTime.id)).toBeDefined();
+  });
 });
 
 // The payment counts as paid once its send has a hash, before the

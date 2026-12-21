@@ -187,13 +187,16 @@ describe('RippleChain.send', () => {
       expect(mockClient.submitAndWait).toHaveBeenCalledTimes(2);
     });
 
-    it('signs nothing for a network the node fills in', async () => {
+    it('signs nothing for a network the node fills in, and says why', async () => {
       mockClient.autofill.mockImplementationOnce(async tx => ({
         ...tx,
         Sequence: mockSequence++,
         NetworkID: 21337,
       }));
-      await expect(RippleChain().send(payment())).resolves.toBeUndefined();
+      await expect(RippleChain().send(payment())).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+        message: expect.stringMatching(/network ID 21337.*It was not signed/),
+      });
       expect(mockClient.submitAndWait).not.toHaveBeenCalled();
     });
 

@@ -52,7 +52,7 @@ const strippedAsset = {
   contractAddress: '0xtoken',
 };
 
-const run = async ({asset, wallets}) => {
+const run = async ({asset, wallets, memo = null}) => {
   const dispatched = [];
   const getState = () => ({
     wallets: {allWallets: wallets},
@@ -64,7 +64,7 @@ const run = async ({asset, wallets}) => {
       transferDetails: {
         depositAddress: '0xdep',
         depositAmount: '1',
-        memo: null,
+        memo,
       },
     },
   });
@@ -97,6 +97,19 @@ describe('initiateSellCryptoTransfer', () => {
     expect(estimate.selectedWallet).toBe(wallet);
     expect(estimate.fromAddress).toBe('0xA0');
     expect(estimate.toAddress).toBe('0xdep');
+  });
+
+  // A memo-required deposit account (Stellar) refuses an estimate without
+  // the memo, so the estimate gets the same memo as the transfer.
+  it('gives the estimate the deposit memo', async () => {
+    const wallet = {clientId: 'w1', coins: [liveCoin]};
+    const {update, estimate} = await run({
+      asset: strippedAsset,
+      wallets: [wallet],
+      memo: '4815162342',
+    });
+    expect(update.memo).toBe('4815162342');
+    expect(estimate.memo).toBe('4815162342');
   });
 
   it('falls back to chain + address + contract when the id differs', async () => {

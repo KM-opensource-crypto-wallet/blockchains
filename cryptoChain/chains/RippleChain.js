@@ -10,6 +10,7 @@ import {
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
+import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   parseXrpDestinationTag,
   XRP_TAG_ERROR,
@@ -44,7 +45,7 @@ const checkedTxJson = (data, walletAddress) => {
 const refuseOtherNetwork = prepared => {
   const reason = getXrplNetworkIdReason(prepared);
   if (reason) {
-    throw new Error(`${reason} It was not signed.`);
+    throw notSentError(`${reason} It was not signed.`);
   }
   return prepared;
 };
@@ -408,6 +409,10 @@ export const RippleChain = () => {
         return result;
       } catch (e) {
         console.error('Error in send ripple transaction', e);
+        // A refusal written for the user (nothing was signed) reaches them.
+        if (e?.userTitle) {
+          throw e;
+        }
       }
     },
     // The send above waits until the ledger has included the transaction, so

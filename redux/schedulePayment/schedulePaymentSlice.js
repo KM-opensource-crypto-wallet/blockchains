@@ -288,8 +288,14 @@ export const completeScheduledPayment = createAsyncThunk(
         }),
       );
     }
-    await cancelDisplayedRemindersForPayment(id);
-    await reconcileScheduledPaymentNotifications(getState);
+    // Reminder clean-up runs again at start and on foreground; a failure here
+    // must not lose what reopenScheduledPayment needs to undo the change.
+    try {
+      await cancelDisplayedRemindersForPayment(id);
+      await reconcileScheduledPaymentNotifications(getState);
+    } catch (e) {
+      console.warn('Scheduled payment reminders not updated', e?.message);
+    }
     return {walletClientId, payment, change};
   },
 );

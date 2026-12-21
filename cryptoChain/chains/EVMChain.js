@@ -346,6 +346,26 @@ const BROADCAST_REFUSAL_RE =
 const isBroadcastRefusal = (error, message) =>
   BROADCAST_REFUSAL_CODES.has(error?.code) ||
   BROADCAST_REFUSAL_RE.test(message);
+// Whether a node may have taken the transaction although its answer was lost:
+// a timeout, a dropped connection, no answer or a 5xx. A rate limit (429) or
+// any other 4xx means the node did not process the request.
+const BROADCAST_RATE_LIMIT_RE = /\b429\b|too many requests|rate limit/;
+const mayHaveTakenBroadcast = (error, message) => {
+  // ethers puts the HTTP answer of a failed request on `response`.
+  const status = error?.response?.statusCode ?? error?.status;
+  if (
+    (typeof status === 'number' && status < 500) ||
+    BROADCAST_RATE_LIMIT_RE.test(
+      (error?.shortMessage ?? error?.message ?? '').toLowerCase(),
+    )
+  ) {
+    return false;
+  }
+  return (
+    message.includes('missing response for request') ||
+    BROADCAST_TRANSPORT_ERROR_CODES.has(error?.code)
+  );
+};
 
 const INVALID_RECEIVER_MESSAGE =
   'The receiving address is missing or not valid. Nothing was sent.';
@@ -1091,10 +1111,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           // The node explicitly recognized these exact signed bytes, so
           // canonicalHash is the tx's only possible hash.
           submitted = true;
-        } else if (
-          message.includes('missing response for request') ||
-          BROADCAST_TRANSPORT_ERROR_CODES.has(value?.error?.code)
-        ) {
+        } else if (mayHaveTakenBroadcast(value?.error, message)) {
           // Transport timeout after the request went out — the tx may or
           // may not have reached the node; require visibility below.
           maybeSubmitted = true;
@@ -1172,10 +1189,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         '[EVM] All RPC endpoints failed, throwing error:',
         firstError.message,
       );
-      // A node that refused the transaction is the answer, even when
-      // another one did not answer. Otherwise a request that timed out after
-      // it went out may have reached its node: the payment may be on its way.
-      if (refusal) {
+      // A request whose answer was lost may have reached its node, and that
+      // node may still get it mined, whatever another node said: the payment
+      // may be on its way. Otherwise a node's refusal is the answer.
+      if (refusal && !maybeSubmitted) {
         throw refusal;
       }
       throw maybeSubmitted ? markMaybeSent(firstError) : firstError;
@@ -2668,6 +2685,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return await createSendTransaction(new ethers.Wallet(privateKey), tx);
       } catch (e) {
         console.error('Error in send ether batch transaction', e);
+        // A refusal written for the user, or a batch that may have been
+        // sent, keeps its meaning.
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
         const batchError = describeBatchExecuteError(e);
         if (batchError) {
           throw new Error(batchError);
@@ -3804,6 +3826,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return await createSendTransaction(new ethers.Wallet(privateKey), tx);
       } catch (e) {
         console.error('Error in swap transaction', e);
+        // A refusal written for the user, or a swap that may have been sent,
+        // keeps its meaning.
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
         if (
           isSwapBlockingError(e?.message) ||
           e?.message?.startsWith(SWAP_REFUSED_PREFIX)

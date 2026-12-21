@@ -11,6 +11,10 @@ import {
 import {removeWalletConnectSession} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 import {findWalletConnectOwner} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {
+  isRequestFromStoredSession,
+  WALLET_CONNECT_WRONG_ACCOUNT_MESSAGE,
+} from 'dok-wallet-blockchain-networks/helper/walletConnectSessionOwner';
 import {openWalletConnectStorage} from 'security/walletConnectStorage';
 import {getSdkError} from '@walletconnect/utils';
 import {
@@ -678,6 +682,36 @@ export const subscribeWalletConnectEvent = () => {
               message: 'A request is already pending in the wallet',
               data: {method: request?.method, chainId: params?.chainId},
             },
+          },
+        });
+      } else if (
+        sessionWallet &&
+        !isRequestFromStoredSession(
+          store.getState(),
+          `${requestSessionData?.pairingTopic}`,
+          topic,
+        )
+      ) {
+        // The wallet that would sign holds this pairing under another
+        // session (installs from before one session per pairing): answered
+        // before any screen opens. The request screen checks it again.
+        logWalletConnectEvent('warn', 'session_request.session_mismatch', {
+          method: request?.method,
+          chainId: params?.chainId,
+          topic,
+          requestId: id,
+        });
+        showToast({
+          type: 'errorToast',
+          title: 'Wrong account',
+          message: WALLET_CONNECT_WRONG_ACCOUNT_MESSAGE,
+        });
+        await walletConnect.respondSessionRequest({
+          topic,
+          response: {
+            id,
+            jsonrpc: '2.0',
+            error: {code: 5000, message: WALLET_CONNECT_WRONG_ACCOUNT_MESSAGE},
           },
         });
       } else {

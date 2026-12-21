@@ -98,6 +98,18 @@ describe('StellarChain.send', () => {
     expect(axios.post).toHaveBeenCalledTimes(1);
   });
 
+  it('reports a landed first attempt even when the receiving account cannot be read now', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain().send(args);
+    StellarSdk.Horizon.Server.prototype.loadAccount.mockRejectedValue(
+      new Error('network error'),
+    );
+    axios.get.mockResolvedValueOnce({data: {id: 'LANDED', successful: true}});
+    await expect(StellarChain().send(args)).resolves.toBe('LANDED');
+    expect(axios.post).toHaveBeenCalledTimes(1);
+  });
+
   it('signs a new transaction only once the first can no longer land', async () => {
     const args = payment();
     axios.post.mockRejectedValueOnce(new Error('timeout'));

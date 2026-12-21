@@ -39,6 +39,8 @@ const initialUpdateTransactionData = {
   speedUpQuoted: null,
   error: '',
   isSubmitting: false,
+  // The fetch whose answer is shown; an answer to an older one is dropped.
+  requestId: null,
 };
 
 const initialState = {
@@ -89,8 +91,12 @@ const initialState = {
     isLoading: false,
     success: false,
     transactionFee: 0,
-    // The gas limit and fee caps signed for transactionFee.
+    // The gas limit and fee caps signed for transactionFee, the payment and
+    // action they are for, and the request that asked for them: an answer
+    // to an older request is dropped.
     quoted: null,
+    quoteFor: null,
+    requestId: null,
     fiatEstimateFee: 0,
     error: '',
     isSubmitting: false,
@@ -373,9 +379,21 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
   'currentTransfer/calculateEstimateFeeForPendingTransaction',
   async (payload, thunkAPI) => {
     const dispatch = thunkAPI.dispatch;
+    const isLatest = () =>
+      thunkAPI.getState().currentTransfer?.pendingTransferData?.requestId ===
+      thunkAPI.requestId;
     try {
       dispatch(setPendingTransferLoading(true));
-      dispatch(setPendingTransferData({quoted: null}));
+      dispatch(
+        setPendingTransferData({
+          quoted: null,
+          requestId: thunkAPI.requestId,
+          quoteFor: {
+            pendingTxHash: payload?.pendingTxHash,
+            isCancelTransaction: !!payload?.isCancelTransaction,
+          },
+        }),
+      );
       const currentState = thunkAPI.getState();
       const selectedWallet = selectCurrentWallet(currentState);
       const selectedCoin = selectCurrentCoin(currentState);
@@ -403,6 +421,9 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
       const currencyRate = foundCoin?.currencyRate || '0';
       const currencyRateBN = new BigNumber(currencyRate);
       const feeAmountBN = new BigNumber(fee);
+      if (!isLatest()) {
+        return;
+      }
 
       dispatch(
         setPendingTransferData({
@@ -415,6 +436,10 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
         }),
       );
     } catch (e) {
+      console.error('Error in calculateEstimateFeeForPendingTransaction', e);
+      if (!isLatest()) {
+        return;
+      }
       dispatch(
         setPendingTransferData({
           success: false,
@@ -424,7 +449,6 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
           fiatEstimateFee: 0,
         }),
       );
-      console.error('Error in calculateEstimateFeeForPendingTransaction', e);
     }
   },
 );
@@ -433,8 +457,13 @@ export const fetchTransactionData = createAsyncThunk(
   'currentTransfer/fetchTransactionData',
   async (payload, thunkAPI) => {
     const dispatch = thunkAPI.dispatch;
+    // Only the payment fetched last is shown.
+    const isLatest = () =>
+      thunkAPI.getState().currentTransfer?.updateTransactionData?.requestId ===
+      thunkAPI.requestId;
     try {
       dispatch(setUpdateTransactionLoading(true));
+      dispatch(setUpdateTransactionData({requestId: thunkAPI.requestId}));
       const currentState = thunkAPI.getState();
       const selectedWallet = selectCurrentWallet(currentState);
       const selectedCoin = selectCurrentCoin(currentState);
@@ -480,6 +509,9 @@ export const fetchTransactionData = createAsyncThunk(
       if (cancelQuote.status === 'rejected') {
         throw cancelQuote.reason;
       }
+      if (!isLatest()) {
+        return;
+      }
       dispatch(
         setUpdateTransactionData({
           transactionData: tx,
@@ -501,6 +533,10 @@ export const fetchTransactionData = createAsyncThunk(
         }),
       );
     } catch (e) {
+      console.error('Error in fetchTransactionData', e);
+      if (!isLatest()) {
+        return;
+      }
       dispatch(
         setUpdateTransactionData({
           transactionData: null,
@@ -513,7 +549,6 @@ export const fetchTransactionData = createAsyncThunk(
           speedUpQuoted: null,
         }),
       );
-      console.error('Error in fetchTransactionData', e);
       showToast({
         type: 'errorToast',
         title: 'Error',
@@ -690,7 +725,11 @@ export const currentTransferSlice = createSlice({
       state.updateTransactionData.isSubmitting = payload;
     },
     setUpdateTransactionData(state, {payload}) {
-      state.updateTransactionData = {...state.pendingTransferData, ...payload};
+      // The screen's own state: the dialog's quote is not part of it.
+      state.updateTransactionData = {
+        ...state.updateTransactionData,
+        ...payload,
+      };
     },
     resetUpdateTransactionData(state) {
       state.updateTransactionData = initialUpdateTransactionData;

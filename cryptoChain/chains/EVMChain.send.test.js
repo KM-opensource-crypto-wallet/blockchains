@@ -154,6 +154,7 @@ describe('EVMChain send', () => {
       mockFreeUrls = [];
     });
 
+    // A rate limit (HTTP 429) means the node did not take the request.
     it.each([
       [
         'a fee below the base fee, then a rate limit',
@@ -161,22 +162,72 @@ describe('EVMChain send', () => {
         rateLimited(),
       ],
       [
+        'an underpriced replacement, then a rate limit',
+        refusal('replacement fee too low', 'REPLACEMENT_UNDERPRICED'),
+        rateLimited(),
+      ],
+      [
         'a rate limit, then too little to pay',
         rateLimited(),
         refusal('insufficient funds for gas', 'INSUFFICIENT_FUNDS'),
-      ],
-      [
-        'a lost answer, then an underpriced replacement',
-        refusal('timeout', 'TIMEOUT'),
-        refusal('replacement fee too low', 'REPLACEMENT_UNDERPRICED'),
       ],
     ])(
       'reports the refusal, not maybe sent, for %s',
       async (_, premium, free) => {
         answers(premium, free);
-        const thrown = premium.code === 'UNKNOWN_ERROR' ? premium : free;
+        const thrown = premium.code === 'SERVER_ERROR' ? free : premium;
         const error = await sendCoin().catch(e => e);
         expect(error.message).toBe(thrown.message);
+        expect(error.maybeSent).toBeUndefined();
+      },
+    );
+
+    // A node whose answer was lost may have taken it, and it can still be
+    // mined, whatever another node said.
+    it.each([
+      [
+        'a lost answer, then an underpriced replacement',
+        refusal('timeout', 'TIMEOUT'),
+        refusal('replacement fee too low', 'REPLACEMENT_UNDERPRICED'),
+      ],
+      [
+        'a fee below the base fee, then a lost connection',
+        refusal('max fee per gas less than block base fee'),
+        refusal('connection reset', 'NETWORK_ERROR'),
+      ],
+      [
+        'a gateway error, then too little to pay',
+        Object.assign(
+          refusal('server response 502 Bad Gateway', 'SERVER_ERROR'),
+          {
+            response: {statusCode: 502},
+          },
+        ),
+        refusal('insufficient funds for gas', 'INSUFFICIENT_FUNDS'),
+      ],
+    ])('marks it maybe sent for %s', async (_, premium, free) => {
+      answers(premium, free);
+      await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
+    });
+
+    it.each([
+      ['rate limits', rateLimited(), rateLimited()],
+      [
+        'a refused HTTP request and a rate limit',
+        Object.assign(
+          refusal('server response 403 Forbidden', 'SERVER_ERROR'),
+          {
+            response: {statusCode: 403},
+          },
+        ),
+        refusal('too many requests', 'SERVER_ERROR'),
+      ],
+    ])(
+      'does not mark it maybe sent when every node answered with %s',
+      async (_, premium, free) => {
+        answers(premium, free);
+        const error = await sendCoin().catch(e => e);
+        expect(error).toBeInstanceOf(Error);
         expect(error.maybeSent).toBeUndefined();
       },
     );
@@ -206,6 +257,35 @@ describe('EVMChain send', () => {
       answers(refusal('rate limit exceeded'), refusal('timeout', 'TIMEOUT'));
       await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
     });
+  });
+});
+
+describe('EVMChain swap', () => {
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('keeps a swap whose answer was lost marked as maybe sent', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    await expect(
+      EVMChain('ethereum').swap({
+        from: FROM,
+        to: TO,
+        amount: '1',
+        privateKey: KEY,
+        estimateGas: GAS,
+        gasFee: GAS_PRICE,
+        maxPriorityFeePerGas: GWEI,
+        nonce: 4,
+      }),
+    ).rejects.toMatchObject({maybeSent: true});
   });
 });
 

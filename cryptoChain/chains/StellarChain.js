@@ -345,10 +345,14 @@ export const StellarChain = () => {
       }
     },
     send: async ({to, from, amount, privateKey, memo}) => {
-      // Outside the try below, which turns every error into "not sent", so
-      // the reason reaches the user.
-      await refuseMissingMemo(stellarProvider, to, memo);
       const key = pendingPayments.keyOf([from, to, amount, memo]);
+      // Only a new payment is checked for a memo the receiver needs: an
+      // earlier attempt was checked when it was signed and may have landed,
+      // so it is looked up first. Outside the try below, which turns every
+      // error into "not sent", so the reason reaches the user.
+      if (!pendingPayments.get(key)) {
+        await refuseMissingMemo(stellarProvider, to, memo);
+      }
       try {
         // An earlier attempt at this payment that ended without an answer:
         // it may have landed, may still land, or can no longer land.

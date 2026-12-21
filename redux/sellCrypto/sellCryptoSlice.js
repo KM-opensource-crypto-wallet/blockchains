@@ -119,6 +119,8 @@ const initiateTransfer = async (payload, thunkAPI) => {
         fromAddress: selectedCoin?.address,
         toAddress: transferDetails?.depositAddress,
         amount: transferDetails?.depositAmount,
+        // A deposit account that needs a memo refuses an estimate without it.
+        memo: transferDetails?.memo,
         contractAddress: selectedCoin?.contractAddress,
         selectedWallet,
         selectedCoin,
