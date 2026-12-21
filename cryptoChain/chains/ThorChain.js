@@ -1,11 +1,13 @@
 import {assetAmount, assetToBase} from '@xchainjs/xchain-util';
 import {decode} from 'bech32-buffer';
 import {ThorChainService} from 'dok-wallet-blockchain-networks/service/thorChain';
+import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
 import {WL_APP_NAME} from 'utils/wlData';
+import {markMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 export const ThorChain = () => {
   return {
@@ -42,7 +44,14 @@ export const ThorChain = () => {
               AssetRuneNative,
               Client,
             } = require('@xchainjs/xchain-thorchain');
-            const thorClient = new Client({phrase});
+            const {Network} = require('@xchainjs/xchain-client');
+            // The library's built-in nodes are not used: their hosts are gone
+            // in some versions. The RPC list's node is the only one.
+            const thorClient = new Client({
+              phrase,
+              network: Network.Mainnet,
+              clientUrls: {[Network.Mainnet]: [getRPCUrl('thorchain_rpc')]},
+            });
             const finalAmount = assetToBase(assetAmount(amount, 8));
             const txid = await thorClient.transfer({
               amount: finalAmount,
@@ -53,7 +62,11 @@ export const ThorChain = () => {
             resolve(txid);
           } catch (e) {
             console.error('Error in send ThorChain transaction', e);
-            reject(e);
+            // The library signs and broadcasts in one call. An error that
+            // carries the transaction id came after the node took it (it was
+            // not seen in a block in time): it may have been sent. A node
+            // refusal (a code) or an error before that keeps its meaning.
+            reject(typeof e?.txId === 'string' ? markMaybeSent(e) : e);
           }
         }, 600);
       });

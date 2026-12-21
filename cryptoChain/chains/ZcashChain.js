@@ -2,22 +2,30 @@ import ECPairFactory from 'ecpair';
 import ecc from '@bitcoinerlab/secp256k1';
 import * as bitcoin from 'bitcoinjs-lib';
 import bs58 from 'bs58';
-import blakejs from 'blakejs';
 import BigNumber from 'bignumber.js';
 import {config, IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
+import {
+  buildZcashSigningTarget,
+  getZcashV5SignatureDigest,
+  getZcashV5Txid,
+  serializeZcashV5Transaction,
+  varSlice,
+  ZCASH_SIGHASH_ALL,
+} from 'dok-wallet-blockchain-networks/helper/zcashTransaction';
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
+import {CipherscanAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/cipherscan';
+import {BlockChairAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/blockChair';
+import {ZecBlockAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/zecblock';
 
 const CHAIN_CODE = 'zec';
 const ZEC_DECIMALS = 8;
 
-const consensusBranchId = () =>
-  IS_SANDBOX
-    ? config.ZCASH_TESTNET_CONSENSUS_BRANCH_ID
-    : config.ZCASH_CONSENSUS_BRANCH_ID;
+export const ZCASH_BROADCAST_UNCONFIRMED_MESSAGE =
+  'The server did not confirm this transaction. Check your history before you try again.';
 
 const toZatoshi = amount => new BigNumber(amount).times(1e8).toFixed(0);
 
@@ -31,14 +39,8 @@ const ZCASH_TESTNET_P2PKH_PREFIX = [0x1d, 0x25]; // tm...
 const ZCASH_MAINNET_P2SH_PREFIX = [0x1c, 0xbd]; // t3...
 const ZCASH_TESTNET_P2SH_PREFIX = [0x1c, 0xba]; // t2...
 
-// v4 (Sapling) transaction constants. WalletCore's own generated bindings
-// document this as the only transaction version it can build, and Zcash's
-// own backward-compatibility guarantee (unlike most of its network
-// upgrades) is that v4 transparent transactions remain valid indefinitely
-// -- verified directly against a real, currently-mined mainnet v4
-// transaction sitting in the same block as v5/v6 ones.
-const HEADER = 0x80000004;
-const VERSION_GROUP_ID = 0x892f2085;
+// Locktime is 0, so the sequence number has no effect on finality.
+const INPUT_SEQUENCE = 0xfffffffd;
 
 // ZIP-317 fee parameters (https://zips.z.cash/zip-0317). For an all-
 // transparent transaction, logical_actions is just max(inputs, outputs);
@@ -123,49 +125,6 @@ const addressToHash160 = address => {
   return Buffer.from(payload.subarray(2));
 };
 
-// --- little-endian / CompactSize serialization helpers -------------------
-
-const writeUInt32LE = n => {
-  // eslint-disable-next-line no-undef
-  const b = Buffer.alloc(4);
-  b.writeUInt32LE(n, 0);
-  return b;
-};
-const writeInt64LE = n => {
-  // eslint-disable-next-line no-undef
-  const b = Buffer.alloc(8);
-  b.writeBigInt64LE(BigInt(n), 0);
-  return b;
-};
-const writeVarInt = n => {
-  const v = BigInt(n);
-  if (v < 0xfdn) {
-    // eslint-disable-next-line no-undef
-    return Buffer.from([Number(v)]);
-  }
-  if (v <= 0xffffn) {
-    // eslint-disable-next-line no-undef
-    const b = Buffer.alloc(3);
-    b[0] = 0xfd;
-    b.writeUInt16LE(Number(v), 1);
-    return b;
-  }
-  if (v <= 0xffffffffn) {
-    // eslint-disable-next-line no-undef
-    const b = Buffer.alloc(5);
-    b[0] = 0xfe;
-    b.writeUInt32LE(Number(v), 1);
-    return b;
-  }
-  // eslint-disable-next-line no-undef
-  const b = Buffer.alloc(9);
-  b[0] = 0xff;
-  b.writeBigUInt64LE(v, 1);
-  return b;
-};
-// eslint-disable-next-line no-undef
-const varSlice = buf => Buffer.concat([writeVarInt(buf.length), buf]);
-
 const p2pkhScript = hash160 =>
   // eslint-disable-next-line no-undef
   Buffer.concat([
@@ -176,169 +135,66 @@ const p2pkhScript = hash160 =>
     Buffer.from([0x88, 0xac]),
   ]);
 
-// --- ZIP-243 sighash (BLAKE2b-256, personalized) --------------------------
-//
-// bitcoinjs-lib can't build/sign a Zcash transaction (its sighash isn't
-// SHA256d like Bitcoin's), which is why this chain used to hand the whole
-// job to WalletCore's native Zcash signer. That signer turned out to
-// produce cryptographically invalid signatures for real transactions
-// (verified independently by recomputing this exact sighash and checking
-// the signature against it with secp256k1 -- confirmed correct first
-// against WalletCore's own published test vector, then shown to fail
-// against a real signed tx). This reimplements ZIP-243 directly instead,
-// verified the same way: it validates WalletCore's own known-good test
-// vector before being trusted here.
-//
-// Uses `blakejs` (pure JS) rather than the more common `blake2b` package:
-// the latter is a WASM wrapper (blake2b-wasm), and Hermes -- this app's JS
-// engine (ios/Podfile: hermes_enabled) -- has no WebAssembly support, so it
-// would fail at runtime despite working fine under Node.
-const blake2b256 = (data, personalBuf) =>
-  // eslint-disable-next-line no-undef
-  Buffer.from(blakejs.blake2b(data, null, 32, null, personalBuf));
-
-const personalization = (asciiPrefix, branchIdBuf) => {
-  // eslint-disable-next-line no-undef
-  const p = Buffer.alloc(16);
-  // eslint-disable-next-line no-undef
-  Buffer.from(asciiPrefix, 'ascii').copy(p, 0);
-  if (branchIdBuf) {
-    branchIdBuf.copy(p, asciiPrefix.length);
-  }
-  return p;
-};
-
-const getConsensusBranchIdLE = () => {
-  const branchId = consensusBranchId();
-
-  if (!/^[0-9a-fA-F]{8}$/.test(branchId)) {
-    throw new Error(`Invalid Zcash consensus branch ID: ${branchId}`);
-  }
-
-  // eslint-disable-next-line no-undef
-  return Buffer.from(branchId, 'hex').reverse();
-};
-// Builds and signs a v4 transparent (P2PKH-only) Zcash transaction. All
-// inputs are assumed to be spendable by the same `privateKey`/address, which
-// matches this wallet's single-address-per-coin model.
-const buildAndSignZcashTransaction = ({inputs, outputs, privateKey}) => {
+// Builds and signs a v5 transparent (P2PKH-only) Zcash transaction (ZIP 225,
+// signatures per ZIP 244). `branchId` and `expiryHeight` come from
+// buildZcashSigningTarget. All inputs are assumed to be spendable by the same
+// `privateKey`/address, which matches this wallet's single-address-per-coin
+// model. Returns the raw hex and the txid it will have on chain.
+const buildAndSignZcashTransaction = ({
+  inputs,
+  outputs,
+  privateKey,
+  branchId,
+  expiryHeight,
+}) => {
   const network = IS_SANDBOX
     ? bitcoin.networks.testnet
     : bitcoin.networks.bitcoin;
   const ECPair = ECPairFactory(ecc);
   const keyPair = ECPair.fromWIF(privateKey, network);
-  const pubkeyHash = bitcoin.crypto.hash160(keyPair.publicKey);
-  const scriptCode = p2pkhScript(pubkeyHash);
-
-  // const branchIdBuf = Buffer.from(consensusBranchId(), 'hex');
-  const branchIdBuf = getConsensusBranchIdLE();
-
-  console.log('Branch ID LE:', branchIdBuf.toString('hex'));
-
-  const inputTxidBufs = inputs.map(input =>
-    // eslint-disable-next-line no-undef
-    Buffer.from(input.txid, 'hex').reverse(),
-  );
-
   // eslint-disable-next-line no-undef
-  const outpoints = Buffer.concat(
-    inputs.map((input, idx) =>
-      // eslint-disable-next-line no-undef
-      Buffer.concat([inputTxidBufs[idx], writeUInt32LE(input.vout)]),
-    ),
-  );
-  // eslint-disable-next-line no-undef
-  const sequences = Buffer.concat(inputs.map(() => writeUInt32LE(0xfffffffd)));
-  // eslint-disable-next-line no-undef
-  const serializedOutputs = Buffer.concat(
-    outputs.map(output =>
-      // eslint-disable-next-line no-undef
-      Buffer.concat([
-        writeInt64LE(output.value),
-        varSlice(p2pkhScript(addressToHash160(output.address))),
-      ]),
-    ),
-  );
+  const publicKey = Buffer.from(keyPair.publicKey);
+  const ownScript = p2pkhScript(bitcoin.crypto.hash160(publicKey));
 
-  const hashPrevouts = blake2b256(
-    outpoints,
-    personalization('ZcashPrevoutHash'),
-  );
-  const hashSequence = blake2b256(
-    sequences,
-    personalization('ZcashSequencHash'),
-  );
-  const hashOutputs = blake2b256(
-    serializedOutputs,
-    personalization('ZcashOutputsHash'),
-  );
-  // eslint-disable-next-line no-undef
-  const zero32 = Buffer.alloc(32);
-  const lockTime = writeUInt32LE(0);
-  const expiryHeight = writeUInt32LE(0);
-  const valueBalance = writeInt64LE(0n);
-  const sighashType = writeUInt32LE(1); // SIGHASH_ALL
-  const sigHashPersonal = personalization('ZcashSigHash', branchIdBuf);
-
-  const scriptSigs = inputs.map((input, idx) => {
-    // eslint-disable-next-line no-undef
-    const preimage = Buffer.concat([
-      writeUInt32LE(HEADER),
-      writeUInt32LE(VERSION_GROUP_ID),
-      hashPrevouts,
-      hashSequence,
-      hashOutputs,
-      zero32, // hashJoinSplits
-      zero32, // hashShieldedSpends
-      zero32, // hashShieldedOutputs
-      lockTime,
-      expiryHeight,
-      valueBalance,
-      sighashType,
-      // Per-input data for the input being signed:
-      inputTxidBufs[idx],
-      writeUInt32LE(input.vout),
-      varSlice(scriptCode),
-      writeInt64LE(input.value),
-      writeUInt32LE(0xfffffffd),
-    ]);
-    const sighash = blake2b256(preimage, sigHashPersonal);
-    const signature = keyPair.sign(sighash);
-    const derSignature = bitcoin.script.signature.encode(
-      // eslint-disable-next-line no-undef
-      Buffer.from(signature),
-      0x01, // SIGHASH_ALL
-    );
-    // eslint-disable-next-line no-undef
-    return Buffer.concat([
-      varSlice(derSignature),
-      // eslint-disable-next-line no-undef
-      varSlice(Buffer.from(keyPair.publicKey)),
-    ]);
-  });
-
-  const parts = [
-    writeUInt32LE(HEADER),
-    writeUInt32LE(VERSION_GROUP_ID),
-    writeVarInt(inputs.length),
-  ];
-  inputs.forEach((input, idx) => {
-    parts.push(inputTxidBufs[idx]);
-    parts.push(writeUInt32LE(input.vout));
-    parts.push(varSlice(scriptSigs[idx]));
-    parts.push(writeUInt32LE(0xfffffffd));
-  });
-  parts.push(writeVarInt(outputs.length));
-  parts.push(serializedOutputs);
-  parts.push(lockTime);
-  parts.push(expiryHeight);
-  parts.push(valueBalance);
-  parts.push(writeVarInt(0)); // nShieldedSpend
-  parts.push(writeVarInt(0)); // nShieldedOutput
-  parts.push(writeVarInt(0)); // nJoinSplit
-
-  // eslint-disable-next-line no-undef
-  return Buffer.concat(parts).toString('hex');
+  const unsigned = {
+    branchId,
+    lockTime: 0,
+    expiryHeight,
+    inputs: inputs.map(input => ({
+      txid: input.txid,
+      vout: input.vout,
+      sequence: INPUT_SEQUENCE,
+    })),
+    outputs: outputs.map(output => ({
+      value: BigInt(output.value),
+      script: p2pkhScript(addressToHash160(output.address)),
+    })),
+  };
+  // Every input spends one of this wallet's own P2PKH coins.
+  const spent = inputs.map(input => ({
+    value: BigInt(input.value),
+    script: ownScript,
+  }));
+  const tx = {
+    ...unsigned,
+    inputs: unsigned.inputs.map((input, idx) => {
+      const digest = getZcashV5SignatureDigest(unsigned, spent, idx);
+      const derSignature = bitcoin.script.signature.encode(
+        // eslint-disable-next-line no-undef
+        Buffer.from(keyPair.sign(digest)),
+        ZCASH_SIGHASH_ALL,
+      );
+      return {
+        ...input,
+        // eslint-disable-next-line no-undef
+        scriptSig: Buffer.concat([varSlice(derSignature), varSlice(publicKey)]),
+      };
+    }),
+  };
+  return {
+    rawTransaction: serializeZcashV5Transaction(tx).toString('hex'),
+    txid: getZcashV5Txid(tx),
+  };
 };
 
 // ZIP-317: fee = marginal_fee * max(logical_actions, grace_actions). For an
@@ -401,6 +257,58 @@ const selectUtxosAndFee = (
 
 const sumUtxoValues = utxos =>
   utxos.reduce((sum, utxo) => sum + BigInt(utxo.value), 0n);
+
+const readHeight = value => {
+  const height = Number(value);
+  return Number.isSafeInteger(height) && height > 0 ? height : null;
+};
+
+// ZecBlock answers {data: {blocks, height}, meta: {network}}; an answer for
+// the other network is not used.
+const readZecBlockHeight = resp =>
+  resp?.data?.meta?.network === (IS_SANDBOX ? 'testnet' : 'mainnet')
+    ? readHeight(resp?.data?.data?.height)
+    : null;
+
+// The chain tip, first answer wins: Cipherscan (deprecated host, answers
+// {blocks, height} at /info), its successor ZecBlock, then Blockchair, which
+// has no Zcash testnet.
+const TIP_HEIGHT_SOURCES = [
+  async () => readHeight((await CipherscanAPI.get('/info'))?.data?.height),
+  async () => readZecBlockHeight(await ZecBlockAPI.get('/network/info')),
+  async () =>
+    IS_SANDBOX
+      ? null
+      : readHeight(
+          (await BlockChairAPI.get('zcash/stats'))?.data?.data
+            ?.best_block_height,
+        ),
+];
+
+const getTipHeight = async () => {
+  for (const source of TIP_HEIGHT_SOURCES) {
+    try {
+      const height = await source();
+      if (height) {
+        return height;
+      }
+    } catch (e) {
+      console.warn('Zcash block height source failed', e?.message);
+    }
+  }
+  return null;
+};
+
+// Only our own txid counts as a successful broadcast: an answer that differs
+// means the server did not confirm the transaction we signed.
+const requireOwnTxid = (answer, txid) => {
+  if (typeof answer !== 'string' || answer.toLowerCase() !== txid) {
+    throw Object.assign(new Error(ZCASH_BROADCAST_UNCONFIRMED_MESSAGE), {
+      userTitle: 'Transaction not confirmed',
+    });
+  }
+  return txid;
+};
 
 export const ZcashChain = () => {
   return {
@@ -574,7 +482,6 @@ export const ZcashChain = () => {
           chain: CHAIN_CODE,
           address: from,
         });
-        console.log('Zcash UTXOs found:', utxos?.length ?? 0);
         if (!utxos?.length) {
           throw new Error('Insufficient balance to broadcast transaction');
         }
@@ -600,7 +507,12 @@ export const ZcashChain = () => {
         if (change > 0n) {
           outputs.push({address: from, value: change});
         }
-        const rawTransaction = buildAndSignZcashTransaction({
+        // Read right before signing: UTXO discovery can take a while.
+        const {branchId, expiryHeight} = buildZcashSigningTarget({
+          upgrades: config.ZCASH_NETWORK_UPGRADES,
+          tipHeight: await getTipHeight(),
+        });
+        const {rawTransaction, txid} = buildAndSignZcashTransaction({
           inputs: selected.map(utxo => ({
             txid: utxo.hash,
             vout: utxo.vout,
@@ -608,28 +520,17 @@ export const ZcashChain = () => {
           })),
           outputs,
           privateKey,
+          branchId,
+          expiryHeight,
         });
 
-        // TEMP diagnostic (see conversation history): Cipherscan's broadcast
-        // endpoint returns the same generic "Failed to broadcast transaction"
-        // string for any rejection, so it carries no signal on its own about
-        // whether this specific transaction is well-formed. Logging the raw
-        // hex here (not sensitive -- it's the public, about-to-be-broadcast
-        // transaction, no private key material) so it can be decoded/
-        // verified independently.
-        return await BitcoinFork.createTransaction({
+        const answer = await BitcoinFork.createTransaction({
           chain: CHAIN_CODE,
           txHex: rawTransaction,
         });
+        return requireOwnTxid(answer, txid);
       } catch (e) {
         console.error('Error in send zcash transaction', e);
-        console.error('========== ZCASH SEND ERROR ==========');
-        console.error('message:', e?.message);
-        console.error('response:', e?.response?.data);
-        console.error('status:', e?.response?.status);
-        console.error('error:', e);
-        console.error('======================================');
-
         throw e;
       }
     },

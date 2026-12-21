@@ -305,11 +305,13 @@ export const compoundProvider = {
         cometContractABI,
         walletSigner,
       );
+      // claim(address comet, address src, bool shouldAccrue): the
+      // overrides come after every ABI argument.
       const tx = await rewardsContract.claim.populateTransaction(
         cometAddress,
         from,
-        options,
         true, // accrue first
+        options,
       );
 
       return tx;

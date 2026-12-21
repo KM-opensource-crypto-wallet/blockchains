@@ -9,12 +9,16 @@
 import {Buffer} from 'buffer';
 import {
   AddressLookupTableAccount,
+  ComputeBudgetProgram,
   Connection,
   Keypair,
   PublicKey,
+  StakeProgram,
+  StakeAuthorizationLayout,
   SystemProgram,
   TransactionMessage,
   VersionedTransaction,
+  VoteProgram,
 } from '@solana/web3.js';
 import bs58 from 'bs58';
 import nacl from 'tweetnacl';
@@ -428,6 +432,285 @@ describe('SolanaChain swap checks', () => {
         }),
       ).rejects.toThrow(/stopped: it sends more SOL than the amount shown/);
       expect(simulate).not.toHaveBeenCalled();
+    });
+  });
+
+  // Programs that hold what the wallet stakes or lends move it inside their
+  // own instruction, where the amount checks cannot see it.
+  describe('stake, vote and lending programs', () => {
+    const stakeAccount = new PublicKey(Uint8Array.from({length: 32}, () => 4));
+    const signedBy = programId => ({
+      programId: new PublicKey(programId),
+      keys: [
+        {pubkey: stakeAccount, isSigner: false, isWritable: true},
+        {pubkey: recipient, isSigner: false, isWritable: true},
+        {pubkey: wallet.publicKey, isSigner: true, isWritable: false},
+      ],
+      data: Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]),
+    });
+    it.each([
+      [
+        'hands a stake account to another address',
+        StakeProgram.authorize({
+          stakePubkey: stakeAccount,
+          authorizedPubkey: wallet.publicKey,
+          newAuthorizedPubkey: recipient,
+          stakeAuthorizationType: StakeAuthorizationLayout.Withdrawer,
+        }).instructions,
+        /the Stake program/,
+      ],
+      [
+        'withdraws from a stake account',
+        StakeProgram.withdraw({
+          stakePubkey: stakeAccount,
+          authorizedPubkey: wallet.publicKey,
+          toPubkey: recipient,
+          lamports: 1,
+        }).instructions,
+        /the Stake program/,
+      ],
+      [
+        'withdraws from a vote account',
+        VoteProgram.withdraw({
+          votePubkey: stakeAccount,
+          authorizedWithdrawerPubkey: wallet.publicKey,
+          lamports: 1,
+          toPubkey: recipient,
+        }).instructions,
+        /the Vote program/,
+      ],
+      [
+        'calls Kamino Lend',
+        [signedBy('KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD')],
+        /Kamino Lend/,
+      ],
+      [
+        'calls marginfi',
+        [signedBy('MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA')],
+        /marginfi/,
+      ],
+    ])('refuses a swap that %s', async (_, instructions, program) => {
+      await expect(
+        SolanaChain().getEstimateSwapFee({
+          swapData: providerTx(instructions),
+          fromAddress: wallet.publicKey.toBase58(),
+          amount: '1',
+        }),
+      ).rejects.toThrow(
+        new RegExp(
+          `The swap was stopped: it has an instruction for ${program.source}`,
+        ),
+      );
+    });
+  });
+
+  // The fee the wallet pays for a swap: the node's fee (which holds the
+  // priority fee) or, without one, the most the transaction can cost; a
+  // swap whose fees can add up to more than 0.05 SOL is refused.
+  describe('network fee', () => {
+    const fromAddress = wallet.publicKey.toBase58();
+    // Paid by the wallet, so the wallet refreshes its blockhash. Without
+    // `units` it sets no unit limit and the network's default applies.
+    const walletTx = (units, microLamports) => {
+      const message = new TransactionMessage({
+        payerKey: wallet.publicKey,
+        recentBlockhash,
+        instructions: [
+          ...(units ? [ComputeBudgetProgram.setComputeUnitLimit({units})] : []),
+          ComputeBudgetProgram.setComputeUnitPrice({microLamports}),
+          SystemProgram.transfer({
+            fromPubkey: wallet.publicKey,
+            toPubkey: recipient,
+            lamports: 1000,
+          }),
+        ],
+      }).compileToV0Message();
+      return {
+        data: Buffer.from(
+          new VersionedTransaction(message).serialize(),
+        ).toString('base64'),
+      };
+    };
+    const estimate = swapData =>
+      SolanaChain().getEstimateSwapFee({swapData, fromAddress, amount: '1'});
+    let nodeFee;
+    beforeEach(() => {
+      jest.spyOn(Connection.prototype, 'getLatestBlockhash').mockResolvedValue({
+        blockhash: recentBlockhash,
+        lastValidBlockHeight: 1,
+      });
+      nodeFee = jest.spyOn(Connection.prototype, 'getFeeForMessage');
+    });
+
+    it('takes the node’s fee as it is, without adding the priority fee again', async () => {
+      nodeFee.mockResolvedValue({value: 1005000});
+      await expect(estimate(walletTx(200000, 5000000))).resolves.toMatchObject({
+        fee: 1005000,
+      });
+    });
+
+    it('takes the most the transaction can cost when the node has no fee', async () => {
+      nodeFee.mockResolvedValue({value: null});
+      // 5,000 for the signature + 200,000 units (the default for its one
+      // instruction) x 5 lamports.
+      await expect(estimate(walletTx(null, 5000000))).resolves.toMatchObject({
+        fee: 1005000,
+      });
+    });
+
+    it('refuses a swap whose fees can add up to more than 0.05 SOL', async () => {
+      nodeFee.mockResolvedValue({value: 5000});
+      // 1,400,000 units x 20 lamports, twice.
+      const leg = walletTx(1400000, 20000000);
+      await expect(estimate(leg)).resolves.toMatchObject({fee: 5000});
+      await expect(estimate({svmTransactions: [leg, leg]})).rejects.toThrow(
+        /The swap was stopped: its network fees can add up to 0.05601 SOL/,
+      );
+    });
+  });
+
+  // The accounts a swap is checked against come from its lookup tables, so a
+  // second node must read them the same way.
+  describe('lookup tables', () => {
+    const {
+      getFreeRPCUrl,
+    } = require('dok-wallet-blockchain-networks/rpcUrls/rpcUrls');
+    const tableKey = new PublicKey(Uint8Array.from({length: 32}, () => 6));
+    const tableOf = addresses =>
+      new AddressLookupTableAccount({
+        key: tableKey,
+        state: {
+          deactivationSlot: 2n ** 64n - 1n,
+          lastExtendedSlot: 0,
+          lastExtendedSlotStartIndex: 0,
+          addresses,
+        },
+      });
+    const lookedUp = new PublicKey(Uint8Array.from({length: 32}, () => 8));
+    const elsewhere = new PublicKey(Uint8Array.from({length: 32}, () => 12));
+    const swapData = providerTx(
+      SystemProgram.transfer({
+        fromPubkey: wallet.publicKey,
+        toPubkey: lookedUp,
+        lamports: 1000,
+      }),
+      [tableOf([lookedUp])],
+    );
+    const estimate = () =>
+      SolanaChain().getEstimateSwapFee({
+        swapData,
+        fromAddress: wallet.publicKey.toBase58(),
+        amount: '1',
+      });
+    const tablesBy = answers =>
+      jest
+        .spyOn(Connection.prototype, 'getAddressLookupTable')
+        .mockImplementation(function () {
+          return answers[this.rpcEndpoint]();
+        });
+    beforeEach(() => {
+      getFreeRPCUrl.mockReturnValue(['http://other']);
+      jest
+        .spyOn(Connection.prototype, 'getFeeForMessage')
+        .mockResolvedValue({value: 5000});
+    });
+    afterEach(() => {
+      getFreeRPCUrl.mockReturnValue([]);
+    });
+
+    it('prices a swap when both nodes read the tables alike', async () => {
+      const read = tablesBy({
+        'http://localhost': async () => ({value: tableOf([lookedUp])}),
+        'http://other': async () => ({value: tableOf([lookedUp])}),
+      });
+      await expect(estimate()).resolves.toMatchObject({fee: 5000});
+      expect(read).toHaveBeenCalledTimes(2);
+    });
+
+    it('refuses a swap when the second node reads them differently', async () => {
+      tablesBy({
+        'http://localhost': async () => ({value: tableOf([lookedUp])}),
+        'http://other': async () => ({value: tableOf([elsewhere])}),
+      });
+      await expect(estimate()).rejects.toThrow(
+        /The swap was stopped: two nodes read the accounts it uses differently/,
+      );
+    });
+
+    it('goes on when the second node has not caught up with the table', async () => {
+      tablesBy({
+        'http://localhost': async () => ({
+          value: tableOf([lookedUp, elsewhere]),
+        }),
+        'http://other': async () => ({value: tableOf([lookedUp])}),
+      });
+      // Uses the entry the second node does not have yet.
+      const toLaterEntry = providerTx(
+        SystemProgram.transfer({
+          fromPubkey: wallet.publicKey,
+          toPubkey: elsewhere,
+          lamports: 1000,
+        }),
+        [tableOf([lookedUp, elsewhere])],
+      );
+      await expect(
+        SolanaChain().getEstimateSwapFee({
+          swapData: toLaterEntry,
+          fromAddress: wallet.publicKey.toBase58(),
+          amount: '1',
+        }),
+      ).resolves.toMatchObject({fee: 5000});
+    });
+
+    it('refuses a swap when an entry both nodes have differs', async () => {
+      tablesBy({
+        'http://localhost': async () => ({
+          value: tableOf([lookedUp, elsewhere]),
+        }),
+        'http://other': async () => ({value: tableOf([elsewhere])}),
+      });
+      await expect(estimate()).rejects.toThrow(/read the accounts/);
+    });
+
+    // Every transaction was checked before the first was sent; a refusal
+    // once it landed would leave the route half done.
+    it('reads the tables of a later transaction once, before the first is sent', async () => {
+      let otherReads = 0;
+      tablesBy({
+        'http://localhost': async () => ({value: tableOf([lookedUp])}),
+        'http://other': async () => {
+          otherReads += 1;
+          return {value: tableOf([otherReads > 3 ? elsewhere : lookedUp])};
+        },
+      });
+      simulate.mockResolvedValue({value: {err: null}});
+      const sent = jest
+        .spyOn(Connection.prototype, 'sendRawTransaction')
+        .mockResolvedValue('sent');
+      jest
+        .spyOn(Connection.prototype, 'getSignatureStatuses')
+        .mockResolvedValue({value: [{confirmationStatus: 'confirmed'}]});
+      await expect(
+        SolanaChain().swap({
+          swapData: {svmTransactions: [swapData, swapData]},
+          from: wallet.publicKey.toBase58(),
+          privateKey,
+          amount: '1',
+        }),
+      ).resolves.toBeTruthy();
+      // Both before the first is sent, and the first again when it is.
+      expect(otherReads).toBe(3);
+      expect(sent).toHaveBeenCalled();
+    });
+
+    it('goes on when the second node does not answer', async () => {
+      tablesBy({
+        'http://localhost': async () => ({value: tableOf([lookedUp])}),
+        'http://other': async () => {
+          throw new Error('offline');
+        },
+      });
+      await expect(estimate()).resolves.toMatchObject({fee: 5000});
     });
   });
 
