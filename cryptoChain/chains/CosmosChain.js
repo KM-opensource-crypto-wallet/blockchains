@@ -314,15 +314,15 @@ export const CosmosChain = () => {
           throw markMaybeSent(e);
         }
         if (outcome === 'landed') {
-          pendingPayments.delete(key);
+          pendingPayments.delete(key, pending);
           throw alreadySentError();
         }
         if (outcome === 'over') {
-          pendingPayments.delete(key);
+          pendingPayments.delete(key, pending);
           pending = undefined;
         }
       }
-      const isResend = !!pending;
+      let isResend = !!pending;
       if (!pending) {
         const timeoutHeight = (await client.getHeight()) + SEND_TIMEOUT_BLOCKS;
         const txRaw = await client.sign(
@@ -344,26 +344,27 @@ export const CosmosChain = () => {
         );
         const bytes = TxRaw.encode(txRaw).finish();
         // Signed once. Every attempt from here on sends these bytes.
-        pending = {
+        const signed = {
           bytes,
           hash: hashOfTx(bytes),
           timeoutHeight,
           signedAt: Date.now(),
         };
-        pendingPayments.set(key, pending);
+        pending = pendingPayments.keep(key, signed);
+        isResend = pending !== signed;
       }
       try {
         await client.broadcastTxSync(pending.bytes);
       } catch (e) {
         console.error('Error in send cosmos transaction', e);
         if (isAlreadyInMempool(e)) {
-          pendingPayments.delete(key);
+          pendingPayments.delete(key, pending);
           return pending.hash;
         }
         // A re-sent payment refused for its sequence may be the one that
         // used it: only its own record can tell.
         if (isNodeRefusal(e) && !(isResend && e.code === WRONG_SEQUENCE_CODE)) {
-          pendingPayments.delete(key);
+          pendingPayments.delete(key, pending);
           throw notSentError(
             `The network did not accept this payment (${
               e.log || `code ${e.code}`
@@ -372,7 +373,7 @@ export const CosmosChain = () => {
         }
         throw markMaybeSent(e);
       }
-      pendingPayments.delete(key);
+      pendingPayments.delete(key, pending);
       return pending.hash;
     },
     waitForConfirmation: async ({

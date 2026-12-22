@@ -224,6 +224,94 @@ describe('StellarChain.send', () => {
 
 // SEP-29: an account that needs a memo on every payment says so in its data
 // entry config.memo_required ("1", base64 "MQ==").
+describe('StellarChain: the same payment sent again while another send still waits', () => {
+  let sequence;
+  beforeEach(() => {
+    jest.useFakeTimers({
+      now: new Date('2026-12-14T10:00:00Z'),
+      doNotFake: ['setImmediate'],
+    });
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    sequence = 100;
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
+      .mockResolvedValue(100);
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
+      .mockImplementation(
+        async id => new StellarSdk.Account(id, String(sequence++)),
+      );
+    jest.spyOn(axios, 'post').mockResolvedValue({data: {id: 'TXID'}});
+    jest.spyOn(axios, 'get').mockRejectedValue(notFound());
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+  // An answer the test gives later.
+  const hold = request => {
+    let answer;
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          answer = {resolve, reject};
+        }),
+    );
+    return () => answer;
+  };
+  const untilCalled = async (request, count) => {
+    while (request.mock.calls.length < count) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
+
+  it('keeps the newer copy when an older look-up answers late', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain()
+      .send(args)
+      .catch(() => {});
+    // The first can no longer land. Two presses look it up; one is slow.
+    jest.advanceTimersByTime(90 * 1000);
+    const slowLookup = hold(axios.get);
+    const slow = StellarChain().send(args);
+    await untilCalled(axios.get, 1);
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await expect(StellarChain().send(args)).rejects.toMatchObject({
+      maybeSent: true,
+    });
+    slowLookup().reject(notFound());
+    await expect(slow).resolves.toBe('TXID');
+    const [first, second, third] = submitted();
+    expect(second).not.toBe(first);
+    expect(third).toBe(second);
+  });
+
+  it('sends one payment for two presses that sign at the same time', async () => {
+    const args = payment();
+    const older = hold(axios.post);
+    const first = StellarChain().send(args);
+    const second = StellarChain().send(args);
+    await untilCalled(axios.post, 2);
+    expect(submitted()[1]).toBe(submitted()[0]);
+    older().resolve({data: {id: 'TXID'}});
+    await expect(first).resolves.toBe('TXID');
+    await expect(second).resolves.toBe('TXID');
+  });
+
+  it('still says maybe sent for a lost answer after the other press got its own', async () => {
+    const args = payment();
+    const older = hold(axios.post);
+    const first = StellarChain()
+      .send(args)
+      .catch(e => e);
+    await untilCalled(axios.post, 1);
+    await expect(StellarChain().send(args)).resolves.toBe('TXID');
+    older().reject(new Error('timeout'));
+    await expect(first).resolves.toMatchObject({maybeSent: true});
+  });
+});
+
 describe('StellarChain memo required by the receiver', () => {
   const flagged = id =>
     Object.assign(new StellarSdk.Account(id, '1'), {

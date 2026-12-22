@@ -8,6 +8,10 @@
  * land" is read from the local clock, never from a node's ledger number
  * alone: Stellar waits for the time bound, XRP for the time its last ledger
  * takes to close (and the node must agree).
+ *
+ * The same payment can be sent again while an earlier send of it still waits
+ * for its answer. So a stored copy is never replaced (`keep`), and a send
+ * removes only the copy it worked with (`delete`), never a newer one.
  */
 export const createSignedSendCache = (limit = 20) => {
   const entries = new Map();
@@ -20,14 +24,23 @@ export const createSignedSendCache = (limit = 20) => {
         ),
       ),
     get: key => entries.get(key),
-    set: (key, value) => {
-      entries.delete(key);
-      entries.set(key, value);
+    // Stores a signed copy and returns the one to send: the stored one when
+    // another send of this payment was first.
+    keep: (key, entry) => {
+      if (entries.has(key)) {
+        return entries.get(key);
+      }
+      entries.set(key, entry);
       if (entries.size > limit) {
         entries.delete(entries.keys().next().value);
       }
+      return entry;
     },
-    delete: key => entries.delete(key),
+    delete: (key, entry) => {
+      if (entries.get(key) === entry) {
+        entries.delete(key);
+      }
+    },
     clear: () => entries.clear(),
     get size() {
       return entries.size;

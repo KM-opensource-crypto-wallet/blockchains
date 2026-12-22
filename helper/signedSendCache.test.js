@@ -20,22 +20,42 @@ describe('createSignedSendCache', () => {
 
   it('stores, returns and removes entries', () => {
     const cache = createSignedSendCache();
-    cache.set('k', {hash: 'H'});
-    expect(cache.get('k')).toEqual({hash: 'H'});
+    const entry = {hash: 'H'};
+    expect(cache.keep('k', entry)).toBe(entry);
+    expect(cache.get('k')).toBe(entry);
     expect(cache.size).toBe(1);
-    cache.delete('k');
+    cache.delete('k', entry);
     expect(cache.get('k')).toBeUndefined();
     expect(cache.size).toBe(0);
   });
 
+  it('keeps the first signed copy when a second one comes for the same payment', () => {
+    const cache = createSignedSendCache();
+    const first = {hash: 'H1'};
+    cache.keep('k', first);
+    expect(cache.keep('k', {hash: 'H2'})).toBe(first);
+    expect(cache.get('k')).toBe(first);
+  });
+
+  it('removes only the copy it is given, never a newer one', () => {
+    const cache = createSignedSendCache();
+    const older = {hash: 'H1'};
+    const newer = {hash: 'H2'};
+    cache.keep('k', older);
+    cache.delete('k', older);
+    cache.keep('k', newer);
+    cache.delete('k', older);
+    cache.delete('k', undefined);
+    expect(cache.get('k')).toBe(newer);
+  });
+
   it('drops the oldest entry past its limit', () => {
     const cache = createSignedSendCache(2);
-    cache.set('a', 1);
-    cache.set('b', 2);
-    cache.set('a', 3); // refreshed, so "b" is now the oldest
-    cache.set('c', 4);
-    expect(cache.get('b')).toBeUndefined();
-    expect(cache.get('a')).toBe(3);
-    expect(cache.get('c')).toBe(4);
+    cache.keep('a', 1);
+    cache.keep('b', 2);
+    cache.keep('c', 3);
+    expect(cache.get('a')).toBeUndefined();
+    expect(cache.get('b')).toBe(2);
+    expect(cache.get('c')).toBe(3);
   });
 });

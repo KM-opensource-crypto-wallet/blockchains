@@ -363,6 +363,75 @@ describe('RippleChain.send', () => {
     });
   });
 
+  describe('the same payment sent again while the first send still waits', () => {
+    // A submit whose answer the test gives later.
+    const holdSubmit = () => {
+      let answer;
+      mockClient.submitAndWait.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            answer = {resolve, reject};
+          }),
+      );
+      return () => answer;
+    };
+    const untilSubmitted = async count => {
+      while (mockClient.submitAndWait.mock.calls.length < count) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    };
+    const submittedTx = call => mockClient.submitAndWait.mock.calls[call][0];
+
+    it('keeps the newer copy when the older send is refused late', async () => {
+      const args = payment();
+      const older = holdSubmit();
+      const first = RippleChain()
+        .send(args)
+        .catch(e => e);
+      await untilSubmitted(1);
+      // The first can no longer land, so the second press signs anew.
+      mockClient.getLedgerIndex.mockResolvedValue(521);
+      mockNow = START + 60 * 60 * 1000;
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('socket closed'),
+      );
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        maybeSent: true,
+      });
+      older().reject(new Error('Transaction failed, temREDUNDANT: refused'));
+      await expect(first).resolves.toBeUndefined();
+
+      await RippleChain().send(args);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+      expect(submittedTx(1)).not.toBe(submittedTx(0));
+      expect(submittedTx(2)).toBe(submittedTx(1));
+    });
+
+    it('sends one payment for two presses that sign at the same time', async () => {
+      const args = payment();
+      const older = holdSubmit();
+      const first = RippleChain().send(args);
+      const second = RippleChain().send(args);
+      await untilSubmitted(2);
+      expect(submittedTx(1)).toBe(submittedTx(0));
+      older().resolve(validated());
+      await expect(first).resolves.toEqual(validated());
+      await expect(second).resolves.toEqual(validated());
+    });
+
+    it('still says maybe sent for a lost answer after the other press got its own', async () => {
+      const args = payment();
+      const older = holdSubmit();
+      const first = RippleChain()
+        .send(args)
+        .catch(e => e);
+      await untilSubmitted(1);
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      older().reject(new Error('socket closed'));
+      await expect(first).resolves.toMatchObject({maybeSent: true});
+    });
+  });
+
   describe('the ledger’s verdict', () => {
     it('waitForConfirmation reports a transaction that was included but failed', async () => {
       const chain = RippleChain();

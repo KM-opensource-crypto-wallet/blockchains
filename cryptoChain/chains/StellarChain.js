@@ -357,21 +357,21 @@ export const StellarChain = () => {
     },
     send: async ({to, from, amount, privateKey, memo}) => {
       const key = pendingPayments.keyOf([from, to, amount, memo]);
+      // An earlier attempt at this payment that ended without an answer:
+      // it may have landed, may still land, or can no longer land.
+      let pending = pendingPayments.get(key);
       try {
-        // An earlier attempt at this payment that ended without an answer:
-        // it may have landed, may still land, or can no longer land.
-        let pending = pendingPayments.get(key);
         if (pending) {
           const now = Math.floor(Date.now() / 1000);
           const landed = await findSubmittedTransaction(pending.hash);
           if (landed?.successful) {
-            pendingPayments.delete(key);
+            pendingPayments.delete(key, pending);
             throw alreadySentError();
           }
           if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
             // It failed on the ledger, or its time bound is well past and the
             // ledger never saw it: either way it is over.
-            pendingPayments.delete(key);
+            pendingPayments.delete(key, pending);
             pending = undefined;
           }
         }
@@ -412,12 +412,11 @@ export const StellarChain = () => {
           // eslint-disable-next-line no-undef
           const finalBuffer = Buffer.from(uint8Array);
           // Signed once. Every attempt from here on submits these bytes.
-          pending = {
+          pending = pendingPayments.keep(key, {
             xdr: finalBuffer.toString('base64'),
             hash: transaction.hash().toString('hex'),
             maxTime: Number(transaction.timeBounds?.maxTime) || 0,
-          };
-          pendingPayments.set(key, pending);
+          });
         }
         const transactionResult = await axios.post(
           `${getRPCUrl('stellar')}/transactions`,
@@ -428,7 +427,7 @@ export const StellarChain = () => {
             },
           },
         );
-        pendingPayments.delete(key);
+        pendingPayments.delete(key, pending);
         return transactionResult?.data?.id;
       } catch (e) {
         console.error('Error in send stellar transaction', e);
@@ -440,7 +439,7 @@ export const StellarChain = () => {
         }
         // Signed, now or by an earlier press, and not refused: Stellar may
         // have the payment.
-        if (pendingPayments.get(key) && !isHorizonRefusal(e)) {
+        if (pending && !isHorizonRefusal(e)) {
           throw markMaybeSent(e);
         }
       }

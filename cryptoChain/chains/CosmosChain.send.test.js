@@ -267,4 +267,63 @@ describe('CosmosChain send', () => {
     await send().catch(() => {});
     await expect(send()).rejects.toMatchObject({maybeSent: true});
   });
+
+  describe('the same payment sent again while the first send still waits', () => {
+    // A broadcast whose answer the test gives later.
+    const holdBroadcast = () => {
+      let answer;
+      mockClient.broadcastTxSync.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            answer = {resolve, reject};
+          }),
+      );
+      return () => answer;
+    };
+    const untilBroadcast = async count => {
+      while (mockClient.broadcastTxSync.mock.calls.length < count) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    };
+
+    it('keeps the newer copy when the older send is refused late', async () => {
+      const start = Date.now();
+      const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+      const older = holdBroadcast();
+      const first = send().catch(e => e);
+      await untilBroadcast(1);
+      // The first can no longer be included, so the second press signs anew.
+      now.mockReturnValue(start + 60 * 60 * 1000);
+      mockClient.getHeight.mockResolvedValue(2000);
+      mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+      await expect(send()).rejects.toMatchObject({maybeSent: true});
+      older().reject(refusal(5, 'insufficient funds'));
+      await expect(first).resolves.toMatchObject({
+        userTitle: 'Transaction not sent',
+      });
+
+      await send();
+      now.mockRestore();
+      expect(mockClient.sign).toHaveBeenCalledTimes(2);
+      expect(sentBytes(1)).not.toEqual(sentBytes(0));
+      expect(sentBytes(2)).toEqual(sentBytes(1));
+    });
+
+    it('sends one payment for two presses that sign at the same time', async () => {
+      const older = holdBroadcast();
+      mockClient.broadcastTxSync.mockRejectedValueOnce(
+        refusal(32, 'account sequence mismatch'),
+      );
+      const first = send();
+      const second = send().catch(e => e);
+      await untilBroadcast(2);
+      expect(sentBytes(1)).toEqual(sentBytes(0));
+      // Its sequence was used by the same bytes: not "nothing was sent".
+      await expect(second).resolves.toMatchObject({maybeSent: true});
+      older().resolve();
+      await expect(first).resolves.toBe(
+        sha256(sentBytes(0)).slice(2).toUpperCase(),
+      );
+    });
+  });
 });

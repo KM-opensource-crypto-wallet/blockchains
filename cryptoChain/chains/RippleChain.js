@@ -375,11 +375,11 @@ export const RippleChain = () => {
         });
       }
       const key = pendingPayments.keyOf([from, to, amount, tag]);
+      // An earlier attempt at this payment that ended without an answer:
+      // it may have landed, may still land, or can no longer land.
+      let pending = pendingPayments.get(key);
       try {
         await rippleProvider.connect();
-        // An earlier attempt at this payment that ended without an answer:
-        // it may have landed, may still land, or can no longer land.
-        let pending = pendingPayments.get(key);
         if (pending) {
           // Read before the lookup: a payment that gets into its last ledger
           // in between is then found, never signed a second time. A ledger
@@ -397,13 +397,13 @@ export const RippleChain = () => {
           }
           const landed = await findValidatedTransaction(pending.hash);
           if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
-            pendingPayments.delete(key);
+            pendingPayments.delete(key, pending);
             throw alreadySentError();
           }
           // It failed on the ledger, or it is past its last ledger by the
           // node and by the clock: it can never be included any more.
           if (landed || isPastLastLedger) {
-            pendingPayments.delete(key);
+            pendingPayments.delete(key, pending);
             pending = undefined;
           } else if (ledgerError) {
             throw ledgerError;
@@ -431,16 +431,15 @@ export const RippleChain = () => {
             privateKey,
           );
           // Signed once. Every attempt from here on submits these bytes.
-          pending = {
+          pending = pendingPayments.keep(key, {
             tx: preparedTransaction,
             hash: hashes.hashSignedTx(preparedTransaction),
             signedAt: Date.now(),
             ledgerAtSign,
-          };
-          pendingPayments.set(key, pending);
+          });
         }
         const result = await submitPayment(pending);
-        pendingPayments.delete(key);
+        pendingPayments.delete(key, pending);
         return result;
       } catch (e) {
         console.error('Error in send ripple transaction', e);
@@ -450,11 +449,12 @@ export const RippleChain = () => {
         }
         // Turned down for good, so the next press signs a new payment.
         if (isXrplRefusal(e)) {
-          pendingPayments.delete(key);
+          pendingPayments.delete(key, pending);
+          return;
         }
         // Signed, now or by an earlier press, and not known to be out: the
         // ledger may have the payment.
-        if (pendingPayments.get(key) && !isXrplExpiry(e)) {
+        if (pending && !isXrplExpiry(e)) {
           throw markMaybeSent(e);
         }
       }
