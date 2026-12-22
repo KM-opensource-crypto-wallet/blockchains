@@ -287,6 +287,26 @@ describe('RippleChain.send', () => {
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);
     });
 
+    it('still finds a landed payment when the ledger number cannot be read', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      mockNow = START + LEDGER_WINDOW_MS;
+      mockClient.getLedgerIndex.mockRejectedValue(new Error('timeout'));
+      // Not found either: nothing new is signed.
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        maybeSent: true,
+      });
+      mockClient.request.mockResolvedValueOnce(validated());
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        userTitle: 'Already sent',
+      });
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
+    });
+
     // Nothing reached the ledger in these two: the payment is not reported
     // as one that may have been sent.
     const LEDGER_PASSED = new Error(
@@ -297,6 +317,20 @@ describe('RippleChain.send', () => {
         new Error('Transaction failed, temBAD_FEE: Invalid fee.'),
       );
       await expect(RippleChain().send(payment())).resolves.toBeUndefined();
+    });
+
+    it('signs a new payment on the press after a refusal, also when that press cannot reach the node', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('Transaction failed, temBAD_FEE: Invalid fee.'),
+      );
+      await RippleChain().send(args);
+      // Nothing of this payment is out, so a dropped connection is not
+      // "maybe sent".
+      mockClient.connect.mockRejectedValueOnce(new Error('websocket down'));
+      await expect(RippleChain().send(args)).resolves.toBeUndefined();
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
     });
 
     it('does not say maybe sent when its last ledger closed without it', async () => {

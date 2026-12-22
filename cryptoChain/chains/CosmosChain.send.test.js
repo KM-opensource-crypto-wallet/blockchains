@@ -215,6 +215,20 @@ describe('CosmosChain send', () => {
     expect(mockClient.sign).toHaveBeenCalledTimes(1);
   });
 
+  it('still finds a landed payment when the block height cannot be read', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+    await send().catch(() => {});
+    now.mockReturnValue(1_000_000 + 60 * 6000);
+    mockClient.getHeight.mockRejectedValue(new Error('timeout'));
+    // Not found either: nothing new is signed.
+    await expect(send()).rejects.toMatchObject({maybeSent: true});
+    fetchRequest.mockResolvedValue({tx_response: {code: 0}});
+    await expect(send()).rejects.toMatchObject({userTitle: 'Already sent'});
+    expect(mockClient.sign).toHaveBeenCalledTimes(1);
+    expect(mockClient.broadcastTxSync).toHaveBeenCalledTimes(1);
+  });
+
   it('signs nothing new while the earlier payment cannot be looked up', async () => {
     mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
     await send().catch(() => {});

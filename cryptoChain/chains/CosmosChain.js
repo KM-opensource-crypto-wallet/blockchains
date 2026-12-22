@@ -104,17 +104,28 @@ const findSubmittedTransaction = async hash => {
 // failed in a block, or its last block has passed without it), or 'open'
 // (it may still be included, so only its own bytes may be sent). The height
 // is read before the payment is looked up: one that got into its last block
-// in between is then found, never signed a second time.
+// in between is then found, never signed a second time. A height that cannot
+// be read matters only when the payment is not found either.
 const checkEarlierAttempt = async (client, pending) => {
-  const isPastLastBlock =
-    Date.now() >= pending.signedAt + SEND_TIMEOUT_MS &&
-    (await client.getHeight()) >
-      pending.timeoutHeight + SEND_LOOKUP_MARGIN_BLOCKS;
+  let height = 0;
+  let heightError = null;
+  if (Date.now() >= pending.signedAt + SEND_TIMEOUT_MS) {
+    try {
+      height = await client.getHeight();
+    } catch (e) {
+      heightError = e;
+    }
+  }
   const found = await findSubmittedTransaction(pending.hash);
   if (found) {
     return found.code === 0 ? 'landed' : 'over';
   }
-  return isPastLastBlock ? 'over' : 'open';
+  if (heightError) {
+    throw heightError;
+  }
+  return height > pending.timeoutHeight + SEND_LOOKUP_MARGIN_BLOCKS
+    ? 'over'
+    : 'open';
 };
 
 const isAlreadyInMempool = e =>

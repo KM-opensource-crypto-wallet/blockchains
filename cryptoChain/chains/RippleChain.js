@@ -382,11 +382,19 @@ export const RippleChain = () => {
         let pending = pendingPayments.get(key);
         if (pending) {
           // Read before the lookup: a payment that gets into its last ledger
-          // in between is then found, never signed a second time.
-          const isPastLastLedger =
-            isLedgerWindowOverByClock(pending) &&
-            (await rippleProvider.getLedgerIndex()) >
-              pending.tx.LastLedgerSequence;
+          // in between is then found, never signed a second time. A ledger
+          // that cannot be read matters only when it is not found either.
+          let isPastLastLedger = false;
+          let ledgerError = null;
+          if (isLedgerWindowOverByClock(pending)) {
+            try {
+              isPastLastLedger =
+                (await rippleProvider.getLedgerIndex()) >
+                pending.tx.LastLedgerSequence;
+            } catch (e) {
+              ledgerError = e;
+            }
+          }
           const landed = await findValidatedTransaction(pending.hash);
           if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
             pendingPayments.delete(key);
@@ -397,6 +405,8 @@ export const RippleChain = () => {
           if (landed || isPastLastLedger) {
             pendingPayments.delete(key);
             pending = undefined;
+          } else if (ledgerError) {
+            throw ledgerError;
           }
         }
         if (!pending) {
@@ -438,9 +448,13 @@ export const RippleChain = () => {
         if (e?.userTitle) {
           throw e;
         }
+        // Turned down for good, so the next press signs a new payment.
+        if (isXrplRefusal(e)) {
+          pendingPayments.delete(key);
+        }
         // Signed, now or by an earlier press, and not known to be out: the
         // ledger may have the payment.
-        if (pendingPayments.get(key) && !isXrplRefusal(e) && !isXrplExpiry(e)) {
+        if (pendingPayments.get(key) && !isXrplExpiry(e)) {
           throw markMaybeSent(e);
         }
       }
