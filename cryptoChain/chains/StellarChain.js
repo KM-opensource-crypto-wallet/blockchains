@@ -14,7 +14,10 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
-import {alreadySentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  alreadySentError,
+  markMaybeSent,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // A payment is valid for this long after it is built (its time bound).
 const SEND_TIMEOUT_SECONDS = 30;
@@ -41,6 +44,13 @@ const findSubmittedTransaction = async hash => {
     throw e;
   }
 };
+
+// Horizon answers 400 when the ledger did not take the payment. A used
+// sequence number is the exception: this payment's own earlier copy may have
+// used it.
+const isHorizonRefusal = e =>
+  e?.response?.status === 400 &&
+  e.response.data?.extras?.result_codes?.transaction !== 'tx_bad_seq';
 
 // SEP-29: an account that needs a memo on every payment (an exchange's shared
 // deposit account, for example) says so in its data entry
@@ -347,24 +357,17 @@ export const StellarChain = () => {
     },
     send: async ({to, from, amount, privateKey, memo}) => {
       const key = pendingPayments.keyOf([from, to, amount, memo]);
-      // Only a new payment is checked for a memo the receiver needs: an
-      // earlier attempt was checked when it was signed and may have landed,
-      // so it is looked up first. Outside the try below, which turns every
-      // error into "not sent", so the reason reaches the user.
-      if (!pendingPayments.get(key)) {
-        await refuseMissingMemo(stellarProvider, to, memo);
-      }
       try {
         // An earlier attempt at this payment that ended without an answer:
         // it may have landed, may still land, or can no longer land.
         let pending = pendingPayments.get(key);
         if (pending) {
+          const now = Math.floor(Date.now() / 1000);
           const landed = await findSubmittedTransaction(pending.hash);
           if (landed?.successful) {
             pendingPayments.delete(key);
             throw alreadySentError();
           }
-          const now = Math.floor(Date.now() / 1000);
           if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
             // It failed on the ledger, or its time bound is well past and the
             // ledger never saw it: either way it is over.
@@ -373,6 +376,9 @@ export const StellarChain = () => {
           }
         }
         if (!pending) {
+          // Checked for each payment that is signed; an earlier attempt is
+          // looked up first, because it may have landed.
+          await refuseMissingMemo(stellarProvider, to, memo);
           const fee = await stellarProvider.fetchBaseFee();
           const sourceKeypair = StellarSdk.Keypair.fromSecret(privateKey);
           const sourceAccount = await stellarProvider.loadAccount(from);
@@ -431,6 +437,11 @@ export const StellarChain = () => {
         // A message written for the user reaches them.
         if (e?.userTitle) {
           throw e;
+        }
+        // Signed, now or by an earlier press, and not refused: Stellar may
+        // have the payment.
+        if (pendingPayments.get(key) && !isHorizonRefusal(e)) {
+          throw markMaybeSent(e);
         }
       }
     },

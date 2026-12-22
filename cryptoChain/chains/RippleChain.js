@@ -12,6 +12,7 @@ import {
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
+  markMaybeSent,
   notSentError,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
@@ -77,6 +78,12 @@ const xrplResultCode = record => record?.meta?.TransactionResult;
 const isXrplSuccess = record =>
   !!record?.validated &&
   (xrplResultCode(record) ?? XRPL_SUCCESS) === XRPL_SUCCESS;
+
+// What submitAndWait throws when the node turned the transaction down for
+// good (a tem code), and when its last ledger closed without it.
+const isXrplRefusal = e => /^Transaction failed, tem/.test(e?.message ?? '');
+const isXrplExpiry = e =>
+  /greater than the transaction's LastLedgerSequence/.test(e?.message ?? '');
 
 // Payments signed but not yet known to have landed or expired, by what they
 // send. See helper/signedSendCache.
@@ -160,6 +167,19 @@ export const RippleChain = () => {
         /txnNotFound|not found/i.test(e?.message || '')
       ) {
         return null;
+      }
+      throw e;
+    }
+  };
+  // submitAndWait gives up once the last ledger has closed, without looking
+  // for the payment in it: look once more before that counts as not sent.
+  const submitPayment = async ({tx, hash}) => {
+    try {
+      return await rippleProvider.submitAndWait(tx);
+    } catch (e) {
+      const landed = isXrplExpiry(e) && (await findValidatedTransaction(hash));
+      if (landed) {
+        return landed;
       }
       throw e;
     }
@@ -361,6 +381,12 @@ export const RippleChain = () => {
         // it may have landed, may still land, or can no longer land.
         let pending = pendingPayments.get(key);
         if (pending) {
+          // Read before the lookup: a payment that gets into its last ledger
+          // in between is then found, never signed a second time.
+          const isPastLastLedger =
+            isLedgerWindowOverByClock(pending) &&
+            (await rippleProvider.getLedgerIndex()) >
+              pending.tx.LastLedgerSequence;
           const landed = await findValidatedTransaction(pending.hash);
           if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
             pendingPayments.delete(key);
@@ -368,12 +394,7 @@ export const RippleChain = () => {
           }
           // It failed on the ledger, or it is past its last ledger by the
           // node and by the clock: it can never be included any more.
-          const isOver =
-            landed ||
-            ((await rippleProvider.getLedgerIndex()) >
-              pending.tx.LastLedgerSequence &&
-              isLedgerWindowOverByClock(pending));
-          if (isOver) {
+          if (landed || isPastLastLedger) {
             pendingPayments.delete(key);
             pending = undefined;
           }
@@ -408,7 +429,7 @@ export const RippleChain = () => {
           };
           pendingPayments.set(key, pending);
         }
-        const result = await rippleProvider.submitAndWait(pending.tx);
+        const result = await submitPayment(pending);
         pendingPayments.delete(key);
         return result;
       } catch (e) {
@@ -416,6 +437,11 @@ export const RippleChain = () => {
         // A refusal written for the user (nothing was signed) reaches them.
         if (e?.userTitle) {
           throw e;
+        }
+        // Signed, now or by an earlier press, and not known to be out: the
+        // ledger may have the payment.
+        if (pendingPayments.get(key) && !isXrplRefusal(e) && !isXrplExpiry(e)) {
+          throw markMaybeSent(e);
         }
       }
     },

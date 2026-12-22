@@ -311,12 +311,17 @@ export const reopenScheduledPayment = createAsyncThunk(
     if (!walletClientId || !payment?.id || !change) {
       return false;
     }
-    // A reset or delete during the send has dropped the wallet's payments;
-    // putting one back would bring it back for a wallet that is gone.
-    const walletExists = (selectAllWallets(getState()) || []).some(
-      wallet => wallet?.clientId === walletClientId,
+    // A reset or delete during the send has dropped the wallet's payments, and
+    // so has hiding it with "Delete schedule notifications": nothing is put
+    // back for a wallet that is gone or hidden that way.
+    const wallet = (selectAllWallets(getState()) || []).find(
+      item => item?.clientId === walletClientId,
     );
-    if (!walletExists) {
+    if (
+      !wallet ||
+      (isWalletHiddenAndLocked(wallet) &&
+        wallet.hideSettings?.deleteScheduleNotification)
+    ) {
       return false;
     }
     const current = (

@@ -231,6 +231,25 @@ describe('calculateExchange deposit address', () => {
     }
   });
 
+  // A token payment needs an account the receiver's key can own, so for a
+  // token the chain's own check decides, before the swap is priced.
+  it('refuses a program address as the deposit address of a Solana token', async () => {
+    getChain.mockReturnValue({isValidAddress: () => false});
+    const {result} = await run(undefined, {
+      from: {
+        chain_name: 'solana',
+        symbol: 'USDC',
+        type: 'token',
+        address: 'Own',
+      },
+      data: {
+        amount: '1',
+        depositAddress: '6oAXZqiNqmSy5L6LsBcGMkQpC9nA4fqjKZAXKcdotjkR',
+      },
+    });
+    expect(result.payload).toMatch(/did not give a valid address/);
+  });
+
   it('stops with its own message when the address check throws', async () => {
     getChain.mockReturnValue({
       isValidAddress: () => {

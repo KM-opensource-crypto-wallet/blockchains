@@ -68,6 +68,9 @@ const SEND_TIMEOUT_BLOCKS = 60;
 // once this has passed on the local clock and the node agrees its last block
 // is behind: a node's block number alone is never enough.
 const SEND_TIMEOUT_MS = SEND_TIMEOUT_BLOCKS * 6000;
+// Blocks past its last one before a payment nobody finds counts as over: the
+// node that looks it up may be a little behind the one that gave the height.
+const SEND_LOOKUP_MARGIN_BLOCKS = 5;
 // Cosmos SDK answers: this exact transaction is already waiting to be
 // included (19), and the account's sequence has moved on (32).
 const TX_IN_MEMPOOL_CODE = 19;
@@ -99,17 +102,19 @@ const findSubmittedTransaction = async hash => {
 
 // What became of an earlier attempt at this payment: 'landed', 'over' (it
 // failed in a block, or its last block has passed without it), or 'open'
-// (it may still be included, so only its own bytes may be sent).
+// (it may still be included, so only its own bytes may be sent). The height
+// is read before the payment is looked up: one that got into its last block
+// in between is then found, never signed a second time.
 const checkEarlierAttempt = async (client, pending) => {
+  const isPastLastBlock =
+    Date.now() >= pending.signedAt + SEND_TIMEOUT_MS &&
+    (await client.getHeight()) >
+      pending.timeoutHeight + SEND_LOOKUP_MARGIN_BLOCKS;
   const found = await findSubmittedTransaction(pending.hash);
   if (found) {
     return found.code === 0 ? 'landed' : 'over';
   }
-  if (Date.now() < pending.signedAt + SEND_TIMEOUT_MS) {
-    return 'open';
-  }
-  const height = await client.getHeight();
-  return height > pending.timeoutHeight ? 'over' : 'open';
+  return isPastLastBlock ? 'over' : 'open';
 };
 
 const isAlreadyInMempool = e =>

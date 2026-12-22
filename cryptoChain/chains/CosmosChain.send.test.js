@@ -178,22 +178,41 @@ describe('CosmosChain send', () => {
     await send().catch(() => {}); // last block 1060
     const resend = () => send().catch(() => {});
 
-    // The node says block 1061, but not enough time has passed.
-    mockClient.getHeight.mockResolvedValue(1061);
+    // The node says the last block is well past, but not enough time has.
+    mockClient.getHeight.mockResolvedValue(1066);
     now.mockReturnValue(1_000_000 + 60 * 6000 - 1);
     await resend();
-    // Enough time has passed, but the node is still at the last block.
-    mockClient.getHeight.mockResolvedValue(1060);
+    // Enough time has passed, but the node is not far enough past it.
+    mockClient.getHeight.mockResolvedValue(1065);
     now.mockReturnValue(1_000_000 + 60 * 6000);
     await resend();
     expect(mockClient.sign).toHaveBeenCalledTimes(1);
     expect(sentBytes(1)).toEqual(sentBytes(0));
     expect(sentBytes(2)).toEqual(sentBytes(0));
 
-    mockClient.getHeight.mockResolvedValue(1061);
+    mockClient.getHeight.mockResolvedValue(1066);
     await resend();
     expect(mockClient.sign).toHaveBeenCalledTimes(2);
     expect(sentBytes(3)).not.toEqual(sentBytes(0));
+  });
+
+  // The earlier payment can get into its last block between two questions to
+  // the node: the block number is read first, so the lookup after it sees it.
+  it('signs no second payment when the first lands just before its last block has passed', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+    await send().catch(() => {}); // last block 1060
+    now.mockReturnValue(1_000_000 + 60 * 6000);
+    let landed = false;
+    mockClient.getHeight.mockImplementation(async () => {
+      landed = true;
+      return 1066;
+    });
+    fetchRequest.mockImplementation(async () =>
+      landed ? {tx_response: {code: 0}} : notFound(),
+    );
+    await expect(send()).rejects.toMatchObject({userTitle: 'Already sent'});
+    expect(mockClient.sign).toHaveBeenCalledTimes(1);
   });
 
   it('signs nothing new while the earlier payment cannot be looked up', async () => {

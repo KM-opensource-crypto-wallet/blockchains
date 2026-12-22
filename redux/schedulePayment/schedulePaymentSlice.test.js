@@ -574,6 +574,30 @@ describe('reopenScheduledPayment', () => {
     expect(store.getState().schedulePayment.scheduledPayments).toEqual({});
     expect(reconcileScheduledPaymentNotifications).not.toHaveBeenCalled();
   });
+
+  // Hiding with "Delete schedule notifications" removes the wallet's
+  // payments; one whose send was still running must not come back.
+  it.each([
+    [true, undefined],
+    [false, expect.objectContaining({id: 'p-once'})],
+  ])(
+    'after the wallet was hidden (delete its schedules: %s)',
+    async (deleteScheduleNotification, expected) => {
+      const store = makeStore({
+        ...WALLET,
+        hideSettings: {
+          isHidden: true,
+          deleteScheduleNotification,
+        },
+      });
+      store.dispatch(
+        addScheduledPayment({...oneTime, walletClientId: WALLET.clientId}),
+      );
+      const completed = await complete(store, oneTime);
+      await store.dispatch(reopenScheduledPayment({completed}));
+      expect(stored(store, oneTime.id)).toEqual(expected);
+    },
+  );
 });
 
 describe('selectActiveScheduledPaymentsForCurrentWallet', () => {

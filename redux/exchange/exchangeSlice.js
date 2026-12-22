@@ -150,7 +150,8 @@ const getOwnRefundAddresses = asset =>
 // made here has not got; its send reads the address itself.
 const ADDRESS_CHECK_NEEDS_SESSION = new Set(['bitcoin_lightning']);
 // A Solana deposit address may be a program address (off the curve), which a
-// SOL payment can reach, so only its form is checked: base58 of 32 bytes.
+// SOL payment can reach, so only its form is checked: base58 of 32 bytes. A
+// token payment cannot reach one, so there the chain's own check decides.
 const SOLANA_KEY_BYTES = 32;
 const isSolanaKey = address => {
   try {
@@ -169,7 +170,7 @@ const refuseInvalidDepositAddress = async (data, asset) => {
   let isValid = typeof address === 'string' && address.trim() !== '';
   if (isValid && isEVMChain(chainName)) {
     isValid = ethers.isAddress(address);
-  } else if (isValid && chainName === 'solana') {
+  } else if (isValid && chainName === 'solana' && asset?.type !== 'token') {
     isValid = isSolanaKey(address);
   } else if (isValid && !ADDRESS_CHECK_NEEDS_SESSION.has(chainName)) {
     const chain = getChain(chainName);
