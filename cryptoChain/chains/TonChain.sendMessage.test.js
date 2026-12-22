@@ -4,8 +4,9 @@
  * `valid_until`, and passes a future one as the wallet transfer timeout.
  * Also: token sends and balances check the jetton wallet the node names;
  * native sends bounce only to an active account whose address asks for it,
- * refuse a testnet address, and re-read the balance before Max; a send is
- * confirmed once the wallet's seqno has moved past the one it was sent with.
+ * refuse a testnet address, and re-read the balance before Max (the whole
+ * balance goes only while it is still what was shown); a send is confirmed once
+ * the wallet's seqno has moved past the one it was sent with.
  *
  * Runner: node-env jest config without the uuid mapper (like the Solana
  * suites). Network is stubbed at TonClient.prototype.open.
@@ -353,6 +354,30 @@ describe('TonChain.send and the fee estimates', () => {
         SendMode.CARRY_ALL_REMAINING_BALANCE,
       );
       expect(opened.send).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['5 TON', 5105000000n],
+      ['one more network fee', 110000000n],
+    ])(
+      'sends only the amount shown when %s arrived after the screen',
+      async (_, balance) => {
+        TonClient.prototype.getBalance.mockResolvedValue(balance);
+        await send(true);
+        expect(opened.createTransfer.mock.calls[0][0].sendMode).toBe(
+          SendMode.PAY_GAS_SEPARATELY,
+        );
+        expect(sentMessage().info.value.coins).toBe(100000000n);
+        expect(opened.send).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('sends the whole balance when less than a fee arrived, which could not pay a higher fee', async () => {
+      TonClient.prototype.getBalance.mockResolvedValue(109999999n);
+      await send(true);
+      expect(opened.createTransfer.mock.calls[0][0].sendMode).toBe(
+        SendMode.CARRY_ALL_REMAINING_BALANCE,
+      );
     });
 
     it('sends nothing when the balance is now lower than shown', async () => {

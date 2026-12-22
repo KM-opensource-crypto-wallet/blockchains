@@ -658,28 +658,32 @@ export const TonChain = () => {
           publicKey: keyPair.publicKey,
           workchain: 0,
         });
+        // `isMax` also marks a typed amount that was lowered to leave the fee,
+        // so the balance decides whether everything may go.
+        let sendsAll = false;
         if (isMax) {
-          // Max sends the whole balance, so it must still be at least the
-          // amount and fee shown: a balance that dropped since the screen
-          // read it would send less than the user confirmed.
           const balance = await tonClient().getBalance(wallet.address);
-          const shown =
-            BigInt(convertToSmallAmount(amount, 9)) +
-            BigInt(convertToSmallAmount(transactionFee, 9));
+          const fee = BigInt(convertToSmallAmount(transactionFee, 9));
+          const shown = BigInt(convertToSmallAmount(amount, 9)) + fee;
+          // A balance that dropped since the screen read it would send less
+          // than the user confirmed.
           if (balance < shown) {
             throw notSent(
               'Your balance changed. Check the amount and try again.',
             );
           }
+          // Everything goes only while the balance is still what was shown.
+          // Once more has arrived, the exact amount goes and the rest stays.
+          // Less than one more fee is not enough to be sure of paying a fee
+          // that went up, so the payment still takes the whole balance then.
+          sendsAll = balance - shown < fee;
         }
         const bounce = await shouldBounce(tonClient(), destination);
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
 
-        // The whole balance leaves only when the user chose Max; the balance
-        // check above can only refuse it, never turn it on.
         const transfer = walletContract.createTransfer({
-          sendMode: isMax
+          sendMode: sendsAll
             ? SendMode.CARRY_ALL_REMAINING_BALANCE
             : SendMode.PAY_GAS_SEPARATELY,
           secretKey: keyPair.secretKey,
