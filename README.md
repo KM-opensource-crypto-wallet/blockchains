@@ -1,6 +1,6 @@
 # dok-wallet-blockchain-networks
 
-All Dok wallet blockchain network on 1 repository.
+The blockchain networks of KIML Wallet, in one repository.
 
 Consumed as a git submodule by both apps:
 
@@ -63,13 +63,13 @@ Open a new issue from the [Issues](https://github.com/KM-opensource-crypto-walle
 - **Feature request**: a new blockchain, token standard or chain feature.
 - **General issue**: anything else, such as a question about the code or the documentation.
 
-Fill in every field the template asks for. For a bug, that includes the app (DOK Wallet or KIML Wallet), the platform and version, the steps that lead to the problem, what you expected, and the transaction hash if a transaction is involved.
+Fill in every field the template asks for. For a bug, that includes the platform and version, the steps that lead to the problem, what you expected, and the transaction hash if a transaction is involved.
 
 Never put your recovery phrase, private keys, wallet password or backup file in an issue, a screenshot or a log.
 
 Security problems do not belong in an issue: report them privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability).
 
-For help with your own wallet, funds or account, contact [DOK Wallet](https://dokwallet.com/contact) or [KIML Wallet](https://kimlwallet.com/contact) support instead.
+For help with your own wallet, funds or account, contact [KIML Wallet](https://kimlwallet.com/contact) support instead.
 
 ## Security
 
@@ -77,14 +77,14 @@ How the shared code protects keys and transactions, and how to report a vulnerab
 
 ## Bug bounty
 
-DOK Wallet (Moreover4u2 Ltd) and KIML Wallet (KIML View Ltd) pay for valid security reports by severity: see [Rewards](#rewards). Report every security issue privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
+KIML Wallet (KIML View Ltd) pays for valid security reports by severity: see [Rewards](#rewards). Report every security issue privately as described in [SECURITY.md](./SECURITY.md#reporting-a-vulnerability), never in a public issue.
 
 ### Scope
 
-Everything that DOK Wallet and KIML Wallet run is in scope:
+Everything that KIML Wallet runs is in scope:
 
 - The iOS and Android apps ([mobile_app](https://github.com/KM-opensource-crypto-wallet/mobile_app)).
-- The web wallets at app.dokwallet.com and app.kimlwallet.com ([web_wallet](https://github.com/KM-opensource-crypto-wallet/web_wallet)).
+- The web wallet at app.kimlwallet.com ([web_wallet](https://github.com/KM-opensource-crypto-wallet/web_wallet)).
 - The shared chain code ([blockchains](https://github.com/KM-opensource-crypto-wallet/blockchains)).
 - Our backend APIs and the RPC proxy the apps call.
 - Our smart contracts, including the EIP-7702 batch contract (`BatchExecutor`).
@@ -142,10 +142,10 @@ Please keep the details private until 30 days after we have released a fix, so u
 
 ### Safe harbor
 
-If you make a good-faith effort to follow this policy, Moreover4u2 Ltd and KIML View Ltd:
+If you make a good-faith effort to follow this policy, KIML View Ltd:
 
-- consider your research authorised;
+- considers your research authorised;
 - will not take legal action against you or ask anyone to, including under computer misuse laws or our terms of service;
 - will make it known that you acted under this policy if anyone else takes action against you.
 
-If you are unsure whether something is allowed, ask us at support@dokwallet.com before you test it.
+If you are unsure whether something is allowed, ask us at support@kimlwallet.com before you test it.

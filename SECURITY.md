@@ -1,13 +1,13 @@
 # Security
 
-How the shared chain code of DOK Wallet and KIML Wallet protects keys and transactions, and how to report a security problem.
+How the shared chain code of KIML Wallet protects keys and transactions, and how to report a security problem.
 
 ## Reporting a vulnerability
 
 Do not open a public issue, discussion or pull request for a security problem. Report it privately in either of these ways:
 
 - Open a [private vulnerability report](https://github.com/KM-opensource-crypto-wallet/blockchains/security/advisories/new) (the **Security** tab of this repository, then **Report a vulnerability**). Only you and our maintainers can see it.
-- Email support@dokwallet.com with the subject **Security report**.
+- Email support@kimlwallet.com with the subject **Security report**.
 
 Describe what you found, which app, version or service it affects, the steps to reproduce it or a proof of concept, and what an attacker could do with it. We reply within 3 business days, keep you updated while we work on a fix, and tell you when it is released.
 
@@ -15,7 +15,7 @@ Valid reports are rewarded by our bug bounty. Its scope, rules, rewards and safe
 
 ## Security architecture
 
-This repository is the shared chain code of the DOK Wallet and KIML Wallet apps. Both the mobile app and the web app include it, so the protections below apply to both. Platform-specific code, such as the device keychain, stays in each app.
+This repository is the shared chain code of the KIML Wallet apps. Both the mobile app and the web app include it, so the protections below apply to both. Platform-specific code, such as the device keychain, stays in each app.
 
 ### Vault format
 
