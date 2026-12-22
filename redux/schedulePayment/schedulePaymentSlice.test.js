@@ -182,6 +182,33 @@ describe('submitScheduledPayment', () => {
       decimals: 6,
     });
   });
+
+  // It would only be refused on the day it is due.
+  it('refuses a token payment to the token itself', async () => {
+    const USDT = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
+    const store = makeStore({
+      ...WALLET,
+      selectedCoin: 'usdt',
+      coins: [
+        {
+          _id: 'usdt',
+          type: 'token',
+          chain_name: 'ethereum',
+          symbol: 'USDT',
+          decimal: 6,
+          contractAddress: USDT,
+          address: '0xsender',
+        },
+      ],
+    });
+    resolveRecipientAddress.mockResolvedValue({
+      resolvedAddress: USDT.toLowerCase(),
+    });
+    const result = await store.dispatch(submitScheduledPayment({values}));
+    expect(result.type).toBe(submitScheduledPayment.rejected.type);
+    expect(result.payload).toEqual({type: 'invalidAddress'});
+    expect(store.getState().schedulePayment.scheduledPayments).toEqual({});
+  });
 });
 
 describe('pruneExpiredScheduledPayments', () => {

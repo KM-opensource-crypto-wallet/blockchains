@@ -14,6 +14,7 @@ import {
   resetWallet,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {resolveRecipientAddress} from 'dok-wallet-blockchain-networks/helper/recipientAddress';
+import {isTokenOwnAddress} from 'dok-wallet-blockchain-networks/helper/tokenRecipient';
 import {repairScheduledPaymentsContracts} from 'dok-wallet-blockchain-networks/helper/contractRepairs';
 import {
   getCustomRPCWithData,
@@ -70,7 +71,15 @@ export const submitScheduledPayment = createAsyncThunk(
       ),
       address: values.toAddress,
     });
-    if (!recipientAddress) {
+    // A token payment to the token itself would be refused on the day it is
+    // due (helper/tokenRecipient), so it is not scheduled.
+    const contractAddress = isEditMode
+      ? editingPayment.asset?.contractAddress
+      : currentCoin?.contractAddress;
+    if (
+      !recipientAddress ||
+      isTokenOwnAddress({contractAddress, to: recipientAddress})
+    ) {
       return rejectWithValue({type: 'invalidAddress'});
     }
 

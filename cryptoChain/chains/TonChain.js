@@ -51,13 +51,19 @@ const ESTIMATE_SECRET_KEY = Buffer.alloc(64);
 const JETTON_WALLET_MISMATCH_MESSAGE =
   'The token account the network gave does not belong to this wallet and token. Nothing was sent.';
 
+const readJettonWallet = async (client, address) => {
+  const {stack} = await client.runMethod(address, 'get_wallet_data');
+  return {
+    balance: stack.readBigNumber(),
+    owner: stack.readAddress(),
+    token: stack.readAddress(),
+  };
+};
+
 const getOwnJettonWallet = async (client, masterAddress, ownerAddress) => {
   const master = client.open(JettonMaster.create(masterAddress));
   const address = await master.getWalletAddress(ownerAddress);
-  const {stack} = await client.runMethod(address, 'get_wallet_data');
-  const balance = stack.readBigNumber();
-  const owner = stack.readAddress();
-  const token = stack.readAddress();
+  const {balance, owner, token} = await readJettonWallet(client, address);
   if (!owner.equals(ownerAddress) || !token.equals(masterAddress)) {
     throw Object.assign(new Error(JETTON_WALLET_MISMATCH_MESSAGE), {
       userTitle: 'Transaction not sent',
@@ -177,6 +183,26 @@ export const TonChain = () => {
     isValidAddress: ({address}) => {
       try {
         return !!Address.parse(address);
+      } catch (e) {
+        return false;
+      }
+    },
+    // One TON address has several spellings (TEP-2, raw).
+    isSameAddress: (first, second) => {
+      try {
+        return Address.parse(first).equals(Address.parse(second));
+      } catch (e) {
+        return false;
+      }
+    },
+    // Whether the address is a token account (jetton wallet) of anybody and
+    // any token: only such a contract answers get_wallet_data. Without an
+    // answer it counts as a wallet: this catches a mistake, and a node that
+    // is down must not stop payments.
+    isTokenAccount: async ({address}) => {
+      try {
+        await readJettonWallet(tonClient(), Address.parse(address));
+        return true;
       } catch (e) {
         return false;
       }

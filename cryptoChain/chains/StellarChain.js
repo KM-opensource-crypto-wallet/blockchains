@@ -416,17 +416,29 @@ export const StellarChain = () => {
             xdr: finalBuffer.toString('base64'),
             hash: transaction.hash().toString('hex'),
             maxTime: Number(transaction.timeBounds?.maxTime) || 0,
+            sends: 0,
           });
         }
-        const transactionResult = await axios.post(
-          `${getRPCUrl('stellar')}/transactions`,
-          qs.stringify({tx: pending.xdr}),
-          {
-            headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
+        pending.sends += 1;
+        const transactionResult = await axios
+          .post(
+            `${getRPCUrl('stellar')}/transactions`,
+            qs.stringify({tx: pending.xdr}),
+            {
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+              },
             },
-          },
-        );
+          )
+          .catch(e => {
+            // Refused the only time it was submitted: it is over, and the
+            // next press signs a new payment. A payment submitted before may
+            // have landed then, so it stays to be looked up.
+            if (isHorizonRefusal(e) && pending.sends === 1) {
+              pendingPayments.delete(key, pending);
+            }
+            throw e;
+          });
         pendingPayments.delete(key, pending);
         return transactionResult?.data?.id;
       } catch (e) {

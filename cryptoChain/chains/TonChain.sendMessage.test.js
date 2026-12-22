@@ -597,6 +597,56 @@ describe('TonChain jetton wallet check', () => {
   });
 });
 
+// A token sent to a token account (jetton wallet) instead of the wallet that
+// owns it is lost. The account's own data (get_wallet_data) tells them apart.
+describe('TonChain token account as a receiver', () => {
+  let runMethod;
+  beforeEach(() => {
+    runMethod = jest.spyOn(TonClient.prototype, 'runMethod');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+  const isTokenAccount = (address = RECIPIENT) =>
+    TonChain().isTokenAccount({address});
+
+  it('is told by its own data, whoever owns it and whatever its token', async () => {
+    runMethod.mockResolvedValue(walletData({owner: OTHER, master: OTHER}));
+    await expect(isTokenAccount()).resolves.toBe(true);
+    const [address, method] = runMethod.mock.calls[0];
+    expect(address.equals(RECIPIENT_ADDRESS)).toBe(true);
+    expect(method).toBe('get_wallet_data');
+  });
+
+  it('is not a wallet, which has no such data', async () => {
+    runMethod.mockRejectedValue(
+      new Error('Unable to execute get method. Got exit_code: 11'),
+    );
+    await expect(isTokenAccount()).resolves.toBe(false);
+  });
+
+  it('is not a contract that answers something else', async () => {
+    runMethod.mockResolvedValue({
+      stack: new TupleReader([{type: 'int', value: 1n}]),
+    });
+    await expect(isTokenAccount()).resolves.toBe(false);
+  });
+
+  it('does not stop a payment while the node cannot be asked', async () => {
+    runMethod.mockRejectedValue(new Error('Network Error'));
+    await expect(isTokenAccount()).resolves.toBe(false);
+    await expect(isTokenAccount('not an address')).resolves.toBe(false);
+  });
+
+  it('knows one address in all its spellings', () => {
+    const {isSameAddress} = TonChain();
+    expect(isSameAddress(RECIPIENT, NON_BOUNCEABLE)).toBe(true);
+    expect(isSameAddress(RECIPIENT, RAW)).toBe(true);
+    expect(isSameAddress(RECIPIENT, OTHER.toString())).toBe(false);
+    expect(isSameAddress(RECIPIENT, 'not an address')).toBe(false);
+  });
+});
+
 // The wallet's seqno is the one the send was signed with until the network
 // has processed it, and one more after that.
 describe('TonChain.waitForConfirmation', () => {

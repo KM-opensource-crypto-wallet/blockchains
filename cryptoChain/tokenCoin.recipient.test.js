@@ -1,0 +1,88 @@
+/**
+ * Every way a token leaves the wallet as a payment (the fee estimate before
+ * it, the send, and a batch) goes through the token wrapper, which refuses
+ * the token's own address before the chain is asked for anything.
+ *
+ *   npx jest dok-wallet-blockchain-networks/cryptoChain/tokenCoin.recipient.test.js
+ */
+import {ethers} from 'ethers';
+import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+
+const mockChain = {
+  getEstimateFeeForToken: jest.fn(async () => ({fee: '1'})),
+  sendToken: jest.fn(async () => 'HASH'),
+  createTokenCall: jest.fn(async () => 'CALL'),
+  getEstimateFee: jest.fn(async () => ({fee: '1'})),
+  send: jest.fn(async () => 'HASH'),
+};
+jest.mock('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain', () => ({
+  EVMChain: () => mockChain,
+}));
+jest.mock('myWallet/wallet.service', () => ({createWallet: jest.fn()}));
+jest.mock('services/logger', () => ({
+  logger: {
+    debug: jest.fn(),
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+  },
+}));
+
+const KEY = `0x${'11'.repeat(32)}`;
+const USDT = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
+const FRIEND = '0x1796F4516d6e70bfCC8CEF9d40251F590ff4810b';
+const refused = {
+  userTitle: 'Transaction not sent',
+  message: expect.stringMatching(/^The receiver is the address of the USDT/),
+};
+
+const open = async type =>
+  getCoin(
+    null,
+    {
+      _id: 'c',
+      chain_name: 'ethereum',
+      symbol: 'USDT',
+      type,
+      contractAddress: USDT,
+      decimal: 6,
+      address: ethers.computeAddress(KEY),
+      privateKey: KEY,
+    },
+    null,
+    {},
+  );
+
+describe('a token payment to the token itself', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => console.error.mockRestore());
+
+  it('is refused by the estimate, the send and the batch', async () => {
+    const token = await open('token');
+    await expect(
+      token.getEstimateFee({toAddress: USDT, amount: '1'}),
+    ).rejects.toMatchObject(refused);
+    await expect(token.send({to: USDT, amount: '1'})).rejects.toMatchObject(
+      refused,
+    );
+    await expect(
+      token.createTokenCall({toAddress: USDT, amount: '1'}),
+    ).rejects.toMatchObject(refused);
+    expect(mockChain.getEstimateFeeForToken).not.toHaveBeenCalled();
+    expect(mockChain.sendToken).not.toHaveBeenCalled();
+    expect(mockChain.createTokenCall).not.toHaveBeenCalled();
+  });
+
+  it('is not in the way of a payment to a wallet', async () => {
+    const token = await open('token');
+    await token.getEstimateFee({toAddress: FRIEND, amount: '1'});
+    await expect(token.send({to: FRIEND, amount: '1'})).resolves.toBe('HASH');
+    await expect(
+      token.createTokenCall({toAddress: FRIEND, amount: '1'}),
+    ).resolves.toBe('CALL');
+    expect(mockChain.getEstimateFeeForToken).toHaveBeenCalledTimes(1);
+  });
+});

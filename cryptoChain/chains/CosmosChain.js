@@ -322,7 +322,6 @@ export const CosmosChain = () => {
           pending = undefined;
         }
       }
-      let isResend = !!pending;
       if (!pending) {
         const timeoutHeight = (await client.getHeight()) + SEND_TIMEOUT_BLOCKS;
         const txRaw = await client.sign(
@@ -344,15 +343,15 @@ export const CosmosChain = () => {
         );
         const bytes = TxRaw.encode(txRaw).finish();
         // Signed once. Every attempt from here on sends these bytes.
-        const signed = {
+        pending = pendingPayments.keep(key, {
           bytes,
           hash: hashOfTx(bytes),
           timeoutHeight,
           signedAt: Date.now(),
-        };
-        pending = pendingPayments.keep(key, signed);
-        isResend = pending !== signed;
+          sends: 0,
+        });
       }
+      pending.sends += 1;
       try {
         await client.broadcastTxSync(pending.bytes);
       } catch (e) {
@@ -361,9 +360,13 @@ export const CosmosChain = () => {
           pendingPayments.delete(key, pending);
           return pending.hash;
         }
-        // A re-sent payment refused for its sequence may be the one that
-        // used it: only its own record can tell.
-        if (isNodeRefusal(e) && !(isResend && e.code === WRONG_SEQUENCE_CODE)) {
+        // A payment sent more than once (a retry, or another press at the
+        // same time) and refused for its sequence may be the one that used
+        // it: only its own record can tell.
+        if (
+          isNodeRefusal(e) &&
+          !(pending.sends > 1 && e.code === WRONG_SEQUENCE_CODE)
+        ) {
           pendingPayments.delete(key, pending);
           throw notSentError(
             `The network did not accept this payment (${

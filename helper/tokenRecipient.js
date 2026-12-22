@@ -1,0 +1,52 @@
+import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+
+/*
+ * A token sent to the token's own address, or on TON to somebody's token
+ * account instead of their wallet, is lost: both are valid addresses, but
+ * nobody can move the tokens from there. Such a payment is refused.
+ */
+
+// 0x addresses mean the same in any letter case and with or without leading
+// zeros; an Aptos coin type ("0x..::module::Name") belongs to the account
+// before the "::". Other addresses are compared as they are.
+const normalizeAddress = address => {
+  const trimmed = String(address ?? '').trim();
+  return /^0x/i.test(trimmed)
+    ? trimmed.split('::')[0].toLowerCase().replace(/^0x0*/, '0x')
+    : trimmed;
+};
+
+/**
+ * Whether `to` is the address of the token itself. A chain that writes one
+ * address in several ways compares them itself (`isSameAddress`).
+ */
+export const isTokenOwnAddress = ({chain, contractAddress, to}) => {
+  const token = normalizeAddress(contractAddress);
+  const receiver = normalizeAddress(to);
+  if (!token || !receiver) {
+    return false;
+  }
+  return token === receiver || !!chain?.isSameAddress?.(contractAddress, to);
+};
+
+/**
+ * Throws when a token payment to `to` would be lost. The messages start with
+ * "The": the Transfer screen shows only those of a failed fee estimate.
+ */
+export const refuseTokenRecipient = async ({chain, token, to}) => {
+  if (!to) {
+    return;
+  }
+  if (isTokenOwnAddress({chain, contractAddress: token?.contractAddress, to})) {
+    throw notSentError(
+      `The receiver is the address of the ${
+        token?.symbol || ''
+      } token itself, not a wallet. Tokens sent there are lost.`,
+    );
+  }
+  if (await chain?.isTokenAccount?.({address: to})) {
+    throw notSentError(
+      'The receiver is a TON token account, not a wallet. Ask for the wallet address.',
+    );
+  }
+};

@@ -325,5 +325,24 @@ describe('CosmosChain send', () => {
         sha256(sentBytes(0)).slice(2).toUpperCase(),
       );
     });
+
+    // The other press got the same bytes into a block, so the first one's
+    // node says the sequence is used.
+    it('does not say "nothing was sent" to the first press either', async () => {
+      const older = holdBroadcast();
+      mockClient.broadcastTxSync.mockImplementationOnce(lostAnswer);
+      const first = send().catch(e => e);
+      await untilBroadcast(1);
+      await expect(send()).rejects.toMatchObject({maybeSent: true});
+      older().reject(refusal(32, 'account sequence mismatch'));
+      const error = await first;
+      expect(error).toMatchObject({maybeSent: true});
+      expect(error.userTitle).toBeUndefined();
+
+      // Its signed copy is still there: the next press signs nothing new.
+      await send();
+      expect(mockClient.sign).toHaveBeenCalledTimes(1);
+      expect(sentBytes(2)).toEqual(sentBytes(0));
+    });
   });
 });

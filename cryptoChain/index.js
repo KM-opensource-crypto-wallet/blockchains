@@ -9,6 +9,7 @@ import {
   IS_SANDBOX,
 } from 'dok-wallet-blockchain-networks/config/config';
 import {getPrivateKeyForCoinAddress} from 'dok-wallet-blockchain-networks/helper/coinKeyPair';
+import {refuseTokenRecipient} from 'dok-wallet-blockchain-networks/helper/tokenRecipient';
 import {createWallet} from 'myWallet/wallet.service';
 import {APP_VERSION} from 'utils/common';
 import {logger} from 'services/logger';
@@ -497,14 +498,16 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
         ...payload,
         privateKey: wallet.privateKey,
       }),
-    getEstimateFee: async payload =>
-      await chain.getEstimateFeeForToken({
+    getEstimateFee: async payload => {
+      await refuseTokenRecipient({chain, token, to: payload?.toAddress});
+      return await chain.getEstimateFeeForToken({
         decimals: token.decimal,
         privateKey: wallet?.privateKey,
         chain_name: token?.chain_name,
         symbol: token.symbol,
         ...payload,
-      }),
+      });
+    },
     getEstimateFeeForPendingTransaction: async payload =>
       await chain?.getEstimateFeeForPendingTransaction({
         fromAddress: wallet.address,
@@ -513,6 +516,7 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
       }),
     send: async payload => {
       try {
+        await refuseTokenRecipient({chain, token, to: payload?.to});
         return await chain.sendToken({
           from: wallet.address,
           privateKey: wallet.privateKey,
@@ -571,11 +575,13 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
         ...payload,
       }),
     isValidAddress: ({address}) => chain?.isValidAddress({address}),
-    createTokenCall: async payload =>
-      await chain.createTokenCall({
+    createTokenCall: async payload => {
+      await refuseTokenRecipient({chain, token, to: payload?.toAddress});
+      return await chain.createTokenCall({
         ...payload,
         fromAddress: wallet.address,
-      }),
+      });
+    },
     createStaking: async payload =>
       await chain.createStaking({
         ...payload,

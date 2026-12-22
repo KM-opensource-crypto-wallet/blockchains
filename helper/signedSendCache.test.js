@@ -49,13 +49,13 @@ describe('createSignedSendCache', () => {
     expect(cache.get('k')).toBe(newer);
   });
 
-  it('drops the oldest entry past its limit', () => {
-    const cache = createSignedSendCache(2);
-    cache.keep('a', 1);
-    cache.keep('b', 2);
-    cache.keep('c', 3);
-    expect(cache.get('a')).toBeUndefined();
-    expect(cache.get('b')).toBe(2);
-    expect(cache.get('c')).toBe(3);
+  // Any of them may still land: a forgotten one would be signed again.
+  it('forgets none, however many payments wait for an answer', () => {
+    const cache = createSignedSendCache();
+    for (let i = 0; i < 50; i += 1) {
+      cache.keep(`payment ${i}`, i);
+    }
+    expect(cache.size).toBe(50);
+    expect(cache.get('payment 0')).toBe(0);
   });
 });

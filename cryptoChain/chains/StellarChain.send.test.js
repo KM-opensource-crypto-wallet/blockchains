@@ -197,6 +197,32 @@ describe('StellarChain.send', () => {
     await expect(StellarChain().send(payment())).resolves.toBeUndefined();
   });
 
+  it('forgets a payment Horizon refused: the next press signs a new one and looks nothing up', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(horizonRefusal('tx_insufficient_fee'));
+    await StellarChain().send(args);
+    axios.get.mockRejectedValue(new Error('network error'));
+    await expect(StellarChain().send(args)).resolves.toBe('TXID');
+    const [first, second] = submitted();
+    expect(second).not.toBe(first);
+    expect(axios.get).not.toHaveBeenCalled();
+  });
+
+  // The first answer was lost, so the first copy may have landed: a refusal
+  // of the second one says nothing about it.
+  it('keeps a payment refused only after an answer was lost', async () => {
+    const args = payment();
+    axios.post.mockRejectedValueOnce(new Error('timeout'));
+    await StellarChain()
+      .send(args)
+      .catch(() => {});
+    axios.post.mockRejectedValueOnce(horizonRefusal('tx_insufficient_fee'));
+    await StellarChain().send(args);
+    axios.get.mockResolvedValueOnce({data: {id: 'X', successful: true}});
+    await expect(StellarChain().send(args)).rejects.toMatchObject(alreadySent);
+    expect(axios.post).toHaveBeenCalledTimes(2);
+  });
+
   // The number may have been used by this payment's own earlier copy.
   it('says maybe sent for a used sequence number', async () => {
     axios.post.mockRejectedValueOnce(horizonRefusal('tx_bad_seq'));

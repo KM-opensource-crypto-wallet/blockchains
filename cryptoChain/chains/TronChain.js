@@ -660,6 +660,17 @@ export const TronChain = () => {
     isValidAddress: ({address}) => {
       return defaultTronWeb().isAddress(address);
     },
+    // Tron takes an address in base58 and in hex.
+    isSameAddress: (first, second) => {
+      try {
+        const [a, b] = [first, second].map(address =>
+          defaultTronWeb().address.toHex(address).toLowerCase(),
+        );
+        return a === b;
+      } catch (e) {
+        return false;
+      }
+    },
     isValidPrivateKey: ({privateKey}) => {
       try {
         const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
