@@ -1,5 +1,7 @@
 import {
   selectLivePrivateKey,
+  selectWalletConnectData,
+  selectWalletConnectSessionChains,
   selectWalletConnectSignerCoins,
   selectWalletConnectSignerName,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
@@ -183,5 +185,51 @@ describe('selectWalletConnectSignerCoins', () => {
     expect(selectWalletConnectSignerCoins('')(sessions)).toBe(empty);
     expect(selectWalletConnectSignerCoins('toString')(sessions)).toBe(empty);
     expect(selectWalletConnectSignerCoins('pairing-1')({})).toBe(empty);
+  });
+});
+
+// Installs from before one session per pairing: two wallets can hold the same
+// pairing. The screen's name, coins and chain data, and the key that signs,
+// all come from one wallet: the last holder, whose data the merged
+// selectWalletConnectData keeps.
+describe('a pairing held by two wallets', () => {
+  const firstChains = [{key: 'eip155:1', address: '0xA'}];
+  const lastChains = [{key: 'eip155:1', address: '0xB'}];
+  const twoHolders = {
+    wallets: {
+      currentWalletClientId: 'a',
+      allWallets: [
+        {
+          clientId: 'a',
+          walletName: 'First',
+          coins: [{symbol: 'A'}],
+          walletData: {'pairing-1': firstChains},
+        },
+        {
+          clientId: 'b',
+          walletName: 'Last',
+          coins: [{symbol: 'B'}],
+          walletData: {'pairing-1': lastChains},
+        },
+      ],
+    },
+  };
+
+  it('names and lists the wallet whose chain data is used', () => {
+    expect(selectWalletConnectData(twoHolders)['pairing-1']).toBe(lastChains);
+    expect(selectWalletConnectSessionChains('pairing-1')(twoHolders)).toBe(
+      lastChains,
+    );
+    expect(selectWalletConnectSignerName('pairing-1')(twoHolders)).toBe('Last');
+    expect(selectWalletConnectSignerCoins('pairing-1')(twoHolders)).toBe(
+      twoHolders.wallets.allWallets[1].coins,
+    );
+  });
+
+  it('has no chain data for a session no wallet holds', () => {
+    expect(
+      selectWalletConnectSessionChains('other')(twoHolders),
+    ).toBeUndefined();
+    expect(selectWalletConnectSessionChains('')(twoHolders)).toBeUndefined();
   });
 });

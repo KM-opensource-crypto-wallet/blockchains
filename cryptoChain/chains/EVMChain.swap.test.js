@@ -59,12 +59,25 @@ describe('EVMChain swap checks', () => {
     data: '0x12aa3caf',
     value: '1000000000000000000',
   };
+  // The node's latest block: its base fee and prevRandao (mixHash).
+  const LATEST_BLOCK = {
+    number: '0x10',
+    baseFeePerGas: '0x2104f294',
+    mixHash: `0x${'ab'.repeat(32)}`,
+  };
+  // The gas estimate (200,000) the signed gas limit is worked out from.
   const rpc = simulate => {
     const send = jest
       .spyOn(JsonRpcProvider.prototype, 'send')
-      .mockImplementation(async method => {
+      .mockImplementation(async (method, params) => {
         if (method === 'eth_simulateV1') {
-          return simulate();
+          return simulate(params);
+        }
+        if (method === 'eth_estimateGas') {
+          return '0x30d40';
+        }
+        if (method === 'eth_getBlockByNumber') {
+          return LATEST_BLOCK;
         }
         throw new Error(`offline: ${method}`);
       });
@@ -76,43 +89,90 @@ describe('EVMChain swap checks', () => {
       from: WALLET,
       amount: '1',
       privateKey: `0x${'01'.repeat(32)}`,
+      gasFee: 30000000000n,
+      maxPriorityFeePerGas: 1000000000n,
+      nonce: 1,
     });
+  const takesAnotherToken = () => [
+    {
+      calls: [
+        {
+          status: '0x1',
+          logs: [
+            transferLog(NATIVE_LOG, 10n ** 18n),
+            transferLog(SHARES, 5000),
+          ],
+        },
+      ],
+    },
+  ];
+  const simulated = send =>
+    send.mock.calls
+      .filter(([method]) => method === 'eth_simulateV1')
+      .map(([, [params]]) => params);
+  const swapCall = {
+    from: WALLET,
+    to: coinSwap.to,
+    data: coinSwap.data,
+    value: '0xde0b6b3a7640000',
+  };
 
   it('refuses to sign a swap the nodes show taking another token', async () => {
-    const send = rpc(() => [
-      {
-        calls: [
-          {
-            status: '0x1',
-            logs: [
-              transferLog(NATIVE_LOG, 10n ** 18n),
-              transferLog(SHARES, 5000),
-            ],
-          },
-        ],
-      },
-    ]);
+    const send = rpc(takesAnotherToken);
     await expect(swapCoin()).rejects.toThrow(
       /The swap was stopped: .*other than the one shown/,
     );
-    expect(send).toHaveBeenCalledWith('eth_simulateV1', [
-      expect.objectContaining({
+    expect(send).not.toHaveBeenCalledWith(
+      'eth_sendRawTransaction',
+      expect.anything(),
+    );
+  });
+
+  it('runs the swap like the transaction it signs, in a block like the latest', async () => {
+    const send = rpc(takesAnotherToken);
+    await expect(swapCoin()).rejects.toThrow(/The swap was stopped/);
+    expect(simulated(send)).toEqual([
+      {
         blockStateCalls: [
           {
+            blockOverrides: {
+              baseFeePerGas: LATEST_BLOCK.baseFeePerGas,
+              prevRandao: LATEST_BLOCK.mixHash,
+            },
             calls: [
               {
-                from: WALLET,
-                to: coinSwap.to,
-                data: coinSwap.data,
-                value: '0xde0b6b3a7640000',
+                ...swapCall,
+                // 1.4 x the estimate, and the fees that are signed.
+                gas: '0x445c0',
+                maxFeePerGas: '0x6fc23ac00',
+                maxPriorityFeePerGas: '0x3b9aca00',
               },
             ],
           },
         ],
-      }),
-      'latest',
+        traceTransfers: true,
+        validation: false,
+      },
     ]);
-    expect(send).not.toHaveBeenCalledWith('eth_estimateGas', expect.anything());
+  });
+
+  it('runs it the plain way on a node that refuses the block settings', async () => {
+    const send = rpc(params => {
+      if (params[0].blockStateCalls[0].blockOverrides) {
+        throw Object.assign(new Error('invalid params'), {
+          error: {code: -32602, message: 'unknown field blockOverrides'},
+        });
+      }
+      return takesAnotherToken();
+    });
+    await expect(swapCoin()).rejects.toThrow(
+      /The swap was stopped: .*other than the one shown/,
+    );
+    expect(simulated(send)[1]).toEqual({
+      blockStateCalls: [{calls: [swapCall]}],
+      traceTransfers: true,
+      validation: false,
+    });
   });
 
   it('asks the next node when an answer has no result for the call', async () => {
@@ -120,7 +180,9 @@ describe('EVMChain swap checks', () => {
       getFreeRPCUrl,
     } = require('dok-wallet-blockchain-networks/rpcUrls/rpcUrls');
     getFreeRPCUrl.mockReturnValueOnce(['http://127.0.0.1:10']);
+    // The first node answers both its runs without a result.
     const answers = [
+      [{calls: []}],
       [{calls: []}],
       [{calls: [{status: '0x1', logs: [transferLog(SHARES, 5000)]}]}],
     ];
@@ -128,9 +190,24 @@ describe('EVMChain swap checks', () => {
     await expect(swapCoin()).rejects.toThrow(
       /The swap was stopped: .*other than the one shown/,
     );
-    expect(
-      send.mock.calls.filter(([method]) => method === 'eth_simulateV1'),
-    ).toHaveLength(2);
+    expect(simulated(send)).toHaveLength(3);
+  });
+
+  it('refuses to sign a swap whose run cannot be read', async () => {
+    const batchLog = {
+      address: SHARES,
+      topics: [
+        '0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb',
+        topicOf(WALLET),
+        topicOf(WALLET),
+        topicOf(`0x${'9'.repeat(40)}`),
+      ],
+      data: '0xff',
+    };
+    rpc(() => [{calls: [{status: '0x1', logs: [batchLog]}]}]);
+    await expect(swapCoin()).rejects.toThrow(
+      /The swap was stopped: the simulation of it could not be read/,
+    );
   });
 
   it.each([

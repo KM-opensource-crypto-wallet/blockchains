@@ -180,6 +180,15 @@ describe('EVMChain EIP-7702 authorizations', () => {
     jest.restoreAllMocks();
   });
 
+  it('keeps a batch whose answer was lost marked as maybe sent', async () => {
+    provider.broadcastTransaction = jest.fn(async () => {
+      throw Object.assign(new Error('timeout'), {code: 'TIMEOUT'});
+    });
+    await expect(sendBatch(loadChain('ethereum'))).rejects.toMatchObject({
+      maybeSent: true,
+    });
+  });
+
   it('delegates a new account to the batch contract with the chain id', async () => {
     await sendBatch(loadChain('ethereum'));
 

@@ -80,6 +80,24 @@ describe('addBatchTransaction batch size', () => {
     });
   });
 
+  it('gives the reason a transfer was refused in the message', async () => {
+    const reason =
+      'The receiver is the address of the USDT token itself, not a wallet. Tokens sent there are lost.';
+    getNativeCoin.mockResolvedValue({
+      createCall: jest.fn(async () => {
+        throw new Error(reason);
+      }),
+    });
+    const action = await add([]);
+
+    expect(action.payload).toBe(reason);
+    expect(showToast).toHaveBeenCalledWith({
+      type: 'errorToast',
+      title: 'Not added to batch',
+      message: reason,
+    });
+  });
+
   it('adds up to the limit', async () => {
     const action = await add(queued(31));
 

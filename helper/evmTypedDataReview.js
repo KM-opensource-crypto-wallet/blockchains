@@ -81,11 +81,19 @@ const isUnlimited = value => {
   return amount === null || amount >= UNLIMITED;
 };
 
-const describeTime = seconds => {
+// `zero`: what a 0 means for this field, when it is not a date. DAI's permit
+// has no expiry at 0; a Permit2 allowance set to 0 ends in the block that
+// sets it.
+const NO_EXPIRY = 'No expiry';
+const PERMIT2_ENDS_AT_ONCE = 'When it is used (same block)';
+const describeTime = (seconds, zero) => {
+  if (zero !== undefined && toBigInt(seconds) === 0n) {
+    return zero;
+  }
   const value = Number(seconds);
   const date = new Date(value * 1000);
   if (!Number.isFinite(value) || Number.isNaN(date.getTime())) {
-    return 'No expiry';
+    return NO_EXPIRY;
   }
   return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 };
@@ -577,7 +585,9 @@ export const reviewEvmTypedData = (
       },
       {
         label: 'Signature valid until',
-        value: describeTime(isDai ? message.expiry : message.deadline),
+        value: isDai
+          ? describeTime(message.expiry, NO_EXPIRY)
+          : describeTime(message.deadline),
       },
     );
     gradeAllowance(spender, unlimited, 'until you revoke it');
@@ -587,11 +597,21 @@ export const reviewEvmTypedData = (
     result.rows.push({label: 'Spender', value: String(spender)});
     if (Array.isArray(message.details)) {
       message.details.forEach((detail, i) =>
-        result.rows.push({
-          label: `Token ${i + 1}`,
-          value: `${detail?.token}: ${describeAmount(detail?.amount)}`,
-        }),
+        result.rows.push(
+          {
+            label: `Token ${i + 1}`,
+            value: `${detail?.token}: ${describeAmount(detail?.amount)}`,
+          },
+          {
+            label: `Token ${i + 1} allowance expires`,
+            value: describeTime(detail?.expiration, PERMIT2_ENDS_AT_ONCE),
+          },
+        ),
       );
+      result.rows.push({
+        label: 'Signature valid until',
+        value: describeTime(message.sigDeadline),
+      });
       gradeAllowance(
         spender,
         message.details.some(detail => isUnlimited(detail?.amount)),
@@ -602,7 +622,14 @@ export const reviewEvmTypedData = (
       result.rows.push(
         {label: 'Token', value: String(detail.token)},
         {label: 'Amount', value: describeAmount(detail.amount)},
-        {label: 'Allowance expires', value: describeTime(detail.expiration)},
+        {
+          label: 'Allowance expires',
+          value: describeTime(detail.expiration, PERMIT2_ENDS_AT_ONCE),
+        },
+        {
+          label: 'Signature valid until',
+          value: describeTime(message.sigDeadline),
+        },
       );
       gradeAllowance(
         spender,

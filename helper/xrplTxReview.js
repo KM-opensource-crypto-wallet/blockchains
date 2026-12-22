@@ -2,13 +2,14 @@
  * Review of an XRPL WalletConnect transaction (pure, never throws). Refused:
  * SetRegularKey that sets a key and SignerListSet that adds signers, both of
  * which let another key sign for the account; AccountSet that switches off the
- * account's own key; and a transaction that names another account as its
- * sender. AccountDelete (sends the whole balance away), NFT offers (the price
- * is not checked) and any type outside KNOWN_TYPES are danger. Payments, DEX
- * offers and trust lines are summarised (a trust line that allows rippling,
- * freezes or changes its rate is a warning); AMM deposits, burning an NFT,
- * changing account settings and tickets (each locks a reserve) are summarised
- * with a warning. Every other known
+ * account's own key; a transaction that names another account as its
+ * sender; and one that names a network (NetworkID). AccountDelete (sends the
+ * whole balance away), NFT offers (the price is not checked) and any type
+ * outside KNOWN_TYPES are danger. Payments, DEX offers and trust lines are
+ * summarised (a trust line that allows rippling, freezes or changes its rate
+ * is a warning); AMM deposits, burning an NFT, changing account settings,
+ * tickets (each locks a reserve) and a DepositPreauth that lets others pay
+ * this account are summarised with a warning. Every other known
  * type lists its own fields (FIELD_LABELS), so none is shown by name only.
  */
 
@@ -84,7 +85,8 @@ const FIELD_LABELS = Object.freeze({
   URI: 'Link (hex)',
   Unauthorize: 'No longer accepts payments from',
 });
-// Shown elsewhere on the screen, or set by the wallet when signing.
+// Shown elsewhere on the screen, or set by the wallet when signing
+// (NetworkID is never signed: see getXrplNetworkIdReason).
 const COMMON_FIELDS = [
   'Account',
   'Fee',
@@ -255,6 +257,21 @@ export const getXrplOtherAccountReason = (tx, walletAddress) =>
         typeof tx.Account === 'string' ? tx.Account : 'unreadable'
       }), not for yours.`
     : null;
+
+// The XRP Ledger mainnet and testnet (network IDs 0 and 1) refuse a
+// transaction that carries a NetworkID; only networks numbered above 1024
+// (sidechains, Xahau) need one. The same key controls the same address on
+// those networks, so a transaction that names a network is signed for that
+// other network, not for the XRP Ledger, and is never signed.
+export const getXrplNetworkIdReason = tx => {
+  if (!tx || typeof tx !== 'object' || tx.NetworkID === undefined) {
+    return null;
+  }
+  const id = uintOf(tx.NetworkID);
+  return `This transaction is for another network (network ID ${
+    id ?? 'unreadable'
+  }), not for the XRP Ledger.`;
+};
 
 export const getXrplTakeoverReason = tx => {
   const type = tx?.TransactionType;
@@ -496,7 +513,9 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
       }
     }
     const takeover =
-      getXrplOtherAccountReason(tx, walletAddress) || getXrplTakeoverReason(tx);
+      getXrplOtherAccountReason(tx, walletAddress) ||
+      getXrplNetworkIdReason(tx) ||
+      getXrplTakeoverReason(tx);
     if (takeover) {
       result.blocked = true;
       raise('danger', `${takeover} It cannot be signed.`);
@@ -641,6 +660,26 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
       result.rows.push({label: 'Change', value: 'Removes the second key'});
     } else if (type === 'SignerListSet') {
       result.rows.push({label: 'Change', value: 'Removes the list of signers'});
+    } else if (type === 'DepositPreauth') {
+      // A preauthorized sender can deliver payments (and checks, escrows,
+      // channel claims) even when this account accepts only payments it
+      // approved (Deposit Authorization). Taking it back needs no warning.
+      result.rows.push(...fieldRows(tx));
+      if (tx.Authorize !== undefined) {
+        raise(
+          'warn',
+          `${describeField(
+            'Authorize',
+            tx.Authorize,
+          )} can then send payments to this wallet without asking you, even when your account accepts only payments you approved.`,
+        );
+      }
+      if (tx.AuthorizeCredentials !== undefined) {
+        raise(
+          'warn',
+          'Any account holding these credentials can then send payments to this wallet without asking you, even when your account accepts only payments you approved.',
+        );
+      }
     } else if (!KNOWN_TYPES.includes(type)) {
       raise(
         'danger',

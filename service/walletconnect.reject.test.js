@@ -65,6 +65,16 @@ describe('rejectSessionRequest', () => {
     });
   });
 
+  it('answers with the reason given', async () => {
+    const error = {code: 5000, message: 'Wrong account'};
+    await rejectSessionRequest({id: ID, topic: 'topic-1', error});
+
+    expect(mockWalletKit.respondSessionRequest).toHaveBeenCalledWith({
+      topic: 'topic-1',
+      response: {id: ID, jsonrpc: '2.0', error},
+    });
+  });
+
   it('settles and logs when WalletKit no longer holds the request', async () => {
     mockWalletKit.respondSessionRequest.mockRejectedValueOnce(
       new Error(RECORD_DELETED),

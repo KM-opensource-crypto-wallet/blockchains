@@ -17,6 +17,7 @@ import {
   isHederaUnactivated,
   getHederaLedgerAddress,
   HEDERA_UNACTIVATED_MESSAGE,
+  isMemoSupportChain,
 } from 'dok-wallet-blockchain-networks/helper';
 import {requireShownSpender} from 'dok-wallet-blockchain-networks/helper/approvalSpender';
 import {getSwapMemoProblem} from 'dok-wallet-blockchain-networks/helper/swapMemo';
@@ -36,6 +37,7 @@ import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.servi
 import {refreshCurrentCoin} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {ethers} from 'ethers';
+import bs58 from 'bs58';
 
 // Permit2's IAllowanceTransfer.approve(token, spender, uint160 amount, uint48 expiration)
 // caps amount at uint160 max, so "unlimited" must use that ceiling on the permit2
@@ -107,6 +109,104 @@ const initialState = {
 // caches CEX minimums in Redis for an hour).
 const PAIR_MINIMUMS_TTL_MS = 5 * 60 * 1000;
 
+// The address a swap pays out to when it goes to the wallet's own coin. TON
+// gets its non-bounceable form: a payout to a TON wallet that has not been
+// deployed yet (it never received TON) would otherwise bounce back to the
+// provider.
+const getOwnPayoutAddress = asset => {
+  const address = getHederaLedgerAddress(asset);
+  if (asset?.chain_name !== 'ton' || typeof address !== 'string') {
+    return address;
+  }
+  try {
+    // Loaded here so the store does not load the TON library at start.
+    const {Address} = require('@ton/core');
+    const {address: parsed, isTestOnly} = Address.parseFriendly(address);
+    return parsed.toString({
+      urlSafe: true,
+      bounceable: false,
+      testOnly: isTestOnly,
+    });
+  } catch (e) {
+    return address;
+  }
+};
+
+// The wallet's own addresses on the chain a swap pays from: a swap memo may
+// name only one of them as its refund address.
+const getOwnRefundAddresses = asset =>
+  [
+    asset?.address,
+    getHederaLedgerAddress(asset),
+    getOwnPayoutAddress(asset),
+    ...(asset?.deriveAddresses || []).map(item => item?.address),
+  ].filter(address => typeof address === 'string' && address);
+
+// Where a provider's answer without calldata sends the funds: its deposit
+// address, which must be a valid address of the chain the swap pays from (an
+// EVM send without one would create a contract holding the funds). Throws
+// with the reason.
+// Lightning's address check needs the wallet's SDK session, which a chain
+// made here has not got; its send reads the address itself.
+const ADDRESS_CHECK_NEEDS_SESSION = new Set(['bitcoin_lightning']);
+// A Solana deposit address may be a program address (off the curve), which a
+// SOL payment can reach, so only its form is checked: base58 of 32 bytes. A
+// token payment cannot reach one, so there the chain's own check decides.
+const SOLANA_KEY_BYTES = 32;
+const isSolanaKey = address => {
+  try {
+    return bs58.decode(address).length === SOLANA_KEY_BYTES;
+  } catch (e) {
+    return false;
+  }
+};
+
+const refuseInvalidDepositAddress = async (data, asset) => {
+  if (data?.swapData) {
+    return;
+  }
+  const address = data?.depositAddress;
+  const chainName = asset?.chain_name;
+  let isValid = typeof address === 'string' && address.trim() !== '';
+  if (isValid && isEVMChain(chainName)) {
+    isValid = ethers.isAddress(address);
+  } else if (isValid && chainName === 'solana' && asset?.type !== 'token') {
+    isValid = isSolanaKey(address);
+  } else if (isValid && !ADDRESS_CHECK_NEEDS_SESSION.has(chainName)) {
+    const chain = getChain(chainName);
+    try {
+      isValid = chain?.isValidAddress
+        ? Boolean(await chain.isValidAddress({address}))
+        : isValid;
+    } catch (e) {
+      // Some chains' checks throw on input they cannot parse.
+      isValid = false;
+    }
+  }
+  if (!isValid) {
+    throw new Error(
+      'The swap was stopped: the provider did not give a valid address to send to. Choose another provider.',
+    );
+  }
+};
+
+// A memo the provider needs is sent only by bitcoin OP_RETURN and by chains
+// whose sends carry one; a provider's calldata route carries none. Throws when
+// the memo would be dropped.
+const refuseDroppedMemo = (data, asset) => {
+  const chainName = asset?.chain_name;
+  const canCarry =
+    !data?.swapData &&
+    (isBitcoinChain(chainName) || isMemoSupportChain(chainName));
+  if (data?.memo && !canCarry) {
+    throw new Error(
+      `The swap was stopped: it needs a memo that a ${
+        asset?.symbol || 'payment'
+      } payment from this wallet cannot carry. Choose another provider.`,
+    );
+  }
+};
+
 const buildQuoteBasePayload = (
   selectedFromAsset,
   selectedToAsset,
@@ -136,7 +236,7 @@ const buildQuoteBasePayload = (
   // destination wallet so cross-VM routes price (and execute) correctly. A
   // custom address is only validated at submit — the backend re-quotes there
   // if the recipient changed.
-  withdrawalAddress: getHederaLedgerAddress(selectedToAsset),
+  withdrawalAddress: getOwnPayoutAddress(selectedToAsset),
   slippage: slippage ? Number(slippage) : undefined,
   // This app version can attach OP_RETURN memos to bitcoin sends — the
   // backend only offers BTC-origin routes that need a memo (LI.FI's shared
@@ -302,7 +402,7 @@ export const calculateExchange = createAsyncThunk(
       }
       assertHederaActivated(selectedFromAsset, selectedToAsset);
       const withdrawalAddress =
-        finalCustomAddress || getHederaLedgerAddress(selectedToAsset);
+        finalCustomAddress || getOwnPayoutAddress(selectedToAsset);
       const payload = {
         ...buildQuoteBasePayload(selectedFromAsset, selectedToAsset, slippage),
         // String, not Number: the DEX adapters convert human-decimal strings
@@ -321,15 +421,19 @@ export const calculateExchange = createAsyncThunk(
       const resp = await createExchange(payload);
       if (resp?.status === 201 || resp?.status === 200) {
         const data = resp?.data;
-        // A swap memo the provider gives must pay out to this address.
+        // A swap memo the provider gives must pay out to this address, and
+        // refund only to the wallet's own.
         const memoProblem = getSwapMemoProblem({
           memo: data?.memo,
           isHex: isBitcoinChain(selectedFromAsset?.chain_name),
           destination: withdrawalAddress,
+          refundAddresses: getOwnRefundAddresses(selectedFromAsset),
         });
         if (memoProblem) {
           throw new Error(memoProblem);
         }
+        refuseDroppedMemo(data, selectedFromAsset);
+        await refuseInvalidDepositAddress(data, selectedFromAsset);
         if (data) {
           // The provider may echo the amounts back as numbers, or omit them
           // entirely. Coerce through BigNumber (a Number would round-trip
@@ -687,7 +791,8 @@ export const approveSwapAllowance = createAsyncThunk(
       dispatch(setExchangeFields({approveLoading: false}));
       showToast({
         type: 'errorToast',
-        title: error?.message || 'Approval failed',
+        title: 'Approval failed',
+        message: error?.message,
       });
       return thunkAPI.rejectWithValue(error?.message);
     }
@@ -871,7 +976,8 @@ export const approveExchangePermit2 = createAsyncThunk(
       dispatch(setExchangeFields({permitApproveLoading: false}));
       showToast({
         type: 'errorToast',
-        title: error?.message || 'Permit approval failed',
+        title: 'Permit approval failed',
+        message: error?.message,
       });
       return thunkAPI.rejectWithValue(error?.message);
     }

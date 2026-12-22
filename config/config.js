@@ -580,6 +580,8 @@ export const CHAIN_CONFIG = {
     },
     scan_service: 'vicscan',
     tx_hash_path: 'hash',
+    // The nodes have no base fee and no eth_feeHistory: legacy transactions.
+    eip_1559_not_supported: true,
     private_key_list: {
       label: 'Viction',
       order: 35,
@@ -1446,6 +1448,22 @@ export const CHAIN_CONFIG = {
   thorchain: {
     supported: true,
     chain_loader: 'thorchain',
+    // Read as thorchain_api / thorchain_midgard / thorchain_rpc, so the
+    // backend RPC list can replace them. THORChain has no public testnet.
+    rpc_urls: {
+      api: {
+        mainnet: 'https://gateway.liquify.com/chain/thorchain_api',
+        testnet: 'https://gateway.liquify.com/chain/thorchain_api',
+      },
+      midgard: {
+        mainnet: 'https://gateway.liquify.com/chain/thorchain_midgard',
+        testnet: 'https://gateway.liquify.com/chain/thorchain_midgard',
+      },
+      rpc: {
+        mainnet: 'https://gateway.liquify.com/chain/thorchain_rpc',
+        testnet: 'https://gateway.liquify.com/chain/thorchain_rpc',
+      },
+    },
     scan: {
       sandbox: 'https://viewblock.io/thorchain',
       production: 'https://viewblock.io/thorchain',
@@ -1703,7 +1721,7 @@ export const CHAIN_CONFIG = {
   },
   // `supported` was iOS-only while signing went through a native WalletCore
   // bridge (removed; see git history for the old signZcashTransaction
-  // native method). ZcashChain.js builds and signs v4 Zcash transactions
+  // native method). ZcashChain.js builds and signs v5 Zcash transactions
   // itself in pure JS (WalletCore's native Zcash signer was found to
   // produce cryptographically invalid signatures), so the only native
   // requirement is address/key derivation, which android/.../coins/
@@ -1716,6 +1734,11 @@ export const CHAIN_CONFIG = {
       production: 'https://cipherscan.app',
       txPath: 'tx',
     },
+    // ZecBlock /v1 API (successor of the deprecated Cipherscan API hosts).
+    zecblock_api_url: {
+      sandbox: 'https://api.testnet.zecblock.com/v1',
+      production: 'https://api.zecblock.com/v1',
+    },
     // Unlike Bitcoin's sat/vByte, ZIP-317's marginal fee is a network-defined
     // *minimum*, not a congestion-driven market rate -- so `recommended`
     // defaults to exactly 1x (today's unchanged fee) rather than Bitcoin's
@@ -1727,6 +1750,32 @@ export const CHAIN_CONFIG = {
     private_key_list: {
       label: 'Zcash',
       order: 35,
+    },
+    // Network upgrades from NU5 (the first that accepts v5 transactions),
+    // oldest first: activation height and consensus branch id (hex, as in
+    // ZIP 200). Values from the deployment ZIPs (252, 253, 255, 257, 258, 259,
+    // 280). A send signs for the upgrade active at the next block and expires
+    // before the next listed one, so add each upgrade here once its ZIP sets
+    // the height, before it activates.
+    network_upgrades: {
+      production: [
+        {name: 'NU5', height: 1687104, branchId: 'c2d6d0b4'},
+        {name: 'NU6', height: 2726400, branchId: 'c8e71055'},
+        {name: 'NU6.1', height: 3146400, branchId: '4dec4df0'},
+        {name: 'NU6.2', height: 3364600, branchId: '5437f330'},
+        {name: 'NU6.3', height: 3428143, branchId: '37a5165b'},
+        {name: 'NU7', height: 3543405, branchId: '77190ad9'},
+        {name: 'NU8', height: 3685000, branchId: '42e13092'},
+      ],
+      sandbox: [
+        {name: 'NU5', height: 1842420, branchId: 'c2d6d0b4'},
+        {name: 'NU6', height: 2976000, branchId: 'c8e71055'},
+        {name: 'NU6.1', height: 3536500, branchId: '4dec4df0'},
+        {name: 'NU6.2', height: 4052000, branchId: '5437f330'},
+        {name: 'NU6.3', height: 4134000, branchId: '37a5165b'},
+        {name: 'NU7', height: 4465026, branchId: '77190ad9'},
+        {name: 'NU8', height: 4726000, branchId: '42e13092'},
+      ],
     },
   },
 };
@@ -1862,12 +1911,10 @@ export const config = {
   CARDANO_SCAN_URL: scanBase('cardano'),
   FILECOIN_SCAN_URL: scanBase('filecoin'),
   ZCASH_SCAN_URL: scanBase('zcash'),
-  // Current network upgrade's consensus branch ID (hex, no 0x prefix), per
-  // ZIP-258 (NU6.3, mainnet-active since height 3,428,143 / 2026-07-28).
-  // Same value on both networks for this upgrade -- bump both on the next
-  // network upgrade; no native change needed, see CustomMethods.swift.
-  ZCASH_CONSENSUS_BRANCH_ID: '37a5165b',
-  ZCASH_TESTNET_CONSENSUS_BRANCH_ID: '37a5165b',
+  // The consensus branch is chosen per send from this table and the chain
+  // height; no native change is needed for a new upgrade.
+  ZCASH_NETWORK_UPGRADES: forEnv(CHAIN_CONFIG.zcash.network_upgrades),
+  ZCASH_ZECBLOCK_API_URL: forEnv(CHAIN_CONFIG.zcash.zecblock_api_url),
 };
 export const SCAN_URL = Object.fromEntries(
   Object.entries(CHAIN_CONFIG)

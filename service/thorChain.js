@@ -1,11 +1,18 @@
 import axios from 'axios';
+import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
+
+// Base URLs come from the RPC list (config thorchain rpc_urls, replaceable by
+// the backend): thorchain_midgard for balances and history, thorchain_api
+// (THORNode) for chain constants and the last block.
+const thorUrl = (name, path) =>
+  `${String(getRPCUrl(name) || '').replace(/\/+$/, '')}${path}`;
+const midgardUrl = path => thorUrl('thorchain_midgard', path);
+const thornodeUrl = path => thorUrl('thorchain_api', path);
 
 export const ThorChainService = {
   getThorBalance: async address => {
     try {
-      const resp = await axios.get(
-        `https://midgard.thorchain.network/v2/balance/${address}`,
-      );
+      const resp = await axios.get(midgardUrl(`/v2/balance/${address}`));
       const coins = resp?.data?.coins;
       const runeBalance =
         coins?.find(item => item.asset === 'THOR.RUNE')?.amount || '0';
@@ -16,9 +23,7 @@ export const ThorChainService = {
   },
   getBaseThorFee: async () => {
     try {
-      const resp = await axios.get(
-        'https://thornode.thorchain.network/thorchain/constants',
-      );
+      const resp = await axios.get(thornodeUrl('/thorchain/constants'));
       return resp?.data?.int_64_values?.NativeTransactionFee;
     } catch (e) {
       console.error('Error in getThorFee', e);
@@ -28,7 +33,7 @@ export const ThorChainService = {
     try {
       const [resp, latestBlockResp] = await Promise.all([
         axios.get(getThorTransactionUrl(address)),
-        axios.get('https://thornode.thorchain.network/thorchain/lastblock'),
+        axios.get(thornodeUrl('/thorchain/lastblock')),
       ]);
       const latestBlock = latestBlockResp?.data?.[0]?.thorchain ?? null;
       return resp.data.actions.map(item =>
@@ -42,10 +47,8 @@ export const ThorChainService = {
   getThorTransaction: async txHash => {
     try {
       const [resp, latestBlockResp] = await Promise.all([
-        axios.get(
-          `https://midgard.thorchain.network/v2/actions?txid=${txHash}`,
-        ),
-        axios.get('https://thornode.thorchain.network/thorchain/lastblock'),
+        axios.get(midgardUrl(`/v2/actions?txid=${txHash}`)),
+        axios.get(thornodeUrl('/thorchain/lastblock')),
       ]);
       const item = resp?.data?.actions?.[0];
       if (!item) {
@@ -60,9 +63,7 @@ export const ThorChainService = {
   },
   getTransactionStatus: async txHash => {
     try {
-      const resp = await axios.get(
-        `https://midgard.thorchain.network/v2/actions?txid=${txHash}`,
-      );
+      const resp = await axios.get(midgardUrl(`/v2/actions?txid=${txHash}`));
       return !!resp?.data?.actions?.length;
     } catch (e) {
       console.error('Error in get transaction status', e);
@@ -71,7 +72,7 @@ export const ThorChainService = {
   },
 };
 const getThorTransactionUrl = address => {
-  return `https://midgard.thorchain.network/v2/actions?address=${address}&asset=THOR.RUNE&limit=20`;
+  return midgardUrl(`/v2/actions?address=${address}&asset=THOR.RUNE&limit=20`);
 };
 
 const parseThorTransaction = (item, latestBlock) => {

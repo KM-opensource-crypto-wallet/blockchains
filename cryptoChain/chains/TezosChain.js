@@ -1,4 +1,4 @@
-import {TezosToolkit} from '@taquito/taquito';
+import {getRevealFee, RpcInjector, TezosToolkit} from '@taquito/taquito';
 import {validateAddress, ValidationResult} from '@taquito/utils';
 import {InMemorySigner} from '@taquito/signer';
 import BigNumber from 'bignumber.js';
@@ -9,6 +9,10 @@ import {
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
+import {
+  broadcastStep,
+  isMaybeSent,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
@@ -21,6 +25,58 @@ const hasNonMessageWatermark = payload =>
   NON_MESSAGE_WATERMARKS.includes(
     payload.replace(/^0x/i, '').slice(0, 2).toLowerCase(),
   );
+
+// Taquito puts a reveal operation in front of the first send of an account
+// whose key is not on chain yet, at its own fixed fee (getRevealFee), and
+// estimate.transfer leaves it out. Read the way Taquito reads it: an account
+// without a manager key needs one.
+const getRevealFeeMutez = async (toolkit, signer) => {
+  const pkh = await signer.publicKeyHash();
+  const manager = await toolkit.rpc.getManagerKey(pkh);
+  const revealed =
+    manager && typeof manager === 'object' ? !!manager.key : !!manager;
+  return revealed ? 0 : getRevealFee(pkh);
+};
+
+// A send is estimated again when it is signed, and signed with exactly those
+// limits only when it costs at most the fee the user confirmed plus a small
+// margin (10 %, at least 100 mutez). What it can cost is its fee, the storage
+// it may burn (a new account) and any reveal; the fee shown was worked out
+// the same way (getEstimateFee).
+const TEZOS_FEE_MARGIN = 0.1;
+const TEZOS_MIN_FEE_MARGIN_MUTEZ = 100;
+const refuseFeeAboveShown = (estimate, transactionFee, revealFee) => {
+  const shown = new BigNumber(transactionFee).shiftedBy(6);
+  const cost = new BigNumber(estimate?.suggestedFeeMutez)
+    .plus(estimate?.burnFeeMutez ?? 0)
+    .plus(revealFee);
+  const limit = shown.plus(
+    BigNumber.max(
+      shown.multipliedBy(TEZOS_FEE_MARGIN),
+      TEZOS_MIN_FEE_MARGIN_MUTEZ,
+    ),
+  );
+  if (!shown.gt(0) || !cost.isFinite() || cost.gt(limit)) {
+    throw Object.assign(
+      new Error(
+        'The network fee is now higher than the fee you confirmed. Check the new fee and try again.',
+      ),
+      {userTitle: 'Network fee changed'},
+    );
+  }
+};
+
+// The injection is the broadcast. A node that answers with an error turned
+// the operation down; a lost answer (no answer, timeout, gateway error) may
+// still have reached the network.
+const isTezosNodeRefusal = e => typeof e?.status === 'number' && e.status < 502;
+const createBroadcastInjector = toolkit => {
+  const injector = new RpcInjector({rpc: toolkit.rpc});
+  return {
+    inject: bytes =>
+      broadcastStep(() => injector.inject(bytes), isTezosNodeRefusal),
+  };
+};
 
 const buildTransferParams = op => ({
   to: op.destination,
@@ -130,10 +186,9 @@ export const TezosChain = () => {
           to: toAddress,
           amount: finalAmount,
         });
-        const finalFee = Math.max(
-          estimate?.suggestedFeeMutez,
-          estimate?.totalCost,
-        );
+        const finalFee =
+          Math.max(estimate?.suggestedFeeMutez, estimate?.totalCost) +
+          (await getRevealFeeMutez(tezosProvider(), signer));
         const fees = parseBalance(finalFee, 6) || '0';
 
         return {
@@ -144,18 +199,39 @@ export const TezosChain = () => {
         throw e;
       }
     },
-    send: async ({to, amount, privateKey}) => {
+    send: async ({to, amount, privateKey, transactionFee}) => {
       try {
         const signer = await getSignerConfigure(privateKey);
-        tezosProvider().setProvider({signer: signer});
+        tezosProvider().setProvider({
+          signer: signer,
+          injectorProvider: createBroadcastInjector(tezosProvider()),
+        });
+        const estimate = await tezosProvider().estimate.transfer({
+          to,
+          amount,
+        });
+        refuseFeeAboveShown(
+          estimate,
+          transactionFee,
+          await getRevealFeeMutez(tezosProvider(), signer),
+        );
         return await tezosProvider()
           .wallet.transfer({
             to: to,
             amount,
+            fee: estimate.suggestedFeeMutez,
+            gasLimit: estimate.gasLimit,
+            storageLimit: estimate.storageLimit,
           })
           .send();
       } catch (e) {
         console.error('Error in send on Tezos chain', e);
+        // A refusal written for the user reaches them, and so does a
+        // broadcast that may have been sent; anything else still ends as
+        // "not sent".
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
       }
     },
 

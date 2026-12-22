@@ -1,9 +1,11 @@
 import {TronWeb, utils as tronUtils} from 'tronweb';
 import {
   refuseChangedTronSwap,
+  refuseTronSwapOutflows,
   refuseUnsafeTronRawSwap,
   refuseUnsafeTronSwapCall,
 } from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
+import {parseTronSimulation} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {
   getPremiumRPCUrl,
   getRPCUrl,
@@ -71,6 +73,37 @@ const refuseUnsafeTronSwap = ({swapData, ...shown}) => {
   return decoded;
 };
 
+// What the node's run of a swap's checked call (the triggerconstantcontract
+// answer `simulation`, or null when nothing was run) moves out of the wallet:
+// only the TRX or token shown, at most the amount shown. Checked when the
+// swap is signed, not in the polled fee estimate.
+const refuseTronSwapSimulation = ({simulation, call, from, ...shown}) => {
+  if (!simulation) {
+    return;
+  }
+  const result = parseTronSimulation(simulation, {
+    account: from,
+    transaction: {
+      raw_data: {
+        contract: [
+          {
+            type: 'TriggerSmartContract',
+            parameter: {
+              value: {
+                owner_address: call.owner_address,
+                contract_address: call.contract_address,
+                // Read by the call checks already (decimal, hex or number).
+                call_value: BigInt(call.call_value || 0).toString(),
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+  refuseTronSwapOutflows({result, ...shown});
+};
+
 let accountInfo = {};
 let lastCallTimeStamp;
 
@@ -109,8 +142,9 @@ const encodeSignedTronTxHex = (rawDataHex, signatureHex) =>
 // The most a token call may burn in fees (its fee limit): three times what
 // the node's simulation says the call's energy costs, never below 30 TRX (a
 // call that turns out dearer than simulated still goes through) and never
-// above the 1,000 TRX that used to be the fixed limit. Without a usable
-// simulation the old limit applies, so a send is never blocked by this.
+// above the 1,000 TRX that used to be the fixed limit. When no node answers
+// the simulation the old limit applies; a simulation that says the call
+// fails stops it (testTronTokenCall).
 export const TRON_MAX_FEE_LIMIT_SUN = 1000000000;
 export const TRON_MIN_FEE_LIMIT_SUN = 30000000;
 const TRON_FEE_LIMIT_MARGIN = 3;
@@ -125,6 +159,49 @@ export const getTronFeeLimit = (energyUsed, energyFee) => {
     TRON_MAX_FEE_LIMIT_SUN,
     Math.max(TRON_MIN_FEE_LIMIT_SUN, Math.ceil(cost * TRON_FEE_LIMIT_MARGIN)),
   );
+};
+
+// No answer from the node at all (network, timeout, HTTP status), as
+// opposed to an answer that says the call fails.
+const isNoNodeAnswer = e => !!(e?.isAxiosError || e?.response || e?.request);
+
+// A test run (triggerconstantcontract) of a token call (transfer, approve)
+// before it is priced or signed. Resolves the node's answer when the call
+// would succeed. Throws when the node says it would fail: TronWeb throws the
+// node's message itself, and an answer without a success result or with a
+// FAILED run says so too. Sending it would only burn the fee. An error
+// without any answer is thrown as it is.
+const testTronTokenCall = async (tronWeb, contract, selector, params, from) => {
+  const wouldFail = () =>
+    Object.assign(
+      new Error(
+        'The token contract refused this in a test run: sending it would fail and still cost a network fee.',
+      ),
+      {userTitle: 'Transaction not sent'},
+    );
+  let answer;
+  try {
+    answer = await tronWeb.transactionBuilder.triggerConstantContract(
+      contract,
+      selector,
+      {},
+      params,
+      from,
+    );
+  } catch (e) {
+    if (isNoNodeAnswer(e)) {
+      throw e;
+    }
+    console.error('Tron token call test run failed', e?.message);
+    throw wouldFail();
+  }
+  if (
+    answer?.result?.result !== true ||
+    answer?.transaction?.ret?.[0]?.ret === 'FAILED'
+  ) {
+    throw wouldFail();
+  }
+  return answer;
 };
 
 export const TronChain = () => {
@@ -544,7 +621,8 @@ export const TronChain = () => {
 
   // The fee limit for one token call, from a simulation of that same call.
   // One call after the other, so a failure of either is caught here and
-  // leaves no pending promise behind.
+  // leaves no pending promise behind. A simulation that says the call fails
+  // stops it; only when no node answers does the old limit apply.
   const simulateFeeLimit = async (
     tronWeb,
     contract,
@@ -552,15 +630,22 @@ export const TronChain = () => {
     params,
     from,
   ) => {
+    let simulated;
     try {
-      const simulated =
-        await tronWeb.transactionBuilder.triggerConstantContract(
-          contract,
-          selector,
-          {},
-          params,
-          from,
-        );
+      simulated = await testTronTokenCall(
+        tronWeb,
+        contract,
+        selector,
+        params,
+        from,
+      );
+    } catch (e) {
+      if (isNoNodeAnswer(e)) {
+        return TRON_MAX_FEE_LIMIT_SUN;
+      }
+      throw e;
+    }
+    try {
       const {energyFee} = await getChainData(tronWeb);
       return getTronFeeLimit(simulated?.energy_used, energyFee);
     } catch (e) {
@@ -574,6 +659,17 @@ export const TronChain = () => {
     },
     isValidAddress: ({address}) => {
       return defaultTronWeb().isAddress(address);
+    },
+    // Tron takes an address in base58 and in hex.
+    isSameAddress: (first, second) => {
+      try {
+        const [a, b] = [first, second].map(address =>
+          defaultTronWeb().address.toHex(address).toLowerCase(),
+        );
+        return a === b;
+      } catch (e) {
+        return false;
+      }
     },
     isValidPrivateKey: ({privateKey}) => {
       try {
@@ -935,10 +1031,10 @@ export const TronChain = () => {
             {type: 'address', value: toAddressHex},
             {type: 'uint256', value: sunAmount},
           ];
-          const tx = await tronWeb.transactionBuilder.triggerConstantContract(
+          const tx = await testTronTokenCall(
+            tronWeb,
             tronWeb.address.toHex(contractAddress),
             'transfer(address,uint256)',
-            {},
             typesValues,
             tronWeb.address.toHex(fromAddress),
           );
@@ -1311,7 +1407,10 @@ export const TronChain = () => {
           throw e;
         }
       }, []),
-    getTransaction: async ({txHash}) =>
+    // `coinContract`: the TRC-20 whose page asks; none for the TRX page. A
+    // token's page reads only a transfer call to that token's own contract,
+    // and the TRX page only TRX amounts; anything else gives no data.
+    getTransaction: async ({txHash, contractAddress: coinContract}) =>
       retryFunc(
         async tronWeb => {
           try {
@@ -1335,6 +1434,7 @@ export const TronChain = () => {
             const raw = contract.parameter.value;
             const fromAddress = tronWeb.address.fromHex(raw.owner_address);
             let amount, toAddress, contractAddress, transactionType;
+            let isCoinTokenTransfer = false;
 
             if (contractType === 'FreezeBalanceV2Contract') {
               amount = raw?.frozen_balance?.toString();
@@ -1357,7 +1457,12 @@ export const TronChain = () => {
               contractAddress = raw?.contract_address
                 ? tronWeb.address.fromHex(raw.contract_address)
                 : null;
-              if (callData.startsWith('a9059cbb') && callData.length >= 136) {
+              if (
+                coinContract &&
+                contractAddress === coinContract &&
+                callData.startsWith('a9059cbb') &&
+                callData.length >= 136
+              ) {
                 // TRC-20 transfer(address,uint256)
                 // Return raw amount — getSingleTransaction applies parseBalance
                 // with the correct token decimal from coinDef
@@ -1368,6 +1473,7 @@ export const TronChain = () => {
                   toAddress = null;
                 }
                 amount = BigInt('0x' + callData.slice(72, 136)).toString();
+                isCoinTokenTransfer = true;
               } else {
                 amount = '';
                 toAddress = contractAddress ?? null;
@@ -1378,11 +1484,18 @@ export const TronChain = () => {
               toAddress = fromAddress;
               transactionType = 'smartContract';
             } else {
-              amount = raw?.amount?.toString();
+              // A TRC-10 transfer's amount is in that token's units, not TRX.
+              amount =
+                contractType === 'TransferAssetContract'
+                  ? ''
+                  : raw?.amount?.toString();
               toAddress = raw.to_address
                 ? tronWeb.address.fromHex(raw.to_address)
                 : undefined;
               transactionType = 'regular';
+            }
+            if (coinContract && !isCoinTokenTransfer) {
+              return {data: null};
             }
 
             const blockNumber = txInfo?.blockNumber ?? null;
@@ -1753,10 +1866,10 @@ export const TronChain = () => {
         const {transactionFee, energyFee} = await getChainData(tronWeb);
         const {bandwidth: availableBandwidth, energy: currentAccountEnergy} =
           await getAccountResourcesData(tronWeb, from);
-        const tx = await tronWeb.transactionBuilder.triggerConstantContract(
+        const tx = await testTronTokenCall(
+          tronWeb,
           tronWeb.address.toHex(contractAddress),
           'approve(address,uint256)',
-          {},
           [
             {type: 'address', value: tronWeb.address.toHex(spenderAddress)},
             {
@@ -1822,8 +1935,8 @@ export const TronChain = () => {
         const parameter = swapData.parameter;
         // Build via read-retry (simulate + node-side build); nothing has
         // been broadcast yet, so replays here are harmless.
-        const transaction = await retryFunc(async tronWeb => {
-          await simulateTronSwapOrThrow(tronWeb, parameter);
+        const {transaction, simulation} = await retryFunc(async tronWeb => {
+          const simulated = await simulateTronSwapOrThrow(tronWeb, parameter);
           const resp = await tronWeb.fullNode.request(
             'wallet/triggersmartcontract',
             {
@@ -1841,12 +1954,20 @@ export const TronChain = () => {
               : 'Tron swap transaction build failed';
             throw new Error(message);
           }
-          return resp.transaction;
+          return {transaction: resp.transaction, simulation: simulated};
         });
         // The node's answer is what gets signed (trx.sign checks raw_data
         // against raw_data_hex and the txID): it must be the checked call.
         refuseChangedTronSwap({
           transaction,
+          call: parameter,
+          from,
+          amount,
+          contractAddress,
+          decimal,
+        });
+        refuseTronSwapSimulation({
+          simulation,
           call: parameter,
           from,
           amount,
@@ -1872,12 +1993,12 @@ export const TronChain = () => {
         // always replay-safe on-chain — but a DUP rejection must read as
         // the success it is (broadcastSignedTronTx handles that).
         const rawDataHex = swapData.data.slice(2);
+        // Decoded and checked above; a transaction that cannot be decoded
+        // was refused there.
+        const decodedContractValue = decoded?.contract?.[0]?.parameter?.value;
         // Expiry check + simulation via read-retry; nothing broadcast yet.
-        await retryFunc(async tronWeb => {
-          // Decoded and checked above; a transaction that cannot be decoded
-          // was refused there.
+        const simulation = await retryFunc(async tronWeb => {
           const decodedExpiration = decoded?.expiration;
-          const decodedContractValue = decoded?.contract?.[0]?.parameter?.value;
           // The provider baked a hard expiration (~60s) into raw_data; the
           // node rejects anything past it, so fail with the shared error
           // before signing. 5s margin covers broadcast latency.
@@ -1891,9 +2012,17 @@ export const TronChain = () => {
             decodedContractValue?.contract_address &&
             decodedContractValue?.data
           ) {
-            await simulateTronSwapOrThrow(tronWeb, decodedContractValue);
+            return await simulateTronSwapOrThrow(tronWeb, decodedContractValue);
           }
-          return true;
+          return null;
+        });
+        refuseTronSwapSimulation({
+          simulation,
+          call: decodedContractValue,
+          from,
+          amount,
+          contractAddress,
+          decimal,
         });
         const signer = new TronWeb(buildTronProviders()[0]);
         const txID = sha256('0x' + rawDataHex).slice(2);

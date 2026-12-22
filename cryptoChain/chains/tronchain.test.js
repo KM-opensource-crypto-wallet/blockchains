@@ -507,7 +507,33 @@ describe('TronChain', () => {
     });
   });
 
+  // What the node answers for a test run (triggerconstantcontract) of a call
+  // that would succeed, and of one that would revert.
+  const testRunOk = (energy_used = 0) => ({
+    result: {result: true},
+    energy_used,
+    transaction: {raw_data: {}, raw_data_hex: 'abcd', txID: 'txid1'},
+  });
+  const testRunFailed = () => ({
+    result: {result: true, message: 'REVERT opcode executed'},
+    energy_used: 12486,
+    transaction: {ret: [{ret: 'FAILED'}], raw_data_hex: 'abcd'},
+  });
+  // No answer from any node (network, timeout, HTTP status).
+  const noAnswer = () =>
+    Object.assign(new Error('Network Error'), {isAxiosError: true});
+  const wouldFail = {
+    userTitle: 'Transaction not sent',
+    message: expect.stringMatching(/^The token contract refused this/),
+  };
+
   describe('sendToken', () => {
+    beforeEach(() => {
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockResolvedValue(testRunOk());
+    });
+
     it('returns the broadcast result', async () => {
       await expect(
         instance.sendToken({
@@ -558,7 +584,7 @@ describe('TronChain', () => {
     it('sets the fee limit from a simulation of the transfer', async () => {
       tronWeb.transactionBuilder.triggerConstantContract = jest
         .fn()
-        .mockResolvedValue({energy_used: 131000});
+        .mockResolvedValue(testRunOk(131000));
       tronWeb.trx.getChainParameters = jest.fn().mockResolvedValue([
         {key: 'getEnergyFee', value: 420},
         {key: 'getTransactionFee', value: 1000},
@@ -571,11 +597,37 @@ describe('TronChain', () => {
       ).toBe('transfer(address,uint256)');
     });
 
-    it('keeps the old limit when the transfer cannot be simulated', async () => {
+    it('keeps the old limit only when no node answers the test run', async () => {
       tronWeb.transactionBuilder.triggerConstantContract = jest
         .fn()
-        .mockRejectedValue(new Error('node busy'));
+        .mockRejectedValue(noAnswer());
       await expect(feeLimitOfSend()).resolves.toBe(1000000000);
+    });
+
+    // TronWeb throws the node's message itself; an answer can also say so
+    // only in its result fields.
+    it.each([
+      ['the node says it reverts', () => Promise.reject(new Error('REVERT'))],
+      ['the answer marks it failed', async () => testRunFailed()],
+      ['the answer has no success result', async () => ({result: {}})],
+    ])('sends nothing when %s', async (_label, answer) => {
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockImplementation(answer);
+      await expect(
+        instance.sendToken({
+          contractAddress: 'contractAddress',
+          to: 'to',
+          from: 'from',
+          amount: '1.0',
+          privateKey: 'privateKey',
+          decimal: 6,
+        }),
+      ).rejects.toMatchObject(wouldFail);
+      expect(
+        tronWeb.transactionBuilder.triggerSmartContract,
+      ).not.toHaveBeenCalled();
+      expect(tronWeb.trx.sign).not.toHaveBeenCalled();
     });
   });
 
@@ -637,10 +689,10 @@ describe('TronChain', () => {
     // A Relay swap is built by the node from the checked call; that answer is
     // what gets signed.
     describe('a swap the node builds', () => {
-      const nodeBuilds = value =>
+      const nodeBuilds = (value, simulation = {result: {result: true}}) =>
         tronWeb.fullNode.request.mockImplementation(async path =>
           path === 'wallet/triggerconstantcontract'
-            ? {result: {result: true}}
+            ? simulation
             : {
                 transaction: {
                   txID: 'txid1',
@@ -679,6 +731,75 @@ describe('TronChain', () => {
         );
         expect(tronWeb.trx.sign).not.toHaveBeenCalled();
       });
+
+      // What the node's run of the call moves out of the wallet: Transfer
+      // events in its logs (40-hex addresses) and the TRX the call sends.
+      describe('what its run moves', () => {
+        const WALLET_WORD = `${'0'.repeat(
+          24,
+        )}5a52e96bacdabb82fd05763e25335261b270efcb`;
+        const OTHER_WORD = `${'0'.repeat(24)}${'7'.repeat(40)}`;
+        // A token other than the swap contract (40 hex, as in the logs).
+        const TOKEN = '6'.repeat(40);
+        const transferOut = units => ({
+          address: TOKEN,
+          topics: [
+            'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+            WALLET_WORD,
+            OTHER_WORD,
+          ],
+          data: BigInt(units).toString(16).padStart(64, '0'),
+        });
+        const ran = logs => ({result: {result: true}, logs});
+
+        it('signs a TRX swap that sends only the TRX shown', async () => {
+          nodeBuilds({call_value: 1000000}, ran([]));
+          await expect(
+            swap(relaySwap({call_value: 1000000})),
+          ).resolves.toMatchObject({result: true});
+        });
+
+        it('refuses a swap whose run sends a token too', async () => {
+          nodeBuilds({call_value: 1000000}, ran([transferOut(5)]));
+          await expect(swap(relaySwap({call_value: 1000000}))).rejects.toThrow(
+            /The swap was stopped: it would also move a coin or token other than the one shown/,
+          );
+          expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        });
+
+        it('refuses a token swap whose run sends more than shown', async () => {
+          nodeBuilds({}, ran([transferOut(1000001)]));
+          await expect(
+            instance.swap({
+              swapData: relaySwap(),
+              from: WALLET,
+              amount: '1',
+              contractAddress: `41${TOKEN}`,
+              decimal: 6,
+              privateKey: 'key',
+            }),
+          ).rejects.toThrow(/would move more than the amount shown/);
+          expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        });
+
+        it('refuses a swap whose run cannot be read', async () => {
+          const batch = {
+            address: TOKEN,
+            topics: [
+              '4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb',
+              OTHER_WORD,
+              WALLET_WORD,
+              OTHER_WORD,
+            ],
+            data: 'ff',
+          };
+          nodeBuilds({}, ran([batch]));
+          await expect(swap(relaySwap())).rejects.toThrow(
+            /The swap was stopped: the simulation of it could not be read/,
+          );
+          expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        });
+      });
     });
 
     it('refuses to price a swap that approves a token', async () => {
@@ -701,6 +822,9 @@ describe('TronChain', () => {
     beforeEach(() => {
       jest.useFakeTimers();
       tronWeb.trx.getTransactionInfo.mockResolvedValue({});
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockResolvedValue(testRunOk());
     });
     afterEach(() => {
       jest.useRealTimers();
@@ -743,6 +867,83 @@ describe('TronChain', () => {
       );
       await runPollingWindow();
       await settled;
+    });
+
+    it('sends nothing when the test run of the approval reverts', async () => {
+      tronWeb.transactionBuilder.triggerConstantContract.mockResolvedValue(
+        testRunFailed(),
+      );
+      await expect(approve()).rejects.toMatchObject(wouldFail);
+      expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+      expect(tronWeb.trx.sendRawTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  // The Send screen's token fee and the swap approval fee come from a test
+  // run of the same call. A run that reverts gives no fee: the call would
+  // fail and still cost one.
+  describe('token and approval fee estimates', () => {
+    beforeEach(() => {
+      tronWeb.trx.getChainParameters = jest.fn().mockResolvedValue([
+        {key: 'getTransactionFee', value: 1000},
+        {key: 'getEnergyFee', value: 420},
+        {key: 'getMemoFee', value: 1000000},
+      ]);
+      tronWeb.trx.getAccountResources = jest.fn().mockResolvedValue({});
+      tronWeb.fromSun = jest.fn(sun => String(Number(sun) / 1e6));
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockResolvedValue(testRunOk(1000));
+    });
+
+    const estimates = {
+      token: () =>
+        instance.getEstimateFeeForToken({
+          fromAddress: 'from',
+          toAddress: 'to',
+          contractAddress: 'contractAddress',
+          amount: '1',
+          decimals: 6,
+          privateKey: 'privateKey',
+        }),
+      approval: () =>
+        instance.getEstimateFeForAllowanceApprove({
+          from: 'from',
+          contractAddress: 'contractAddress',
+          spenderAddress: 'spender',
+          amountInWei: '100',
+          privateKey: 'privateKey',
+        }),
+    };
+
+    it.each(Object.keys(estimates))(
+      'gives the %s fee when the test run succeeds',
+      async name => {
+        await expect(estimates[name]()).resolves.toMatchObject({
+          fee: expect.any(String),
+        });
+      },
+    );
+
+    it.each(Object.keys(estimates))(
+      'gives no %s fee when the test run reverts',
+      async name => {
+        tronWeb.transactionBuilder.triggerConstantContract.mockResolvedValue(
+          testRunFailed(),
+        );
+        await expect(estimates[name]()).rejects.toMatchObject(wouldFail);
+        tronWeb.transactionBuilder.triggerConstantContract.mockRejectedValue(
+          new Error('REVERT opcode executed'),
+        );
+        await expect(estimates[name]()).rejects.toMatchObject(wouldFail);
+      },
+    );
+
+    it('gives no fee when no node answers, as before', async () => {
+      tronWeb.transactionBuilder.triggerConstantContract.mockRejectedValue(
+        noAnswer(),
+      );
+      await expect(estimates.token()).rejects.toThrow('Network Error');
     });
   });
 

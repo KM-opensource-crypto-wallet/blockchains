@@ -622,6 +622,44 @@ describe('HederaChain', () => {
       await expect(sendFrom(ACCOUNT_ID)).rejects.toThrow('INSUFFICIENT_TX_FEE');
       expect(sdk.__fakeClient.close).toHaveBeenCalled();
     });
+
+    it('marks a failure after the transaction went out as maybe sent', async () => {
+      sdk.__execute.mockRejectedValue(new Error('max attempts reached'));
+      await expect(sendFrom(ACCOUNT_ID)).rejects.toMatchObject({
+        maybeSent: true,
+      });
+    });
+
+    it('leaves a node precheck refusal unmarked: nothing was sent', async () => {
+      const refusal = Object.assign(
+        Object.create(sdk.PrecheckStatusError.prototype),
+        {
+          message:
+            'transaction failed precheck with status INSUFFICIENT_TX_FEE',
+        },
+      );
+      sdk.__execute.mockRejectedValue(refusal);
+      const error = await sendFrom(ACCOUNT_ID).catch(e => e);
+      expect(error).toBe(refusal);
+      expect(error.maybeSent).toBeUndefined();
+    });
+
+    // The SDK sends the same transaction id to the next node after a
+    // timeout; DUPLICATE_TRANSACTION then means an earlier node took it.
+    it('marks a DUPLICATE_TRANSACTION precheck as maybe sent', async () => {
+      const duplicate = Object.assign(
+        Object.create(sdk.PrecheckStatusError.prototype),
+        {
+          status: sdk.Status.DuplicateTransaction,
+          message:
+            'transaction failed precheck with status DUPLICATE_TRANSACTION',
+        },
+      );
+      sdk.__execute.mockRejectedValue(duplicate);
+      await expect(sendFrom(ACCOUNT_ID)).rejects.toMatchObject({
+        maybeSent: true,
+      });
+    });
   });
 
   describe('sendRawTransaction', () => {

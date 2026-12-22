@@ -36,11 +36,34 @@ const BUDGET_REQUEST_UNITS_DEPRECATED = 0;
 const BUDGET_SET_UNIT_LIMIT = 2;
 const BUDGET_SET_UNIT_PRICE = 3;
 // Network rules the fee follows: 5,000 lamports per signature; without a
-// SetComputeUnitLimit each instruction may use up to 200,000 units, and a
-// transaction never more than 1,400,000.
+// SetComputeUnitLimit an instruction of a built-in program may use up to
+// 3,000 units and any other up to 200,000, and a transaction never more than
+// 1,400,000. The built-in programs are those mainnet nodes price at 3,000
+// (the Stake, Vote, Config and Address Lookup Table programs are not).
 const LAMPORTS_PER_SIGNATURE = 5000n;
 const DEFAULT_UNITS_PER_INSTRUCTION = 200000n;
+const DEFAULT_UNITS_PER_BUILTIN_INSTRUCTION = 3000n;
+const BUILTIN_PROGRAMS = new Set([
+  '11111111111111111111111111111111',
+  'ComputeBudget111111111111111111111111111111',
+  'BPFLoaderUpgradeab1e11111111111111111111111',
+  'BPFLoader2111111111111111111111111111111111',
+  'BPFLoader1111111111111111111111111111111111',
+  'LoaderV411111111111111111111111111111111111',
+  'KeccakSecp256k11111111111111111111111111111',
+  'Ed25519SigVerify111111111111111111111111111',
+]);
 const MAX_UNITS_PER_TRANSACTION = 1400000n;
+// Precompiles charge 5,000 lamports for each signature they check; the first
+// data byte is the count. One that is too short to read counts as one, so the
+// fee is never too low.
+const PRECOMPILE_PROGRAMS = new Set([
+  'KeccakSecp256k11111111111111111111111111111',
+  'Ed25519SigVerify111111111111111111111111111',
+  'Secp256r1SigVerify1111111111111111111111111',
+]);
+const precompileSignatures = ix =>
+  PRECOMPILE_PROGRAMS.has(ix.program) ? BigInt(ix.data[0] ?? 1) : 0n;
 const MICRO_LAMPORTS = 1000000n;
 // A fee the wallet's own sends never come near (0.01 SOL), and one that is
 // only explained by a mistake or by a site spending the balance (0.1 SOL).
@@ -223,16 +246,21 @@ const instructionsOf = (tx, accountKeys) => {
 };
 
 // The most this transaction can cost its fee payer: the base fee for every
-// signature plus the priority fee its ComputeBudget instructions set (unit
-// limit x unit price). Without a unit limit the network's default applies.
-const maxNetworkFee = (tx, instructions) => {
+// signature (its own and those its precompiles check) plus the priority fee
+// its ComputeBudget instructions set (unit limit x unit price). Without a
+// unit limit the network's default applies.
+const maxNetworkFee = (tx, instructions = instructionsOf(tx)) => {
   let unitLimit = null;
   let unitPrice = 0n;
   let extra = 0n;
-  let others = 0n;
+  let defaultUnits = 0n;
+  let precompileSigs = 0n;
   instructions.forEach(ix => {
+    precompileSigs += precompileSignatures(ix);
+    defaultUnits += BUILTIN_PROGRAMS.has(ix.program)
+      ? DEFAULT_UNITS_PER_BUILTIN_INSTRUCTION
+      : DEFAULT_UNITS_PER_INSTRUCTION;
     if (ix.program !== COMPUTE_BUDGET_PROGRAM) {
-      others += 1n;
       return;
     }
     const op = ix.data[0];
@@ -247,13 +275,13 @@ const maxNetworkFee = (tx, instructions) => {
       extra += BigInt(readU32(ix.data, 5));
     }
   });
-  const defaultUnits = others * DEFAULT_UNITS_PER_INSTRUCTION;
   let units = unitLimit === null ? defaultUnits : unitLimit;
   if (units > MAX_UNITS_PER_TRANSACTION) {
     units = MAX_UNITS_PER_TRANSACTION;
   }
   const priority = (units * unitPrice + MICRO_LAMPORTS - 1n) / MICRO_LAMPORTS;
-  const signatures = BigInt(tx.message.header?.numRequiredSignatures ?? 1);
+  const signatures =
+    BigInt(tx.message.header?.numRequiredSignatures ?? 1) + precompileSigs;
   return signatures * LAMPORTS_PER_SIGNATURE + priority + extra;
 };
 
@@ -372,6 +400,19 @@ const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
 // SOL a swap may send besides the amount shown: rent for the accounts it
 // opens (about 0.002 SOL each) and a small tip.
 export const SWAP_SOL_ALLOWANCE_LAMPORTS = 10000000n;
+// The most the network fees of one swap may add up to, for the transactions
+// the wallet pays: 0.05 SOL.
+export const SWAP_MAX_FEE_LAMPORTS = 50000000n;
+// Programs that hold what the wallet stakes or lends (stake and vote
+// accounts, Kamino and marginfi lending positions) and can move it or hand
+// it over inside their own instruction, where the checks below cannot see
+// it. A swap never needs one.
+const SWAP_REFUSED_PROGRAMS = {
+  Stake11111111111111111111111111111111111111: 'the Stake program',
+  Vote111111111111111111111111111111111111111: 'the Vote program',
+  KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD: 'Kamino Lend',
+  MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA: 'marginfi',
+};
 const TOKEN_INITIALIZE_ACCOUNT = [1, 16, 18];
 
 const associatedAccountOf = (owner, mint, tokenProgram) => {
@@ -466,6 +507,11 @@ const swapInstructionRefusal = (ix, wallet) => {
   if (takeover) {
     return takeover;
   }
+  if (SWAP_REFUSED_PROGRAMS[ix.program]) {
+    return `It has an instruction for ${
+      SWAP_REFUSED_PROGRAMS[ix.program]
+    }, which can move or hand over what you stake or lend.`;
+  }
   if (
     ix.program === SYSTEM_PROGRAM &&
     !SYSTEM_READ.includes(readU32(ix.data, 0)) &&
@@ -499,15 +545,27 @@ const swapInstructionRefusal = (ix, wallet) => {
  * for SOL) and `units` (the amount in its smallest unit, a BigInt). Refused:
  * a takeover; letting another address spend, closing a token account to
  * another address, or burning from the wallet's token accounts; a System
- * instruction for the wallet that cannot be read; sending more of the coin or
- * token than shown, any other token, or SOL on a token swap beyond
+ * instruction for the wallet that cannot be read; an instruction for a
+ * program that holds what the wallet stakes or lends; network fees the wallet
+ * pays above SWAP_MAX_FEE_LAMPORTS in all; sending more of the coin or token
+ * than shown, any other token, or SOL on a token swap beyond
  * SWAP_SOL_ALLOWANCE_LAMPORTS. Returns the reason, or null.
- * Not seen here: what a program moves inside its own instruction.
+ * Not seen here: what other programs move inside their own instruction.
  */
 export const getSolanaSwapRefusal = (legs, walletAddress, {mint, units}) => {
   const decoded = legs.map(leg => decode(leg.transaction));
   if (decoded.includes(null)) {
     return 'This transaction could not be read.';
+  }
+  const fees = decoded
+    .filter(tx => tx.message.staticAccountKeys[0]?.toBase58() === walletAddress)
+    .reduce((sum, tx) => sum + maxNetworkFee(tx), 0n);
+  if (fees > SWAP_MAX_FEE_LAMPORTS) {
+    return `Its network fees can add up to ${formatSol(
+      fees,
+    )}, more than the ${formatSol(
+      SWAP_MAX_FEE_LAMPORTS,
+    )} a swap may cost. Choose another provider.`;
   }
   const instructions = decoded.flatMap((tx, i) =>
     instructionsOf(tx, legs[i].accountKeys),

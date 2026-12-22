@@ -14,6 +14,10 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
+import {
+  alreadySentError,
+  markMaybeSent,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // A payment is valid for this long after it is built (its time bound).
 const SEND_TIMEOUT_SECONDS = 30;
@@ -38,6 +42,43 @@ const findSubmittedTransaction = async hash => {
       return null;
     }
     throw e;
+  }
+};
+
+// Horizon answers 400 when the ledger did not take the payment. A used
+// sequence number is the exception: this payment's own earlier copy may have
+// used it.
+const isHorizonRefusal = e =>
+  e?.response?.status === 400 &&
+  e.response.data?.extras?.result_codes?.transaction !== 'tx_bad_seq';
+
+// SEP-29: an account that needs a memo on every payment (an exchange's shared
+// deposit account, for example) says so in its data entry
+// config.memo_required = "1" (base64 "MQ=="). A payment without a memo to it
+// would arrive without saying whose deposit it is, so it is refused. An
+// account Horizon does not know yet has no such entry; any other failure to
+// read the account is thrown.
+const MEMO_REQUIRED_VALUE = 'MQ==';
+const refuseMissingMemo = async (server, to, memo) => {
+  if (!to || isValidStringWithValue(memo)) {
+    return;
+  }
+  let account;
+  try {
+    account = await server.loadAccount(to);
+  } catch (e) {
+    if (e instanceof StellarSdk.NotFoundError || e?.response?.status === 404) {
+      return;
+    }
+    throw e;
+  }
+  if (account?.data_attr?.['config.memo_required'] === MEMO_REQUIRED_VALUE) {
+    throw Object.assign(
+      new Error(
+        'The receiving address needs a memo. Add the memo the receiver gave you, then try again.',
+      ),
+      {userTitle: 'This address needs a memo'},
+    );
   }
 };
 
@@ -198,8 +239,9 @@ export const StellarChain = () => {
         throw e;
       }
     },
-    getEstimateFee: async () => {
+    getEstimateFee: async ({toAddress, memo} = {}) => {
       try {
+        await refuseMissingMemo(stellarProvider, toAddress, memo);
         const fee = await stellarProvider.fetchBaseFee();
         return {
           fee: new BigNumber(fee).dividedBy(10000000).toString(),
@@ -315,25 +357,28 @@ export const StellarChain = () => {
     },
     send: async ({to, from, amount, privateKey, memo}) => {
       const key = pendingPayments.keyOf([from, to, amount, memo]);
+      // An earlier attempt at this payment that ended without an answer:
+      // it may have landed, may still land, or can no longer land.
+      let pending = pendingPayments.get(key);
       try {
-        // An earlier attempt at this payment that ended without an answer:
-        // it may have landed, may still land, or can no longer land.
-        let pending = pendingPayments.get(key);
         if (pending) {
+          const now = Math.floor(Date.now() / 1000);
           const landed = await findSubmittedTransaction(pending.hash);
           if (landed?.successful) {
-            pendingPayments.delete(key);
-            return landed.id ?? pending.hash;
+            pendingPayments.delete(key, pending);
+            throw alreadySentError();
           }
-          const now = Math.floor(Date.now() / 1000);
           if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
             // It failed on the ledger, or its time bound is well past and the
             // ledger never saw it: either way it is over.
-            pendingPayments.delete(key);
+            pendingPayments.delete(key, pending);
             pending = undefined;
           }
         }
         if (!pending) {
+          // Checked for each payment that is signed; an earlier attempt is
+          // looked up first, because it may have landed.
+          await refuseMissingMemo(stellarProvider, to, memo);
           const fee = await stellarProvider.fetchBaseFee();
           const sourceKeypair = StellarSdk.Keypair.fromSecret(privateKey);
           const sourceAccount = await stellarProvider.loadAccount(from);
@@ -367,28 +412,48 @@ export const StellarChain = () => {
           // eslint-disable-next-line no-undef
           const finalBuffer = Buffer.from(uint8Array);
           // Signed once. Every attempt from here on submits these bytes.
-          pending = {
+          pending = pendingPayments.keep(key, {
             xdr: finalBuffer.toString('base64'),
             hash: transaction.hash().toString('hex'),
             maxTime: Number(transaction.timeBounds?.maxTime) || 0,
-          };
-          pendingPayments.set(key, pending);
+            sends: 0,
+          });
         }
-        const transactionResult = await axios.post(
-          `${getRPCUrl('stellar')}/transactions`,
-          qs.stringify({tx: pending.xdr}),
-          {
-            headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
+        pending.sends += 1;
+        const transactionResult = await axios
+          .post(
+            `${getRPCUrl('stellar')}/transactions`,
+            qs.stringify({tx: pending.xdr}),
+            {
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+              },
             },
-          },
-        );
-        pendingPayments.delete(key);
+          )
+          .catch(e => {
+            // Refused the only time it was submitted: it is over, and the
+            // next press signs a new payment. A payment submitted before may
+            // have landed then, so it stays to be looked up.
+            if (isHorizonRefusal(e) && pending.sends === 1) {
+              pendingPayments.delete(key, pending);
+            }
+            throw e;
+          });
+        pendingPayments.delete(key, pending);
         return transactionResult?.data?.id;
       } catch (e) {
         console.error('Error in send stellar transaction', e);
         console.error('Error in send stellar transactions', e.stack);
         console.error('Error in send stellar transactions', JSON.stringify(e));
+        // A message written for the user reaches them.
+        if (e?.userTitle) {
+          throw e;
+        }
+        // Signed, now or by an earlier press, and not refused: Stellar may
+        // have the payment.
+        if (pending && !isHorizonRefusal(e)) {
+          throw markMaybeSent(e);
+        }
       }
     },
 

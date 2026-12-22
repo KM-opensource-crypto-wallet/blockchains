@@ -71,7 +71,15 @@ import {
   openWallet,
   sealWallet,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
-import {getLocallySignedEvmTransaction} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
+import {
+  getLocallySignedEvmTransaction,
+  getSignedPaymentAmount,
+} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
+import {
+  isMaybeSent,
+  MAYBE_SENT_MESSAGE,
+  MAYBE_SENT_TITLE,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
   calculatePrice,
@@ -333,7 +341,8 @@ export const createWallet = createAsyncThunk(
       console.warn(message);
       showToast({
         type: 'errorToast',
-        title: message,
+        title: 'Wallet limit reached',
+        message,
       });
       return thunkAPI.rejectWithValue(message);
     }
@@ -2128,6 +2137,17 @@ const classifySendRejection = message => {
   return null;
 };
 
+// Tells the caller (`txData.onSent`) that the payment left the wallet, before
+// the confirmation wait: {tx_hash}, or {tx_hash: '', maybeSent: true} when
+// the broadcast's answer was lost. The caller's own work never fails a send.
+const reportSent = (txData, tx_hash) => {
+  try {
+    txData?.onSent?.(tx_hash ? {tx_hash} : {tx_hash: '', maybeSent: true});
+  } catch (e) {
+    console.error('onSent failed', e?.message);
+  }
+};
+
 export const sendFunds = createAsyncThunk(
   'wallets/sendFunds',
   async (txData, thunkAPI) => {
@@ -2163,7 +2183,8 @@ export const sendFunds = createAsyncThunk(
         thunkAPI.dispatch(setCurrentTransferSubmitting(false));
         showToast({
           type: 'errorToast',
-          title: SWAP_QUOTE_EXPIRED_ERROR,
+          title: 'Swap not sent',
+          message: SWAP_QUOTE_EXPIRED_ERROR,
         });
         if (navigation) {
           navigation?.goBack?.();
@@ -2331,6 +2352,7 @@ export const sendFunds = createAsyncThunk(
         }
 
         let tx_hash = getHashString(res, currentCoin?.chain_name);
+        reportSent(txData, tx_hash);
         // Fire-and-forget swap-history bookkeeping: reports the broadcast
         // hash (and later the DEX outcome) against the backend record
         // created by /create-exchange. Must never block or fail the send.
@@ -2350,8 +2372,14 @@ export const sendFunds = createAsyncThunk(
         if (isPlausibleTxHash(tx_hash)) {
           reportExchangeHistory({from_tx_hash: tx_hash});
         }
+        // `sent`: what this app signed, read from the signed bytes (EVM). A
+        // later "Speed up" re-signs this, not what a node reports, and the
+        // messages below show its amount.
+        const sent = getLocallySignedEvmTransaction(tx_hash);
+        const sentAmount =
+          getSignedPaymentAmount(sent, currentCoin) ?? txData?.amount;
         const pendingTransaction = {
-          amount: txData?.amount,
+          amount: sentAmount,
           to: txData?.to,
           from: txData?.from || currentCoin?.address,
           status: 'PENDING',
@@ -2419,9 +2447,6 @@ export const sendFunds = createAsyncThunk(
             symbol: currentCoin?.symbol,
             address: currentCoin?.address,
           });
-          // `sent`: what this app signed, read from the signed bytes. A
-          // later "Speed up" re-signs this, not what a node reports.
-          const sent = getLocallySignedEvmTransaction(tx_hash);
           thunkAPI.dispatch(
             addPendingTransactions({
               key,
@@ -2501,16 +2526,16 @@ export const sendFunds = createAsyncThunk(
             title: txData?.isExchange
               ? 'Exchange Successful'
               : 'Transaction Successful',
-            message: `Your transaction completed successfully.${
+            message: `Your transaction completed successfully. ${
               txData?.isExchange
-                ? ` You just exchanged: ${txData?.amount} ${txData?.currentCoin?.symbol}`
+                ? `You just exchanged: ${sentAmount} ${txData?.currentCoin?.symbol}`
                 : txData?.isBatchTransaction
                 ? 'Batch transactions are completed successfully.'
                 : txData?.isCreateStaking
                 ? `Your staking : ${txData?.amount} ${txData?.currentCoin?.symbol} will be reflects in couple of minutes.`
                 : txData?.isCreateVote
                 ? 'Your Votes is submitted successfully'
-                : `You just sent: ${txData?.amount} ${txData?.currentCoin?.symbol}`
+                : `You just sent: ${sentAmount} ${txData?.currentCoin?.symbol}`
             }`,
             toastId,
             props: {
@@ -2613,7 +2638,8 @@ export const sendFunds = createAsyncThunk(
         // so redoing the swap skips the approval sheet).
         showToast({
           type: 'errorToast',
-          title: e?.message,
+          title: 'Swap not sent',
+          message: e.message,
         });
         // navigation/router consts live inside the try block — read from
         // txData here in the catch.
@@ -2624,20 +2650,43 @@ export const sendFunds = createAsyncThunk(
         }
         return;
       }
+      // The broadcast step failed, but the network may have the payment:
+      // never call it failed, or the user may pay twice.
+      const maybeSent = isMaybeSent(e);
+      if (maybeSent) {
+        showToast({
+          type: 'errorToast',
+          title: MAYBE_SENT_TITLE,
+          message: MAYBE_SENT_MESSAGE,
+        });
+        reportSent(txData, '');
+      }
       if (isEVMChain(txData?.currentCoin?.chain_name)) {
-        if (
+        if (e?.userTitle && !maybeSent) {
+          // A refusal before signing: nothing was sent, nothing to record.
+          showToast({
+            type: 'errorToast',
+            title: e.userTitle,
+            message: e.message,
+          });
+          return;
+        }
+        // A payment that may have been sent is still recorded below, so a
+        // second try of the same payment is warned about.
+        const isAlreadySent =
           e?.message === 'could not coalesce error' ||
-          e?.message?.includes('nonce too low')
-        ) {
+          e?.message?.includes('nonce too low');
+        if (!maybeSent && isAlreadySent) {
           showToast({
             type: 'errorToast',
             title: 'Already sent',
             message: 'please check transaction explorer',
           });
-        } else {
+        } else if (!maybeSent) {
           showToast({
             type: 'errorToast',
-            title: e?.message,
+            title: 'Transaction failed',
+            message: e?.message,
           });
         }
         const flPayload = {
@@ -2662,6 +2711,9 @@ export const sendFunds = createAsyncThunk(
         }
         thunkAPI.dispatch(setFailedTransaction(flPayload));
 
+        return;
+      }
+      if (maybeSent) {
         return;
       }
       if (e?.message?.includes('transaction underpriced')) {
@@ -2877,9 +2929,23 @@ export const sendPendingTransactions = createAsyncThunk(
       isFromUpdateScreen
         ? thunkAPI.dispatch(setUpdateTransactionSubmitting(false))
         : thunkAPI.dispatch(setPendingTransferSubmitting(false));
+      // A replacement that may have been sent, or one refused before it was
+      // signed (a fee above the one shown), says so; anything else shows the
+      // node's reason.
+      if (isMaybeSent(e) || e?.userTitle) {
+        showToast({
+          type: 'errorToast',
+          title: isMaybeSent(e) ? MAYBE_SENT_TITLE : e.userTitle,
+          message: isMaybeSent(e) ? MAYBE_SENT_MESSAGE : e.message,
+        });
+        return;
+      }
       showToast({
         type: 'errorToast',
-        title: e?.message,
+        title: payload?.isCancelTransaction
+          ? 'Cancel failed'
+          : 'Speed up failed',
+        message: e?.message,
         autoHide: true,
       });
     }
@@ -3205,7 +3271,8 @@ export const searchCoinFromCurrency = createAsyncThunk(
     if (!foundCoin) {
       showToast({
         type: 'errorToast',
-        title: 'Currency not found in the selected wallet',
+        title: 'Currency not found',
+        message: 'Currency not found in the selected wallet',
       });
       throw new Error('currency not found in the selected wallet');
     }

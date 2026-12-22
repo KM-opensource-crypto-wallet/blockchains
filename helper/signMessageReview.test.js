@@ -7,7 +7,10 @@
  */
 import {Buffer} from 'buffer';
 import bs58 from 'bs58';
-import {reviewNonEvmSignMessage} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
+import {
+  decodeTezosSignMessage,
+  reviewNonEvmSignMessage,
+} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
 
 const hex = text => Buffer.from(text).toString('hex');
 const micheline = text =>
@@ -50,5 +53,23 @@ describe('reviewNonEvmSignMessage', () => {
       digestSized: false,
       readable: false,
     });
+  });
+});
+
+describe('decodeTezosSignMessage', () => {
+  it('reads the text of a Micheline-packed string or plain bytes', () => {
+    expect(
+      decodeTezosSignMessage({payload: micheline('Tezos Signed Message: hi')}),
+    ).toBe('Tezos Signed Message: hi');
+    expect(decodeTezosSignMessage([{payload: hex('hello')}])).toBe('hello');
+    expect(decodeTezosSignMessage('0x' + hex('hello'))).toBe('hello');
+  });
+
+  it('gives null for binary or missing payloads', () => {
+    expect(
+      decodeTezosSignMessage({payload: BINARY.toString('hex')}),
+    ).toBeNull();
+    expect(decodeTezosSignMessage({payload: undefined})).toBeNull();
+    expect(decodeTezosSignMessage({payload: 'zz'})).toBeNull();
   });
 });

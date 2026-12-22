@@ -129,6 +129,50 @@ describe('RippleChain WalletConnect signing', () => {
     expect(mockClient.autofill).not.toHaveBeenCalled();
   });
 
+  // The XRP Ledger never carries a NetworkID; one is a transaction for
+  // another network that the same key controls.
+  it.each(['signRawTransaction', 'sendRawTransaction'])(
+    '%s refuses a transaction that names a network',
+    async method => {
+      await expect(
+        RippleChain()[method]({
+          payload: payload({
+            TransactionType: 'Payment',
+            Destination: OTHER,
+            Amount: '1',
+            NetworkID: 21337,
+          }),
+          privateKey,
+        }),
+      ).rejects.toThrow(/another network \(network ID 21337\).*not signed/);
+      expect(mockClient.autofill).not.toHaveBeenCalled();
+      expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['signRawTransaction', 'sendRawTransaction'])(
+    '%s refuses a network the node fills in',
+    async method => {
+      mockClient.autofill.mockImplementationOnce(async tx => ({
+        ...tx,
+        Sequence: 1,
+        Fee: '12',
+        NetworkID: 21337,
+      }));
+      await expect(
+        RippleChain()[method]({
+          payload: payload({
+            TransactionType: 'Payment',
+            Destination: OTHER,
+            Amount: '1',
+          }),
+          privateKey,
+        }),
+      ).rejects.toThrow(/another network/);
+      expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+    },
+  );
+
   it('signs a payment given as its code under the name Payment', async () => {
     const signed = await RippleChain().signRawTransaction({
       payload: payload({TransactionType: 0, Destination: OTHER, Amount: '1'}),

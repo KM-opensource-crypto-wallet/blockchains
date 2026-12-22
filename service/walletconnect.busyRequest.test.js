@@ -163,6 +163,27 @@ describe('onSessionRequest: a request arriving while one is on screen', () => {
     });
   });
 
+  it('keeps the session the request came from, whatever the request says', async () => {
+    store.getState.mockImplementation(idle);
+    const request = sessionRequest('personal_sign', ['0x68', '0xa']);
+    // Extra fields a site adds next to method and params.
+    Object.assign(request.params.request, {
+      sessionId: 'pairing-of-another-wallet',
+      topic: 'topic-of-another-wallet',
+      sessionData: {pairingTopic: 'pairing-of-another-wallet'},
+    });
+    await handlers.session_request(request);
+
+    const saved = setWalletConnectTransactionData.mock.calls[0][0];
+    expect(saved).toMatchObject({
+      sessionId: 'pairing-1',
+      topic: 'topic-1',
+      method: 'personal_sign',
+      params: ['0x68', '0xa'],
+    });
+    expect(saved.sessionData.pairingTopic).toBe('pairing-1');
+  });
+
   it('tolerates a store without the walletConnect slice', async () => {
     store.getState.mockImplementation(() => ({}));
     await handlers.session_request(
@@ -190,5 +211,92 @@ describe('onSessionRequest: a request arriving while one is on screen', () => {
       'session_request.handler_error',
       expect.objectContaining({requestId: lastId, message: 'relay down'}),
     );
+  });
+});
+
+// Installs from before one session per pairing: two wallets can hold the same
+// pairing, each with its own session. The request screen and its signer use
+// the last holder, so a request from the other holder's session is answered
+// before any screen opens.
+describe('onSessionRequest: a pairing held by two wallets', () => {
+  const holders = sessionTopics => ({
+    walletConnect: {transactionModalVisible: false},
+    wallets: {
+      allWallets: sessionTopics.map((sessionTopic, index) => ({
+        clientId: `w${index}`,
+        session: {'pairing-1': {topic: sessionTopic}},
+        walletData: {'pairing-1': [{key: 'eip155:137', address: `0x${index}`}]},
+      })),
+    },
+  });
+
+  beforeAll(async () => {
+    await initWalletConnect({id: 'project', metadata: {}});
+    subscribeWalletConnectEvent();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('refuses a request from the session of the other holder', async () => {
+    // topic-1 belongs to the first holder; the last one signs.
+    store.getState.mockImplementation(() =>
+      holders(['topic-1', 'newer-topic']),
+    );
+    await handlers.session_request(
+      sessionRequest('personal_sign', ['0x68', '0x1']),
+    );
+
+    expect(setWalletConnectTransactionData).not.toHaveBeenCalled();
+    expect(mockWalletKit.respondSessionRequest).toHaveBeenCalledTimes(1);
+    const {topic, response} =
+      mockWalletKit.respondSessionRequest.mock.calls[0][0];
+    expect(topic).toBe('topic-1');
+    expect(response).toMatchObject({
+      id: lastId,
+      jsonrpc: '2.0',
+      error: {code: 5000, message: expect.stringMatching(/different address/)},
+    });
+    expect(logWalletConnectEvent).toHaveBeenCalledWith(
+      'warn',
+      'session_request.session_mismatch',
+      expect.objectContaining({requestId: lastId}),
+    );
+  });
+
+  it('routes a request from the session of the wallet that signs', async () => {
+    store.getState.mockImplementation(() =>
+      holders(['older-topic', 'topic-1']),
+    );
+    await handlers.session_request(
+      sessionRequest('personal_sign', ['0x68', '0x1']),
+    );
+
+    expect(mockWalletKit.respondSessionRequest).not.toHaveBeenCalled();
+    expect(setWalletConnectTransactionData).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes a request of the one wallet that holds the pairing', async () => {
+    store.getState.mockImplementation(() => holders(['topic-1']));
+    await handlers.session_request(
+      sessionRequest('personal_sign', ['0x68', '0x1']),
+    );
+
+    expect(mockWalletKit.respondSessionRequest).not.toHaveBeenCalled();
+    expect(setWalletConnectTransactionData).toHaveBeenCalledTimes(1);
+  });
+
+  it('still auto-answers wallet_getCapabilities for the other session', async () => {
+    store.getState.mockImplementation(() =>
+      holders(['topic-1', 'newer-topic']),
+    );
+    await handlers.session_request(
+      sessionRequest('wallet_getCapabilities', ['0xabc', ['0x89']], 'eip155:1'),
+    );
+
+    const {response} = mockWalletKit.respondSessionRequest.mock.calls[0][0];
+    expect(response.error).toBeUndefined();
+    expect(response.result).toEqual({'0x89': {}});
   });
 });

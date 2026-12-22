@@ -10,13 +10,14 @@ import {IS_SANDBOX, isWeb} from 'dok-wallet-blockchain-networks/config/config';
 import {generateSHA256ForCoins} from 'utils/common';
 import {getAIDFromLocalStorage} from 'utils/localStorageData';
 import {isEVMChain} from 'dok-wallet-blockchain-networks/helper';
+import {describeApiError} from 'dok-wallet-blockchain-networks/helper/apiError';
 
 export const addOTC = async payload => {
   try {
     const resp = await DokApi.post('/add-otc', payload);
     return {status: resp?.status, data: resp?.data};
   } catch (e) {
-    console.error('Error in add OTP', JSON.stringify(e));
+    console.error('Error in add OTP', describeApiError(e));
   }
 };
 
@@ -46,7 +47,7 @@ export const registerUserAPI = async payload => {
     const resp = await DokApi.post('/register', finalPayload);
     return {status: resp?.status, data: resp?.data};
   } catch (e) {
-    console.error('Error in register user API', JSON.stringify(e));
+    console.error('Error in register user API', describeApiError(e));
   }
 };
 
@@ -85,7 +86,7 @@ export const fetchCurrenciesAPI = async ({
       data: sanitizeCatalogResponse(resp?.data, sanitizeCatalogCoin),
     };
   } catch (e) {
-    console.error('Error in listCurrencyAPI', JSON.stringify(e));
+    console.error('Error in listCurrencyAPI', describeApiError(e));
     throw e;
   }
 };
@@ -114,7 +115,7 @@ export const fetchCoinGroupAPI = async ({
       data: sanitizeCatalogResponse(resp?.data, sanitizeCatalogGroup),
     };
   } catch (e) {
-    console.error('Error in fetchCoinGroupAPI', JSON.stringify(e));
+    console.error('Error in fetchCoinGroupAPI', describeApiError(e));
     throw e;
   }
 };
@@ -145,7 +146,7 @@ export const fetchCoinByChainAPI = async ({
     );
     return foundCoin || null;
   } catch (e) {
-    console.error('Error in fetchCoinByChainAPI', JSON.stringify(e));
+    console.error('Error in fetchCoinByChainAPI', describeApiError(e));
     throw e;
   }
 };
@@ -159,7 +160,7 @@ export const signMoonPayUrl = async ({url}) => {
     const resp = await DokApi.post('/sign-url', payload);
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in signMoonpayUrl', JSON.stringify(e));
+    console.error('Error in signMoonpayUrl', describeApiError(e));
     throw e;
   }
 };
@@ -169,7 +170,7 @@ export const getNewsAPI = async key => {
     const resp = await DokApi.post('/get-news-key', {key});
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in getNewsAPI', JSON.stringify(e));
+    console.error('Error in getNewsAPI', describeApiError(e));
     throw e;
   }
 };
@@ -179,7 +180,7 @@ export const getStakingByChain = async payload => {
     const resp = await DokApi.post('/list-staking', {payload});
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in getStakingByChain', JSON.stringify(e));
+    console.error('Error in getStakingByChain', describeApiError(e));
     throw e;
   }
 };
@@ -193,7 +194,7 @@ export const getiOSBuyCryptoCountries = async payload => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in getiOSBuyCryptoCountries', JSON.stringify(e));
+    console.error('Error in getiOSBuyCryptoCountries', describeApiError(e));
     throw e;
   }
 };
@@ -203,7 +204,7 @@ export const fetchRpcUrls = async countryCode => {
     const resp = await DokApi.post('/get-rpc-url', {is_sandbox: IS_SANDBOX});
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in fetchRpcUrls', JSON.stringify(e));
+    console.error('Error in fetchRpcUrls', describeApiError(e));
     throw e;
   }
 };
@@ -223,7 +224,7 @@ export const getBuyCryptoQuote = async payload => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in get Buy Crypto Quote', JSON.stringify(e));
+    console.error('Error in get Buy Crypto Quote', describeApiError(e));
     throw e;
   }
 };
@@ -238,7 +239,7 @@ export const getSellCryptoQuote = async payload => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in get Sell Crypto Quote', JSON.stringify(e));
+    console.error('Error in get Sell Crypto Quote', describeApiError(e));
     throw e;
   }
 };
@@ -257,7 +258,7 @@ export const getBuyCryptoUrl = async payload => {
       deliveryAddress: resp?.data?.delivery_address,
     };
   } catch (e) {
-    console.error('Error in get Buy Crypto Url', JSON.stringify(e));
+    console.error('Error in get Buy Crypto Url', describeApiError(e));
     throw e;
   }
 };
@@ -270,7 +271,7 @@ export const getSellCryptoUrl = async payload => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in get Sell Crypto Url', JSON.stringify(e));
+    console.error('Error in get Sell Crypto Url', describeApiError(e));
     throw e;
   }
 };
@@ -283,7 +284,7 @@ export const getSellCryptoPaymentDetails = async payload => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in get Sell Crypto Url', JSON.stringify(e));
+    console.error('Error in get Sell Crypto Url', describeApiError(e));
     throw e;
   }
 };
@@ -323,7 +324,7 @@ export const fetchBitcoinBalances = async payload => {
       data: data ? {...data, deriveAddresses: hydratedDeriveAddresses} : data,
     };
   } catch (e) {
-    console.error('Error in fetchBitcoinBalances', JSON.stringify(e));
+    console.error('Error in fetchBitcoinBalances', describeApiError(e));
     throw e;
   }
 };
@@ -350,7 +351,7 @@ export const fetchBitcoinUTXO = async payload => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in fetchBitcoinUTXO', JSON.stringify(e));
+    console.error('Error in fetchBitcoinUTXO', describeApiError(e));
     throw e;
   }
 };
@@ -390,7 +391,10 @@ export const fetchBitcoinTransactionDetails = async payload => {
         : data,
     };
   } catch (e) {
-    console.error('Error in fetchBitcoinTransactionDetails', JSON.stringify(e));
+    console.error(
+      'Error in fetchBitcoinTransactionDetails',
+      describeApiError(e),
+    );
     throw e;
   }
 };
@@ -402,7 +406,7 @@ export const getWhiteLabelInfo = async domain => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in getWhiteLabelInfo', JSON.stringify(e));
+    console.error('Error in getWhiteLabelInfo', describeApiError(e));
     throw e;
   }
 };
@@ -411,7 +415,7 @@ export const getExchangeQuote = async payload => {
     const resp = await DokApi.post('/exchange-quote', payload);
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in get getExchangeQuote', JSON.stringify(e));
+    console.error('Error in get getExchangeQuote', describeApiError(e));
     throw e;
   }
 };
@@ -420,7 +424,7 @@ export const createExchange = async payload => {
     const resp = await DokApi.post('/create-exchange', payload);
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in createExchange', JSON.stringify(e));
+    console.error('Error in createExchange', describeApiError(e));
     throw e;
   }
 };
@@ -439,7 +443,7 @@ export const getExchangeTransactions = async ({
     const resp = await DokApi.get('/exchange-transactions', {params});
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in getExchangeTransactions', JSON.stringify(e));
+    console.error('Error in getExchangeTransactions', describeApiError(e));
     throw e;
   }
 };
@@ -451,7 +455,7 @@ export const getExchangeTransactionById = async (id, walletClientId) => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in getExchangeTransactionById', JSON.stringify(e));
+    console.error('Error in getExchangeTransactionById', describeApiError(e));
     throw e;
   }
 };
@@ -461,7 +465,10 @@ export const reportExchangeTransactionHash = async (id, payload) => {
     const resp = await DokApi.patch(`/exchange-transactions/${id}`, payload);
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in reportExchangeTransactionHash', JSON.stringify(e));
+    console.error(
+      'Error in reportExchangeTransactionHash',
+      describeApiError(e),
+    );
     throw e;
   }
 };
@@ -471,7 +478,7 @@ export const createSubscription = async payload => {
     const resp = await DokApi.post('/notification-subscriptions', payload);
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in createSubscription', JSON.stringify(e));
+    console.error('Error in createSubscription', describeApiError(e));
     throw e;
   }
 };
@@ -484,7 +491,7 @@ export const updateSubscription = async (id, payload) => {
     );
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in updateSubscription', JSON.stringify(e));
+    console.error('Error in updateSubscription', describeApiError(e));
     throw e;
   }
 };
@@ -496,7 +503,7 @@ export const deleteSubscription = async (id, {userId} = {}) => {
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in deleteSubscription', JSON.stringify(e));
+    console.error('Error in deleteSubscription', describeApiError(e));
     throw e;
   }
 };
@@ -521,7 +528,7 @@ export const deleteSubscriptionsBulk = async ({userId, walletId}) => {
     if (e?.response?.status === 404) {
       return {status: 200, data: {deletedCount: 0}};
     }
-    console.error('Error in deleteSubscriptionsBulk', JSON.stringify(e));
+    console.error('Error in deleteSubscriptionsBulk', describeApiError(e));
     throw e;
   }
 };
@@ -531,7 +538,7 @@ export const getSubscriptionsByUser = async userId => {
     const resp = await DokApi.get(`/notification-subscriptions/${userId}`);
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
-    console.error('Error in getSubscriptionsByUser', JSON.stringify(e));
+    console.error('Error in getSubscriptionsByUser', describeApiError(e));
     throw e;
   }
 };
@@ -546,7 +553,7 @@ export const getAllBlockchairAPI = async payload => {
     }
     return resp?.data?.data;
   } catch (e) {
-    console.error('Error in premium blockchair API', JSON.stringify(e));
+    console.error('Error in premium blockchair API', describeApiError(e));
     throw e;
   }
 };

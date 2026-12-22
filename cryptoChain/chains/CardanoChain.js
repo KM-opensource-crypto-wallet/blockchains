@@ -10,10 +10,15 @@ import {
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
 import {CardanoChainService} from 'dok-wallet-blockchain-networks/service/cardanoChain';
+import {isValidCardanoAddress} from 'dok-wallet-blockchain-networks/helper/cardanoAddress';
 import {
   buildScanProxyUrl,
   rpcSessionAdapter,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
+import {
+  broadcastStep,
+  isMaybeSent,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // Created on first SDK use so balance/transaction reads — which are plain
 // HTTP — never load @meshsdk/core.
@@ -24,6 +29,18 @@ const provider = () => {
     providerInstance._axiosInstance.defaults.adapter = rpcSessionAdapter;
   }
   return providerInstance;
+};
+
+// Koios answers a submit it refuses with an HTTP error (the ledger's reason
+// in the body); Mesh throws that answer as JSON text. No answer, or a gateway
+// error, may still mean the transaction reached the network.
+const isCardanoNodeRefusal = e => {
+  try {
+    const {status} = JSON.parse(typeof e === 'string' ? e : e?.message) ?? {};
+    return typeof status === 'number' && status < 502;
+  } catch {
+    return false;
+  }
 };
 
 export const CardanoChain = () => {
@@ -39,9 +56,7 @@ export const CardanoChain = () => {
   };
 
   return {
-    isValidAddress: ({address}) => {
-      return /^addr1[0-9a-z]{58,}$/.test(address);
-    },
+    isValidAddress: ({address}) => isValidCardanoAddress(address),
     getBalance: async ({address}) => {
       try {
         const resp = await CardanoChainService.getCardanoBalance(address);
@@ -150,9 +165,17 @@ export const CardanoChain = () => {
         });
         const signedTx = await wallet.signTx(unsignedTx);
         // Submit the transaction
-        return await wallet.submitTx(signedTx);
+        return await broadcastStep(
+          () => wallet.submitTx(signedTx),
+          isCardanoNodeRefusal,
+        );
       } catch (e) {
         console.error('Error in send cardano transaction', e);
+        // A refusal written for the user, or a submit that may have been
+        // sent; any other error ends in no hash.
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
       }
     },
     sendToken: () => {
@@ -171,6 +194,87 @@ export const CardanoChain = () => {
   };
 };
 
+// A payment is paid from the ADA-only coins alone when they hold the amount
+// plus this much: about 1 ADA for the change and room for the fee. Coins
+// that hold tokens then stay as they are.
+const ADA_ONLY_MARGIN = 1500000n;
+
+const isAdaOnlyUtxo = utxo =>
+  utxo.output.amount.every(asset => asset.unit === 'lovelace');
+
+const sumLovelace = utxos =>
+  utxos.reduce(
+    (sum, utxo) =>
+      utxo.output.amount.reduce(
+        (total, asset) =>
+          asset.unit === 'lovelace' ? total + BigInt(asset.quantity) : total,
+        sum,
+      ),
+    0n,
+  );
+
+// Every token the coins hold, summed per unit.
+const sumTokens = utxos => {
+  const tokens = new Map();
+  for (const utxo of utxos) {
+    for (const asset of utxo.output.amount) {
+      if (asset.unit !== 'lovelace') {
+        tokens.set(
+          asset.unit,
+          (tokens.get(asset.unit) ?? 0n) + BigInt(asset.quantity),
+        );
+      }
+    }
+  }
+  return [...tokens].map(([unit, quantity]) => ({
+    unit,
+    quantity: quantity.toString(),
+  }));
+};
+
+const formatAda = lovelace => parseBalance(lovelace.toString(), 6);
+
+const notSent = message =>
+  Object.assign(new Error(message), {userTitle: 'Transaction not sent'});
+
+// The change goes back to the sender with every token of the spent coins,
+// so it must hold the network's minimum ADA for its size.
+const refuseSmallChange = ({tx, from, tokens, finalChange, maxSend}) => {
+  if (!tokens.length && finalChange <= 0n) {
+    return;
+  }
+  const minChange = tx.txBuilder.calculateMinLovelaceForOutput({
+    address: from,
+    amount: [
+      {
+        unit: 'lovelace',
+        quantity: (finalChange > 0n ? finalChange : 0n).toString(),
+      },
+      ...tokens,
+    ],
+  });
+  if (finalChange >= minChange) {
+    return;
+  }
+  const canSend = maxSend - minChange;
+  const advice =
+    canSend > 0n
+      ? `You can send up to ${formatAda(canSend)} ADA.`
+      : 'Add ADA to this address first.';
+  throw Object.assign(
+    notSent(
+      tokens.length
+        ? `The tokens on this address need ${formatAda(
+            minChange,
+          )} ADA to stay with them. ${advice}`
+        : `The ADA left after this payment is below the network minimum of ${formatAda(
+            minChange,
+          )} ADA. ${advice}`,
+    ),
+    {smallChange: true},
+  );
+};
+
 const buildTransaction = async ({wallet, from, to, amount, transactionFee}) => {
   if (!from) {
     throw new Error('Could not get sender address');
@@ -180,25 +284,56 @@ const buildTransaction = async ({wallet, from, to, amount, transactionFee}) => {
     throw new Error('No UTXOs available in sender wallet');
   }
 
-  // Calculate total available Lovelace
-  const totalAvailableLovelace = utxos.reduce((sum, utxo) => {
-    const amounts = utxo.output.amount;
-    let totalLoveLaceAmount = 0n;
-    for (let i = 0; i < amounts.length; i++) {
-      const asset = amounts[i];
-      if (asset.unit === 'lovelace') {
-        totalLoveLaceAmount += BigInt(asset.quantity);
-      }
-    }
-    return sum + totalLoveLaceAmount;
-  }, BigInt(0));
   // Convert input amounts to BigInt for precise calculations
   const amountToSend = BigInt(convertToSmallAmount(amount, 6));
   let fee = 0n;
   if (transactionFee) {
     fee = BigInt(convertToSmallAmount(transactionFee, 6));
   }
+
+  // The same coins are chosen for the fee estimate and the send: the margin
+  // does not depend on the fee. Many small ADA-only coins can cost more fee
+  // than the margin leaves for the change; the token coins then pay too (a
+  // higher fee only makes the ADA-only change smaller, so the send, given
+  // the estimate's fee, makes the same choice).
+  const adaOnlyUtxos = utxos.filter(isAdaOnlyUtxo);
+  const build = inputs =>
+    buildFromInputs({
+      wallet,
+      from,
+      to,
+      inputs,
+      amountToSend,
+      fee,
+      transactionFee,
+    });
+  if (
+    adaOnlyUtxos.length < utxos.length &&
+    sumLovelace(adaOnlyUtxos) >= amountToSend + ADA_ONLY_MARGIN
+  ) {
+    try {
+      return await build(adaOnlyUtxos);
+    } catch (e) {
+      if (!e?.smallChange) {
+        throw e;
+      }
+    }
+  }
+  return build(utxos);
+};
+
+const buildFromInputs = async ({
+  wallet,
+  from,
+  to,
+  inputs,
+  amountToSend,
+  fee,
+  transactionFee,
+}) => {
   const totalNeeded = amountToSend + fee;
+  const totalAvailableLovelace = sumLovelace(inputs);
+  const tokens = sumTokens(inputs);
 
   // Check if there's enough Lovelace
   if (totalAvailableLovelace < totalNeeded) {
@@ -214,17 +349,18 @@ const buildTransaction = async ({wallet, from, to, amount, transactionFee}) => {
   // Build transaction
   let tx = new Transaction({initiator: wallet});
   tx.txBuilder.reset();
-  tx.setTxInputs(utxos);
+  tx.setTxInputs(inputs);
 
   // Add recipient output
   tx.txBuilder.txOut(to, [
     {unit: 'lovelace', quantity: amountToSend.toString()},
   ]);
 
-  // Add change output if there's any change to return
-  if (changeAmount > 0) {
+  // Add change output if there's any change or any token to return
+  if (changeAmount > 0 || tokens.length) {
     tx.txBuilder.txOut(from, [
       {unit: 'lovelace', quantity: changeAmount.toString()},
+      ...tokens,
     ]);
   }
   if (fee > 0) {
@@ -235,8 +371,16 @@ const buildTransaction = async ({wallet, from, to, amount, transactionFee}) => {
 
   // Build and sign the transaction
   const unsignedTx = await tx.build(false);
+  const finalFee = transactionFee ? fee : tx.txBuilder.calculateFee();
+  refuseSmallChange({
+    tx,
+    from,
+    tokens,
+    finalChange: totalAvailableLovelace - amountToSend - finalFee,
+    maxSend: totalAvailableLovelace - finalFee,
+  });
   if (transactionFee) {
     return unsignedTx;
   }
-  return tx.txBuilder.calculateFee();
+  return finalFee;
 };

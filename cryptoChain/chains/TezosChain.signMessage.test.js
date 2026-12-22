@@ -4,11 +4,17 @@
  * consensus messages; those are refused. 0x05 (Micheline, what sign-in
  * messages use) and raw bytes are signed.
  *
+ * TezosChain.send re-estimates the transfer and signs it with those limits
+ * only when it costs at most the fee the user confirmed, plus a margin. The
+ * reveal Taquito adds to an account's first send is counted in the fee shown
+ * and in that check.
+ *
  * Runner: node-env jest config (image moduleNameMapper).
  */
 import {Buffer} from 'buffer';
 import {b58Encode, PrefixV2, verifySignature} from '@taquito/utils';
 import {InMemorySigner} from '@taquito/signer';
+import {TezosToolkit} from '@taquito/taquito';
 import {TezosChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TezosChain';
 
 jest.mock('dok-wallet-blockchain-networks/service/tzkt', () => ({Tzkt: {}}));
@@ -78,5 +84,168 @@ describe('TezosChain.signMessage', () => {
         privateKey,
       }),
     ).rejects.toThrow(/not a message/i);
+  });
+});
+
+describe('TezosChain.send', () => {
+  const TO = 'tz1burnburnburnburnburnburnburjAYjjX';
+  let estimateTransfer;
+  let walletTransfer;
+  let operation;
+  let getManagerKey;
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    // The account's key is on chain (revealed) unless a test says otherwise.
+    getManagerKey = jest.fn(async () => 'edpkKey');
+    jest
+      .spyOn(TezosToolkit.prototype, 'rpc', 'get')
+      .mockReturnValue({getManagerKey});
+    estimateTransfer = jest.fn();
+    operation = {opHash: 'op1', status: jest.fn()};
+    walletTransfer = jest.fn(() => ({send: jest.fn(async () => operation)}));
+    jest
+      .spyOn(TezosToolkit.prototype, 'estimate', 'get')
+      .mockReturnValue({transfer: estimateTransfer});
+    jest
+      .spyOn(TezosToolkit.prototype, 'wallet', 'get')
+      .mockReturnValue({transfer: walletTransfer});
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // What the node's estimate gives now, in mutez.
+  const estimateNow = ({fee = 400, burn = 0} = {}) =>
+    estimateTransfer.mockResolvedValue({
+      suggestedFeeMutez: fee,
+      burnFeeMutez: burn,
+      gasLimit: 170,
+      storageLimit: burn / 250,
+    });
+  const send = transactionFee =>
+    TezosChain().send({to: TO, amount: '1.5', privateKey, transactionFee});
+  const feeChanged = {
+    userTitle: 'Network fee changed',
+    message: expect.stringMatching(/^The network fee is now higher/),
+  };
+
+  it('signs with the fee, gas and storage limits of the new estimate', async () => {
+    estimateNow({fee: 400});
+    await expect(send('0.0004')).resolves.toBe(operation);
+    expect(estimateTransfer).toHaveBeenCalledWith({to: TO, amount: '1.5'});
+    expect(walletTransfer).toHaveBeenCalledWith({
+      to: TO,
+      amount: '1.5',
+      fee: 400,
+      gasLimit: 170,
+      storageLimit: 0,
+    });
+  });
+
+  it('accepts a small rise, up to 10 % or 100 mutez over the fee shown', async () => {
+    estimateNow({fee: 500});
+    await expect(send('0.0004')).resolves.toBe(operation);
+    estimateNow({fee: 11000});
+    await expect(send('0.01')).resolves.toBe(operation);
+  });
+
+  it('signs nothing when the fee is now higher than that', async () => {
+    estimateNow({fee: 501});
+    await expect(send('0.0004')).rejects.toMatchObject(feeChanged);
+    estimateNow({fee: 6000260});
+    await expect(send('0.0004')).rejects.toMatchObject(feeChanged);
+    expect(walletTransfer).not.toHaveBeenCalled();
+  });
+
+  it('counts the storage the operation may burn', async () => {
+    // A new account: 257 bytes at 250 mutez each.
+    estimateNow({fee: 400, burn: 64250});
+    await expect(send('0.0004')).rejects.toMatchObject(feeChanged);
+    await expect(send('0.06463')).resolves.toBe(operation);
+  });
+
+  it('signs nothing without a fee that was shown', async () => {
+    estimateNow({fee: 400});
+    for (const shown of [undefined, 0, '0', 'abc']) {
+      await expect(send(shown)).rejects.toMatchObject(feeChanged);
+    }
+    expect(walletTransfer).not.toHaveBeenCalled();
+  });
+
+  // Taquito adds a reveal (334 mutez for tz1) in front of the first send of
+  // an account whose key is not on chain; estimate.transfer leaves it out.
+  describe('an account whose key is not on chain yet', () => {
+    beforeEach(() => {
+      getManagerKey.mockResolvedValue(null);
+    });
+
+    it('counts the reveal in the fee check', async () => {
+      estimateNow({fee: 400});
+      await expect(send('0.0004')).rejects.toMatchObject(feeChanged);
+      await expect(send('0.000734')).resolves.toBe(operation);
+      expect(walletTransfer).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts the reveal in the fee shown', async () => {
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 400,
+        totalCost: 380,
+      });
+      const estimate = () =>
+        TezosChain().getEstimateFee({toAddress: TO, amount: '2', privateKey});
+      await expect(estimate()).resolves.toEqual({fee: 734});
+      getManagerKey.mockResolvedValue({key: 'edpkKey'});
+      await expect(estimate()).resolves.toEqual({fee: 400});
+    });
+  });
+
+  it('still reports an estimate the node could not give as not sent', async () => {
+    estimateTransfer.mockRejectedValue(new Error('node down'));
+    await expect(send('0.0004')).resolves.toBeUndefined();
+    expect(walletTransfer).not.toHaveBeenCalled();
+  });
+
+  describe('broadcast', () => {
+    let injectOperation;
+    beforeEach(() => {
+      injectOperation = jest.fn();
+      jest
+        .spyOn(TezosToolkit.prototype, 'rpc', 'get')
+        .mockReturnValue({injectOperation, getManagerKey});
+      const setProvider = jest.spyOn(TezosToolkit.prototype, 'setProvider');
+      // The signed operation goes out through the injector send() set.
+      walletTransfer.mockImplementation(() => ({
+        send: async () => {
+          const [{injectorProvider}] = setProvider.mock.calls.at(-1);
+          await injectorProvider.inject('signed-bytes');
+          return operation;
+        },
+      }));
+      estimateNow({fee: 400});
+    });
+
+    it('sends the signed operation', async () => {
+      injectOperation.mockResolvedValue('op1');
+      await expect(send('0.0004')).resolves.toBe(operation);
+      expect(injectOperation).toHaveBeenCalledWith('signed-bytes');
+    });
+
+    it.each([
+      ['no answer', new Error('Http request failed')],
+      [
+        'a gateway error',
+        Object.assign(new Error('Bad Gateway'), {status: 502}),
+      ],
+    ])('reports %s from the injection as maybe sent', async (_, error) => {
+      injectOperation.mockRejectedValue(error);
+      await expect(send('0.0004')).rejects.toMatchObject({maybeSent: true});
+    });
+
+    it('reports a node that turned the operation down as not sent', async () => {
+      injectOperation.mockRejectedValue(
+        Object.assign(new Error('counter_in_the_past'), {status: 500}),
+      );
+      await expect(send('0.0004')).resolves.toBeUndefined();
+    });
   });
 });

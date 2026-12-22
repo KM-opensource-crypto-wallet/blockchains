@@ -16,11 +16,17 @@ import {
   VersionedTransaction,
 } from '@solana/web3.js';
 import {
-  createAssociatedTokenAccountInstruction,
+  createAssociatedTokenAccountIdempotentInstruction,
+  createTransferCheckedWithTransferHookInstruction,
   createTransferInstruction,
   getAssociatedTokenAddress,
-  getMint,
+  getExtensionTypes,
+  getNonTransferable,
+  getTransferFeeConfig,
+  unpackMint,
   ACCOUNT_SIZE,
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
 } from '@solana/spl-token';
 
 import {
@@ -137,16 +143,78 @@ const toSwapUnits = (amount, decimals) => {
     : null;
 };
 
+const accountKeysOf = (transaction, tables) => {
+  const keys = transaction.message.getAccountKeys({
+    addressLookupTableAccounts: tables,
+  });
+  return Array.from({length: keys.length}, (_, i) => keys.get(i).toBase58());
+};
+
+// How long the second node may take to read a swap's lookup tables.
+const LOOKUP_TABLE_CHECK_TIMEOUT_MS = 8000;
+
+// The lookup tables of a swap transaction as another configured node reads
+// them (null for a table it does not have), or null when there is no other
+// node or it gives no answer in time.
+const readLookupTablesElsewhere = async (transaction, solanaProvider) => {
+  const otherUrl = [getPremiumRPCUrl('solana'), ...getFreeRPCUrl('solana')]
+    .filter(Boolean)
+    .find(url => url !== solanaProvider.rpcEndpoint);
+  if (!otherUrl) {
+    return null;
+  }
+  const other = new Connection(otherUrl, {
+    fetch: withRpcSessionFetch(customFetchWithTimeout),
+  });
+  let timer;
+  try {
+    const tables = await Promise.race([
+      Promise.all(
+        transaction.message.addressTableLookups.map(
+          async lookup =>
+            (await other.getAddressLookupTable(lookup.accountKey))?.value ??
+            null,
+        ),
+      ),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), LOOKUP_TABLE_CHECK_TIMEOUT_MS);
+      }),
+    ]);
+    return tables;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+// Whether two readings of the same lookup tables disagree: an entry both
+// have holds a different address. Tables only grow, so a node that is behind
+// has fewer entries (or none) and is not counted as disagreeing.
+const lookupTablesDisagree = (tables, otherTables) =>
+  tables.some((table, i) => {
+    const mine = table.state.addresses;
+    const theirs = otherTables[i]?.state?.addresses || [];
+    return theirs.some(
+      (address, index) => index < mine.length && !address.equals(mine[index]),
+    );
+  });
+
 // Every account of a swap transaction, its lookup tables read (the tables
 // the wallet already loaded to build it are reused). A table that cannot be
-// read throws, so the next RPC is tried.
+// read throws, so the next RPC is tried. The swap is checked against these
+// accounts, so with `crossCheck` a second node must read the tables the same
+// way (lookupTablesDisagree); when none answers, the first node's reading is
+// used.
 const getSwapAccountKeys = async (
   transaction,
   solanaProvider,
   loadedTables = [],
+  crossCheck = true,
 ) => {
+  const lookups = transaction.message.addressTableLookups || [];
   const tables = await Promise.all(
-    (transaction.message.addressTableLookups || []).map(async lookup => {
+    lookups.map(async lookup => {
       const loaded = loadedTables.find(table =>
         table.key.equals(lookup.accountKey),
       );
@@ -162,10 +230,17 @@ const getSwapAccountKeys = async (
       return table.value;
     }),
   );
-  const keys = transaction.message.getAccountKeys({
-    addressLookupTableAccounts: tables,
-  });
-  return Array.from({length: keys.length}, (_, i) => keys.get(i).toBase58());
+  const accountKeys = accountKeysOf(transaction, tables);
+  const otherTables =
+    crossCheck && lookups.length
+      ? await readLookupTablesElsewhere(transaction, solanaProvider)
+      : null;
+  if (otherTables && lookupTablesDisagree(tables, otherTables)) {
+    throw new Error(
+      `${SWAP_REFUSED_PREFIX} two nodes read the accounts it uses differently. Try again later.`,
+    );
+  }
+  return accountKeys;
 };
 
 // The transactions of a provider's swap are checked together, each time one
@@ -213,6 +288,8 @@ const decodeInstructionData = data => {
 
 // Builds one leg of a swap and checks it, together with the legs built
 // before it (`checked`, by leg index), before anything else is done with it.
+// `crossCheck`: read its lookup tables on a second node too
+// (getSwapAccountKeys).
 const buildCheckedSwapLeg = async ({
   executables,
   legIndex,
@@ -220,6 +297,7 @@ const buildCheckedSwapLeg = async ({
   fromAddress,
   solanaProvider,
   shown,
+  crossCheck = true,
 }) => {
   const built = await buildSwapVersionedTransaction(
     executables[legIndex],
@@ -232,6 +310,7 @@ const buildCheckedSwapLeg = async ({
       built.transaction,
       solanaProvider,
       built.lookupTables,
+      crossCheck,
     ),
   };
   refuseUnsafeSolanaSwapLegs(
@@ -336,8 +415,6 @@ const buildSwapVersionedTransaction = async (
   throw new Error('Unsupported Solana swap payload');
 };
 
-const COMPUTE_BUDGET_PROGRAM_ID = 'ComputeBudget111111111111111111111111111111';
-
 // Re-send cadence for a broadcast transaction until it lands or its
 // blockhash expires (150 blocks, ~30 s since 200 ms slots went live on
 // 9 Oct 2026). Solana has no mempool: a copy an RPC failed to forward is
@@ -375,33 +452,6 @@ const isAlreadyProcessedError = error =>
 
 const isBlockhashNotFoundMessage = message =>
   /blockhash not found/i.test(message || '');
-
-// Reads the compute budget the provider baked into the transaction so the
-// fee estimate covers the priority fee, not just the base signature fee.
-// Instruction layout: [2, u32 units] = setComputeUnitLimit,
-// [3, u64 microLamports] = setComputeUnitPrice.
-const readComputeBudget = message => {
-  let units = 0;
-  let microLamports = 0;
-  try {
-    const staticKeys = message.staticAccountKeys || [];
-    for (const instruction of message.compiledInstructions || []) {
-      const programId = staticKeys[instruction.programIdIndex];
-      if (programId?.toString() !== COMPUTE_BUDGET_PROGRAM_ID) {
-        continue;
-      }
-      const data = Buffer.from(instruction.data);
-      if (data[0] === 2 && data.length >= 5) {
-        units = data.readUInt32LE(1);
-      } else if (data[0] === 3 && data.length >= 9) {
-        microLamports = Number(data.readBigUInt64LE(1));
-      }
-    }
-  } catch (e) {
-    console.log('Error reading Solana compute budget', e);
-  }
-  return {units, microLamports};
-};
 
 // WalletConnect: a transaction that hands the wallet account, or a token
 // account it controls, to someone else is never signed.
@@ -499,11 +549,13 @@ export const SolanaChain = () => {
         console.log('Error for solana rpc', rpcs[i], 'Errors:', e);
         if (
           isSwapBlockingError(e?.message) ||
-          e?.message?.startsWith(SWAP_REFUSED_PREFIX)
+          e?.message?.startsWith(SWAP_REFUSED_PREFIX) ||
+          e?.userTitle
         ) {
-          // A leg-0 simulation failure or a refused swap is deterministic —
-          // retrying on the next RPC repeats it, and a later RPC's transport
-          // error would replace the message the screen shows.
+          // A leg-0 simulation failure, a refused swap or a refusal written
+          // for the user (userTitle) is deterministic — retrying on the next
+          // RPC repeats it, and a later RPC's transport error would replace
+          // the message the screen shows.
           throw e;
         }
         if (i === rpcs.length - 1) {
@@ -522,6 +574,7 @@ export const SolanaChain = () => {
     transactionMessage,
     solanaProvider,
     needATA,
+    ataSize = ACCOUNT_SIZE,
   ) => {
     const fromAddressPubKey = new PublicKey(fromAddress);
     const {units, gasFee} = await getSimulationUnits(
@@ -536,7 +589,7 @@ export const SolanaChain = () => {
     let rentExemptAmount = 0;
     if (needATA) {
       rentExemptAmount = await solanaProvider.getMinimumBalanceForRentExemption(
-        ACCOUNT_SIZE,
+        ataSize,
       );
     }
     const totalFee = extraFees + resp.value + rentExemptAmount;
@@ -1381,7 +1434,7 @@ export const SolanaChain = () => {
     }) =>
       retryFunc(async solanaProvider => {
         try {
-          const {transactionMessage, needATA} =
+          const {transactionMessage, needATA, ataSize} =
             await prepareTokenTransferMessage({
               toAddress,
               contractAddress,
@@ -1397,6 +1450,7 @@ export const SolanaChain = () => {
             transactionMessage,
             solanaProvider,
             needATA,
+            ataSize,
           );
           return {
             fee: totalFee,
@@ -1663,7 +1717,9 @@ export const SolanaChain = () => {
                   'Stake11111111111111111111111111111111111111112',
             );
 
-            if (stakeInstruction) {
+            // A token's page reads only token transfers (below); staking is
+            // shown on the SOL page.
+            if (stakeInstruction && !contractAddress) {
               const stakeType = stakeInstruction?.parsed?.type;
               const info = stakeInstruction?.parsed?.info || {};
               let amount = '0';
@@ -1716,23 +1772,47 @@ export const SolanaChain = () => {
             const transactionDetails = instructions.find(
               ix => ix?.parsed?.info?.lamports != null,
             )?.parsed?.info;
+            const accountKeys = item?.transaction?.message?.accountKeys || [];
+            // The mint of a token account, from the token balances the node
+            // lists for this transaction.
+            const tokenBalances = [
+              ...(item?.meta?.preTokenBalances || []),
+              ...(item?.meta?.postTokenBalances || []),
+            ];
+            const mintOf = account =>
+              tokenBalances.find(
+                balance =>
+                  account &&
+                  accountKeys[balance?.accountIndex]?.pubkey?.toString() ===
+                    account,
+              )?.mint;
             // SPL token transfers carry no lamports — match the token
-            // instruction the way getTokenTransactions does.
-            const tokenDetails = instructions.find(
-              ix =>
-                (ix?.parsed?.type === 'transferChecked' ||
-                  ix?.parsed?.type === 'transfer') &&
-                (ix?.parsed?.info?.amount != null ||
-                  ix?.parsed?.info?.tokenAmount?.amount != null),
-            )?.parsed?.info;
+            // instruction the way getTokenTransactions does. A token's page
+            // reads only a transfer of its own mint; the SOL page never reads
+            // token amounts.
+            const tokenDetails = contractAddress
+              ? instructions.find(
+                  ix =>
+                    (ix?.parsed?.type === 'transferChecked' ||
+                      ix?.parsed?.type === 'transfer') &&
+                    (ix?.parsed?.info?.amount != null ||
+                      ix?.parsed?.info?.tokenAmount?.amount != null) &&
+                    (ix?.parsed?.info?.mint ||
+                      mintOf(ix?.parsed?.info?.source) ||
+                      mintOf(ix?.parsed?.info?.destination)) ===
+                      contractAddress,
+                )?.parsed?.info
+              : null;
+            if (contractAddress && !tokenDetails) {
+              return {data: null};
+            }
 
-            if (tokenDetails && (contractAddress || !transactionDetails)) {
+            if (tokenDetails) {
               const tokenAmount =
                 tokenDetails?.amount?.toString() ||
                 tokenDetails?.tokenAmount?.amount?.toString();
               // source/destination are token accounts (ATAs); resolve the
               // recipient's wallet address from postTokenBalances.
-              const accountKeys = item?.transaction?.message?.accountKeys || [];
               const destinationOwner = item?.meta?.postTokenBalances?.find(
                 balance =>
                   accountKeys[balance?.accountIndex]?.pubkey?.toString() ===
@@ -2065,6 +2145,10 @@ export const SolanaChain = () => {
               fromAddress: from,
               solanaProvider,
               shown,
+              // Every leg's tables were read on a second node before the
+              // first leg was sent; a refusal after it landed would leave
+              // the route half done.
+              crossCheck: legIndex === 0,
             });
             // The send below skips preflight, so simulate here or an expired
             // route (stale minOut, or a co-signed transaction whose
@@ -2166,13 +2250,26 @@ export const SolanaChain = () => {
           shown,
         });
         for (const {transaction} of legs) {
-          const baseFee = await solanaProvider.getFeeForMessage(
+          // The node's fee already holds the priority fee; without one (a
+          // co-signed transaction keeps its quote-time blockhash), the most
+          // the transaction can cost.
+          const nodeFee = await solanaProvider.getFeeForMessage(
             transaction.message,
           );
-          const {units, microLamports} = readComputeBudget(transaction.message);
-          totalLamports +=
-            (baseFee?.value ?? 5000) +
-            Math.ceil((units * microLamports) / 1000000);
+          if (typeof nodeFee?.value === 'number') {
+            totalLamports += nodeFee.value;
+            continue;
+          }
+          const feeLamports = getSolanaFeeFacts(
+            Buffer.from(transaction.serialize()).toString('base64'),
+            fromAddress,
+          )?.feeLamports;
+          if (feeLamports == null) {
+            throw new Error(
+              'The swap was stopped: its network fee could not be worked out. Try again.',
+            );
+          }
+          totalLamports += Number(feeLamports);
         }
         return {
           fee: parseBalance(totalLamports, 9),
@@ -2213,10 +2310,13 @@ async function getTokenAccount(
   mintAddress,
   walletAddress,
   checkATA,
+  programId = TOKEN_PROGRAM_ID,
 ) {
   const tokenAddress = await getAssociatedTokenAddress(
     mintAddress,
     walletAddress,
+    false,
+    programId,
   );
   if (checkATA) {
     const accountInfo = await solanaProvider.getAccountInfo(tokenAddress);
@@ -2309,7 +2409,78 @@ const getComputePrice = price => {
   });
 };
 
-const prepareTokenTransferMessage = async ({
+// The token programs a mint may belong to.
+const TOKEN_PROGRAM_IDS = [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
+
+// Data length of the extensions the Token-2022 program adds to every new
+// account of a mint, by the mint extension that requires them:
+// TransferFeeConfig (1) → TransferFeeAmount, TransferHook (14) →
+// TransferHookAccount, Pausable (26) → PausableAccount. The associated token
+// account program also adds ImmutableOwner (no data). Each extension has a
+// 4-byte type and length header; they follow the 165-byte account and its
+// 1-byte account type.
+const TOKEN_2022_ACCOUNT_EXTENSION_LENGTHS = {1: 8, 14: 1, 26: 0};
+const EXTENSION_HEADER_LENGTH = 4;
+
+const getToken2022AccountSize = mint =>
+  [
+    0,
+    ...getExtensionTypes(mint.tlvData).map(
+      type => TOKEN_2022_ACCOUNT_EXTENSION_LENGTHS[type],
+    ),
+  ]
+    .filter(length => length !== undefined)
+    .reduce(
+      (size, length) => size + EXTENSION_HEADER_LENGTH + length,
+      ACCOUNT_SIZE + 1,
+    );
+
+// A fee the token takes on every transfer. The send screen does not show
+// it, so such tokens are not sent for now.
+const hasTransferFee = mint => {
+  const feeConfig = getTransferFeeConfig(mint);
+  return [feeConfig?.olderTransferFee, feeConfig?.newerTransferFee].some(
+    fee =>
+      fee &&
+      Number(fee.transferFeeBasisPoints) > 0 &&
+      BigInt(fee.maximumFee) > 0n,
+  );
+};
+
+const tokenNotSent = message =>
+  Object.assign(new Error(message), {userTitle: 'Transaction not sent'});
+
+// The mint as its own token program reads it (classic SPL or Token-2022),
+// refused when a payment of it could not be sent as shown.
+const readTokenMint = async (solanaProvider, mintAddress, decimals) => {
+  const info = await solanaProvider.getAccountInfo(mintAddress);
+  if (!info) {
+    throw new Error('The token was not found on the Solana network.');
+  }
+  const programId = TOKEN_PROGRAM_IDS.find(id => id.equals(info.owner));
+  if (!programId) {
+    throw tokenNotSent(
+      'The token does not belong to a Solana token program, so it cannot be sent.',
+    );
+  }
+  const mint = unpackMint(mintAddress, info, programId);
+  if (mint.decimals !== Number(decimals)) {
+    throw tokenNotSent(
+      `The token has ${mint.decimals} decimals on the network, not ${decimals} as this wallet has it, so it cannot be sent.`,
+    );
+  }
+  if (getNonTransferable(mint)) {
+    throw tokenNotSent('The token cannot be transferred.');
+  }
+  if (hasTransferFee(mint)) {
+    throw tokenNotSent(
+      'The token takes a fee on every transfer, which this wallet cannot show yet, so it cannot be sent here.',
+    );
+  }
+  return {mint, programId};
+};
+
+export const prepareTokenTransferMessage = async ({
   toAddress,
   solanaProvider,
   contractAddress,
@@ -2325,12 +2496,19 @@ const prepareTokenTransferMessage = async ({
     skipValidation: true,
   });
   const recipient = new PublicKey(toAddress);
-  const mint = await getMint(solanaProvider, new PublicKey(contractAddress));
+  const {mint, programId} = await readTokenMint(
+    solanaProvider,
+    new PublicKey(contractAddress),
+    decimals,
+  );
+  const isToken2022 = programId.equals(TOKEN_2022_PROGRAM_ID);
   // Get the token account of the from address, and if it does not exist, create it
   const {tokenAddress: fromTokenAccount} = await getTokenAccount(
     solanaProvider,
     mint.address,
     fromKeypair.publicKey,
+    false,
+    programId,
   );
   // Get the token account of the recipient address, and if it does not exist, create it
   const {tokenAddress: recipientTokenAccount, needATA} = await getTokenAccount(
@@ -2338,29 +2516,49 @@ const prepareTokenTransferMessage = async ({
     mint.address,
     recipient,
     true,
+    programId,
   );
   const finalAmount = convertToSmallAmount(amount, decimals);
-  const instructions = [
-    createTransferInstruction(
-      fromTokenAccount,
-      recipientTokenAccount,
-      fromKeypair.publicKey,
-      BigInt(finalAmount),
-    ),
-  ];
+  const instructions = [];
   if (needATA) {
-    instructions.unshift(
-      createAssociatedTokenAccountInstruction(
+    instructions.push(
+      createAssociatedTokenAccountIdempotentInstruction(
         fromKeypair.publicKey, // payer
         recipientTokenAccount,
         recipient,
         mint.address,
+        programId,
       ),
     );
   }
+  // Right before the transfer: a Token-2022 account that requires a memo on
+  // incoming transfers reads it from the instruction before the transfer.
   if (isValidStringWithValue(memo)) {
     instructions.push(getMemo(fromKeypair.publicKey, memo));
   }
+  // Token-2022 transfers are checked transfers with the accounts of the
+  // mint's transfer hook, when it has one.
+  instructions.push(
+    isToken2022
+      ? await createTransferCheckedWithTransferHookInstruction(
+          solanaProvider,
+          fromTokenAccount,
+          mint.address,
+          recipientTokenAccount,
+          fromKeypair.publicKey,
+          BigInt(finalAmount),
+          mint.decimals,
+          [],
+          undefined,
+          programId,
+        )
+      : createTransferInstruction(
+          fromTokenAccount,
+          recipientTokenAccount,
+          fromKeypair.publicKey,
+          BigInt(finalAmount),
+        ),
+  );
   if (estimateGas) {
     instructions.push(getComputeUnit(estimateGas));
   }
@@ -2373,7 +2571,9 @@ const prepareTokenTransferMessage = async ({
     recentBlockhash: recentBlockHash.blockhash,
     instructions,
   });
-  return {transactionMessage, needATA};
+  // Size of the recipient's new token account, for its rent.
+  const ataSize = isToken2022 ? getToken2022AccountSize(mint) : ACCOUNT_SIZE;
+  return {transactionMessage, needATA, ataSize};
 };
 
 const prepareTransferMessage = async ({

@@ -47,10 +47,16 @@ import {
   refuseSwapOutflows,
   refuseUnsafeEvmSwap,
   requirePermit2,
+  SWAP_REFUSED_PREFIX,
 } from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
 import {parseEvmSimulation} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import axios from 'axios';
 import {ErrorDecoder} from 'ethers-decode-error';
+import {
+  isMaybeSent,
+  markMaybeSent,
+  notSentError,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   BATCH_MAX_CALLS,
   toEthersTransactionRequest,
@@ -123,6 +129,27 @@ function isApproveRevertError(err) {
     err?.message ??
     '';
   return /execution reverted|always failing transaction/i.test(msg);
+}
+
+const APPROVAL_WOULD_FAIL_MESSAGE =
+  'This approval would fail on the network, so it was not prepared. Check the token and try again.';
+// Fixed gas used when the node cannot estimate an approval.
+const APPROVAL_FALLBACK_GAS = 60000n;
+
+// Gas for an approval estimate. A token that must first be reset to zero
+// reverts here by design, and a lost answer says nothing about the call:
+// both get the fixed amount. Any other revert means the approval would fail
+// on chain and burn its fee, so no fee is quoted for it.
+async function estimateApprovalGas(estimate, {needsReset} = {}) {
+  try {
+    return await estimate();
+  } catch (error) {
+    if (needsReset || !isApproveRevertError(error)) {
+      return APPROVAL_FALLBACK_GAS;
+    }
+    console.warn('Approval estimate reverted', error?.shortMessage);
+    throw new Error(APPROVAL_WOULD_FAIL_MESSAGE);
+  }
 }
 
 // Some tokens (e.g. mainnet USDT) revert approve(spender, amount) when the
@@ -299,6 +326,112 @@ const DEFAULT_WAIT_MS = 60000;
 // Poll step when a caller passes a non-positive interval.
 const DEFAULT_WAIT_INTERVAL_MS = 5000;
 
+// ethers codes for a request whose answer was lost (timeout, HTTP error,
+// connection dropped): the node may still have taken the transaction.
+const BROADCAST_TRANSPORT_ERROR_CODES = new Set([
+  'TIMEOUT',
+  'SERVER_ERROR',
+  'NETWORK_ERROR',
+]);
+// A node turned the signed transaction itself down: every node judges the
+// same bytes the same way, so it was not sent, whatever another node did.
+// "Nonce too low" is not one of them: it is also what a node says once this
+// very transaction, taken by a node whose answer was lost, is in a block.
+const BROADCAST_REFUSAL_CODES = new Set([
+  'INSUFFICIENT_FUNDS',
+  'REPLACEMENT_UNDERPRICED',
+]);
+const BROADCAST_REFUSAL_RE =
+  /insufficient funds|underpriced|less than block base fee|intrinsic gas too low|tip higher than fee cap|higher than max fee per gas|exceeds block gas limit|invalid sender|invalid chain id/;
+const isBroadcastRefusal = (error, message) =>
+  BROADCAST_REFUSAL_CODES.has(error?.code) ||
+  BROADCAST_REFUSAL_RE.test(message);
+// Whether a node may have taken the transaction although its answer was lost:
+// a timeout, a dropped connection, no answer or a 5xx. A rate limit (429) or
+// any other 4xx means the node did not process the request.
+const BROADCAST_RATE_LIMIT_RE = /\b429\b|too many requests|rate limit/;
+const mayHaveTakenBroadcast = (error, message) => {
+  // ethers puts the HTTP answer of a failed request on `response`.
+  const status = error?.response?.statusCode ?? error?.status;
+  if (
+    (typeof status === 'number' && status < 500) ||
+    BROADCAST_RATE_LIMIT_RE.test(
+      (error?.shortMessage ?? error?.message ?? '').toLowerCase(),
+    )
+  ) {
+    return false;
+  }
+  return (
+    message.includes('missing response for request') ||
+    BROADCAST_TRANSPORT_ERROR_CODES.has(error?.code)
+  );
+};
+
+const INVALID_RECEIVER_MESSAGE =
+  'The receiving address is missing or not valid. Nothing was sent.';
+const SEND_BALANCE_SHORT_MESSAGE =
+  'Your balance no longer covers this amount and the network fee. Nothing was sent. Check the amount and try again.';
+const TOKEN_DECIMALS_CHANGED_MESSAGE =
+  'This token now reports different decimals from the ones the wallet shows, so the amount cannot be sent as shown. Nothing was sent.';
+const NETWORK_FEE_UP_MESSAGE =
+  'The network fee went up. Check the new fee and try again.';
+
+// What a Speed up / Cancel quote signs: its gas limit and fee caps, as text.
+const toQuotedFields = tx => {
+  const quoted = {gasLimit: tx.gasLimit.toString()};
+  for (const key of ['maxFeePerGas', 'maxPriorityFeePerGas', 'gasPrice']) {
+    if (tx[key] != null) {
+      quoted[key] = tx[key].toString();
+    }
+  }
+  return quoted;
+};
+
+// These chains count the cost of posting to L1 as gas, so their estimate moves
+// from block to block. A quote leaves room for that.
+const L1_COST_IN_GAS_CHAINS = new Set(['arbitrum', 'robinhood', 'zksync']);
+const withQuoteMargin = (gasLimit, chain_name) =>
+  L1_COST_IN_GAS_CHAINS.has(chain_name)
+    ? (BigInt(gasLimit) * 110n) / 100n
+    : gasLimit;
+
+// The fee shown before a Speed up or Cancel is the most it may cost. The
+// replacement is built again when it is signed; when it now needs more gas
+// than shown, or a fee cap (`neededFeeCap`) above the one shown, nothing is
+// signed. Otherwise the shown limit and cap are signed (the tip may follow
+// the rebuilt one, never above the cap). The rebuilt cap itself is no reason
+// to refuse: it follows the base fee, so it is higher about every second
+// block. Without a quote the rebuilt transaction is signed, as before.
+const signWithinQuote = ({tx, neededFeeCap}, quoted) => {
+  if (!quoted) {
+    return tx;
+  }
+  const capField = tx.maxFeePerGas != null ? 'maxFeePerGas' : 'gasPrice';
+  if (
+    quoted.gasLimit == null ||
+    quoted[capField] == null ||
+    BigInt(tx.gasLimit) > BigInt(quoted.gasLimit) ||
+    neededFeeCap > BigInt(quoted[capField])
+  ) {
+    throw notSentError(NETWORK_FEE_UP_MESSAGE);
+  }
+  const signed = {
+    ...tx,
+    gasLimit: BigInt(quoted.gasLimit),
+    [capField]: BigInt(quoted[capField]),
+  };
+  if (capField === 'maxFeePerGas') {
+    const tips = [
+      BigInt(tx.maxPriorityFeePerGas ?? 0),
+      BigInt(quoted.maxPriorityFeePerGas ?? 0),
+    ];
+    const tip = tips[0] > tips[1] ? tips[0] : tips[1];
+    signed.maxPriorityFeePerGas =
+      tip > signed.maxFeePerGas ? signed.maxFeePerGas : tip;
+  }
+  return signed;
+};
+
 // RPC URLs (per chain) that answered eth_simulateV1 with "method not
 // available": skipped for the rest of the session.
 const SIMULATE_UNSUPPORTED_URLS = new Set();
@@ -307,6 +440,27 @@ const SIMULATE_UNSUPPORTED_URLS = new Set();
 const SWAP_SIMULATION_TIMEOUT_MS = 8000;
 const SIMULATE_UNSUPPORTED_MESSAGE =
   /not (available|supported|found)|does not exist|method .*not/i;
+
+// The gas and fee fields of a transaction a simulation can be given, so the
+// run sees the gas left and gas price the signed transaction will have.
+const SIMULATED_CALL_FIELDS = [
+  'gas',
+  'gasPrice',
+  'maxFeePerGas',
+  'maxPriorityFeePerGas',
+];
+
+// Those fields of a call or a built transaction (its gasLimit as `gas`), as
+// quantities.
+const simulatedCallFieldsOf = tx =>
+  Object.fromEntries(
+    SIMULATED_CALL_FIELDS.map(field => [
+      field,
+      field === 'gas' ? tx?.gas ?? tx?.gasLimit : tx?.[field],
+    ])
+      .filter(([, value]) => value !== undefined && value !== null)
+      .map(([field, value]) => [field, ethers.toQuantity(BigInt(value))]),
+  );
 
 const isSimulateUnsupported = e => {
   const rpcError = e?.error ?? e?.info?.error;
@@ -575,7 +729,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     if (isEip1559NotSupported(chain_name)) {
       const originalPrice =
         original?.gasPrice != null ? bump(original.gasPrice) : 0n;
-      return {gasPrice: maxBn(BigInt(market.gasPrice), originalPrice)};
+      const gasPrice = maxBn(BigInt(market.gasPrice), originalPrice);
+      return {gasPrice, neededFeeCap: gasPrice};
     }
 
     // A legacy original on a 1559 chain has gasPrice acting as both fields.
@@ -603,13 +758,59 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       // Keep the same base-fee headroom the market cap had above its tip.
       maxFeePerGas = maxPriorityFeePerGas + (marketMax - marketTip);
     }
+    // The least the cap can be: enough to replace the original and to pay the
+    // highest base fee the next block can have (12.5 % up). Without a known
+    // base fee it is the cap itself.
+    const baseFee = BigInt(market.baseFeePerGas ?? 0);
+    const nextBlockCap = (baseFee * 1125n) / 1000n + maxPriorityFeePerGas;
+    const neededFeeCap =
+      baseFee > 0n && nextBlockCap < maxFeePerGas
+        ? maxBn(originalMax, nextBlockCap)
+        : maxFeePerGas;
     return {
+      neededFeeCap,
       maxFeePerGas,
       maxPriorityFeePerGas: validatePriorityFee(
         maxPriorityFeePerGas,
         maxFeePerGas,
       ),
     };
+  };
+
+  // The transaction that replaces a pending one at the same nonce: a Speed up
+  // sends the same payment again, a Cancel sends nothing to the wallet
+  // itself. The fee shown before a Speed up or Cancel and the transaction
+  // then signed both come from here, so the user sees the cap that is signed.
+  // `neededFeeCap` is the least fee cap that still does the job.
+  const buildReplacementTransaction = async ({
+    evmProvider,
+    from,
+    to,
+    value,
+    data,
+    nonce,
+    feesType,
+    pendingTxHash,
+    isCancelTransaction,
+  }) => {
+    const call = isCancelTransaction
+      ? {from, to: from, data: '0x'}
+      : {from, to, data, value};
+    const gasLimit = await evmProvider.estimateGas(call);
+    const fees = await getReplacementFees({
+      evmProvider,
+      feesType,
+      pendingTxHash,
+    });
+    const builtTx = {...call, gasLimit, nonce};
+    if (isEip1559NotSupported(chain_name)) {
+      builtTx.gasPrice = fees.gasPrice;
+    } else {
+      builtTx.type = 2;
+      builtTx.maxFeePerGas = fees.maxFeePerGas;
+      builtTx.maxPriorityFeePerGas = fees.maxPriorityFeePerGas;
+    }
+    return {tx: builtTx, neededFeeCap: fees.neededFeeCap};
   };
 
   const parseTransaction = input => {
@@ -917,6 +1118,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       let maybeSubmitted = false;
       let nonceTooLow = false;
       let firstError = null;
+      let refusal = null;
       for (const item of allResp) {
         const value = item?.value;
         if (value?.resp?.hash && !response) {
@@ -931,7 +1133,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           // The node explicitly recognized these exact signed bytes, so
           // canonicalHash is the tx's only possible hash.
           submitted = true;
-        } else if (message.includes('missing response for request')) {
+        } else if (mayHaveTakenBroadcast(value?.error, message)) {
           // Transport timeout after the request went out — the tx may or
           // may not have reached the node; require visibility below.
           maybeSubmitted = true;
@@ -941,14 +1143,29 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         if (value?.error && !firstError) {
           firstError = value.error;
         }
+        if (
+          value?.error &&
+          !refusal &&
+          isBroadcastRefusal(value.error, message)
+        ) {
+          refusal = value.error;
+        }
       }
-      return {response, submitted, maybeSubmitted, nonceTooLow, firstError};
+      return {
+        response,
+        submitted,
+        maybeSubmitted,
+        nonceTooLow,
+        firstError,
+        refusal,
+      };
     };
 
     let submitted = false;
     let maybeSubmitted = false;
     let nonceTooLow = false;
     let firstError = null;
+    let refusal = null;
 
     // Phase 1: Try premium RPCs first (skipped when customRpcUrl is set)
     if (!customRpcUrl && premiumRpcUrl) {
@@ -956,7 +1173,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       if (premium.response) {
         return premium.response;
       }
-      ({submitted, maybeSubmitted, nonceTooLow, firstError} = premium);
+      ({submitted, maybeSubmitted, nonceTooLow, firstError, refusal} = premium);
       // All premium RPCs failed — fall through to free RPCs
     }
 
@@ -970,6 +1187,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     maybeSubmitted = maybeSubmitted || fallback.maybeSubmitted;
     nonceTooLow = nonceTooLow || fallback.nonceTooLow;
     firstError = firstError || fallback.firstError;
+    refusal = refusal || fallback.refusal;
 
     if (submitted || maybeSubmitted || nonceTooLow) {
       // Neither 'nonce too low' nor a transport timeout proves submission —
@@ -993,7 +1211,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         '[EVM] All RPC endpoints failed, throwing error:',
         firstError.message,
       );
-      throw firstError;
+      // A request whose answer was lost may have reached its node, and that
+      // node may still get it mined, whatever another node said: the payment
+      // may be on its way. Otherwise a node's refusal is the answer.
+      if (refusal && !maybeSubmitted) {
+        throw refusal;
+      }
+      throw maybeSubmitted ? markMaybeSent(firstError) : firstError;
     }
   };
 
@@ -1044,6 +1268,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     erc20TokenContract,
     additionalL1FeePercentage = 0,
     nonce,
+    data,
   }) => {
     const tx = new Transaction();
     let transaction;
@@ -1068,8 +1293,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     if (!erc20TokenContract) {
       tx.value = amount;
     }
-    if (transaction?.data) {
-      tx.data = transaction?.data;
+    // `data`: the call data of a transaction built elsewhere (a Speed up).
+    if (transaction?.data || data) {
+      tx.data = transaction?.data || data;
     }
     // The sequencer charges the L1 data fee on the *signed* tx bytes, so
     // estimate on a serialization that carries a signature-sized placeholder.
@@ -1183,17 +1409,23 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // eth_simulateV1 of `calls` from `from` over the chain's RPC list. Null
   // when no node of the chain has the method, throws when nodes failed for
   // other reasons (rate limit, timeout, an answer without calls), never shows
-  // a toast.
-  const simulateCalls = async ({from, calls}) => {
-    const params = [
+  // a toast. With `likeLatestBlock`, each node first runs the calls in a
+  // block with its latest block's base fee and prevRandao, and with the gas
+  // and fee fields the calls carry (SIMULATED_CALL_FIELDS), so a contract
+  // cannot tell the run from the real transaction by those; a node that
+  // refuses that run gets the plain one.
+  const simulateCalls = async ({from, calls, likeLatestBlock = false}) => {
+    const paramsWith = blockOverrides => [
       {
         blockStateCalls: [
           {
+            ...(blockOverrides ? {blockOverrides} : {}),
             calls: calls.map(call => ({
               from,
               to: call.to,
               data: call.data,
               value: call.value,
+              ...(blockOverrides ? simulatedCallFieldsOf(call) : {}),
             })),
           },
         ],
@@ -1202,6 +1434,32 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       },
       'latest',
     ];
+    // One block, with a result for every call sent.
+    const isFullAnswer = answer =>
+      Array.isArray(answer) &&
+      answer.length === 1 &&
+      Array.isArray(answer[0]?.calls) &&
+      answer[0].calls.length === calls.length;
+    const runLikeLatestBlock = async provider => {
+      try {
+        const block = await provider.send('eth_getBlockByNumber', [
+          'latest',
+          false,
+        ]);
+        const answer = await provider.send(
+          'eth_simulateV1',
+          paramsWith({
+            ...(block?.baseFeePerGas
+              ? {baseFeePerGas: block.baseFeePerGas}
+              : {}),
+            ...(block?.mixHash ? {prevRandao: block.mixHash} : {}),
+          }),
+        );
+        return isFullAnswer(answer) ? answer : null;
+      } catch (e) {
+        return null;
+      }
+    };
     let lastError = null;
     for (const url of allRpcUrls) {
       const key = `${chain_name}|${url}`;
@@ -1209,17 +1467,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         continue;
       }
       try {
-        const answer = await createRpcProvider(url).send(
-          'eth_simulateV1',
-          params,
-        );
-        // One block, with a result for every call sent.
-        if (
-          Array.isArray(answer) &&
-          answer.length === 1 &&
-          Array.isArray(answer[0]?.calls) &&
-          answer[0].calls.length === calls.length
-        ) {
+        const provider = createRpcProvider(url);
+        const likeBlock = likeLatestBlock
+          ? await runLikeLatestBlock(provider)
+          : null;
+        if (likeBlock) {
+          return likeBlock;
+        }
+        const answer = await provider.send('eth_simulateV1', paramsWith(null));
+        if (isFullAnswer(answer)) {
           return answer;
         }
         lastError = new Error('eth_simulateV1 answer without calls');
@@ -1238,9 +1494,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   };
 
   // What a provider's swap would move, from the same simulation, for the
-  // wallet's account. Null when no node can run it, the nodes fail or do not
-  // answer within 8 s: the call checks still apply.
-  const simulateSwap = async ({from, swapData}) => {
+  // wallet's account, run like the transaction `tx` that will be signed (its
+  // gas limit and fees, in a block like the latest). Null when no node can
+  // run it, the nodes fail or do not answer within 8 s: the call checks
+  // still apply.
+  const simulateSwap = async ({from, swapData, tx}) => {
     let timer;
     try {
       const answer = await Promise.race([
@@ -1251,8 +1509,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               to: swapData.to,
               data: swapData.data,
               value: ethers.toQuantity(BigInt(swapData.value || 0)),
+              ...simulatedCallFieldsOf(tx),
             },
           ],
+          likeLatestBlock: true,
         }),
         new Promise(resolve => {
           timer = setTimeout(() => resolve(null), SWAP_SIMULATION_TIMEOUT_MS);
@@ -1565,34 +1825,61 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         throw e;
       }
     },
+    // The most the Speed up or Cancel can cost: the gas limit times the fee
+    // cap of the very transaction cancelTransaction / accelerateTransaction
+    // sign.
     getEstimateFeeForPendingTransaction: async ({
       fromAddress,
       toAddress,
       value,
       feesType,
       data,
+      nonce,
+      pendingTxHash,
       isCancelTransaction,
       additionalL1FeePercentage,
     }) =>
       retryFunc(async evmProvider => {
         try {
-          const payload = {
-            from: fromAddress,
-            to: isCancelTransaction ? fromAddress : toAddress,
-            value: value,
-            data: data,
-          };
-          const estimateGas = await evmProvider.estimateGas(payload);
-          return await calculateTotalFees({
-            estimateGas,
+          const {tx: builtTx} = await buildReplacementTransaction({
             evmProvider,
-            fromAddress,
-            toAddress,
+            from: fromAddress,
+            to: toAddress,
             value,
+            data,
+            nonce,
             feesType,
-            twiceFee: true,
-            additionalL1FeePercentage,
+            pendingTxHash,
+            isCancelTransaction: !!isCancelTransaction,
           });
+          const tx = {
+            ...builtTx,
+            gasLimit: withQuoteMargin(builtTx.gasLimit, chain_name),
+          };
+          const gasPrice = BigInt(tx.maxFeePerGas ?? tx.gasPrice);
+          const maxFee = BigInt(tx.gasLimit) * gasPrice;
+          // A rollup also charges the L1 data fee, which the signed fields
+          // do not cap: it is added to what is shown, never to what is signed.
+          const l1Fee = isLayer2Chain(chain_name)
+            ? await getL1Fee({
+                to: tx.to,
+                amount: tx.value ?? 0n,
+                data: tx.data,
+                estimateGas: tx.gasLimit,
+                gasFee: gasPrice,
+                maxPriorityFeePerGas: tx.maxPriorityFeePerGas ?? gasPrice,
+                evmProvider,
+                additionalL1FeePercentage,
+                nonce: tx.nonce,
+              })
+            : 0n;
+          return {
+            fee: parseBalance((maxFee + l1Fee).toString(), 18),
+            estimateGas: tx.gasLimit,
+            gasFee: gasPrice,
+            // Signed as the most this replacement may cost.
+            quoted: toQuotedFields(tx),
+          };
         } catch (e) {
           const {reason} = await errorDecoder.decode(e);
           console.error('Error in getEstimateFeeForPendingTransaction', reason);
@@ -1731,6 +2018,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             console.warn('Could not fetch block info', e);
           }
         }
+        const blockNumber = tx.blockNumber
+          ? parseInt(String(tx.blockNumber), 10)
+          : null;
+        const status =
+          receipt === null
+            ? 'PENDING'
+            : receipt.status === 1
+            ? 'SUCCESS'
+            : 'FAILED';
         const batchContractAddress =
           BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
         const toAddr = tx.to?.toLowerCase();
@@ -1741,12 +2037,19 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           (toAddr === fromAddr && tx.data?.startsWith(BATCH_EXECUTE_SELECTOR));
         // For ERC20/BEP20 token transfers the native `value` is 0 and the real
         // amount + recipient live in the `transfer(address,uint256)` calldata.
+        // A token's page reads only a transfer call to that token's own
+        // contract; a coin's page reads only the coin amount. Anything else (a
+        // stake, a claim, another token) is not a transfer of the coin shown:
+        // only how it ended is returned, never an amount or a receiver.
         const selector =
           typeof tx.data === 'string' && tx.data.length >= 10
             ? tx.data.slice(0, 10).toLowerCase()
             : '';
         const erc20Transfer =
-          !isBatchTx && selector === '0xa9059cbb'
+          contractAddress &&
+          !isBatchTx &&
+          selector === TRANSFER_SELECTOR &&
+          toAddr === contractAddress.toLowerCase()
             ? parseTransaction(tx.data)
             : null;
         // For a token batch, the per-token amount + recipient live inside the
@@ -1755,12 +2058,28 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           isBatchTx && contractAddress
             ? decodeBatchTokenTransfer(tx.data, contractAddress)
             : null;
-        const txAmount = isBatchTx
-          ? batchTokenTransfer
-            ? batchTokenTransfer.amount
-            : decodeBatchTotalAmount(tx.data)
-          : erc20Transfer?.value != null
+        if (
+          contractAddress &&
+          !batchTokenTransfer &&
+          erc20Transfer?.value == null
+        ) {
+          return {
+            data: {
+              isStatusOnly: true,
+              link: tx.hash,
+              status,
+              blockNumber,
+              blockTimestamp,
+              confirmations,
+            },
+          };
+        }
+        const txAmount = batchTokenTransfer
+          ? batchTokenTransfer.amount
+          : erc20Transfer
           ? erc20Transfer.value
+          : isBatchTx
+          ? decodeBatchTotalAmount(tx.data)
           : tx.value.toString();
         return {
           data: {
@@ -1769,9 +2088,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             to: erc20Transfer?.toAddress || batchTokenTransfer?.to || tx.to,
             url: getExplorerTxUrl(chain_name, txHash),
             amount: txAmount,
-            blockNumber: tx.blockNumber
-              ? parseInt(String(tx.blockNumber), 10)
-              : null,
+            blockNumber,
             blockTimestamp,
             confirmations,
             input: tx.data,
@@ -1779,12 +2096,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             gasUsed: receipt?.gasUsed
               ? `0x${receipt.gasUsed.toString(16)}`
               : null,
-            status:
-              receipt === null
-                ? 'PENDING'
-                : receipt.status === 1
-                ? 'SUCCESS'
-                : 'FAILED',
+            status,
           },
         };
       } catch (e) {
@@ -2192,8 +2504,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       isMax,
       nonce,
     }) => {
+      // Without a valid receiver the transaction would create a contract
+      // with the amount in it.
+      if (typeof to !== 'string' || !ethers.isAddress(to)) {
+        throw notSentError(INVALID_RECEIVER_MESSAGE);
+      }
       try {
-        const tx = await retryFunc(async evmProvider => {
+        const {builtTx: tx, isShort} = await retryFunc(async evmProvider => {
           let finalEstimateGas = estimateGas;
 
           if (typeof finalEstimateGas !== 'bigint') {
@@ -2219,7 +2536,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           const feeBN = new BigNumber(estimateFee);
           const totalAmount = new BigNumber(finalAmount).plus(feeBN);
           const balanceBN = new BigNumber(balanceEther);
-          if (balanceBN.lt(totalAmount)) {
+          // Only Max follows the balance. Any other amount is signed as the
+          // user confirmed it, or not at all.
+          const isShortBalance = balanceBN.lt(totalAmount);
+          if (isShortBalance && isMax) {
             finalAmount = balanceBN.minus(feeBN).toString();
           }
           const builtTx = {
@@ -2245,11 +2565,17 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             delete builtTx.maxFeePerGas;
             builtTx.gasPrice = finalGasPrice;
           }
-          return builtTx;
+          return {builtTx, isShort: isShortBalance && !isMax};
         });
+        if (isShort) {
+          throw notSentError(SEND_BALANCE_SHORT_MESSAGE);
+        }
         return await createSendTransaction(new ethers.Wallet(privateKey), tx);
       } catch (e) {
         console.error('Error in send ether transaction', e);
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
         const {reason} = await errorDecoder.decode(e);
         throw new Error(reason);
       }
@@ -2261,37 +2587,27 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       privateKey,
       feesType,
       pendingTxHash,
+      quoted,
     }) => {
       try {
-        const tx = await retryFunc(async evmProvider => {
-          const finalEstimateGas = await evmProvider.estimateGas({
-            from: from,
-            to: from,
-            data: '0x',
-          });
-          const fees = await getReplacementFees({
+        const replacement = await retryFunc(evmProvider =>
+          buildReplacementTransaction({
             evmProvider,
+            from,
+            nonce,
             feesType,
             pendingTxHash,
-          });
-          const builtTx = {
-            from: from,
-            to: from,
-            data: '0x',
-            gasLimit: finalEstimateGas,
-            nonce: nonce,
-          };
-          if (isEip1559NotSupported(chain_name)) {
-            builtTx.gasPrice = fees.gasPrice;
-          } else {
-            builtTx.type = 2;
-            builtTx.maxFeePerGas = fees.maxFeePerGas;
-            builtTx.maxPriorityFeePerGas = fees.maxPriorityFeePerGas;
-          }
-          return builtTx;
-        });
-        return await createSendTransaction(new ethers.Wallet(privateKey), tx);
+            isCancelTransaction: true,
+          }),
+        );
+        return await createSendTransaction(
+          new ethers.Wallet(privateKey),
+          signWithinQuote(replacement, quoted),
+        );
       } catch (e) {
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
         const {reason} = await errorDecoder.decode(e);
         console.error('Error in cancel ether transaction', reason);
         throw new Error(reason);
@@ -2306,39 +2622,30 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       feesType,
       data,
       pendingTxHash,
+      quoted,
     }) => {
       try {
-        const tx = await retryFunc(async evmProvider => {
-          const finalEstimateGas = await evmProvider.estimateGas({
-            from: from,
-            to: to,
-            data: data,
-            value: value,
-          });
-          const fees = await getReplacementFees({
+        const replacement = await retryFunc(evmProvider =>
+          buildReplacementTransaction({
             evmProvider,
+            from,
+            to,
+            value,
+            data,
+            nonce,
             feesType,
             pendingTxHash,
-          });
-          const builtTx = {
-            from: from,
-            to: to,
-            data: data,
-            value: value,
-            gasLimit: finalEstimateGas,
-            nonce: nonce,
-          };
-          if (isEip1559NotSupported(chain_name)) {
-            builtTx.gasPrice = fees.gasPrice;
-          } else {
-            builtTx.type = 2;
-            builtTx.maxFeePerGas = fees.maxFeePerGas;
-            builtTx.maxPriorityFeePerGas = fees.maxPriorityFeePerGas;
-          }
-          return builtTx;
-        });
-        return await createSendTransaction(new ethers.Wallet(privateKey), tx);
+            isCancelTransaction: false,
+          }),
+        );
+        return await createSendTransaction(
+          new ethers.Wallet(privateKey),
+          signWithinQuote(replacement, quoted),
+        );
       } catch (e) {
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
         const {reason} = await errorDecoder.decode(e);
         console.error(
           'Error in accelerate ether Transaction  transaction',
@@ -2416,6 +2723,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return await createSendTransaction(new ethers.Wallet(privateKey), tx);
       } catch (e) {
         console.error('Error in send ether batch transaction', e);
+        // A refusal written for the user, or a batch that may have been
+        // sent, keeps its meaning.
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
         const batchError = describeBatchExecuteError(e);
         if (batchError) {
           throw new Error(batchError);
@@ -2431,11 +2743,30 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       estimateGas,
       gasFee,
       contractAddress,
+      decimal,
       feesType,
       maxPriorityFeePerGas,
       nonce,
     }) => {
       try {
+        // The amount is scaled by the decimals the wallet shows the token
+        // with. A contract that now reports others would make the same
+        // number mean a different amount, so the send stops.
+        const decimals = Number(decimal);
+        const onChainDecimals = await retryFunc(async evmProvider =>
+          new ethers.Contract(
+            contractAddress,
+            localErc20ABI,
+            evmProvider,
+          ).decimals(),
+        );
+        if (
+          !Number.isInteger(decimals) ||
+          decimals < 0 ||
+          BigInt(decimals) !== BigInt(onChainDecimals)
+        ) {
+          throw notSentError(TOKEN_DECIMALS_CHANGED_MESSAGE);
+        }
         const tx = await retryFunc(async evmProvider => {
           const walletSigner = new ethers.Wallet(privateKey).connect(
             evmProvider,
@@ -2445,7 +2776,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             localErc20ABI,
             walletSigner,
           );
-          const decimals = await contract.decimals();
           let finalEstimateGas = estimateGas;
           const value = convertToSmallAmount(amount, decimals);
           if (typeof finalEstimateGas !== 'bigint') {
@@ -2477,16 +2807,18 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             options.gasPrice = finalGasPrice;
           }
 
-          const value2 = convertToSmallAmount(amount, decimals);
           return await contract.transfer.populateTransaction(
             to,
-            value2,
+            value,
             options,
           );
         });
         return await createSendTransaction(new ethers.Wallet(privateKey), tx);
       } catch (e) {
         console.error('Error in send ether token transaction', e);
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
         const {reason} = await errorDecoder.decode(e);
         throw new Error(reason);
       }
@@ -3080,7 +3412,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       feesType,
     }) => {
       const tx = await retryFunc(async evmProvider => {
-        const finalEstimateGas = (BigInt(estimateGas) * 110n) / 100n;
+        // getEstimateFeeForStakingRewards already added the 10 % margin: the
+        // fee shown is for this limit.
+        const finalEstimateGas = BigInt(estimateGas);
 
         let finalGasPrice = gasFee;
         let finalMaxPriorityFeePerGas = maxPriorityFeePerGas;
@@ -3354,16 +3688,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           erc20Abi,
           evmProvider,
         );
-        let estimateGas;
-        try {
-          estimateGas = await tokenContract.approve.estimateGas(
-            spenderAddress,
-            amountInWei,
-            {from},
-          );
-        } catch (error) {
-          estimateGas = 60000n;
-        }
+        let estimateGas = await estimateApprovalGas(
+          () =>
+            tokenContract.approve.estimateGas(spenderAddress, amountInWei, {
+              from,
+            }),
+          {needsReset},
+        );
 
         if (allowance > 0n && allowance < amountInWei) {
           estimateGas += 20000n;
@@ -3441,14 +3772,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       // Outside the try: the error decoder below would rewrite the reason.
       if (swapData) {
         refuseUnsafeEvmSwap({swapData, from, amount, contractAddress, decimal});
-        // Only at signing: before the approval a token swap cannot run, and
-        // the fee estimate is polled.
-        refuseSwapOutflows({
-          result: await simulateSwap({from, swapData}),
-          amount,
-          contractAddress,
-          decimal,
-        });
       }
       try {
         const tx = await retryFunc(async evmProvider => {
@@ -3529,12 +3852,32 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           }
           return builtTx;
         });
+        if (swapData) {
+          // Only at signing: before the approval a token swap cannot run, and
+          // the fee estimate is polled. Run with the gas limit and fees of
+          // the transaction about to be signed.
+          refuseSwapOutflows({
+            result: await simulateSwap({from, swapData, tx}),
+            amount,
+            contractAddress,
+            decimal,
+          });
+        }
         return await createSendTransaction(new ethers.Wallet(privateKey), tx);
       } catch (e) {
         console.error('Error in swap transaction', e);
-        if (isSwapBlockingError(e?.message)) {
+        // A refusal written for the user, or a swap that may have been sent,
+        // keeps its meaning.
+        if (e?.userTitle || isMaybeSent(e)) {
+          throw e;
+        }
+        if (
+          isSwapBlockingError(e?.message) ||
+          e?.message?.startsWith(SWAP_REFUSED_PREFIX)
+        ) {
           // ethers-decode-error would rewrite this message and sendFunds
-          // matches on it verbatim to route the user back to Exchange.
+          // matches on it verbatim to route the user back to Exchange; a
+          // refusal is shown as it is.
           throw e;
         }
         const {reason} = await errorDecoder.decode(e);
@@ -3602,18 +3945,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           PERMIT2_ABI,
           evmProvider,
         );
-        let estimateGas;
-        try {
-          estimateGas = await permit2Contract.approve.estimateGas(
+        let estimateGas = await estimateApprovalGas(() =>
+          permit2Contract.approve.estimateGas(
             contractAddress,
             swapTo,
             amountInWei,
             BigInt(Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60), // 30 days
             {from},
-          );
-        } catch (error) {
-          estimateGas = 60000n;
-        }
+          ),
+        );
 
         if (permit2Amount > 0n && permit2Amount < amountInWei) {
           estimateGas += 20000n;

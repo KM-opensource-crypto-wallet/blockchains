@@ -11,31 +11,63 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
+  alreadySentError,
+  markMaybeSent,
+  notSentError,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
   parseXrpDestinationTag,
   XRP_TAG_ERROR,
 } from 'dok-wallet-blockchain-networks/helper/xrpTag';
 import {
   extractXrplTxJson as extractTxJson,
+  getXrplNetworkIdReason,
   getXrplOtherAccountReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
-// WalletConnect: a transaction for another account, one that hands over or
-// switches off the account's key, or one whose type cannot be read, is never
-// signed. Returns the tx JSON to sign (its type as a name, exactly as the
-// review screen read it, and the wallet's own account).
+// WalletConnect: a transaction for another account or another network, one
+// that hands over or switches off the account's key, or one whose type cannot
+// be read, is never signed. Returns the tx JSON to sign (its type as a name,
+// exactly as the review screen read it, and the wallet's own account).
 const checkedTxJson = (data, walletAddress) => {
   const txJson = extractTxJson(data);
   const reason =
     getXrplUnreadableTypeReason(txJson) ||
     getXrplOtherAccountReason(txJson, walletAddress) ||
+    getXrplNetworkIdReason(txJson) ||
     getXrplTakeoverReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
   return {...txJson, Account: walletAddress};
 };
+
+// xrpl.js autofill adds a NetworkID when the node reports a network above
+// 1024. The XRP Ledger never has one, so such a transaction is not signed.
+const refuseOtherNetwork = prepared => {
+  const reason = getXrplNetworkIdReason(prepared);
+  if (reason) {
+    throw notSentError(`${reason} It was not signed.`);
+  }
+  return prepared;
+};
+
+// A payment the wallet signs may land only within this many ledgers after
+// the ledger it was signed at (its LastLedgerSequence).
+const XRPL_LEDGER_WINDOW = 20;
+// Ledgers close every 3 to 5 seconds. A stored payment counts as over only
+// once the local clock, too, says its last ledger must have closed: 5 s per
+// ledger plus a minute. A node cannot make it look over sooner.
+const XRPL_SLOWEST_LEDGER_MS = 5000;
+const XRPL_EXPIRY_MARGIN_MS = 60000;
+const isLedgerWindowOverByClock = pending =>
+  Date.now() >=
+  pending.signedAt +
+    (pending.tx.LastLedgerSequence - pending.ledgerAtSign + 1) *
+      XRPL_SLOWEST_LEDGER_MS +
+    XRPL_EXPIRY_MARGIN_MS;
 
 const XRPL_SUCCESS = 'tesSUCCESS';
 
@@ -46,6 +78,16 @@ const xrplResultCode = record => record?.meta?.TransactionResult;
 const isXrplSuccess = record =>
   !!record?.validated &&
   (xrplResultCode(record) ?? XRPL_SUCCESS) === XRPL_SUCCESS;
+
+// What submitAndWait throws when the node turned the transaction down for
+// good (a tem code), and when its last ledger closed without it.
+const isXrplRefusal = e => /^Transaction failed, tem/.test(e?.message ?? '');
+const xrplRefusalMessage = e =>
+  `The XRP network refused this payment (${e.message
+    .replace(/^Transaction failed, /, '')
+    .replace(/\.$/, '')}). Nothing was sent.`;
+const isXrplExpiry = e =>
+  /greater than the transaction's LastLedgerSequence/.test(e?.message ?? '');
 
 // Payments signed but not yet known to have landed or expired, by what they
 // send. See helper/signedSendCache.
@@ -129,6 +171,19 @@ export const RippleChain = () => {
         /txnNotFound|not found/i.test(e?.message || '')
       ) {
         return null;
+      }
+      throw e;
+    }
+  };
+  // submitAndWait gives up once the last ledger has closed, without looking
+  // for the payment in it: look once more before that counts as not sent.
+  const submitPayment = async ({tx, hash}) => {
+    try {
+      return await rippleProvider.submitAndWait(tx);
+    } catch (e) {
+      const landed = isXrplExpiry(e) && (await findValidatedTransaction(hash));
+      if (landed) {
+        return landed;
       }
       throw e;
     }
@@ -268,7 +323,7 @@ export const RippleChain = () => {
         // the user reviews and approves in the WC modal it may already
         // have expired, so let autofill recompute it fresh relative to now.
         delete tx.LastLedgerSequence;
-        const prepared = await rippleProvider.autofill(tx);
+        const prepared = refuseOtherNetwork(await rippleProvider.autofill(tx));
         prepared.SigningPubKey = publicKey;
         const encoded = encodeForSigning(prepared);
         prepared.TxnSignature = sign(encoded, privateKey);
@@ -285,7 +340,7 @@ export const RippleChain = () => {
         const tx = checkedTxJson(finalPayload, deriveAddress(publicKey));
         await rippleProvider.connect();
         delete tx.LastLedgerSequence;
-        const prepared = await rippleProvider.autofill(tx);
+        const prepared = refuseOtherNetwork(await rippleProvider.autofill(tx));
         prepared.SigningPubKey = publicKey;
         const encoded = encodeForSigning(prepared);
         prepared.TxnSignature = sign(encoded, privateKey);
@@ -324,37 +379,55 @@ export const RippleChain = () => {
         });
       }
       const key = pendingPayments.keyOf([from, to, amount, tag]);
+      // An earlier attempt at this payment that ended without an answer:
+      // it may have landed, may still land, or can no longer land.
+      let pending = pendingPayments.get(key);
       try {
         await rippleProvider.connect();
-        // An earlier attempt at this payment that ended without an answer:
-        // it may have landed, may still land, or can no longer land.
-        let pending = pendingPayments.get(key);
         if (pending) {
-          const landed = await findValidatedTransaction(pending.hash);
-          if (landed) {
-            pendingPayments.delete(key);
-            return landed;
+          // Read before the lookup: a payment that gets into its last ledger
+          // in between is then found, never signed a second time. A ledger
+          // that cannot be read matters only when it is not found either.
+          let isPastLastLedger = false;
+          let ledgerError = null;
+          if (isLedgerWindowOverByClock(pending)) {
+            try {
+              isPastLastLedger =
+                (await rippleProvider.getLedgerIndex()) >
+                pending.tx.LastLedgerSequence;
+            } catch (e) {
+              ledgerError = e;
+            }
           }
-          const ledgerIndex = await rippleProvider.getLedgerIndex();
-          if (ledgerIndex > pending.tx.LastLedgerSequence) {
-            // Past its last ledger: it can never be included any more.
-            pendingPayments.delete(key);
+          const landed = await findValidatedTransaction(pending.hash);
+          if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
+            pendingPayments.delete(key, pending);
+            throw alreadySentError();
+          }
+          // It failed on the ledger, or it is past its last ledger by the
+          // node and by the clock: it can never be included any more.
+          if (landed || isPastLastLedger) {
+            pendingPayments.delete(key, pending);
             pending = undefined;
+          } else if (ledgerError) {
+            throw ledgerError;
           }
         }
         if (!pending) {
+          const ledgerAtSign = await rippleProvider.getLedgerIndex();
           const transaction = {
             TransactionType: 'Payment',
             Account: from,
             Fee: convertToSmallAmount(gasFee, 6).toString(),
             Amount: convertToSmallAmount(amount, 6).toString(),
             Destination: to,
+            LastLedgerSequence: ledgerAtSign + XRPL_LEDGER_WINDOW,
           };
           if (tag !== null) {
             transaction.DestinationTag = tag;
           }
-          const preparedTransaction = await rippleProvider.autofill(
-            transaction,
+          const preparedTransaction = refuseOtherNetwork(
+            await rippleProvider.autofill(transaction),
           );
           preparedTransaction.SigningPubKey = publicKey;
           preparedTransaction.TxnSignature = sign(
@@ -362,17 +435,33 @@ export const RippleChain = () => {
             privateKey,
           );
           // Signed once. Every attempt from here on submits these bytes.
-          pending = {
+          pending = pendingPayments.keep(key, {
             tx: preparedTransaction,
             hash: hashes.hashSignedTx(preparedTransaction),
-          };
-          pendingPayments.set(key, pending);
+            signedAt: Date.now(),
+            ledgerAtSign,
+          });
         }
-        const result = await rippleProvider.submitAndWait(pending.tx);
-        pendingPayments.delete(key);
+        const result = await submitPayment(pending);
+        pendingPayments.delete(key, pending);
         return result;
       } catch (e) {
         console.error('Error in send ripple transaction', e);
+        // A refusal written for the user (nothing was signed) reaches them.
+        if (e?.userTitle) {
+          throw e;
+        }
+        // Turned down for good: the user reads why, and the next press signs a
+        // new payment.
+        if (isXrplRefusal(e)) {
+          pendingPayments.delete(key, pending);
+          throw notSentError(xrplRefusalMessage(e));
+        }
+        // Signed, now or by an earlier press, and not known to be out: the
+        // ledger may have the payment.
+        if (pending && !isXrplExpiry(e)) {
+          throw markMaybeSent(e);
+        }
       }
     },
     // The send above waits until the ledger has included the transaction, so

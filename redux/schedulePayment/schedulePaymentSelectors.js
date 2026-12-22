@@ -1,5 +1,5 @@
 import {createSelector} from '@reduxjs/toolkit';
-import {isScheduledPaymentExpired} from 'utils/scheduleRecurrence';
+import {isScheduledPaymentStale} from 'utils/scheduleRecurrence';
 
 export const selectIsSubmittingSchedulePayment = state =>
   state.schedulePayment?.isSubmitting || false;
@@ -27,11 +27,14 @@ export const selectScheduledPaymentsByClientId = (state, clientId) => {
   );
 };
 
-// Only payments that still have an upcoming occurrence. Expired ones are
-// pruned by pruneExpiredScheduledPayments, but that runs on focus/foreground,
-// so the list itself must never render an item that outlived its schedule.
+// Payments with an upcoming occurrence, and due ones not yet paid: a payment
+// leaves the list once its send has a transaction hash
+// (completeScheduledPayment), so a due payment whose send was cancelled or
+// failed can still be sent or deleted. Stale ones are pruned by
+// pruneExpiredScheduledPayments, but that runs on focus/foreground, so the
+// list itself must never render one.
 export const selectActiveScheduledPaymentsForCurrentWallet = createSelector(
   [selectScheduledPaymentsForCurrentWallet],
   scheduledPayments =>
-    scheduledPayments.filter(item => !isScheduledPaymentExpired(item)),
+    scheduledPayments.filter(item => !isScheduledPaymentStale(item)),
 );

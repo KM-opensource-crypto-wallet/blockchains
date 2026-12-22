@@ -1,8 +1,9 @@
 /**
  * RippleChain.send: a memo that is not a destination tag is refused, a
  * payment is signed once and the same signed transaction is submitted again
- * on a retry, and a transaction the ledger included but failed is not a
- * success.
+ * on a retry (a new one only once the node and the local clock both say the
+ * first can no longer land), and a transaction the ledger included but
+ * failed is not a success.
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/RippleChain.send.test.js
  */
@@ -18,6 +19,8 @@ const mockClient = {
   on: jest.fn(),
 };
 let mockSequence = 100;
+let mockNow = 0;
+const START = Date.parse('2026-12-21T10:00:00Z');
 jest.mock('xrpl', () => ({
   Client: jest.fn(() => mockClient),
   hashes: {
@@ -64,17 +67,21 @@ describe('RippleChain.send', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     jest.spyOn(console, 'error').mockImplementation(() => {});
+    // Like xrpl.js: a LastLedgerSequence the wallet set is kept.
     mockClient.autofill.mockImplementation(async tx => ({
+      LastLedgerSequence: 999,
       ...tx,
       Sequence: mockSequence++,
-      LastLedgerSequence: 520,
     }));
     mockClient.submitAndWait.mockResolvedValue(validated());
     mockClient.getLedgerIndex.mockResolvedValue(500);
     mockClient.request.mockRejectedValue(notFound());
+    mockNow = START;
+    jest.spyOn(Date, 'now').mockImplementation(() => mockNow);
   });
   afterEach(() => {
     console.error.mockRestore();
+    Date.now.mockRestore();
   });
 
   describe('destination tag', () => {
@@ -109,7 +116,9 @@ describe('RippleChain.send', () => {
       mockClient.submitAndWait.mockRejectedValueOnce(
         new Error('socket closed'),
       );
-      await expect(RippleChain().send(args)).resolves.toBeUndefined();
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        maybeSent: true,
+      });
       await expect(RippleChain().send(args)).resolves.toEqual(validated());
 
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);
@@ -121,22 +130,74 @@ describe('RippleChain.send', () => {
       expect(first.TxnSignature).toEqual(expect.any(String));
     });
 
-    it('reports the first attempt when it has landed, without submitting again', async () => {
+    it('says the payment is already sent, and sends nothing, when the first attempt has landed', async () => {
       const args = payment();
       mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
-      await RippleChain().send(args);
-      const landed = validated('tesSUCCESS', 'LANDED');
-      mockClient.request.mockResolvedValueOnce(landed);
-      await expect(RippleChain().send(args)).resolves.toBe(landed);
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      mockClient.request.mockResolvedValueOnce(
+        validated('tesSUCCESS', 'LANDED'),
+      );
+      const error = await RippleChain()
+        .send(args)
+        .catch(e => e);
+      expect(error).toMatchObject({
+        userTitle: 'Already sent',
+        message:
+          'This payment is already in your history. Press Send again to make another one.',
+      });
+      expect(error.maybeSent).toBeUndefined();
       expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);
     });
 
-    it('signs a new transaction only once the first can no longer land', async () => {
+    it('signs a new payment on the press after "Already sent"', async () => {
       const args = payment();
       mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
-      await RippleChain().send(args);
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      mockClient.request.mockResolvedValueOnce(
+        validated('tesSUCCESS', 'LANDED'),
+      );
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        userTitle: 'Already sent',
+      });
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(2);
+    });
+
+    it('signs a new payment when the first attempt failed on the ledger', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      mockClient.request.mockResolvedValueOnce(
+        validated('tecUNFUNDED_PAYMENT', 'FAILED'),
+      );
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+    });
+
+    it('lets a payment land only within 20 ledgers of the one it was signed at', async () => {
+      await RippleChain().send(payment());
+      expect(mockClient.autofill.mock.calls[0][0].LastLedgerSequence).toBe(520);
+    });
+
+    // 21 ledgers (500 to 520) at 5 s each, plus a minute.
+    const LEDGER_WINDOW_MS = 21 * 5000 + 60000;
+
+    it('signs a new transaction only once the node and the clock both say the first can no longer land', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
       mockClient.getLedgerIndex.mockResolvedValue(521); // past LastLedgerSequence
+      mockNow = START + LEDGER_WINDOW_MS;
       await RippleChain().send(args);
       expect(mockClient.autofill).toHaveBeenCalledTimes(2);
       const [first, second] = mockClient.submitAndWait.mock.calls.map(
@@ -145,14 +206,163 @@ describe('RippleChain.send', () => {
       expect(second.Sequence).not.toBe(first.Sequence);
     });
 
+    it('keeps the first transaction while the clock says its ledgers can still be open', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      // The node reports a ledger far past the last one, right away.
+      mockClient.getLedgerIndex.mockResolvedValue(100000);
+      mockNow = START + LEDGER_WINDOW_MS - 1;
+      await RippleChain().send(args);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+      const [first, second] = mockClient.submitAndWait.mock.calls.map(
+        call => call[0],
+      );
+      expect(second).toBe(first);
+    });
+
+    it('keeps the first transaction while the node says it can still land', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      mockClient.getLedgerIndex.mockResolvedValue(520);
+      mockNow = START + 10 * LEDGER_WINDOW_MS;
+      await RippleChain().send(args);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(2);
+    });
+
+    it('signs nothing for a network the node fills in, and says why', async () => {
+      mockClient.autofill.mockImplementationOnce(async tx => ({
+        ...tx,
+        Sequence: mockSequence++,
+        NetworkID: 21337,
+      }));
+      await expect(RippleChain().send(payment())).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+        message: expect.stringMatching(/network ID 21337.*It was not signed/),
+      });
+      expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+    });
+
     it('signs nothing while the ledger cannot be asked about the first attempt', async () => {
       const args = payment();
       mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
-      await RippleChain().send(args);
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
       mockClient.request.mockRejectedValueOnce(new Error('websocket down'));
-      await expect(RippleChain().send(args)).resolves.toBeUndefined();
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        maybeSent: true,
+      });
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);
       expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
+    });
+
+    it('signs no second payment when the first lands just before its last ledger has closed', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      mockNow = START + LEDGER_WINDOW_MS;
+      let landed = false;
+      mockClient.getLedgerIndex.mockImplementation(async () => {
+        landed = true;
+        return 521;
+      });
+      mockClient.request.mockImplementation(async () => {
+        if (landed) {
+          return validated();
+        }
+        throw notFound();
+      });
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        userTitle: 'Already sent',
+      });
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+    });
+
+    it('still finds a landed payment when the ledger number cannot be read', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(new Error('timeout'));
+      await RippleChain()
+        .send(args)
+        .catch(() => {});
+      mockNow = START + LEDGER_WINDOW_MS;
+      mockClient.getLedgerIndex.mockRejectedValue(new Error('timeout'));
+      // Not found either: nothing new is signed.
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        maybeSent: true,
+      });
+      mockClient.request.mockResolvedValueOnce(validated());
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        userTitle: 'Already sent',
+      });
+      expect(mockClient.autofill).toHaveBeenCalledTimes(1);
+      expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
+    });
+
+    // Nothing reached the ledger in these two: the payment is not reported
+    // as one that may have been sent.
+    const LEDGER_PASSED = new Error(
+      "The latest ledger sequence 521 is greater than the transaction's LastLedgerSequence (520).\nPreliminary result: terQUEUED",
+    );
+    it('does not say maybe sent for a payment the node turned down', async () => {
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('Transaction failed, temBAD_FEE: Invalid fee.'),
+      );
+      const refused = await RippleChain()
+        .send(payment())
+        .catch(e => e);
+      // The user reads why, and that nothing was sent.
+      expect(refused).toMatchObject({
+        userTitle: 'Transaction not sent',
+        message:
+          'The XRP network refused this payment (temBAD_FEE: Invalid fee). Nothing was sent.',
+      });
+      expect(refused.maybeSent).toBeUndefined();
+    });
+
+    it('signs a new payment on the press after a refusal, also when that press cannot reach the node', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('Transaction failed, temBAD_FEE: Invalid fee.'),
+      );
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+      });
+      // Nothing of this payment is out, so a dropped connection is not
+      // "maybe sent".
+      mockClient.connect.mockRejectedValueOnce(new Error('websocket down'));
+      await expect(RippleChain().send(args)).resolves.toBeUndefined();
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not say maybe sent when its last ledger closed without it', async () => {
+      mockClient.submitAndWait.mockRejectedValueOnce(LEDGER_PASSED);
+      await expect(RippleChain().send(payment())).resolves.toBeUndefined();
+      expect(mockClient.request).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns a payment that landed in its last ledger', async () => {
+      const args = payment();
+      mockClient.submitAndWait.mockRejectedValueOnce(LEDGER_PASSED);
+      mockClient.request.mockResolvedValueOnce(validated());
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      // It is finished: the same payment again is a new one.
+      await RippleChain().send(args);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not say maybe sent when nothing was signed', async () => {
+      mockClient.autofill.mockRejectedValueOnce(new Error('timeout'));
+      await expect(RippleChain().send(payment())).resolves.toBeUndefined();
     });
 
     it('signs a fresh transaction for the same payment after a clear success', async () => {
@@ -161,6 +371,77 @@ describe('RippleChain.send', () => {
       await RippleChain().send(args);
       expect(mockClient.autofill).toHaveBeenCalledTimes(2);
       expect(mockClient.request).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the same payment sent again while the first send still waits', () => {
+    // A submit whose answer the test gives later.
+    const holdSubmit = () => {
+      let answer;
+      mockClient.submitAndWait.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            answer = {resolve, reject};
+          }),
+      );
+      return () => answer;
+    };
+    const untilSubmitted = async count => {
+      while (mockClient.submitAndWait.mock.calls.length < count) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    };
+    const submittedTx = call => mockClient.submitAndWait.mock.calls[call][0];
+
+    it('keeps the newer copy when the older send is refused late', async () => {
+      const args = payment();
+      const older = holdSubmit();
+      const first = RippleChain()
+        .send(args)
+        .catch(e => e);
+      await untilSubmitted(1);
+      // The first can no longer land, so the second press signs anew.
+      mockClient.getLedgerIndex.mockResolvedValue(521);
+      mockNow = START + 60 * 60 * 1000;
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('socket closed'),
+      );
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        maybeSent: true,
+      });
+      older().reject(new Error('Transaction failed, temREDUNDANT: refused'));
+      await expect(first).resolves.toMatchObject({
+        userTitle: 'Transaction not sent',
+      });
+
+      await RippleChain().send(args);
+      expect(mockClient.autofill).toHaveBeenCalledTimes(2);
+      expect(submittedTx(1)).not.toBe(submittedTx(0));
+      expect(submittedTx(2)).toBe(submittedTx(1));
+    });
+
+    it('sends one payment for two presses that sign at the same time', async () => {
+      const args = payment();
+      const older = holdSubmit();
+      const first = RippleChain().send(args);
+      const second = RippleChain().send(args);
+      await untilSubmitted(2);
+      expect(submittedTx(1)).toBe(submittedTx(0));
+      older().resolve(validated());
+      await expect(first).resolves.toEqual(validated());
+      await expect(second).resolves.toEqual(validated());
+    });
+
+    it('still says maybe sent for a lost answer after the other press got its own', async () => {
+      const args = payment();
+      const older = holdSubmit();
+      const first = RippleChain()
+        .send(args)
+        .catch(e => e);
+      await untilSubmitted(1);
+      await expect(RippleChain().send(args)).resolves.toEqual(validated());
+      older().reject(new Error('socket closed'));
+      await expect(first).resolves.toMatchObject({maybeSent: true});
     });
   });
 
