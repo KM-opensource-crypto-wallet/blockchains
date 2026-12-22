@@ -302,7 +302,8 @@ export const addBatchTransaction = createAsyncThunk(
       console.error('Error in addBatchTransaction', e);
       showToast({
         type: 'errorToast',
-        title: e?.message,
+        title: 'Not added to batch',
+        message: e?.message,
       });
       return thunkAPI.rejectWithValue(e?.message);
     }

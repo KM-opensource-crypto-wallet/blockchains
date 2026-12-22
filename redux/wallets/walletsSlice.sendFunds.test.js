@@ -9,6 +9,7 @@
 import {thunk} from 'redux-thunk';
 import configureMockStore from 'redux-mock-store';
 import {
+  searchCoinFromCurrency,
   sendFunds,
   sendPendingTransactions,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
@@ -20,6 +21,7 @@ import {
   markMaybeSent,
   notSentError,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {SWAP_QUOTE_EXPIRED_ERROR} from 'dok-wallet-blockchain-networks/helper';
 import {rememberLocallySignedEvmTransaction} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 
 jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
@@ -159,6 +161,63 @@ describe('sendFunds messages', () => {
     expect(failedRecorded(store)).toBe(false);
   });
 
+  it('shows why an EVM payment failed in the message, under a short title', async () => {
+    const reason = 'insufficient funds for intrinsic transaction cost';
+    const store = makeStore();
+    await send(store, ethCoin, {
+      send: jest.fn(async () => {
+        throw new Error(reason);
+      }),
+    });
+    expect(showToast).toHaveBeenCalledWith({
+      type: 'errorToast',
+      title: 'Transaction failed',
+      message: reason,
+    });
+    expect(failedRecorded(store)).toBe(true);
+  });
+
+  it('says a swap was not sent when its quote ran out while sending', async () => {
+    const store = makeStore();
+    await send(store, ethCoin, {
+      send: jest.fn(async () => {
+        throw new Error(SWAP_QUOTE_EXPIRED_ERROR);
+      }),
+    });
+    expect(showToast).toHaveBeenCalledWith({
+      type: 'errorToast',
+      title: 'Swap not sent',
+      message: SWAP_QUOTE_EXPIRED_ERROR,
+    });
+  });
+
+  it('says a swap was not sent when its quote was already too old', async () => {
+    const store = configureMockStore([thunk])({
+      ...makeStore().getState(),
+      currentTransfer: {
+        transferData: {quoteCreatedAt: Date.now() - 60000, quoteTtlSeconds: 30},
+      },
+    });
+    const swap = jest.fn();
+    getCoin.mockResolvedValue({swap, send: swap});
+    await store.dispatch(
+      sendFunds({
+        currentCoin: ethCoin,
+        currentWallet: wallet,
+        to: TO,
+        amount: '1',
+        from: FROM,
+        isExchange: true,
+      }),
+    );
+    expect(swap).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith({
+      type: 'errorToast',
+      title: 'Swap not sent',
+      message: SWAP_QUOTE_EXPIRED_ERROR,
+    });
+  });
+
   it('names the amount that was signed in the success message', async () => {
     rememberLocallySignedEvmTransaction({
       hash: HASH,
@@ -176,7 +235,9 @@ describe('sendFunds messages', () => {
     const success = showToast.mock.calls
       .map(([arg]) => arg)
       .find(arg => arg?.type === 'successToast');
-    expect(success?.message).toContain('You just sent: 0.979');
+    expect(success?.message).toBe(
+      'Your transaction completed successfully. You just sent: 0.979 ETH',
+    );
   });
 });
 
@@ -224,6 +285,46 @@ describe('sendPendingTransactions messages', () => {
     expect(showToast).toHaveBeenCalledWith(
       expect.objectContaining({title, message}),
     );
+  });
+
+  it.each([
+    ['cancel', {isCancelTransaction: true}, 'Cancel failed'],
+    ['speed up', {}, 'Speed up failed'],
+  ])('says a %s failed and why', async (_, payload, title) => {
+    const reason = 'replacement transaction underpriced';
+    const fail = jest.fn(async () => {
+      throw new Error(reason);
+    });
+    const store = configureMockStore([thunk])({
+      wallets: {
+        allWallets: [{...wallet, selectedCoin: 'eth'}],
+        currentWalletClientId: 'client1',
+      },
+      settings: {localCurrency: 'USD'},
+      currentTransfer: {transferData: {}},
+      customRpc: {},
+    });
+    getCoin.mockResolvedValue({
+      cancelTransaction: fail,
+      accelerateTransaction: fail,
+    });
+    await store.dispatch(sendPendingTransactions({...payload, nonce: 7}));
+    expect(fail).toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({title, message: reason}),
+    );
+  });
+});
+
+describe('searchCoinFromCurrency message', () => {
+  it('says which currency problem it is, with the reason below', async () => {
+    showToast.mockClear();
+    await makeStore().dispatch(searchCoinFromCurrency({currency: 'doge:doge'}));
+    expect(showToast).toHaveBeenCalledWith({
+      type: 'errorToast',
+      title: 'Currency not found',
+      message: 'Currency not found in the selected wallet',
+    });
   });
 });
 

@@ -791,7 +791,8 @@ export const approveSwapAllowance = createAsyncThunk(
       dispatch(setExchangeFields({approveLoading: false}));
       showToast({
         type: 'errorToast',
-        title: error?.message || 'Approval failed',
+        title: 'Approval failed',
+        message: error?.message,
       });
       return thunkAPI.rejectWithValue(error?.message);
     }
@@ -975,7 +976,8 @@ export const approveExchangePermit2 = createAsyncThunk(
       dispatch(setExchangeFields({permitApproveLoading: false}));
       showToast({
         type: 'errorToast',
-        title: error?.message || 'Permit approval failed',
+        title: 'Permit approval failed',
+        message: error?.message,
       });
       return thunkAPI.rejectWithValue(error?.message);
     }

@@ -341,7 +341,8 @@ export const createWallet = createAsyncThunk(
       console.warn(message);
       showToast({
         type: 'errorToast',
-        title: message,
+        title: 'Wallet limit reached',
+        message,
       });
       return thunkAPI.rejectWithValue(message);
     }
@@ -2182,7 +2183,8 @@ export const sendFunds = createAsyncThunk(
         thunkAPI.dispatch(setCurrentTransferSubmitting(false));
         showToast({
           type: 'errorToast',
-          title: SWAP_QUOTE_EXPIRED_ERROR,
+          title: 'Swap not sent',
+          message: SWAP_QUOTE_EXPIRED_ERROR,
         });
         if (navigation) {
           navigation?.goBack?.();
@@ -2524,9 +2526,9 @@ export const sendFunds = createAsyncThunk(
             title: txData?.isExchange
               ? 'Exchange Successful'
               : 'Transaction Successful',
-            message: `Your transaction completed successfully.${
+            message: `Your transaction completed successfully. ${
               txData?.isExchange
-                ? ` You just exchanged: ${sentAmount} ${txData?.currentCoin?.symbol}`
+                ? `You just exchanged: ${sentAmount} ${txData?.currentCoin?.symbol}`
                 : txData?.isBatchTransaction
                 ? 'Batch transactions are completed successfully.'
                 : txData?.isCreateStaking
@@ -2636,7 +2638,8 @@ export const sendFunds = createAsyncThunk(
         // so redoing the swap skips the approval sheet).
         showToast({
           type: 'errorToast',
-          title: e?.message,
+          title: 'Swap not sent',
+          message: e.message,
         });
         // navigation/router consts live inside the try block — read from
         // txData here in the catch.
@@ -2682,7 +2685,8 @@ export const sendFunds = createAsyncThunk(
         } else if (!maybeSent) {
           showToast({
             type: 'errorToast',
-            title: e?.message,
+            title: 'Transaction failed',
+            message: e?.message,
           });
         }
         const flPayload = {
@@ -2938,7 +2942,10 @@ export const sendPendingTransactions = createAsyncThunk(
       }
       showToast({
         type: 'errorToast',
-        title: e?.message,
+        title: payload?.isCancelTransaction
+          ? 'Cancel failed'
+          : 'Speed up failed',
+        message: e?.message,
         autoHide: true,
       });
     }
@@ -3264,7 +3271,8 @@ export const searchCoinFromCurrency = createAsyncThunk(
     if (!foundCoin) {
       showToast({
         type: 'errorToast',
-        title: 'Currency not found in the selected wallet',
+        title: 'Currency not found',
+        message: 'Currency not found in the selected wallet',
       });
       throw new Error('currency not found in the selected wallet');
     }
