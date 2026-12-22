@@ -124,25 +124,58 @@ describe('EVMChain.getTransaction', () => {
     });
   });
 
-  it('gives no data on a token page for a transfer of another token', async () => {
-    nodeReturns({to: OTHER_TOKEN, data: transferData(5000n)});
-    const result = await loadChain().getTransaction({
-      txHash: HASH,
-      contractAddress: TOKEN,
-    });
-    expect(result).toEqual({data: null});
+  // A stake, a claim, an approval, another token or a coin payment: the page
+  // still learns how it ended, never an amount or receiver of this token.
+  const receiptOf = status => ({
+    status,
+    blockNumber: 100,
+    gasUsed: 21000n,
+    getBlock: async () => ({timestamp: 1700000000}),
+    confirmations: async () => 3,
   });
-
-  it('gives no data on a token page for a coin payment or another call', async () => {
-    nodeReturns({to: RECEIVER, value: 10n ** 18n});
-    const chain = loadChain();
-    expect(
-      await chain.getTransaction({txHash: HASH, contractAddress: TOKEN}),
-    ).toEqual({data: null});
-    nodeReturns({to: TOKEN, data: '0x095ea7b3' + '00'.repeat(64)});
-    expect(
-      await chain.getTransaction({txHash: HASH, contractAddress: TOKEN}),
-    ).toEqual({data: null});
+  const setReceipt = receipt => {
+    for (const url of [PROXY_URL, FREE_1]) {
+      providers[url].getTransactionReceipt = jest.fn(async () => receipt);
+    }
+  };
+  it.each([
+    [
+      'another call to the token',
+      {to: TOKEN, data: '0x095ea7b3' + '00'.repeat(64)},
+    ],
+    [
+      'a transfer of another token',
+      {to: OTHER_TOKEN, data: transferData(5000n)},
+    ],
+    ['a coin payment', {to: RECEIVER, value: 10n ** 18n}],
+  ])('gives only the status on a token page for %s', async (_, tx) => {
+    const lookup = () =>
+      loadChain().getTransaction({txHash: HASH, contractAddress: TOKEN});
+    nodeReturns(tx);
+    expect(await lookup()).toEqual({
+      data: {
+        isStatusOnly: true,
+        link: HASH,
+        status: 'PENDING',
+        blockNumber: null,
+        blockTimestamp: null,
+        confirmations: null,
+      },
+    });
+    nodeReturns({...tx, blockNumber: 100});
+    setReceipt(receiptOf(1));
+    expect(await lookup()).toEqual({
+      data: {
+        isStatusOnly: true,
+        link: HASH,
+        status: 'SUCCESS',
+        blockNumber: 100,
+        blockTimestamp: '0x6553f100',
+        confirmations: 3,
+      },
+    });
+    setReceipt(receiptOf(0));
+    expect((await lookup()).data.status).toBe('FAILED');
   });
 
   it('shows only the coin amount on the coin page', async () => {

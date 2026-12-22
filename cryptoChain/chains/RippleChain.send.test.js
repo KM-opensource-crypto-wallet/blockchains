@@ -316,7 +316,16 @@ describe('RippleChain.send', () => {
       mockClient.submitAndWait.mockRejectedValueOnce(
         new Error('Transaction failed, temBAD_FEE: Invalid fee.'),
       );
-      await expect(RippleChain().send(payment())).resolves.toBeUndefined();
+      const refused = await RippleChain()
+        .send(payment())
+        .catch(e => e);
+      // The user reads why, and that nothing was sent.
+      expect(refused).toMatchObject({
+        userTitle: 'Transaction not sent',
+        message:
+          'The XRP network refused this payment (temBAD_FEE: Invalid fee). Nothing was sent.',
+      });
+      expect(refused.maybeSent).toBeUndefined();
     });
 
     it('signs a new payment on the press after a refusal, also when that press cannot reach the node', async () => {
@@ -324,7 +333,9 @@ describe('RippleChain.send', () => {
       mockClient.submitAndWait.mockRejectedValueOnce(
         new Error('Transaction failed, temBAD_FEE: Invalid fee.'),
       );
-      await RippleChain().send(args);
+      await expect(RippleChain().send(args)).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+      });
       // Nothing of this payment is out, so a dropped connection is not
       // "maybe sent".
       mockClient.connect.mockRejectedValueOnce(new Error('websocket down'));
@@ -399,7 +410,9 @@ describe('RippleChain.send', () => {
         maybeSent: true,
       });
       older().reject(new Error('Transaction failed, temREDUNDANT: refused'));
-      await expect(first).resolves.toBeUndefined();
+      await expect(first).resolves.toMatchObject({
+        userTitle: 'Transaction not sent',
+      });
 
       await RippleChain().send(args);
       expect(mockClient.autofill).toHaveBeenCalledTimes(2);

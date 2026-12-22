@@ -82,6 +82,10 @@ const isXrplSuccess = record =>
 // What submitAndWait throws when the node turned the transaction down for
 // good (a tem code), and when its last ledger closed without it.
 const isXrplRefusal = e => /^Transaction failed, tem/.test(e?.message ?? '');
+const xrplRefusalMessage = e =>
+  `The XRP network refused this payment (${e.message
+    .replace(/^Transaction failed, /, '')
+    .replace(/\.$/, '')}). Nothing was sent.`;
 const isXrplExpiry = e =>
   /greater than the transaction's LastLedgerSequence/.test(e?.message ?? '');
 
@@ -447,10 +451,11 @@ export const RippleChain = () => {
         if (e?.userTitle) {
           throw e;
         }
-        // Turned down for good, so the next press signs a new payment.
+        // Turned down for good: the user reads why, and the next press signs a
+        // new payment.
         if (isXrplRefusal(e)) {
           pendingPayments.delete(key, pending);
-          return;
+          throw notSentError(xrplRefusalMessage(e));
         }
         // Signed, now or by an earlier press, and not known to be out: the
         // ledger may have the payment.

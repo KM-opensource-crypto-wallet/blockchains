@@ -135,7 +135,7 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   validateNumber: jest.fn(value => Number(value) || 0),
 }));
 
-const loadChain = () => {
+const loadChain = (chainName = 'ethereum') => {
   let loaded;
   let helper;
   jest.isolateModules(() => {
@@ -143,7 +143,7 @@ const loadChain = () => {
     helper = require('dok-wallet-blockchain-networks/helper/pendingPayment');
   });
   return {
-    chain: loaded.EVMChain('ethereum'),
+    chain: loaded.EVMChain(chainName),
     getLocallySigned: helper.getLocallySignedEvmTransaction,
   };
 };
@@ -493,10 +493,11 @@ describe('EVMChain pending payment record', () => {
         isCancelTransaction,
         beforeSigning,
         beforeQuote = () => {},
+        chainName = 'ethereum',
       ) => {
         setNode();
         beforeQuote();
-        const {chain} = loadChain();
+        const {chain} = loadChain(chainName);
         const quote = await chain.getEstimateFeeForPendingTransaction({
           fromAddress: payment.from,
           toAddress: payment.to,
@@ -537,6 +538,83 @@ describe('EVMChain pending payment record', () => {
           });
           expect(walletCalls.sign).toHaveLength(0);
           expect(broadcasts()).toBe(0);
+        },
+      );
+
+      // Quoted at twice the 74.5 gwei base fee plus the tip.
+      it.each([
+        ['Speed up', false, 60000n],
+        ['Cancel', true, 21000n],
+      ])(
+        'signs a %s at the quoted cap while that still covers the base fee',
+        async (_, isCancelTransaction, gasLimit) => {
+          const {result, quote} = await quoteThenSign(
+            isCancelTransaction,
+            // The base fee went up 28 %, to 95.5 gwei.
+            () => setMarket(192n * GWEI),
+            () => setMarket(150n * GWEI),
+          );
+          expect(result).toEqual({hash: HASH});
+          expect(walletCalls.sign[0]).toMatchObject({
+            gasLimit,
+            maxFeePerGas: 150n * GWEI,
+          });
+          expect(signedCap()).toBe(quote.fee);
+        },
+      );
+
+      it('signs nothing once the next block could cost more than the quoted cap', async () => {
+        // A base fee of 134.5 gwei can be 151 gwei in the next block.
+        const {result} = await quoteThenSign(
+          false,
+          () => setMarket(270n * GWEI),
+          () => setMarket(150n * GWEI),
+        );
+        expect(result.userTitle).toBe('Transaction not sent');
+        expect(walletCalls.sign).toHaveLength(0);
+      });
+
+      it('signs nothing below what replaces the pending payment', async () => {
+        const {result} = await quoteThenSign(false, () => {
+          for (const url of [PROXY_URL, FREE_1]) {
+            providers[url].getTransaction = jest.fn(async () =>
+              nodeCopy({
+                maxFeePerGas: 120n * GWEI,
+                maxPriorityFeePerGas: 2n * GWEI,
+              }),
+            );
+          }
+        });
+        expect(result.userTitle).toBe('Transaction not sent');
+        expect(walletCalls.sign).toHaveLength(0);
+      });
+
+      // Arbitrum counts its L1 cost as gas, so its estimate moves.
+      it.each([
+        ['a little', 63000n, true],
+        ['a lot', 67000n, false],
+      ])(
+        'on Arbitrum, when the gas estimate went up %s',
+        async (_, estimate, isSigned) => {
+          const {result, quote} = await quoteThenSign(
+            false,
+            () => {
+              for (const url of [PROXY_URL, FREE_1]) {
+                providers[url].estimateGas = jest.fn(async () => estimate);
+              }
+            },
+            undefined,
+            'arbitrum',
+          );
+          expect(quote.quoted.gasLimit).toBe('66000');
+          expect(quote.fee).toBe(`formatted:${66000n * 112500000000n}`);
+          if (isSigned) {
+            expect(result).toEqual({hash: HASH});
+            expect(signedCap()).toBe(quote.fee);
+          } else {
+            expect(result.userTitle).toBe('Transaction not sent');
+            expect(walletCalls.sign).toHaveLength(0);
+          }
         },
       );
 
