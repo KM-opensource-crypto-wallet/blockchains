@@ -29,6 +29,10 @@ import {
   getTronTakeoverReason,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {
+  notSentError,
+  TOKEN_DECIMALS_CHANGED_MESSAGE,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
   TRON_FEE_TYPES,
   computeTronNetworkFee,
   tronTxBandwidthBytes,
@@ -164,6 +168,10 @@ export const getTronFeeLimit = (energyUsed, energyFee) => {
 // No answer from the node at all (network, timeout, HTTP status), as
 // opposed to an answer that says the call fails.
 const isNoNodeAnswer = e => !!(e?.isAxiosError || e?.response || e?.request);
+
+// A token's decimals are a uint8; the node answers with a number, a BigInt or
+// text. An empty value is not zero decimals.
+const isValidDecimals = value => /^\d{1,3}$/.test(String(value ?? ''));
 
 // A test run (triggerconstantcontract) of a token call (transfer, approve)
 // before it is priced or signed. Resolves the node's answer when the call
@@ -1721,6 +1729,18 @@ export const TronChain = () => {
       memo,
     }) => {
       const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
+      // The amount is scaled by the decimals the wallet shows the token with.
+      // Other decimals on the network would make the same number mean a
+      // different amount, so the send stops.
+      const onChainDecimals = await retryFunc(async tronWeb => {
+        tronWeb.setAddress(from);
+        return tronWeb.contract(trc20Abi, contractAddress).decimals().call();
+      });
+      const hasDecimals =
+        isValidDecimals(decimal) && isValidDecimals(onChainDecimals);
+      if (!hasDecimals || Number(decimal) !== Number(onChainDecimals)) {
+        throw notSentError(TOKEN_DECIMALS_CHANGED_MESSAGE);
+      }
       // Build via read-retry; nothing broadcast yet, so replays are harmless.
       const nexTxn = await retryFunc(async tronWeb => {
         const params = [
@@ -1730,7 +1750,7 @@ export const TronChain = () => {
           },
           {
             type: 'uint256',
-            value: convertToSmallAmount(amount, decimal || 6),
+            value: convertToSmallAmount(amount, Number(decimal)),
           },
         ];
         const fromHex = tronWeb.address.toHex(from);

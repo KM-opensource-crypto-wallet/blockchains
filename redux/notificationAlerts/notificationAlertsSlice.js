@@ -281,14 +281,22 @@ export const deleteAlertsForWalletThunk = createAsyncThunk(
   },
 );
 
+/** Every id the alerts of this install can be under on the backend. */
+export const getAlertOwnerIds = state => {
+  const {alertOwnerId, isAlertOwnerReady} = state.notificationAlerts || {};
+  return [
+    alertOwnerId,
+    isAlertOwnerReady ? null : getMasterClientId(state),
+  ].filter(Boolean);
+};
+
 const deleteAllAlerts = async getState => {
   await Promise.allSettled([...installIdWrites]);
-  const {alertOwnerId, isAlertOwnerReady} = getState().notificationAlerts || {};
-  const userIds = [
-    alertOwnerId,
-    isAlertOwnerReady ? null : getMasterClientId(getState()),
-  ].filter(Boolean);
-  return Promise.all(userIds.map(userId => deleteSubscriptionsBulk({userId})));
+  return Promise.all(
+    getAlertOwnerIds(getState()).map(userId =>
+      deleteSubscriptionsBulk({userId}),
+    ),
+  );
 };
 
 /**

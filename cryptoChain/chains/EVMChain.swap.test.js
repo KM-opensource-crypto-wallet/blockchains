@@ -210,6 +210,27 @@ describe('EVMChain swap checks', () => {
     );
   });
 
+  // Before the next cases: one of them switches the test off for this node.
+  it('logs a swap that no node could test, and only such a swap', async () => {
+    const {logger} = require('services/logger');
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    rpc(() => {
+      throw Object.assign(new Error('node is down'), {
+        error: {code: -32000, message: 'header not found'},
+      });
+    });
+    await swapCoin().catch(() => {});
+    expect(warn).toHaveBeenCalledWith('swap.not_simulated', {
+      chain: 'ethereum',
+    });
+    warn.mockClear();
+    rpc(() => [
+      {calls: [{status: '0x1', logs: [transferLog(NATIVE_LOG, 10n ** 18n)]}]},
+    ]);
+    await swapCoin().catch(() => {});
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it.each([
     [
       'moves only the coin shown',

@@ -4,6 +4,7 @@ import {
   generateUniqueKeyForChain,
   isBitcoinChain,
 } from 'dok-wallet-blockchain-networks/helper';
+import {buildSwapCoinOptions} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {createSelector} from '@reduxjs/toolkit';
 import dayjs from 'dayjs';
@@ -189,43 +190,7 @@ export const selectAllCoinsWalletByMnemonic = state => {
 
 export const getCoinsOptions = createSelector(
   [selectAllWallets],
-  allWallets => {
-    const alreadyIncluded = [];
-    const dropDownData = [];
-
-    for (let i = 0; i < allWallets.length; i++) {
-      const tempWallet = allWallets[i];
-      const allCoins = tempWallet?.coins;
-      for (let j = 0; j < allCoins?.length; j++) {
-        const currentCoin = allCoins[j];
-        const key = currentCoin?.chain_name + '_' + currentCoin.symbol;
-        if (!currentCoin?.isInWallet || alreadyIncluded.includes(key)) {
-          continue;
-        }
-        alreadyIncluded.push(key);
-        dropDownData.push({
-          value: `${currentCoin?.chain_name}_${currentCoin.symbol}`,
-          options: {
-            title: currentCoin.name,
-            symbol: currentCoin.symbol,
-            decimal: currentCoin.decimal,
-            currencyRate: currentCoin.currencyRate,
-            chain_symbol: currentCoin.chain_symbol,
-            contract_address: currentCoin.contractAddress,
-            icon: currentCoin.icon,
-            chain_name: currentCoin?.chain_name,
-            chain_display_name:
-              currentCoin.type === 'token' ||
-              isBitcoinChain(currentCoin?.chain_name)
-                ? currentCoin?.chain_display_name
-                : '',
-          },
-          label: currentCoin.name,
-        });
-      }
-    }
-    return dropDownData;
-  },
+  buildSwapCoinOptions,
 );
 
 export const getUserCoinsOptions = createSelector(

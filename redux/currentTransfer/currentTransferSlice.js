@@ -23,6 +23,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/cryptoProviders/cryptoProvidersSelectors';
 import {
   convertToSmallAmount,
+  isEVMChain,
   isSwapBlockingError,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
@@ -88,6 +89,10 @@ const initialState = {
     // The newest calculateEstimateFee for this transfer; older answers are
     // dropped.
     estimateRequestId: null,
+    // {tokenFee, receiverGets} when the token itself takes a fee on a
+    // transfer, else null, and the request that asked for it.
+    tokenTransferFee: null,
+    tokenFeeRequestId: null,
   },
   pendingTransferData: {
     isLoading: false,
@@ -380,6 +385,51 @@ export const calculateEstimateFee = createAsyncThunk(
           message: e?.message,
         });
       }
+    }
+  },
+);
+
+// What the token itself takes on this payment, for the Transfer screen's
+// "Token fee" and "Receiver gets" rows. A step of its own, once per payment:
+// it never delays or fails the network fee. No clear answer, no rows.
+export const fetchTokenTransferFee = createAsyncThunk(
+  'currentTransfer/fetchTokenTransferFee',
+  async (_, thunkAPI) => {
+    const {dispatch, getState, requestId} = thunkAPI;
+    dispatch(
+      setCurrentTransferData({
+        tokenTransferFee: null,
+        tokenFeeRequestId: requestId,
+      }),
+    );
+    const transfer = getTransferData(getState());
+    const coin = transfer?.currentCoin;
+    if (
+      coin?.type !== 'token' ||
+      !isEVMChain(coin?.chain_name) ||
+      transfer?.swapData ||
+      transfer?.calls
+    ) {
+      return null;
+    }
+    try {
+      const nativeCoin = await getNativeCoin(getState(), coin);
+      const tokenTransferFee = await nativeCoin?.getTokenTransferFee?.({
+        from: coin.address,
+        to: transfer.toAddress,
+        amount: transfer.amount,
+      });
+      // A new payment on screen has its own request.
+      if (getTransferData(getState())?.tokenFeeRequestId !== requestId) {
+        return null;
+      }
+      dispatch(
+        setCurrentTransferData({tokenTransferFee: tokenTransferFee ?? null}),
+      );
+      return tokenTransferFee ?? null;
+    } catch (e) {
+      console.error('Error in fetchTokenTransferFee', e);
+      return null;
     }
   },
 );

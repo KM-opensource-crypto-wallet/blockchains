@@ -20,7 +20,9 @@ import {
   createTransferCheckedWithTransferHookInstruction,
   createTransferInstruction,
   getAssociatedTokenAddress,
+  getExtensionData,
   getExtensionTypes,
+  getInterestBearingMintConfigState,
   getNonTransferable,
   getTransferFeeConfig,
   unpackMint,
@@ -2447,6 +2449,35 @@ const hasTransferFee = mint => {
   );
 };
 
+// The ScaledUiAmount extension of a Token-2022 mint: authority (32 bytes),
+// multiplier, when the new multiplier starts, new multiplier. Read by hand:
+// the token library of the web app does not know this extension.
+const SCALED_UI_AMOUNT_EXTENSION = 25;
+const SCALED_UI_AMOUNT_SIZE = 56;
+
+// Whether the network counts the token in other units than its raw amount
+// divided by its decimals: a multiplier (now, or one that starts later), or
+// interest that grows. The wallet shows and sends the raw amount, so what
+// the user types would not be what the receiver sees.
+const hasScaledAmount = mint => {
+  const scaled = getExtensionData(SCALED_UI_AMOUNT_EXTENSION, mint.tlvData);
+  if (scaled) {
+    if (scaled.length < SCALED_UI_AMOUNT_SIZE) {
+      return true;
+    }
+    const view = Buffer.from(scaled);
+    const multiplier = view.readDoubleLE(32);
+    const startsAt = Number(view.readBigInt64LE(40));
+    const newMultiplier = view.readDoubleLE(48);
+    const isStarted = startsAt <= Date.now() / 1000;
+    if (newMultiplier !== 1 || (!isStarted && multiplier !== 1)) {
+      return true;
+    }
+  }
+  const interest = getInterestBearingMintConfigState(mint);
+  return !!interest?.currentRate || !!interest?.preUpdateAverageRate;
+};
+
 const tokenNotSent = message =>
   Object.assign(new Error(message), {userTitle: 'Transaction not sent'});
 
@@ -2475,6 +2506,11 @@ const readTokenMint = async (solanaProvider, mintAddress, decimals) => {
   if (hasTransferFee(mint)) {
     throw tokenNotSent(
       'The token takes a fee on every transfer, which this wallet cannot show yet, so it cannot be sent here.',
+    );
+  }
+  if (hasScaledAmount(mint)) {
+    throw tokenNotSent(
+      'The token shows its amounts with a multiplier, which this wallet does not support yet, so it cannot be sent here.',
     );
   }
   return {mint, programId};

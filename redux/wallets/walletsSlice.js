@@ -19,6 +19,12 @@ import {
   setUpdateTransactionSubmitting,
 } from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
 import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
+import {
+  keepRateOfCurrency,
+  withoutRate,
+} from 'dok-wallet-blockchain-networks/helper/coinRate';
+import {setLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
+import {getLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSelectors';
 import {recordSentAddress} from 'dok-wallet-blockchain-networks/redux/sentAddressHistory/sentAddressHistorySlice';
 import {
   countContractRepairs,
@@ -926,7 +932,14 @@ export const refreshCoins = createAsyncThunk(
           is_imported: currentWallet?.isBackedup,
         });
       }
-      return {coinData: resp, currentWalletClientId};
+      // The user may have changed the currency while this was running.
+      const currencyNow = getLocalCurrency(thunkAPI.getState()) || 'USD';
+      return {
+        coinData: resp.map(coin =>
+          keepRateOfCurrency(coin, localCurrency, currencyNow),
+        ),
+        currentWalletClientId,
+      };
     } catch (e) {
       console.error('Error in refreshCoins', e);
       return thunkAPI.rejectWithValue('Something went wrong refreshCoins');
@@ -991,9 +1004,19 @@ export const refreshCurrentCoin = createAsyncThunk(
         false,
       );
     }
+    // The user may have changed the currency while this was running.
+    const currencyNow = getLocalCurrency(thunkAPI.getState()) || 'USD';
     return {
-      updatedCurrentCoin,
-      updatedNativeCoin,
+      updatedCurrentCoin: keepRateOfCurrency(
+        updatedCurrentCoin,
+        localCurrency,
+        currencyNow,
+      ),
+      updatedNativeCoin: keepRateOfCurrency(
+        updatedNativeCoin,
+        localCurrency,
+        currencyNow,
+      ),
       // Lets the reducer write into the wallet that was actually refreshed.
       walletClientId: currentWallet?.clientId,
     };
@@ -2168,6 +2191,13 @@ export const sendFunds = createAsyncThunk(
       if (!nativeCoin) {
         return null;
       }
+      // Some chains (Cardano, THORChain, Filecoin) sign with the phrase they are
+      // given, so it is the phrase of the wallet that pays: a swap can name
+      // another wallet than the active one.
+      const payingWallet = currentWallet
+        ? findWalletByClientId(currentState.wallets, currentWallet.clientId)
+        : selectCurrentWallet(currentState);
+      const phrase = (payingWallet ?? currentWallet)?.phrase;
       const transferData = getTransferData(currentState);
       // Last line of client-side quote freshness before anything is signed:
       // the Transfer screen enforces the same window at its button and
@@ -2210,7 +2240,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             numberOfStakeAccount: txData?.numberOfStakeAccount,
             stakingBalance: txData?.stakingBalance,
@@ -2226,7 +2256,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             numberOfStakeAccount: txData?.numberOfStakeAccount,
             stakingBalance: txData?.stakingBalance,
@@ -2246,7 +2276,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             transactionFee: transferData?.transactionFee,
             nonce: txData?.nonce ?? transferData?.nonce,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             stakingAddress: txData?.stakingAddress,
             resourceType: txData?.resourceType,
@@ -2261,7 +2291,7 @@ export const sendFunds = createAsyncThunk(
             gasFee: transferData?.gasFee,
             estimateGas: transferData?.estimateGas,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             stakingAddress: txData?.stakingAddress,
             memo: txData?.memo,
@@ -2274,7 +2304,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             stakingAddress: txData?.stakingAddress,
             memo: txData?.memo,
@@ -2314,7 +2344,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             memo: txData?.memo,
             selectedUTXOs: transferData?.selectedUTXOs,
           });
@@ -4263,6 +4293,15 @@ export const walletsSlice = createSlice({
     },
   },
   extraReducers: builder => {
+    // Every rate is in the old currency now; the next refresh of a wallet
+    // brings the new ones.
+    builder.addCase(setLocalCurrency, state => {
+      state.allWallets = (state.allWallets || []).map(wallet =>
+        Array.isArray(wallet?.coins)
+          ? {...wallet, coins: wallet.coins.map(withoutRate)}
+          : wallet,
+      );
+    });
     builder.addCase(refreshAllWalletsCoins.pending, state => {
       state.isRefreshingAllWallets = true;
     });

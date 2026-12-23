@@ -7,7 +7,10 @@ import {
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
 import {WL_APP_NAME} from 'utils/wlData';
-import {markMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  markMaybeSent,
+  refuseOtherWalletPhrase,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 const THOR_BROADCAST_FAILED = /can not broadcast transaction/i;
 
@@ -38,7 +41,7 @@ export const ThorChain = () => {
         throw e;
       }
     },
-    send: async ({to, amount, phrase, memo}) => {
+    send: async ({from, to, amount, phrase, memo}) => {
       return new Promise((resolve, reject) => {
         setTimeout(async () => {
           try {
@@ -54,6 +57,7 @@ export const ThorChain = () => {
               network: Network.Mainnet,
               clientUrls: {[Network.Mainnet]: [getRPCUrl('thorchain_rpc')]},
             });
+            refuseOtherWalletPhrase(await thorClient.getAddressAsync(), from);
             const finalAmount = assetToBase(assetAmount(amount, 8));
             const txid = await thorClient.transfer({
               amount: finalAmount,

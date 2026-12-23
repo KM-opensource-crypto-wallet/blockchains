@@ -20,6 +20,7 @@ const TOKEN_B =
 let mockUtxos = [];
 const mockSigned = [];
 const mockSubmit = jest.fn();
+let mockPhraseAddress = null;
 
 jest.mock('@meshsdk/core', () => {
   const actual = jest.requireActual('@meshsdk/core');
@@ -34,7 +35,7 @@ jest.mock('@meshsdk/core', () => {
       return mockUtxos;
     }
     async getChangeAddress() {
-      return FROM;
+      return mockPhraseAddress ?? FROM;
     }
     async signTx(unsignedTx) {
       mockSigned.push(unsignedTx);
@@ -146,6 +147,27 @@ describe('CardanoChain payments with tokens', () => {
   });
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  // Mesh signs for whatever phrase it gets: with another wallet's phrase,
+  // that wallet's coins would be spent.
+  it('refuses when the phrase is not the one of the sending address', async () => {
+    mockUtxos = [utxo('a', 0, 10000000)];
+    mockPhraseAddress = TO;
+    try {
+      await expect(
+        CardanoChain().send({
+          from: FROM,
+          to: TO,
+          amount: '3',
+          phrase: 'other words',
+          transactionFee: '0.2',
+        }),
+      ).rejects.toMatchObject({userTitle: 'Transaction not sent'});
+      expect(mockSigned).toHaveLength(0);
+    } finally {
+      mockPhraseAddress = null;
+    }
   });
 
   it('pays from ADA-only coins and leaves the token coins alone when they are enough', async () => {

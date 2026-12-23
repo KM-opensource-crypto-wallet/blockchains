@@ -20,7 +20,8 @@ export const TRANSFER_CHANGED_MESSAGE =
  * staking); `isExchange`: it sends the exchange amount; otherwise no amount.
  * `fee` is the Network Fee (the Max Fee on EIP-1559 chains), `estimatedFee`
  * the Estimated Fee of EIP-1559 chains, `maxNetworkFee` the Max Fee of Tron
- * token sends.
+ * token sends; `tokenFee` and `receiverGets` are the rows of a token that
+ * takes a fee itself.
  */
 export const getShownTransfer = (state, {sendsTransferAmount, isExchange}) => {
   const transferData = getTransferData(state);
@@ -33,6 +34,8 @@ export const getShownTransfer = (state, {sendsTransferAmount, isExchange}) => {
     fee: transferData?.transactionFee,
     estimatedFee: transferData?.estimatedFee,
     maxNetworkFee: transferData?.maxNetworkFee,
+    tokenFee: transferData?.tokenTransferFee?.tokenFee,
+    receiverGets: transferData?.tokenTransferFee?.receiverGets,
   };
 };
 
@@ -52,4 +55,6 @@ export const hasTransferChanged = (confirmed, current) =>
   !sameNumber(confirmed.amount, current.amount) ||
   !sameNumber(confirmed.fee, current.fee) ||
   !sameNumber(confirmed.estimatedFee, current.estimatedFee) ||
-  !sameNumber(confirmed.maxNetworkFee, current.maxNetworkFee);
+  !sameNumber(confirmed.maxNetworkFee, current.maxNetworkFee) ||
+  !sameNumber(confirmed.tokenFee, current.tokenFee) ||
+  !sameNumber(confirmed.receiverGets, current.receiverGets);

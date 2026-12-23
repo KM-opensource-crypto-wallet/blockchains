@@ -321,7 +321,10 @@ export const searchAndAddCoins = createAsyncThunk(
       }
 
       if (isCoinsMissing) {
-        dispatch(setMissingCoins(coinsList));
+        // Only the coin the link asks for, with the coin that pays its fee.
+        // The network's own coin alone would turn an amount of an unknown
+        // token into the same amount of that coin.
+        dispatch(setMissingCoins(coinsList.some(isSymbol) ? coinsList : []));
         throw new Error('Currency not found in the selected wallet');
       }
     } catch (err) {

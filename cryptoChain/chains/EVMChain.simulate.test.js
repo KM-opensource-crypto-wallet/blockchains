@@ -164,6 +164,39 @@ describe('EVMChain.simulateWalletConnectCalls', () => {
     expect(providers[FREE_1].send).toHaveBeenCalledTimes(2);
   });
 
+  // A node that is a block behind, or lost an old state, says "not found" or
+  // "not available" too. It has the method: it is asked again next time.
+  it.each([
+    'header not found',
+    'method eth_simulateV1 failed: header not found',
+    'missing trie node: state is not available',
+    'block does not exist',
+  ])('asks a node again after a passing "%s"', async message => {
+    providers[PROXY_URL].send
+      .mockRejectedValueOnce(rpcError(-32000, message))
+      .mockResolvedValue(ANSWER);
+    providers[FREE_1].send.mockResolvedValue(ANSWER);
+    const chain = loadChain();
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    expect(providers[PROXY_URL].send).toHaveBeenCalledTimes(2);
+    expect(providers[FREE_1].send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'Method not found',
+    'Unsupported method: eth_simulateV1',
+    'eth_simulateV1 is not available on your plan',
+    'The method eth_simulateV1 is not whitelisted',
+  ])('does not ask a node again after "%s"', async message => {
+    providers[PROXY_URL].send.mockRejectedValue(rpcError(-32000, message));
+    providers[FREE_1].send.mockResolvedValue(ANSWER);
+    const chain = loadChain();
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    expect(providers[PROXY_URL].send).toHaveBeenCalledTimes(1);
+  });
+
   it('answers null when no node has the method', async () => {
     providers[PROXY_URL].send.mockRejectedValue(rpcError(-32601, 'Method not found'));
     providers[FREE_1].send.mockRejectedValue(

@@ -7,6 +7,12 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {
+  keepRateOfCurrency,
+  withoutRate,
+} from 'dok-wallet-blockchain-networks/helper/coinRate';
+import {setLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
+import {getLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSelectors';
+import {
   validateSupportedChain,
   generateUniqueKeyForChain,
   isEVMChain,
@@ -287,7 +293,12 @@ export const syncAllCoins = createAsyncThunk(
         ) {
           thunkAPI.dispatch(
             addCoinWithBalance({
-              ...result,
+              // The scan takes a while: the currency may have changed.
+              ...keepRateOfCurrency(
+                result,
+                localCurrency,
+                getLocalCurrency(thunkAPI.getState()) || 'USD',
+              ),
               isSelected: true,
             }),
           );
@@ -417,6 +428,9 @@ export const coinSyncSlice = createSlice({
   },
   extraReducers: builder => {
     builder
+      .addCase(setLocalCurrency, state => {
+        state.coinsWithBalance = state.coinsWithBalance.map(withoutRate);
+      })
       .addCase(syncAllCoins.pending, (state, action) => {
         state.status = 'fetching';
         state.error = null;

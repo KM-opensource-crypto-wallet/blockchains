@@ -1,0 +1,54 @@
+/*
+ * The fields of a payment link or code (`?address=..&amount=..&memo=..`).
+ *
+ * A link can name a field twice. Which one counts then depends on who reads
+ * it, so the link does not say clearly what to pay. Such a link is refused,
+ * the same way in both apps; the same value twice is harmless.
+ */
+
+const PAYMENT_FIELDS = new Set([
+  'address',
+  'amount',
+  'memo',
+  'dt',
+  'tag',
+  'currency',
+  'spl-token',
+]);
+
+export const PAYMENT_LINK_CONFLICT_TOAST = {
+  type: 'errorToast',
+  title: 'Payment link not used',
+  message:
+    'The link or code names an address, amount or memo twice with different values. Ask the sender for a new one.',
+};
+
+const decode = text => {
+  try {
+    return decodeURIComponent(text);
+  } catch (e) {
+    return text;
+  }
+};
+
+/**
+ * Whether a link, a code or a query string gives a payment field two
+ * different values.
+ */
+export const hasConflictingPaymentFields = link => {
+  const text = String(link ?? '');
+  const seen = new Map();
+  for (const pair of text.slice(text.indexOf('?') + 1).split('&')) {
+    const [rawName, ...rest] = pair.split('=');
+    const name = decode(rawName).trim().toLowerCase();
+    if (!PAYMENT_FIELDS.has(name)) {
+      continue;
+    }
+    const value = decode(rest.join('='));
+    if (seen.has(name) && seen.get(name) !== value) {
+      return true;
+    }
+    seen.set(name, value);
+  }
+  return false;
+};

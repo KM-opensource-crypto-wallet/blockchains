@@ -56,7 +56,9 @@ import {
   isMaybeSent,
   markMaybeSent,
   notSentError,
+  TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {logger} from 'services/logger';
 import {
   BATCH_MAX_CALLS,
   toEthersTransactionRequest,
@@ -367,12 +369,14 @@ const mayHaveTakenBroadcast = (error, message) => {
   );
 };
 
+// Smallest units as text without a trailing ".0".
+const toPlainAmount = (units, decimals) =>
+  ethers.formatUnits(units, decimals).replace(/\.0$/, '');
+
 const INVALID_RECEIVER_MESSAGE =
   'The receiving address is missing or not valid. Nothing was sent.';
 const SEND_BALANCE_SHORT_MESSAGE =
   'Your balance no longer covers this amount and the network fee. Nothing was sent. Check the amount and try again.';
-const TOKEN_DECIMALS_CHANGED_MESSAGE =
-  'This token now reports different decimals from the ones the wallet shows, so the amount cannot be sent as shown. Nothing was sent.';
 const NETWORK_FEE_UP_MESSAGE =
   'The network fee went up. Check the new fee and try again.';
 
@@ -437,9 +441,13 @@ const signWithinQuote = ({tx, neededFeeCap}, quoted) => {
 const SIMULATE_UNSUPPORTED_URLS = new Set();
 // How long a swap waits for the nodes' simulation before it goes on with the
 // call checks only.
-const SWAP_SIMULATION_TIMEOUT_MS = 8000;
+const SIMULATION_TIMEOUT_MS = 8000;
+// The node does not have the method. Only a message about the method counts,
+// and not one about a block or its state ("header not found"): that passes,
+// and the node can run the next simulation.
 const SIMULATE_UNSUPPORTED_MESSAGE =
-  /not (available|supported|found)|does not exist|method .*not/i;
+  /(method|eth_simulateV1)\b.*(\bnot\b|n't\b|unsupported|disabled)|(unsupported|unknown|invalid) (rpc )?method/i;
+const PASSING_NODE_MESSAGE = /\b(header|block|state|trie)\b/i;
 
 // The gas and fee fields of a transaction a simulation can be given, so the
 // run sees the gas left and gas price the signed transaction will have.
@@ -466,7 +474,11 @@ const isSimulateUnsupported = e => {
   const rpcError = e?.error ?? e?.info?.error;
   const code = rpcError?.code ?? e?.code;
   const message = String(rpcError?.message ?? e?.message ?? '');
-  return code === -32601 || SIMULATE_UNSUPPORTED_MESSAGE.test(message);
+  return (
+    code === -32601 ||
+    (SIMULATE_UNSUPPORTED_MESSAGE.test(message) &&
+      !PASSING_NODE_MESSAGE.test(message))
+  );
 };
 
 export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
@@ -1515,7 +1527,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           likeLatestBlock: true,
         }),
         new Promise(resolve => {
-          timer = setTimeout(() => resolve(null), SWAP_SIMULATION_TIMEOUT_MS);
+          timer = setTimeout(() => resolve(null), SIMULATION_TIMEOUT_MS);
         }),
       ]);
       return answer ? parseEvmSimulation(answer, {account: from}) : null;
@@ -1526,7 +1538,91 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }
   };
 
+  // What a token itself takes on a transfer (a fee of the token, not of the
+  // network): {tokenFee, receiverGets} in the token's own units, or null when
+  // it takes nothing or no exact answer can be had. Runs the transfer on a
+  // node and reads both balances before and after it, because some tokens
+  // report only what arrives in their transfer event.
+  const getTokenTransferFee = async ({
+    from,
+    to,
+    contractAddress,
+    amount,
+    decimal,
+  }) => {
+    let timer;
+    try {
+      const decimals = Number(decimal ?? NaN);
+      if (
+        !ethers.isAddress(to) ||
+        !ethers.isAddress(from) ||
+        to.toLowerCase() === from.toLowerCase() ||
+        !Number.isInteger(decimals)
+      ) {
+        return null;
+      }
+      const value = BigInt(convertToSmallAmount(amount, decimals));
+      if (value <= 0n) {
+        return null;
+      }
+      const token = new ethers.Interface(localErc20ABI);
+      const balanceOf = address => ({
+        to: contractAddress,
+        data: token.encodeFunctionData('balanceOf', [address]),
+        value: '0x0',
+      });
+      const answer = await Promise.race([
+        simulateCalls({
+          from,
+          calls: [
+            balanceOf(from),
+            balanceOf(to),
+            {
+              to: contractAddress,
+              data: token.encodeFunctionData('transfer', [to, value]),
+              value: '0x0',
+            },
+            balanceOf(from),
+            balanceOf(to),
+          ],
+          likeLatestBlock: true,
+        }),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(null), SIMULATION_TIMEOUT_MS);
+        }),
+      ]);
+      const results = answer?.[0]?.calls;
+      if (!results?.every(result => BigInt(result?.status ?? 0) === 1n)) {
+        return null;
+      }
+      // Throws for an answer that is not one number.
+      const balanceAt = index =>
+        ethers.AbiCoder.defaultAbiCoder().decode(
+          ['uint256'],
+          results[index].returnData,
+        )[0];
+      const left = balanceAt(0) - balanceAt(3);
+      const received = balanceAt(4) - balanceAt(1);
+      const fee = left - received;
+      // Tokens that count in shares round a transfer by a unit or two.
+      const isRounding = fee <= 2n && decimals >= 6;
+      if (left <= 0n || received < 0n || fee <= 0n || isRounding) {
+        return null;
+      }
+      return {
+        tokenFee: toPlainAmount(fee, decimals),
+        receiverGets: toPlainAmount(received, decimals),
+      };
+    } catch (e) {
+      console.error('Error in getTokenTransferFee', e?.message);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   return {
+    getTokenTransferFee,
     isValidAddress: ({address}) => {
       return ethers.isAddress(address);
     },
@@ -3856,8 +3952,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           // Only at signing: before the approval a token swap cannot run, and
           // the fee estimate is polled. Run with the gas limit and fees of
           // the transaction about to be signed.
+          const result = await simulateSwap({from, swapData, tx});
+          if (!result) {
+            logger.warn('swap.not_simulated', {chain: chain_name});
+          }
           refuseSwapOutflows({
-            result: await simulateSwap({from, swapData, tx}),
+            result,
             amount,
             contractAddress,
             decimal,
