@@ -16,6 +16,9 @@ const PAYMENT_FIELDS = new Set([
   'spl-token',
 ]);
 
+// Names for the same thing: a code's memo is the first of these it has.
+const MEMO_FIELDS = ['memo', 'dt', 'tag'];
+
 export const PAYMENT_LINK_CONFLICT_TOAST = {
   type: 'errorToast',
   title: 'Payment link not used',
@@ -33,7 +36,7 @@ const decode = text => {
 
 /**
  * Whether a link, a code or a query string gives a payment field two
- * different values.
+ * different values, for a memo also under two of its names.
  */
 export const hasConflictingPaymentFields = link => {
   const text = String(link ?? '');
@@ -50,5 +53,6 @@ export const hasConflictingPaymentFields = link => {
     }
     seen.set(name, value);
   }
-  return false;
+  const memos = MEMO_FIELDS.map(name => seen.get(name)?.trim()).filter(Boolean);
+  return new Set(memos).size > 1;
 };

@@ -7,3 +7,6 @@ import BigNumber from 'bignumber.js';
  */
 export const isClaimableDeposit = deposit =>
   new BigNumber(deposit?.receivedAmount ?? NaN).gt(0);
+
+/** Names one deposit, wherever it is in the list now. */
+export const getDepositKey = deposit => `${deposit?.txid}:${deposit?.vout}`;

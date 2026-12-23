@@ -442,6 +442,9 @@ const SIMULATE_UNSUPPORTED_URLS = new Set();
 // How long a swap waits for the nodes' simulation before it goes on with the
 // call checks only.
 const SIMULATION_TIMEOUT_MS = 8000;
+// How long one node has for itself. After that the next one is asked too, so
+// a node that does not answer cannot use up the time of all.
+const SIMULATION_NODE_TURN_MS = 3000;
 // The node does not have the method. Only a message about the method counts,
 // and not one about a block or its state ("header not found"): that passes,
 // and the node can run the next simulation.
@@ -1473,11 +1476,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       }
     };
     let lastError = null;
-    for (const url of allRpcUrls) {
-      const key = `${chain_name}|${url}`;
-      if (SIMULATE_UNSUPPORTED_URLS.has(key)) {
-        continue;
-      }
+    // The node's answer, or null when it has none. Never throws.
+    const askNode = async url => {
       try {
         const provider = createRpcProvider(url);
         const likeBlock = likeLatestBlock
@@ -1493,16 +1493,47 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         lastError = new Error('eth_simulateV1 answer without calls');
       } catch (e) {
         if (isSimulateUnsupported(e)) {
-          SIMULATE_UNSUPPORTED_URLS.add(key);
+          SIMULATE_UNSUPPORTED_URLS.add(`${chain_name}|${url}`);
         } else {
           lastError = e;
         }
       }
+      return null;
+    };
+    // One node after the other. A slow one keeps running while the next is
+    // asked, and the first answer counts.
+    let firstAnswer = null;
+    let onAnswer;
+    const answered = new Promise(resolve => {
+      onAnswer = resolve;
+    });
+    const runs = [];
+    for (const url of allRpcUrls) {
+      if (SIMULATE_UNSUPPORTED_URLS.has(`${chain_name}|${url}`)) {
+        continue;
+      }
+      const run = askNode(url).then(answer => {
+        if (answer) {
+          firstAnswer = firstAnswer ?? answer;
+          onAnswer();
+        }
+      });
+      runs.push(run);
+      let timer;
+      const turnOver = new Promise(resolve => {
+        timer = setTimeout(resolve, SIMULATION_NODE_TURN_MS);
+      });
+      await Promise.race([run, answered, turnOver]);
+      clearTimeout(timer);
+      if (firstAnswer) {
+        return firstAnswer;
+      }
     }
-    if (lastError) {
+    await Promise.race([answered, Promise.all(runs)]);
+    if (!firstAnswer && lastError) {
       throw lastError;
     }
-    return null;
+    return firstAnswer;
   };
 
   // What a provider's swap would move, from the same simulation, for the
