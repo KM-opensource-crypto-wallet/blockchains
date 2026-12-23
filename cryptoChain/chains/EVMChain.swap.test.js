@@ -229,6 +229,13 @@ describe('EVMChain swap checks', () => {
     ]);
     await swapCoin().catch(() => {});
     expect(warn).not.toHaveBeenCalled();
+    // The run failed, so what the swap moves is not known either.
+    rpc(() => [{calls: [{status: '0x0', logs: []}]}]);
+    await swapCoin().catch(() => {});
+    expect(warn).toHaveBeenCalledWith('swap.not_simulated', {
+      chain: 'ethereum',
+      reason: 'reverted',
+    });
   });
 
   it.each([

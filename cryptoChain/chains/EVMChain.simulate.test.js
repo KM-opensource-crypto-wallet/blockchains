@@ -171,6 +171,8 @@ describe('EVMChain.simulateWalletConnectCalls', () => {
     'method eth_simulateV1 failed: header not found',
     'missing trie node: state is not available',
     'block does not exist',
+    "Quota exceeded for method eth_simulateV1. You don't have enough credits",
+    'Too many requests for method eth_simulateV1, please do not retry yet',
   ])('asks a node again after a passing "%s"', async message => {
     providers[PROXY_URL].send
       .mockRejectedValueOnce(rpcError(-32000, message))
@@ -250,6 +252,52 @@ describe('EVMChain.simulateWalletConnectCalls', () => {
       await expect(Promise.race([run, 'no answer yet'])).resolves.toEqual(
         ANSWER,
       );
+    });
+  });
+
+  // A node that is behind may not know the approval yet, so its run fails. It
+  // must not decide while a node asked before it is still busy.
+  describe('when a run fails', () => {
+    const FAILED = [{calls: [{status: '0x0', logs: []}]}];
+    const after = (ms, value) => () =>
+      new Promise((resolve, reject) =>
+        setTimeout(
+          () => (value instanceof Error ? reject(value) : resolve(value)),
+          ms,
+        ),
+      );
+    const simulate = () =>
+      loadChain().simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    const soFar = run => Promise.race([run, Promise.resolve('no answer yet')]);
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('waits for the slow node asked before it', async () => {
+      providers[PROXY_URL].send.mockImplementation(after(4000, ANSWER));
+      providers[FREE_1].send.mockImplementation(after(200, FAILED));
+      const run = simulate();
+      await jest.advanceTimersByTimeAsync(3500);
+      await expect(soFar(run)).resolves.toBe('no answer yet');
+      await jest.advanceTimersByTimeAsync(1000);
+      await expect(soFar(run)).resolves.toEqual(ANSWER);
+    });
+
+    it('takes the failed run once the node before it has no answer', async () => {
+      providers[PROXY_URL].send.mockImplementation(
+        after(4000, new Error('request timeout')),
+      );
+      providers[FREE_1].send.mockImplementation(after(200, FAILED));
+      const run = simulate();
+      await jest.advanceTimersByTimeAsync(4500);
+      await expect(soFar(run)).resolves.toEqual(FAILED);
+    });
+
+    it('takes the failed run of the first node at once', async () => {
+      providers[PROXY_URL].send.mockImplementation(after(200, FAILED));
+      const run = simulate();
+      await jest.advanceTimersByTimeAsync(300);
+      await expect(soFar(run)).resolves.toEqual(FAILED);
+      expect(providers[FREE_1].send).not.toHaveBeenCalled();
     });
   });
 

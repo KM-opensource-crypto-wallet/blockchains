@@ -3016,32 +3016,41 @@ export const refreshAllWalletsCoins = createAsyncThunk(
     const clientIds = selectVisibleWallets(thunkAPI.getState()).map(
       wallet => wallet.clientId,
     );
-    let failed = 0;
+    const currencyNow = () => thunkAPI.getState().settings?.localCurrency;
+    let failed;
+    let currency;
     try {
       // Sequential on purpose: each wallet's coins already fan out in
       // parallel inside refreshCoins, so running wallets back-to-back keeps
       // the RPC load bounded to one wallet at a time. Each wallet is written
       // to the store as soon as it finishes (refreshCoins.fulfilled).
-      for (const clientId of clientIds) {
-        // Re-read at its turn: an earlier wallet's refresh takes a while, and
-        // the user may have deleted/hidden this one or toggled its coins in
-        // the meantime. Passing a stale object would write those coins back.
-        const wallet = selectVisibleWallets(thunkAPI.getState()).find(
-          item => item.clientId === clientId,
-        );
-        if (!wallet) {
-          continue;
+      // Once more when the currency changed meanwhile: that dropped the rates
+      // of the wallets already done.
+      do {
+        failed = 0;
+        currency = currencyNow();
+        for (const clientId of clientIds) {
+          // Re-read at its turn: an earlier wallet's refresh takes a while,
+          // and the user may have deleted/hidden this one or toggled its coins
+          // in the meantime. Passing a stale object would write those coins
+          // back.
+          const wallet = selectVisibleWallets(thunkAPI.getState()).find(
+            item => item.clientId === clientId,
+          );
+          if (!wallet) {
+            continue;
+          }
+          thunkAPI.dispatch(setRefreshingWalletClientId(wallet.clientId));
+          try {
+            await thunkAPI
+              .dispatch(refreshCoins({walletClientId: wallet.clientId}))
+              .unwrap();
+          } catch (e) {
+            // refreshCoins already logged and breadcrumbed the failure.
+            failed += 1;
+          }
         }
-        thunkAPI.dispatch(setRefreshingWalletClientId(wallet.clientId));
-        try {
-          await thunkAPI
-            .dispatch(refreshCoins({walletClientId: wallet.clientId}))
-            .unwrap();
-        } catch (e) {
-          // refreshCoins already logged and breadcrumbed the failure.
-          failed += 1;
-        }
-      }
+      } while (currency !== currencyNow());
     } finally {
       thunkAPI.dispatch(setRefreshingWalletClientId(null));
     }

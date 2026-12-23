@@ -3,6 +3,7 @@ import {
   getCustomizePublicAddress,
   isBitcoinChain,
 } from 'dok-wallet-blockchain-networks/helper';
+import {removeInvisibleCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
 // A token's contract for comparing: EVM contracts are hex, any letter case is
 // the same one; other chains' addresses are exact. '' for a coin.
@@ -15,6 +16,14 @@ const contractKey = contract => {
 const tickerKey = coin =>
   `${coin?.chain_name}_${String(coin?.symbol ?? '').toUpperCase()}`;
 
+// The same for two symbols that read the same on the screen: no spaces, no
+// characters that are drawn as nothing, wide letters as normal ones.
+const shownTickerKey = coin =>
+  removeInvisibleCharacters(tickerKey(coin).normalize('NFKC')).replace(
+    /\s/g,
+    '',
+  );
+
 // Names one asset. Anyone can create a token with the symbol of another one
 // on the same network, so a token is named by its contract too.
 export const getSwapCoinKey = coin => {
@@ -24,7 +33,7 @@ export const getSwapCoinKey = coin => {
 
 // The rows of the swap's coin picker: every asset that is switched on in one
 // of the wallets, once. `contract_label` is set only when another row has the
-// same symbol and network, so the user can tell the two apart.
+// same symbol (as shown) and network, so the user can tell the two apart.
 export const buildSwapCoinOptions = allWallets => {
   const coins = new Map();
   for (const wallet of allWallets ?? []) {
@@ -35,10 +44,10 @@ export const buildSwapCoinOptions = allWallets => {
       }
     }
   }
-  const tickers = [...coins.values()].map(tickerKey);
+  const tickers = [...coins.values()].map(shownTickerKey);
   return [...coins].map(([value, coin]) => {
     const hasTwin =
-      tickers.filter(ticker => ticker === tickerKey(coin)).length > 1;
+      tickers.filter(ticker => ticker === shownTickerKey(coin)).length > 1;
     return {
       value,
       options: {

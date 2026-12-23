@@ -188,8 +188,9 @@ export const selectAllCoinsWalletByMnemonic = state => {
   return EMPTY_ARRAY;
 };
 
+// Visible wallets only: the list must not tell what a hidden wallet holds.
 export const getCoinsOptions = createSelector(
-  [selectAllWallets],
+  [selectVisibleWallets],
   buildSwapCoinOptions,
 );
 

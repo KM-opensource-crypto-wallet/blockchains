@@ -57,6 +57,19 @@ const ZWNJ = 0x200c;
 const ZWJ = 0x200d;
 const TEXT_STYLE = 0xfe0e;
 const EMOJI_STYLE = 0xfe0f;
+
+// The text without the characters that are drawn as nothing.
+export const removeInvisibleCharacters = text =>
+  [...text]
+    .filter(character => {
+      const code = character.codePointAt(0);
+      return (
+        !isInvisibleFormat(code) &&
+        ![ZWNJ, ZWJ, TEXT_STYLE, EMOJI_STYLE].includes(code)
+      );
+    })
+    .join('');
+
 const KEYCAP = 0x20e3;
 
 // Characters that have a text and an emoji form (no \p{Emoji}: not every

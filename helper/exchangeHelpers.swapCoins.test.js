@@ -51,6 +51,21 @@ describe('swap coin picker', () => {
     expect(options[2].options.contract_label).toContain('0xdAC1');
   });
 
+  // Both rows read "USDT" on the screen.
+  it.each([
+    ['a zero-width space', 'USDT\u200b'],
+    ['a space at the end', 'usdt '],
+    ['a no-break space', '\u00a0USDT'],
+    ['wide letters', '\uff35\uff33\uff24\uff34'],
+  ])('shows the contracts when a symbol differs only by %s', (_, symbol) => {
+    const options = buildSwapCoinOptions([
+      wallet('a', [token(), {...fake, symbol}]),
+    ]);
+    expect(options).toHaveLength(2);
+    expect(options[0].options.contract_label).toContain('0xdAC1');
+    expect(options[1].options.contract_label).toContain('0x9999');
+  });
+
   it('lists a token of several wallets once, without a contract label', () => {
     const options = buildSwapCoinOptions([
       wallet('a', [token()]),

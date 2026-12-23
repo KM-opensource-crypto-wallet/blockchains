@@ -446,11 +446,12 @@ const SIMULATION_TIMEOUT_MS = 8000;
 // a node that does not answer cannot use up the time of all.
 const SIMULATION_NODE_TURN_MS = 3000;
 // The node does not have the method. Only a message about the method counts,
-// and not one about a block or its state ("header not found"): that passes,
-// and the node can run the next simulation.
+// and not one about a block or its state ("header not found") or about a used
+// up quota: that passes, and the node can run the next simulation.
 const SIMULATE_UNSUPPORTED_MESSAGE =
   /(method|eth_simulateV1)\b.*(\bnot\b|n't\b|unsupported|disabled)|(unsupported|unknown|invalid) (rpc )?method/i;
-const PASSING_NODE_MESSAGE = /\b(header|block|state|trie)\b/i;
+const PASSING_NODE_MESSAGE =
+  /\b(header|block|state|trie|quota|credits?|rate limit|too many requests)\b/i;
 
 // The gas and fee fields of a transaction a simulation can be given, so the
 // run sees the gas left and gas price the signed transaction will have.
@@ -1501,39 +1502,51 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       return null;
     };
     // One node after the other. A slow one keeps running while the next is
-    // asked, and the first answer counts.
-    let firstAnswer = null;
+    // asked, and the first answer counts. A run where a call failed counts
+    // only when no node asked before it is still busy: a node that is behind
+    // may not know the approval yet, so its run fails.
     let onAnswer;
     const answered = new Promise(resolve => {
       onAnswer = resolve;
     });
+    const isGoodRun = answer =>
+      answer[0].calls.every(call => Number(call?.status) === 1);
     const runs = [];
+    const pickAnswer = () => {
+      const good = runs.find(run => run.answer && isGoodRun(run.answer));
+      const first = good ?? runs.find(run => run.answer || !run.isDone);
+      return first?.answer ?? null;
+    };
     for (const url of allRpcUrls) {
       if (SIMULATE_UNSUPPORTED_URLS.has(`${chain_name}|${url}`)) {
         continue;
       }
-      const run = askNode(url).then(answer => {
-        if (answer) {
-          firstAnswer = firstAnswer ?? answer;
+      const run = {answer: null, isDone: false};
+      runs.push(run);
+      run.finished = askNode(url).then(answer => {
+        run.answer = answer;
+        run.isDone = true;
+        if (pickAnswer()) {
           onAnswer();
         }
       });
-      runs.push(run);
       let timer;
       const turnOver = new Promise(resolve => {
         timer = setTimeout(resolve, SIMULATION_NODE_TURN_MS);
       });
-      await Promise.race([run, answered, turnOver]);
+      await Promise.race([run.finished, answered, turnOver]);
       clearTimeout(timer);
-      if (firstAnswer) {
-        return firstAnswer;
+      const answer = pickAnswer();
+      if (answer) {
+        return answer;
       }
     }
-    await Promise.race([answered, Promise.all(runs)]);
-    if (!firstAnswer && lastError) {
+    await Promise.race([answered, Promise.all(runs.map(run => run.finished))]);
+    const answer = pickAnswer();
+    if (!answer && lastError) {
       throw lastError;
     }
-    return firstAnswer;
+    return answer;
   };
 
   // What a provider's swap would move, from the same simulation, for the
@@ -3984,8 +3997,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           // the fee estimate is polled. Run with the gas limit and fees of
           // the transaction about to be signed.
           const result = await simulateSwap({from, swapData, tx});
+          // Both go on: a failed run shows nothing of what the swap moves.
           if (!result) {
             logger.warn('swap.not_simulated', {chain: chain_name});
+          } else if (result.status === 'reverted') {
+            logger.warn('swap.not_simulated', {
+              chain: chain_name,
+              reason: 'reverted',
+            });
           }
           refuseSwapOutflows({
             result,

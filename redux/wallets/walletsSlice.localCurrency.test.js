@@ -33,6 +33,7 @@ jest.mock('utils/scheduledPaymentNotifications', () => ({
 
 import {configureStore} from '@reduxjs/toolkit';
 import {
+  refreshAllWalletsCoins,
   refreshCoins,
   refreshCurrentCoin,
   walletsSlice,
@@ -71,8 +72,14 @@ const makeStore = () =>
       wallets: {
         ...walletsSlice.reducer(undefined, {type: '@@init'}),
         allWallets: [
-          {clientId: 'a', phrase: 'x', coins: [eth], selectedCoin: 'eth'},
-          {clientId: 'b', phrase: 'y', coins: [eth]},
+          {
+            clientId: 'a',
+            walletName: 'A',
+            phrase: 'x',
+            coins: [eth],
+            selectedCoin: 'eth',
+          },
+          {clientId: 'b', walletName: 'B', phrase: 'y', coins: [eth]},
         ],
         currentWalletClientId: 'a',
       },
@@ -139,5 +146,27 @@ describe('changing the currency', () => {
     await store.dispatch(refreshCoins());
     expect(getPrice).toHaveBeenCalledWith('ETH', 'JPY');
     expect(coinOf(store, 0).currencyRate).toBe(600000);
+  });
+
+  // A refresh of all wallets that is running ignores a second one, and the
+  // wallets it did first have just lost their rates again.
+  it('gives every wallet a rate when it changes again during the refresh', async () => {
+    const store = makeStore();
+    const rates = {EUR: 3500, JPY: 600000};
+    let changed = false;
+    getPrice.mockImplementation(async (_, currency) => {
+      const wallets = store.getState().wallets;
+      if (!changed && wallets.refreshingWalletClientId === 'b') {
+        changed = true;
+        store.dispatch(setLocalCurrency('JPY'));
+        store.dispatch(refreshAllWalletsCoins());
+      }
+      return {ETH: rates[currency]};
+    });
+    store.dispatch(setLocalCurrency('EUR'));
+    await store.dispatch(refreshAllWalletsCoins());
+    expect(changed).toBe(true);
+    expect(coinOf(store, 0).currencyRate).toBe(600000);
+    expect(coinOf(store, 1).currencyRate).toBe(600000);
   });
 });
