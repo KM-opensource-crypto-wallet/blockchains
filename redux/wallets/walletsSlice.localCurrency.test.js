@@ -150,23 +150,36 @@ describe('changing the currency', () => {
 
   // A refresh of all wallets that is running ignores a second one, and the
   // wallets it did first have just lost their rates again.
-  it('gives every wallet a rate when it changes again during the refresh', async () => {
+  it.each([
+    ['to another one', ['JPY'], 600000],
+    ['away and back', ['JPY', 'EUR'], 3500],
+  ])(
+    'gives every wallet a rate when it changes %s during the refresh',
+    async (_, changes, rate) => {
+      const store = makeStore();
+      const rates = {EUR: 3500, JPY: 600000};
+      let changed = false;
+      getPrice.mockImplementation(async (__, currency) => {
+        const wallets = store.getState().wallets;
+        if (!changed && wallets.refreshingWalletClientId === 'b') {
+          changed = true;
+          changes.forEach(item => store.dispatch(setLocalCurrency(item)));
+          store.dispatch(refreshAllWalletsCoins());
+        }
+        return {ETH: rates[currency]};
+      });
+      store.dispatch(setLocalCurrency('EUR'));
+      await store.dispatch(refreshAllWalletsCoins());
+      expect(changed).toBe(true);
+      expect(coinOf(store, 0).currencyRate).toBe(rate);
+      expect(coinOf(store, 1).currencyRate).toBe(rate);
+    },
+  );
+
+  it('refreshes every wallet once when nothing changes meanwhile', async () => {
     const store = makeStore();
-    const rates = {EUR: 3500, JPY: 600000};
-    let changed = false;
-    getPrice.mockImplementation(async (_, currency) => {
-      const wallets = store.getState().wallets;
-      if (!changed && wallets.refreshingWalletClientId === 'b') {
-        changed = true;
-        store.dispatch(setLocalCurrency('JPY'));
-        store.dispatch(refreshAllWalletsCoins());
-      }
-      return {ETH: rates[currency]};
-    });
-    store.dispatch(setLocalCurrency('EUR'));
+    getPrice.mockResolvedValue({ETH: 3500});
     await store.dispatch(refreshAllWalletsCoins());
-    expect(changed).toBe(true);
-    expect(coinOf(store, 0).currencyRate).toBe(600000);
-    expect(coinOf(store, 1).currencyRate).toBe(600000);
+    expect(getPrice).toHaveBeenCalledTimes(2);
   });
 });

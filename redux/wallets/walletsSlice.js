@@ -3008,6 +3008,8 @@ const initialState = {
   // while refreshAllWalletsCoins is on the same wallet); only the latest may
   // write its coins. Transient: walletsPersistTransform resets it on rehydrate.
   refreshCoinsRequestIds: {},
+  // Goes up each time a currency change drops the rates of every wallet.
+  ratesDroppedCount: 0,
 };
 
 export const refreshAllWalletsCoins = createAsyncThunk(
@@ -3016,19 +3018,19 @@ export const refreshAllWalletsCoins = createAsyncThunk(
     const clientIds = selectVisibleWallets(thunkAPI.getState()).map(
       wallet => wallet.clientId,
     );
-    const currencyNow = () => thunkAPI.getState().settings?.localCurrency;
+    const ratesDropped = () => thunkAPI.getState().wallets.ratesDroppedCount;
     let failed;
-    let currency;
+    let droppedBefore;
     try {
       // Sequential on purpose: each wallet's coins already fan out in
       // parallel inside refreshCoins, so running wallets back-to-back keeps
       // the RPC load bounded to one wallet at a time. Each wallet is written
       // to the store as soon as it finishes (refreshCoins.fulfilled).
-      // Once more when the currency changed meanwhile: that dropped the rates
-      // of the wallets already done.
+      // Once more when the currency changed meanwhile, also when it is back at
+      // the first one: that dropped the rates of the wallets already done.
       do {
         failed = 0;
-        currency = currencyNow();
+        droppedBefore = ratesDropped();
         for (const clientId of clientIds) {
           // Re-read at its turn: an earlier wallet's refresh takes a while,
           // and the user may have deleted/hidden this one or toggled its coins
@@ -3050,7 +3052,7 @@ export const refreshAllWalletsCoins = createAsyncThunk(
             failed += 1;
           }
         }
-      } while (currency !== currencyNow());
+      } while (droppedBefore !== ratesDropped());
     } finally {
       thunkAPI.dispatch(setRefreshingWalletClientId(null));
     }
@@ -4310,6 +4312,7 @@ export const walletsSlice = createSlice({
           ? {...wallet, coins: wallet.coins.map(withoutRate)}
           : wallet,
       );
+      state.ratesDroppedCount = (state.ratesDroppedCount ?? 0) + 1;
     });
     builder.addCase(refreshAllWalletsCoins.pending, state => {
       state.isRefreshingAllWallets = true;
