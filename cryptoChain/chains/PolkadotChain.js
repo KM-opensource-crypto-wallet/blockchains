@@ -18,7 +18,11 @@ import {
   getPremiumRPCUrl,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {PolkadotHttpProvider} from 'dok-wallet-blockchain-networks/rpcUrls/polkadotHttpProvider';
-import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  broadcastStep,
+  notSentError,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {leavesTooLittleDot} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 
 export const POLKADOT_OTHER_NETWORK_MESSAGE =
   'This request is for another network than the one the wallet is connected to. Nothing was signed.';
@@ -29,12 +33,13 @@ export const POLKADOT_UNREADABLE_CALL_MESSAGE =
 // Errors that come from our own validation, not from the RPC. They are
 // deterministic, so retrying them on another endpoint would only repeat them.
 const POLKADOT_BUSINESS_ERRORS = [
+  // The name is older than the minimum: it is 0.01 DOT now (polkadotMinimum).
   'polkadot_receiver_should_1_dot',
   POLKADOT_OTHER_NETWORK_MESSAGE,
   POLKADOT_UNREADABLE_CALL_MESSAGE,
 ];
 const isPolkadotBusinessError = e =>
-  POLKADOT_BUSINESS_ERRORS.includes(e?.message);
+  !!e?.userTitle || POLKADOT_BUSINESS_ERRORS.includes(e?.message);
 
 // The pool's answers for a transaction it will not take: invalid (1010),
 // unknown validity (1011), priority too low (1014). Not a refusal: an
@@ -80,6 +85,39 @@ const readExactCall = (api, method) => {
     return isHex(method) && call.toHex() === method.toLowerCase() ? call : null;
   } catch (e) {
     return null;
+  }
+};
+
+// The least an account can hold on the connected network, in DOT.
+const getMinimumBalance = api =>
+  parseBalance(api.consts.balances.existentialDeposit.toString(), 10);
+
+const getFreeBalance = async (api, address) => {
+  const resp = await api.query.system.account(address);
+  return parseBalance(resp?.data.free?.toString() || '0', 10);
+};
+
+// A new account must get at least the minimum, or the network refuses the
+// transfer.
+const refuseTooLittleForReceiver = async (api, {to, amount}) => {
+  if (
+    new BigNumber(amount).lt(getMinimumBalance(api)) &&
+    !new BigNumber(await getFreeBalance(api, to)).gt(0)
+  ) {
+    throw new Error('polkadot_receiver_should_1_dot');
+  }
+};
+
+// The transfer is allowed to empty the account (Max does), so the network
+// would take a rest below the minimum without a word. Every payment passes
+// here: also a swap, and a scheduled payment made when the balance was higher.
+const refuseLostRest = async (api, {from, amount, fee}) => {
+  const minimum = getMinimumBalance(api);
+  const balance = await getFreeBalance(api, from);
+  if (leavesTooLittleDot({balance, amount, fee, minimum})) {
+    throw notSentError(
+      `The payment would leave less than ${minimum} DOT, the least a Polkadot account can hold, and the network would remove the rest. Leave at least ${minimum} DOT or send everything with Max. Nothing was sent.`,
+    );
   }
 };
 
@@ -345,24 +383,19 @@ export const PolkadotChain = () => {
         const resp = await api.query.system.account(address);
         return resp?.data.free?.toString() || '0';
       }, '0'),
-    getEstimateFee: async ({toAddress, amount, privateKey, fromAddress}) => {
+    getEstimateFee: async ({toAddress, amount, fromAddress, sendsAll}) => {
       try {
         return await retryFunc(async api => {
-          const BNamount = new BigNumber(amount);
-          if (BNamount.lt(new BigNumber(1))) {
-            const resp = await api.query.system.account(toAddress);
-            const receiverAmount = new BigNumber(
-              resp?.data.free?.toString() || '0',
-            );
-            if (receiverAmount.lte(new BigNumber(0))) {
-              throw new Error('polkadot_receiver_should_1_dot');
-            }
-          }
+          await refuseTooLittleForReceiver(api, {to: toAddress, amount});
           const info = await api.tx.balances
             .transferAllowDeath(toAddress, convertToSmallAmount(amount, 10))
             .paymentInfo(fromAddress);
+          const fee = parseBalance(info?.partialFee?.toString(), 10);
+          if (!sendsAll) {
+            await refuseLostRest(api, {from: fromAddress, amount, fee});
+          }
           return {
-            fee: parseBalance(info?.partialFee?.toString(), 10),
+            fee,
             estimateGas: '',
             gasFee: '',
           };
@@ -494,21 +527,20 @@ export const PolkadotChain = () => {
         return {data: null};
       }
     },
-    send: async ({to, from, amount, privateKey, transactionFee, gasFee}) => {
+    send: async ({to, from, amount, privateKey, transactionFee, isMax}) => {
       try {
         // Reads and signing may rotate across endpoints; the broadcast below
         // happens exactly once, through the api that signed, so a transport
         // error can never re-submit the transfer on another endpoint.
         const {api, signedTx} = await retryFunc(async currentApi => {
-          const BNamount = new BigNumber(amount);
-          if (BNamount.lt(new BigNumber(1))) {
-            const resp = await currentApi.query.system.account(to);
-            const receiverAmount = new BigNumber(
-              resp?.data.free?.toString() || '0',
-            );
-            if (receiverAmount.lte(new BigNumber(0))) {
-              throw new Error('polkadot_receiver_should_1_dot');
-            }
+          await refuseTooLittleForReceiver(currentApi, {to, amount});
+          // `isMax` also marks an amount that was lowered to leave the fee.
+          if (!isMax) {
+            await refuseLostRest(currentApi, {
+              from,
+              amount,
+              fee: transactionFee || 0,
+            });
           }
           const keyring = new Keyring({ss58Format: 0});
           const keypair = keyring.addFromSeed(

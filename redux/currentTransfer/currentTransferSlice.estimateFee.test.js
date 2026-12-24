@@ -212,13 +212,17 @@ describe('calculateEstimateFee: the typed amount is a ceiling', () => {
     const store = makeSendStore('0.99');
 
     // 1000 gwei x 21000 gas = 0.021 ETH
-    store.dispatch(updateFees({gasPrice: '1000', convertedChainName: 'ethereum'}));
+    store.dispatch(
+      updateFees({gasPrice: '1000', convertedChainName: 'ethereum'}),
+    );
     let transfer = store.getState().currentTransfer.transferData;
     expect(transfer.amount).toBe('0.979');
     expect(transfer.isMax).toBe(true);
 
     // 10 gwei x 21000 gas = 0.00021 ETH
-    store.dispatch(updateFees({gasPrice: '10', convertedChainName: 'ethereum'}));
+    store.dispatch(
+      updateFees({gasPrice: '10', convertedChainName: 'ethereum'}),
+    );
     transfer = store.getState().currentTransfer.transferData;
     expect(transfer.amount).toBe('0.99');
     expect(transfer.isMax).toBe(false);
@@ -234,7 +238,9 @@ describe('calculateEstimateFee: answers that arrive late', () => {
     const answers = deferredEstimates();
     const store = makeSendStore('0.999');
 
-    const first = store.dispatch(calculateEstimateFee(estimatePayload('0.999')));
+    const first = store.dispatch(
+      calculateEstimateFee(estimatePayload('0.999')),
+    );
     await flush();
     // The user goes back, types a small amount and goes on.
     store.dispatch(
@@ -376,5 +382,46 @@ describe('calculateEstimateFee: Max and a balance that grew', () => {
 
     expect(transfer.amount).toBe('199');
     expect(transfer.isMax).toBe(false);
+  });
+});
+
+// Polkadot refuses a payment that would leave a rest the network removes. Max
+// leaves none, so the chain must know that it is Max; the refusal is shown on
+// the Transfer screen.
+describe('calculateEstimateFee: a chain that checks what is left', () => {
+  const estimateDot = async (transferData, getEstimateFee) => {
+    getNativeCoin.mockResolvedValue({getEstimateFee});
+    const store = makeStore();
+    store.dispatch(
+      updateCurrentTransferData({
+        currentCoin: {...trx, chain_name: 'polkadot', symbol: 'DOT'},
+        amount: '100',
+        ...transferData,
+      }),
+    );
+    await store.dispatch(
+      calculateEstimateFee({fromAddress: 'from', toAddress: 'to', amount: '1'}),
+    );
+    return store.getState().currentTransfer.transferData;
+  };
+
+  it('tells the chain whether everything is sent', async () => {
+    const getEstimateFee = jest.fn(async () => ({fee: '0.001'}));
+    await estimateDot({sendsAll: true}, getEstimateFee);
+    // A swap or a scheduled payment after a Max send.
+    await estimateDot({}, getEstimateFee);
+
+    expect(
+      getEstimateFee.mock.calls.map(([payload]) => payload.sendsAll),
+    ).toEqual([true, false]);
+  });
+
+  it('shows why the payment was refused', async () => {
+    const message = 'The payment would leave less than 0.01 DOT';
+    const transfer = await estimateDot({}, async () => {
+      throw new Error(message);
+    });
+
+    expect(transfer).toMatchObject({success: false, customError: message});
   });
 });

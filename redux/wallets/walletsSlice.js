@@ -86,6 +86,7 @@ import {
   MAYBE_SENT_MESSAGE,
   MAYBE_SENT_TITLE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
   calculatePrice,
@@ -2758,7 +2759,7 @@ export const sendFunds = createAsyncThunk(
         showToast({
           type: 'errorToast',
           title: 'Polkadot warning',
-          message: 'Receiver address should have minimum 1 DOT',
+          message: POLKADOT_RECEIVER_MESSAGE,
         });
         return;
       }

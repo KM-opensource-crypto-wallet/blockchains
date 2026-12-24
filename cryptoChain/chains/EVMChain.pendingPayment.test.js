@@ -105,8 +105,10 @@ jest.mock('ethers-decode-error', () => ({
 }));
 jest.mock('@metamask/eth-sig-util', () => ({signTypedData: jest.fn()}));
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
+// Empty unless a test adds the explorer of a chain.
+const mockEvmServices = {};
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
-  EvmServices: {},
+  EvmServices: mockEvmServices,
 }));
 jest.mock('dok-wallet-blockchain-networks/service/stakingProvider', () => ({
   EvmStakingProvider: {},
@@ -122,7 +124,10 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
 }));
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   convertToSmallAmount: jest.fn(),
-  deleteItemAtIndex: jest.fn(),
+  deleteItemAtIndex: (list, index) => ({
+    deletedObject: list[index],
+    updatedArray: list.filter((_, i) => i !== index),
+  }),
   getExplorerTxUrl: jest.fn(),
   isEip1559NotSupported: jest.fn(() => false),
   isEip7702SupportedChain: jest.fn(() => false),
@@ -345,6 +350,69 @@ describe('EVMChain pending payment record', () => {
         value: '1000',
         isLocallyVerified: false,
       });
+    });
+  });
+
+  describe('pending payments and the history of the address', () => {
+    const OTHER_HASH = '0x' + 'cd'.repeat(32);
+    const historyRow = change => ({
+      hash: OTHER_HASH,
+      nonce: '7',
+      from: OTHER,
+      to: FROM,
+      value: '1',
+      timeStamp: '1700000000',
+      confirmations: '3',
+      txreceipt_status: '1',
+      input: '0x',
+      ...change,
+    });
+    const LISTS = [
+      ['getTransactions', {}],
+      ['getTokenTransactions', {contractAddress: TO, decimal: 6}],
+    ];
+    const pendingLinks = async (method, extra, rows) => {
+      mockEvmServices.ethereum = {getTransactions: async () => ({data: rows})};
+      const list = await loadChain().chain[method]({
+        address: FROM,
+        key: 'key',
+        pendingTransactions: [
+          {hash: HASH, date: '2026-12-24T00:00:00.000Z', sent: SAVED},
+        ],
+        ...extra,
+      });
+      return list.filter(item => item.status === 'PENDING').map(i => i.link);
+    };
+    afterEach(() => {
+      delete mockEvmServices.ethereum;
+    });
+
+    it.each(LISTS)(
+      '%s keeps a payment when somebody else used the same nonce',
+      async (method, extra) => {
+        expect(await pendingLinks(method, extra, [historyRow()])).toEqual([
+          HASH,
+        ]);
+      },
+    );
+
+    it.each(LISTS)(
+      "%s drops a payment once the wallet's own transaction took its nonce",
+      async (method, extra) => {
+        expect(
+          await pendingLinks(method, extra, [
+            historyRow({from: FROM, to: OTHER}),
+          ]),
+        ).toEqual([]);
+      },
+    );
+
+    it('keeps a token payment when a token reports an empty transfer in the name of the wallet', async () => {
+      expect(
+        await pendingLinks('getTokenTransactions', LISTS[1][1], [
+          historyRow({from: FROM, to: OTHER, value: '0'}),
+        ]),
+      ).toEqual([HASH]);
     });
   });
 

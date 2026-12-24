@@ -74,6 +74,29 @@ export const isSamePendingPayment = (a, b) => {
 };
 
 /**
+ * Whether a row of the explorer's history settles a pending payment: it is
+ * that transaction, or another one the wallet sent with the same nonce (then
+ * the pending one can never confirm). The history also lists what others sent
+ * to the wallet, with their own nonces, so a nonce alone says nothing.
+ *
+ * The sender of a token row (`isToken`) is what the token reports, and anyone
+ * can make a token report a transfer of 0 from any address: such a row counts
+ * only when it moves an amount.
+ */
+export const isSettledBy = (pending, item, {address, isToken = false}) => {
+  if (lower(pending?.txHash) && lower(pending.txHash) === lower(item?.hash)) {
+    return true;
+  }
+  return (
+    hasValue(pending?.nonce) &&
+    String(pending.nonce) === String(item?.nonce) &&
+    !!lower(address) &&
+    lower(item?.from) === lower(address) &&
+    (!isToken || (toBigIntOrNull(item?.value) ?? 0n) > 0n)
+  );
+};
+
+/**
  * The saved record of the pending transaction with this hash, from the
  * stored pending lists ({[key]: [{hash, date, sent}]}), or null.
  */

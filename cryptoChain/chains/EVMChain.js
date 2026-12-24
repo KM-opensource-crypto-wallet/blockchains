@@ -17,6 +17,7 @@ import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmT
 import {
   isPendingPaymentRecord,
   isSamePendingPayment,
+  isSettledBy,
   rememberLocallySignedEvmTransaction,
 } from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {
@@ -2064,11 +2065,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           const transactionsData = transactions?.data.map(item => {
             const bnValue = BigInt(item?.value);
             const txHash = item?.hash;
-            const nonce = item?.nonce;
             const foundIndex = tempPendingTransactions.findIndex(
               pendingTransaction =>
-                pendingTransaction?.extraPendingTransactionData?.nonce?.toString() ===
-                nonce?.toString(),
+                isSettledBy(
+                  pendingTransaction?.extraPendingTransactionData,
+                  item,
+                  {address},
+                ),
             );
 
             if (foundIndex !== -1) {
@@ -2359,11 +2362,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           const transactionsData = transactions?.data.map(item => {
             const bnValue = BigInt(item?.value);
             const txHash = item?.hash;
-            const nonce = item?.nonce;
             const foundIndex = tempPendingTransactions.findIndex(
               pendingTransaction =>
-                pendingTransaction?.extraPendingTransactionData?.nonce?.toString() ===
-                nonce?.toString(),
+                isSettledBy(
+                  pendingTransaction?.extraPendingTransactionData,
+                  item,
+                  {address, isToken: true},
+                ),
             );
 
             if (foundIndex !== -1) {

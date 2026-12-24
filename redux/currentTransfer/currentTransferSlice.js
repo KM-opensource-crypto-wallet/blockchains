@@ -11,6 +11,7 @@ import {
   getPendingTransactions,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
+import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import BigNumber from 'bignumber.js';
 import {showToast} from 'utils/toast';
 import {
@@ -241,6 +242,8 @@ export const calculateEstimateFee = createAsyncThunk(
       } else {
         respData = await nativeCoin?.getEstimateFee({
           selectedUTXOs: transfer?.selectedUTXOs,
+          // Max: everything goes, so nothing is left behind (Polkadot).
+          sendsAll: !!transfer?.sendsAll,
           ...payload,
           feeMultiplier: multiplier[chain_name],
           additionalL1FeePercentage: additionalL1FeePercentage[chain_name],
@@ -375,7 +378,7 @@ export const calculateEstimateFee = createAsyncThunk(
         showToast({
           type: 'errorToast',
           title: 'Polkadot warning',
-          message: 'Receiver address should have minimum 1 DOT',
+          message: POLKADOT_RECEIVER_MESSAGE,
         });
       }
       if (e?.message?.startsWith('Insufficient balance')) {
