@@ -89,12 +89,28 @@ jest.mock('ethers', () => {
     Transaction,
   };
 });
-// The pending list reports back to the store; only the calls matter here.
-jest.mock('redux/store', () => ({store: {dispatch: jest.fn()}}), {
-  virtual: true,
-});
+// The saved list of waiting payments, changed as the slice changes it.
+let mockSavedPayments = [];
+jest.mock(
+  'redux/store',
+  () => ({
+    store: {
+      dispatch: change => {
+        mockSavedPayments = change(mockSavedPayments);
+      },
+    },
+  }),
+  {virtual: true},
+);
 jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
-  setPendingTransactions: jest.fn(payload => payload),
+  setPendingTransactions:
+    ({value}) =>
+    () =>
+      value,
+  removePendingTransactions:
+    ({value}) =>
+    saved =>
+      saved.filter(item => item.hash !== value),
 }));
 jest.mock('ethers-decode-error', () => ({
   ErrorDecoder: {
@@ -406,6 +422,49 @@ describe('EVMChain pending payment record', () => {
         ).toEqual([]);
       },
     );
+
+    describe('a payment sent while the history is read', () => {
+      const NEW_PAYMENT = {hash: '0x' + 'ef'.repeat(32)};
+      const sendAnother = () => {
+        mockSavedPayments = [NEW_PAYMENT, ...mockSavedPayments];
+      };
+      beforeEach(() => {
+        mockSavedPayments = [{hash: HASH, date: 'd1', sent: SAVED}];
+      });
+      const readHistory = (method, extra) =>
+        loadChain().chain[method]({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: mockSavedPayments,
+          ...extra,
+        });
+
+      it.each(LISTS)(
+        '%s keeps it when the history settles an older one',
+        async (method, extra) => {
+          mockEvmServices.ethereum = {
+            getTransactions: async () => {
+              sendAnother();
+              return {data: [historyRow({hash: HASH, from: FROM, to: TO})]};
+            },
+          };
+          await readHistory(method, extra);
+          expect(mockSavedPayments).toEqual([NEW_PAYMENT]);
+        },
+      );
+
+      it('keeps it when a node says an older one is done', async () => {
+        for (const url of [PROXY_URL, FREE_1]) {
+          providers[url].getTransactionReceipt = jest.fn(async () => {
+            sendAnother();
+            return {status: 1};
+          });
+        }
+        mockEvmServices.ethereum = {getTransactions: async () => ({data: []})};
+        await readHistory('getTransactions', {});
+        expect(mockSavedPayments).toEqual([NEW_PAYMENT]);
+      });
+    });
 
     it('keeps a token payment when a token reports an empty transfer in the name of the wallet', async () => {
       expect(

@@ -916,11 +916,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }
   };
 
+  // `removePending(hash)` takes one payment off the saved list as it is then:
+  // the list given here can be older, and writing it back would lose a payment
+  // sent meanwhile.
   const fetchPendingTransactions = async ({
     pendingTransactions,
-    key,
-    dispatch,
-    setPendingTransactions,
+    removePending,
   }) => {
     const tempPendingTransactions = Array.isArray(pendingTransactions)
       ? pendingTransactions
@@ -936,14 +937,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       for (let i = 0; i < statuses.length; i++) {
         const status = statuses[i];
         const tempTransaction = tempPendingTransactions[i];
-        if (!status) {
+        if (status) {
+          removePending(tempTransaction?.hash);
+        } else {
           transactionDataArray.push(tempTransaction);
           fetchTransactionsData.push(
             safeGetTransactionData(tempTransaction?.hash),
           );
         }
       }
-      dispatch(setPendingTransactions({key, value: transactionDataArray}));
 
       if (fetchTransactionsData.length) {
         let transactionResp = await Promise.all(fetchTransactionsData);
@@ -1015,44 +1017,25 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             finalPendingTransactionData.push(tempItem);
           }
         }
-        return {
-          pendingTransactionsData: finalPendingTransactionData,
-          pendingTransactionsHash: transactionDataArray,
-        };
+        return finalPendingTransactionData;
       }
-      dispatch(setPendingTransactions({key, value: []}));
-      return {pendingTransactionsData: [], pendingTransactionsHash: []};
-    } else {
-      return {pendingTransactionsData: [], pendingTransactionsHash: []};
     }
+    return [];
   };
 
   const getPendingTransactions = async ({pendingTransactions, key}) => {
     const {store} = require('redux/store');
     const {
-      setPendingTransactions,
+      removePendingTransactions,
     } = require('dok-wallet-blockchain-networks/redux/wallets/walletsSlice');
-    const dispatch = store.dispatch;
-    const {pendingTransactionsHash, pendingTransactionsData} =
-      await fetchPendingTransactions({
-        pendingTransactions,
-        key,
-        setPendingTransactions,
-        dispatch,
-      });
-
-    let tempPendingTransactions = Array.isArray(pendingTransactionsData)
-      ? pendingTransactionsData
-      : [];
-    let tempPendingTransactionsHash = Array.isArray(pendingTransactionsHash)
-      ? pendingTransactionsHash
-      : [];
-    return {
-      pendingTransactionsData: tempPendingTransactions,
-      pendingTransactionsHash: tempPendingTransactionsHash,
-      dispatch,
-      setPendingTransactions,
+    const removePending = hash => {
+      store.dispatch(removePendingTransactions({key, value: hash}));
     };
+    const pendingTransactionsData = await fetchPendingTransactions({
+      pendingTransactions,
+      removePending,
+    });
+    return {pendingTransactionsData, removePending};
   };
   const retryWithUrls = async (cb, defaultResponse) => {
     for (let i = 0; i < allRpcUrls.length; i++) {
@@ -1431,7 +1414,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // and fee fields the calls carry (SIMULATED_CALL_FIELDS), so a contract
   // cannot tell the run from the real transaction by those; a node that
   // refuses that run gets the plain one.
-  const simulateCalls = async ({from, calls, likeLatestBlock = false}) => {
+  // With `timeUp` (a promise), the order of the nodes counts until it
+  // resolves: see `pickAnswer`.
+  const simulateCalls = async ({
+    from,
+    calls,
+    likeLatestBlock = false,
+    timeUp = null,
+  }) => {
     const paramsWith = blockOverrides => [
       {
         blockStateCalls: [
@@ -1506,6 +1496,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     // asked, and the first answer counts. A run where a call failed counts
     // only when no node asked before it is still busy: a node that is behind
     // may not know the approval yet, so its run fails.
+    // With `timeUp` that is so for a good run too, until the time is up: a
+    // faster node must not decide about a swap while a preferred one may
+    // still show why to refuse it.
+    let isTimeUp = false;
+    timeUp?.then(() => {
+      isTimeUp = true;
+    });
     let onAnswer;
     const answered = new Promise(resolve => {
       onAnswer = resolve;
@@ -1513,14 +1510,21 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     const isGoodRun = answer =>
       answer[0].calls.every(call => Number(call?.status) === 1);
     const runs = [];
+    const findGoodRun = () =>
+      runs.find(run => run.answer && isGoodRun(run.answer));
     const pickAnswer = () => {
-      const good = runs.find(run => run.answer && isGoodRun(run.answer));
+      const good = timeUp && !isTimeUp ? null : findGoodRun();
       const first = good ?? runs.find(run => run.answer || !run.isDone);
       return first?.answer ?? null;
     };
+    const stopWaiting = timeUp ? [answered, timeUp] : [answered];
     for (const url of allRpcUrls) {
       if (SIMULATE_UNSUPPORTED_URLS.has(`${chain_name}|${url}`)) {
         continue;
+      }
+      // Enough is known once the nodes asked before have had their time.
+      if (isTimeUp || findGoodRun()) {
+        break;
       }
       const run = {answer: null, isDone: false};
       runs.push(run);
@@ -1535,14 +1539,17 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       const turnOver = new Promise(resolve => {
         timer = setTimeout(resolve, SIMULATION_NODE_TURN_MS);
       });
-      await Promise.race([run.finished, answered, turnOver]);
+      await Promise.race([run.finished, turnOver, ...stopWaiting]);
       clearTimeout(timer);
       const answer = pickAnswer();
       if (answer) {
         return answer;
       }
     }
-    await Promise.race([answered, Promise.all(runs.map(run => run.finished))]);
+    await Promise.race([
+      Promise.all(runs.map(run => run.finished)),
+      ...stopWaiting,
+    ]);
     const answer = pickAnswer();
     if (!answer && lastError) {
       throw lastError;
@@ -1554,27 +1561,26 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // wallet's account, run like the transaction `tx` that will be signed (its
   // gas limit and fees, in a block like the latest). Null when no node can
   // run it, the nodes fail or do not answer within 8 s: the call checks
-  // still apply.
+  // still apply. The nodes decide in their order; what a later one showed
+  // counts when the 8 s are over.
   const simulateSwap = async ({from, swapData, tx}) => {
     let timer;
     try {
-      const answer = await Promise.race([
-        simulateCalls({
-          from,
-          calls: [
-            {
-              to: swapData.to,
-              data: swapData.data,
-              value: ethers.toQuantity(BigInt(swapData.value || 0)),
-              ...simulatedCallFieldsOf(tx),
-            },
-          ],
-          likeLatestBlock: true,
+      const answer = await simulateCalls({
+        from,
+        calls: [
+          {
+            to: swapData.to,
+            data: swapData.data,
+            value: ethers.toQuantity(BigInt(swapData.value || 0)),
+            ...simulatedCallFieldsOf(tx),
+          },
+        ],
+        likeLatestBlock: true,
+        timeUp: new Promise(resolve => {
+          timer = setTimeout(resolve, SIMULATION_TIMEOUT_MS);
         }),
-        new Promise(resolve => {
-          timer = setTimeout(() => resolve(null), SIMULATION_TIMEOUT_MS);
-        }),
-      ]);
+      });
       return answer ? parseEvmSimulation(answer, {account: from}) : null;
     } catch (e) {
       return null;
@@ -2047,18 +2053,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       }, '0'),
     getTransactions: async ({address, pendingTransactions, key}) => {
       try {
-        const {
-          pendingTransactionsData,
-          pendingTransactionsHash,
-          dispatch,
-          setPendingTransactions,
-        } = await getPendingTransactions({pendingTransactions, key});
+        const {pendingTransactionsData, removePending} =
+          await getPendingTransactions({pendingTransactions, key});
         let tempPendingTransactions = pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           chain_name,
           address,
         });
-        const removePendingTransactions = [];
         if (Array.isArray(transactions?.data)) {
           const batchContractAddress =
             BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
@@ -2080,7 +2081,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 foundIndex,
               );
               if (deletedObject && Array.isArray(updatedArray)) {
-                removePendingTransactions.push(
+                removePending(
                   deletedObject?.extraPendingTransactionData?.txHash,
                 );
                 tempPendingTransactions = updatedArray;
@@ -2112,18 +2113,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
-          if (removePendingTransactions.length) {
-            const deletedPendingTransactions = pendingTransactionsHash.filter(
-              item =>
-                removePendingTransactions.findIndex(
-                  subItem =>
-                    subItem?.toLowerCase() === item.hash?.toLowerCase(),
-                ) === -1,
-            );
-            dispatch(
-              setPendingTransactions({key, value: deletedPendingTransactions}),
-            );
-          }
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
@@ -2342,12 +2331,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       key,
     }) => {
       try {
-        const {
-          pendingTransactionsData,
-          pendingTransactionsHash,
-          dispatch,
-          setPendingTransactions,
-        } = await getPendingTransactions({pendingTransactions, key});
+        const {pendingTransactionsData, removePending} =
+          await getPendingTransactions({pendingTransactions, key});
         let tempPendingTransactions = pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           address,
@@ -2355,7 +2340,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           decimals: decimal,
           chain_name,
         });
-        const removePendingTransactions = [];
         if (Array.isArray(transactions?.data)) {
           const batchContractAddress =
             BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
@@ -2377,7 +2361,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 foundIndex,
               );
               if (deletedObject && Array.isArray(updatedArray)) {
-                removePendingTransactions.push(
+                removePending(
                   deletedObject?.extraPendingTransactionData?.txHash,
                 );
                 tempPendingTransactions = updatedArray;
@@ -2407,18 +2391,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
-          if (removePendingTransactions.length) {
-            const deletedPendingTransactions = pendingTransactionsHash.filter(
-              item =>
-                removePendingTransactions.findIndex(
-                  subItem =>
-                    subItem?.toLowerCase() === item.hash?.toLowerCase(),
-                ) === -1,
-            );
-            dispatch(
-              setPendingTransactions({key, value: deletedPendingTransactions}),
-            );
-          }
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
