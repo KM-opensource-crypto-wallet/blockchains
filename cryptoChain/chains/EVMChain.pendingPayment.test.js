@@ -453,6 +453,22 @@ describe('EVMChain pending payment record', () => {
         },
       );
 
+      it.each(LISTS)(
+        '%s keeps the older one too when the history cannot be read',
+        async (method, extra) => {
+          mockEvmServices.ethereum = {
+            getTransactions: async () => ({
+              data: [
+                historyRow({hash: HASH, from: FROM, to: TO}),
+                historyRow({value: 'not a number'}),
+              ],
+            }),
+          };
+          expect(await readHistory(method, extra)).toEqual([]);
+          expect(mockSavedPayments.map(({hash}) => hash)).toEqual([HASH]);
+        },
+      );
+
       it('keeps it when a node says an older one is done', async () => {
         for (const url of [PROXY_URL, FREE_1]) {
           providers[url].getTransactionReceipt = jest.fn(async () => {

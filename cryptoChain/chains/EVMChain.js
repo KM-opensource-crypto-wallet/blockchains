@@ -2060,6 +2060,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           chain_name,
           address,
         });
+        const settledHashes = [];
         if (Array.isArray(transactions?.data)) {
           const batchContractAddress =
             BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
@@ -2081,7 +2082,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 foundIndex,
               );
               if (deletedObject && Array.isArray(updatedArray)) {
-                removePending(
+                settledHashes.push(
                   deletedObject?.extraPendingTransactionData?.txHash,
                 );
                 tempPendingTransactions = updatedArray;
@@ -2113,6 +2114,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
+          // Only now: an unreadable row above ends in an empty history, and
+          // the payment would be in neither list.
+          settledHashes.forEach(removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
@@ -2340,6 +2344,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           decimals: decimal,
           chain_name,
         });
+        const settledHashes = [];
         if (Array.isArray(transactions?.data)) {
           const batchContractAddress =
             BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
@@ -2361,7 +2366,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 foundIndex,
               );
               if (deletedObject && Array.isArray(updatedArray)) {
-                removePending(
+                settledHashes.push(
                   deletedObject?.extraPendingTransactionData?.txHash,
                 );
                 tempPendingTransactions = updatedArray;
@@ -2391,6 +2396,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
+          // Only now: an unreadable row above ends in an empty history, and
+          // the payment would be in neither list.
+          settledHashes.forEach(removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
