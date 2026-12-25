@@ -1,5 +1,5 @@
 /**
- * The owner id of the price alerts.
+ * The owner id of the transaction notifications.
  *   npx jest dok-wallet-blockchain-networks/redux/notificationAlerts
  */
 jest.mock('../../service/dokApi', () => ({
