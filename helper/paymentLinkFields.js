@@ -21,7 +21,7 @@ const MEMO_FIELDS = ['memo', 'dt', 'tag'];
 
 /** The memo or tag of a link: the first of its names that has a value. */
 export const readMemoField = readField =>
-  MEMO_FIELDS.map(readField).find(value => value?.trim());
+  MEMO_FIELDS.map(name => readField(name)).find(value => value?.trim());
 
 export const PAYMENT_LINK_CONFLICT_TOAST = {
   type: 'errorToast',
