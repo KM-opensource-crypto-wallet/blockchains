@@ -279,6 +279,35 @@ describe('EVMChain swap checks', () => {
       expect(result.message).toMatch(/swap was stopped: .*other than/);
     });
 
+    const failedRun = () => [{calls: [{status: '0x0', logs: []}]}];
+
+    // The failed run shows nothing, the node asked meanwhile still may.
+    it('its failed run waits for the node that was already asked', async () => {
+      const result = swapWith({
+        [FIRST]: () => after(4000, failedRun),
+        [SECOND]: () => after(2000, takesAnotherToken),
+        [THIRD]: () => after(100, takesOnlyTheCoin),
+      });
+      await jest.advanceTimersByTimeAsync(4500);
+      expect(result.message).toBeNull();
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(result.message).toMatch(/swap was stopped: .*other than/);
+      expect(new Set(result.asked)).toEqual(new Set([FIRST, SECOND]));
+    });
+
+    it('its failed run does not wait longer than the 8 s', async () => {
+      const result = swapWith({
+        [FIRST]: () => after(4000, failedRun),
+        [SECOND]: () => new Promise(() => {}),
+        [THIRD]: () => new Promise(() => {}),
+      });
+      await jest.advanceTimersByTimeAsync(7900);
+      expect(result.message).toBeNull();
+      await jest.advanceTimersByTimeAsync(200);
+      expect(result.message).not.toBeNull();
+      expect(result.message).not.toMatch(/swap was stopped/);
+    });
+
     it('the next answer decides when the 8 s are over', async () => {
       const result = swapWith({
         [FIRST]: () => new Promise(() => {}),

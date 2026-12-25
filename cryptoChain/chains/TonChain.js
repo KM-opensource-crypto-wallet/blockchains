@@ -76,9 +76,9 @@ const askJettonWalletTwice = async (client, address, isRetry = false) => {
   }
 };
 
-// A payment waits for this check, and the client itself waits 30 s for a node
-// that does not answer.
-const RECEIVER_CHECK_MS = 8000;
+// A payment waits for this check. As long as the client waits for one answer:
+// the proxy asks its next node only after 7 s, so a good answer can come late.
+const RECEIVER_CHECK_MS = 30000;
 const isJettonWallet = async (client, address) => {
   let timer;
   try {

@@ -21,6 +21,9 @@ describe('hasConflictingPaymentFields', () => {
     ['a code', 'ethereum:0xabc?amount=1&amount=2'],
     ['a memo and another tag', 'XRP:rAddr?memo=1&dt=2'],
     ['a tag and another memo', `${LINK}?address=A&tag=2&memo=1`],
+    // Web reads a plain + as a space, the phone reads it as a +.
+    ['a + beside an encoded +', `${LINK}?address=A&dt=12%2B4&dt=12+4`],
+    ['a + beside a space', `${LINK}?address=A&memo=12+4&tag=12%204`],
   ])('is true for %s', (_, link) => {
     expect(hasConflictingPaymentFields(link)).toBe(true);
   });
@@ -34,6 +37,7 @@ describe('hasConflictingPaymentFields', () => {
     ['broken encoding', `${LINK}?address=%E0%A4%A&amount=1`],
     ['the same memo under two names', 'XRP:rAddr?memo=7&dt=7'],
     ['an empty memo beside a tag', 'XRP:rAddr?memo=&dt=7'],
+    ['the same memo with a + twice', `${LINK}?address=A&memo=12+4&dt=12+4`],
   ])('is false for %s', (_, link) => {
     expect(hasConflictingPaymentFields(link)).toBe(false);
   });

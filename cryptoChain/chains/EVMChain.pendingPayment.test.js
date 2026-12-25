@@ -493,6 +493,77 @@ describe('EVMChain pending payment record', () => {
         },
       );
 
+      describe('a payment that is done', () => {
+        const setReceipt = status => {
+          for (const url of [PROXY_URL, FREE_1]) {
+            providers[url].getTransactionReceipt = jest.fn(async () => ({
+              status,
+            }));
+          }
+        };
+
+        // Missing, it would look as if nothing was sent, and be paid again.
+        it.each(
+          LISTS.flatMap(([method, extra]) => [
+            [method, 'does not answer', extra, async () => undefined],
+            [
+              method,
+              'fails',
+              extra,
+              async () => {
+                throw new Error('explorer down');
+              },
+            ],
+            [
+              method,
+              'sends a row that cannot be read',
+              extra,
+              async () => ({data: [historyRow({value: 'not a number'})]}),
+            ],
+          ]),
+        )(
+          '%s shows it as done while the explorer %s',
+          async (method, _, extra, getTransactions) => {
+            setReceipt(1);
+            mockEvmServices.ethereum = {getTransactions};
+            const shown = await readHistory(method, extra);
+            expect(shown).toHaveLength(1);
+            expect(shown[0]).toMatchObject({
+              link: HASH,
+              status: 'SUCCESS',
+              to: TO,
+              amount: '1000',
+              date: 'd1',
+            });
+            // Nothing left to speed up or cancel.
+            expect(shown[0].extraPendingTransactionData).toBeUndefined();
+            expect(mockSavedPayments.map(({hash}) => hash)).toEqual([HASH]);
+          },
+        );
+
+        it('shows a failed one as failed', async () => {
+          setReceipt(0);
+          mockEvmServices.ethereum = {getTransactions: async () => undefined};
+          const shown = await readHistory('getTransactions', {});
+          expect(shown.map(({status}) => status)).toEqual(['FAIL']);
+        });
+
+        it.each(LISTS)(
+          '%s shows it once and forgets it when the history lists it',
+          async (method, extra) => {
+            setReceipt(1);
+            mockEvmServices.ethereum = {
+              getTransactions: async () => ({
+                data: [historyRow({hash: HASH, from: FROM, to: TO})],
+              }),
+            };
+            const shown = await readHistory(method, extra);
+            expect(shown.map(({link}) => link)).toEqual([HASH]);
+            expect(mockSavedPayments).toEqual([]);
+          },
+        );
+      });
+
       it('keeps it when a node says an older one is done', async () => {
         for (const url of [PROXY_URL, FREE_1]) {
           providers[url].getTransactionReceipt = jest.fn(async () => {
@@ -505,6 +576,24 @@ describe('EVMChain pending payment record', () => {
         expect(mockSavedPayments).toEqual([NEW_PAYMENT]);
       });
     });
+
+    // An explorer lists a token transfer only when it happened, the newest ones
+    // with no confirmations yet.
+    it.each(['0', '1', undefined])(
+      'shows a token payment with %s confirmations as done',
+      async confirmations => {
+        mockEvmServices.ethereum = {
+          getTransactions: async () => ({data: [historyRow({confirmations})]}),
+        };
+        const [row] = await loadChain().chain.getTokenTransactions({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: [],
+          ...LISTS[1][1],
+        });
+        expect(row).toMatchObject({link: OTHER_HASH, status: 'SUCCESS'});
+      },
+    );
 
     it('keeps a token payment when a token reports an empty transfer in the name of the wallet', async () => {
       expect(

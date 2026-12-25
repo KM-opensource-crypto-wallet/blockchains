@@ -663,11 +663,26 @@ describe('TonChain token account as a receiver', () => {
       expect(runMethod).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps a payment waiting for 8 s at most', async () => {
+    // The proxy asks its next node only after 7 s.
+    it('still counts an answer that comes late', async () => {
+      runMethod.mockReturnValue(
+        new Promise(resolve =>
+          setTimeout(
+            () => resolve(walletData({owner: OTHER, master: OTHER})),
+            20000,
+          ),
+        ),
+      );
+      const asked = isTokenAccount();
+      await jest.advanceTimersByTimeAsync(20000);
+      await expect(asked).resolves.toBe(true);
+    });
+
+    it('keeps a payment waiting for 30 s at most', async () => {
       runMethod.mockReturnValue(new Promise(() => {}));
       const answer = jest.fn();
       isTokenAccount().then(answer);
-      await jest.advanceTimersByTimeAsync(7900);
+      await jest.advanceTimersByTimeAsync(29900);
       expect(answer).not.toHaveBeenCalled();
       await jest.advanceTimersByTimeAsync(200);
       expect(answer).toHaveBeenCalledWith(false);

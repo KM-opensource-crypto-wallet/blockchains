@@ -38,12 +38,10 @@ const decode = text => {
   }
 };
 
-/**
- * Whether a link, a code or a query string gives a payment field two
- * different values, for a memo also under two of its names.
- */
-export const hasConflictingPaymentFields = link => {
-  const text = String(link ?? '');
+// A browser reads a plain + as a space.
+const decodeLikeBrowser = text => decode(text.replace(/\+/g, ' '));
+
+const hasConflict = (text, readValue) => {
   const seen = new Map();
   for (const pair of text.slice(text.indexOf('?') + 1).split('&')) {
     const [rawName, ...rest] = pair.split('=');
@@ -51,7 +49,7 @@ export const hasConflictingPaymentFields = link => {
     if (!PAYMENT_FIELDS.has(name)) {
       continue;
     }
-    const value = decode(rest.join('='));
+    const value = readValue(rest.join('='));
     if (seen.has(name) && seen.get(name) !== value) {
       return true;
     }
@@ -59,4 +57,14 @@ export const hasConflictingPaymentFields = link => {
   }
   const memos = MEMO_FIELDS.map(name => seen.get(name)?.trim()).filter(Boolean);
   return new Set(memos).size > 1;
+};
+
+/**
+ * Whether a link, a code or a query string gives a payment field two
+ * different values, for a memo also under two of its names. Read both ways:
+ * the phone keeps a plain +, the web app reads it as a space.
+ */
+export const hasConflictingPaymentFields = link => {
+  const text = String(link ?? '');
+  return hasConflict(text, decode) || hasConflict(text, decodeLikeBrowser);
 };

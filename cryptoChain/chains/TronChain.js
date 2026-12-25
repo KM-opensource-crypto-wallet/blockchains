@@ -212,6 +212,13 @@ const testTronTokenCall = async (tronWeb, contract, selector, params, from) => {
   return answer;
 };
 
+// The outcome of a history row. For a failed one Tron names the reason (REVERT,
+// OUT_OF_ENERGY, …), which the screens do not know.
+const tronRowStatus = transaction => {
+  const result = transaction.ret?.[0]?.contractRet;
+  return result && result !== 'SUCCESS' ? 'FAILED' : result;
+};
+
 export const TronChain = () => {
   // Only `fullHost` is read: TronWeb derives solidityNode and eventServer
   // from it, so one instance can never straddle two providers. The backend's
@@ -1400,7 +1407,7 @@ export const TronChain = () => {
                 link: transaction.txID,
                 url: getExplorerTxUrl('tron', transaction.txID),
                 date: transaction.raw_data.timestamp,
-                status: transaction.ret?.[0]?.contractRet,
+                status: tronRowStatus(transaction),
                 from: fromAddress,
                 to,
                 contractAddress,
@@ -1519,7 +1526,7 @@ export const TronChain = () => {
                 link: txHash,
                 url: getExplorerTxUrl('tron', txHash),
                 date: transaction.raw_data.timestamp,
-                status: transaction.ret?.[0]?.contractRet,
+                status: tronRowStatus(transaction),
                 fee: txInfo?.fee?.toString() ?? transaction.ret?.[0]?.fee,
                 net_fee: txInfo?.receipt?.net_fee ?? transaction.net_fee,
                 from: fromAddress,
