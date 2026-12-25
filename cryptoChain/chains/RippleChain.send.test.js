@@ -512,6 +512,18 @@ describe('RippleChain.send', () => {
     });
   });
 
+  // Web's xrpl library asks in the old form otherwise, and the answer then has
+  // none of the fields read here (tx_json, hash, close_time_iso).
+  it('asks for the history in the form it reads', async () => {
+    mockClient.request.mockResolvedValue({result: {transactions: []}});
+    await RippleChain().getTransactions({address: FROM});
+    await RippleChain().getTransaction({txHash: 'A'});
+    const asked = command =>
+      mockClient.request.mock.calls.find(([arg]) => arg.command === command)[0];
+    expect(asked('account_tx').api_version).toBe(2);
+    expect(asked('tx').api_version).toBe(2);
+  });
+
   describe('the amount in the history', () => {
     const PARTIAL_PAYMENT = 0x00020000;
     const TOKEN = {currency: 'USD', issuer: TO, value: '5'};

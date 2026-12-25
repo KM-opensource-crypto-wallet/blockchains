@@ -176,6 +176,17 @@ it('does not take an address whose history is not known for one never used', asy
   expect(changeOf()).toBe(change3.address);
 });
 
+// It belongs to another account of the phrase: a restore would not find it.
+it('never takes an address the user added', async () => {
+  const custom = {...entry(6, '1/0'), derivePath: "m/84'/1'/5'/1/0"};
+  const added = {...custom, isCustom: true};
+  await send({deriveAddresses: [added, ...deriveAddresses]});
+  expect(changeOf()).toBe(change0.address);
+  broadcastBitcoinTransaction.mockClear();
+  await send({deriveAddresses: [receive, added]});
+  expect(changeOf()).toBe(receive.address);
+});
+
 describe('sends as before', () => {
   it.each([
     ['all of them were used', () => usageOf([change0, change2, change3])],

@@ -1498,7 +1498,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     // may not know the approval yet, so its run fails.
     // With `timeUp` that is so for a good run too, until the time is up: a
     // faster node must not decide about a swap while a preferred one may
-    // still show why to refuse it.
+    // still show why to refuse it. Once that one's run failed, it shows nothing.
     let isTimeUp = false;
     timeUp?.then(() => {
       isTimeUp = true;
@@ -1513,9 +1513,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     const findGoodRun = () =>
       runs.find(run => run.answer && isGoodRun(run.answer));
     const pickAnswer = () => {
-      const good = timeUp && !isTimeUp ? null : findGoodRun();
-      const first = good ?? runs.find(run => run.answer || !run.isDone);
-      return first?.answer ?? null;
+      const first = runs.find(run => run.answer || !run.isDone);
+      const mayBeLater = !timeUp || isTimeUp || first?.answer;
+      const chosen = (mayBeLater && findGoodRun()) || first;
+      return chosen?.answer ?? null;
     };
     const stopWaiting = timeUp ? [answered, timeUp] : [answered];
     for (const url of allRpcUrls) {
@@ -2052,9 +2053,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         }
       }, '0'),
     getTransactions: async ({address, pendingTransactions, key}) => {
+      // Shown also when the history cannot be read: without them it would look
+      // as if nothing was sent.
+      let waitingPayments = [];
       try {
         const {pendingTransactionsData, removePending} =
           await getPendingTransactions({pendingTransactions, key});
+        waitingPayments = [...pendingTransactionsData];
         let tempPendingTransactions = pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           chain_name,
@@ -2114,8 +2119,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
-          // Only now: an unreadable row above ends in an empty history, and
-          // the payment would be in neither list.
+          // Only now: after an unreadable row above the payment is still shown
+          // as waiting, so it must also stay in the saved list.
           settledHashes.forEach(removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
@@ -2123,10 +2128,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           ];
           return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
         }
-        return [...tempPendingTransactions];
+        return waitingPayments;
       } catch (e) {
         console.error(`error getting transactions for ether ${e}`);
-        return [];
+        return waitingPayments;
       }
     },
     getTransaction: async ({txHash, contractAddress}) => {
@@ -2334,9 +2339,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       pendingTransactions,
       key,
     }) => {
+      // Shown also when the history cannot be read: without them it would look
+      // as if nothing was sent.
+      let waitingPayments = [];
       try {
         const {pendingTransactionsData, removePending} =
           await getPendingTransactions({pendingTransactions, key});
+        waitingPayments = [...pendingTransactionsData];
         let tempPendingTransactions = pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           address,
@@ -2396,8 +2405,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
-          // Only now: an unreadable row above ends in an empty history, and
-          // the payment would be in neither list.
+          // Only now: after an unreadable row above the payment is still shown
+          // as waiting, so it must also stay in the saved list.
           settledHashes.forEach(removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
@@ -2405,10 +2414,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           ];
           return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
         }
-        return [];
+        return waitingPayments;
       } catch (e) {
         console.error(`error getting token transactions for ether ${e}`);
-        return [];
+        return waitingPayments;
       }
     },
     // WalletConnect eth_signTransaction / eth_sendTransaction. The payload's

@@ -582,11 +582,16 @@ export const refreshExchangeFromBalance = createAsyncThunk(
       ).unwrap();
       const updatedCoin = result?.updatedCurrentCoin;
       // Staleness guard: drop the result if the user switched coins while
-      // the fetch was in flight.
+      // the fetch was in flight. The same coin of another wallet has the same
+      // _id, so the address counts too.
       const {selectedFromAsset: latestFromAsset} = getExchangeContext(
         thunkAPI.getState(),
       );
-      if (updatedCoin && latestFromAsset?._id === updatedCoin?._id) {
+      if (
+        updatedCoin &&
+        latestFromAsset?._id === updatedCoin?._id &&
+        latestFromAsset?.address === selectedFromAsset?.address
+      ) {
         dispatch(
           setExchangeFields({
             selectedFromAsset: updatedCoin,

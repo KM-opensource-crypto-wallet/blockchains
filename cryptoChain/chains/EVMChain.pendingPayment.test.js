@@ -140,9 +140,10 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
 }));
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   convertToSmallAmount: jest.fn(),
+  // Changes the list it is given, like the real one.
   deleteItemAtIndex: (list, index) => ({
-    deletedObject: list[index],
-    updatedArray: list.filter((_, i) => i !== index),
+    deletedObject: list.splice(index, 1)[0],
+    updatedArray: list,
   }),
   getExplorerTxUrl: jest.fn(),
   isEip1559NotSupported: jest.fn(() => false),
@@ -464,8 +465,31 @@ describe('EVMChain pending payment record', () => {
               ],
             }),
           };
-          expect(await readHistory(method, extra)).toEqual([]);
+          const shown = await readHistory(method, extra);
+          expect(shown.map(({link}) => link)).toEqual([HASH]);
           expect(mockSavedPayments.map(({hash}) => hash)).toEqual([HASH]);
+        },
+      );
+
+      // Not shown, it would look as if nothing was sent, and be paid again.
+      it.each(
+        LISTS.flatMap(([method, extra]) => [
+          [method, 'does not answer', extra, async () => undefined],
+          [
+            method,
+            'fails',
+            extra,
+            async () => {
+              throw new Error('explorer down');
+            },
+          ],
+        ]),
+      )(
+        '%s shows it while the explorer %s',
+        async (method, _, extra, getTransactions) => {
+          mockEvmServices.ethereum = {getTransactions};
+          const shown = await readHistory(method, extra);
+          expect(shown.map(({link}) => link)).toEqual([HASH]);
         },
       );
 

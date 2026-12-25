@@ -662,6 +662,16 @@ describe('TonChain token account as a receiver', () => {
       await expect(ask()).resolves.toBe(false);
       expect(runMethod).toHaveBeenCalledTimes(2);
     });
+
+    it('keeps a payment waiting for 8 s at most', async () => {
+      runMethod.mockReturnValue(new Promise(() => {}));
+      const answer = jest.fn();
+      isTokenAccount().then(answer);
+      await jest.advanceTimersByTimeAsync(7900);
+      expect(answer).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(200);
+      expect(answer).toHaveBeenCalledWith(false);
+    });
   });
 
   it('asks a wallet, or an address nobody used yet, only once', async () => {
@@ -811,22 +821,71 @@ describe('TonChain history', () => {
         from: address,
         to: SENDER,
       });
+      // `source` is who paid, `source_wallet` only their token account.
+      const transfer = (source, destination) => ({
+        amount: '5',
+        source: source.toRawString(),
+        source_wallet: RECIPIENT_ADDRESS.toRawString(),
+        destination: destination.toRawString(),
+      });
       TonScan.getTokenTransactions = jest.fn(async () => ({
-        data: [
-          {
-            amount: '5',
-            source_wallet: OTHER.toRawString(),
-            destination: ME.toRawString(),
-          },
-        ],
+        data: [transfer(OTHER, ME), transfer(ME, OTHER)],
       }));
-      const [token] = await TonChain().getTokenTransactions({
+      const tokens = await TonChain().getTokenTransactions({
         address,
         contractAddress: RECIPIENT,
       });
-      expect(token).toMatchObject({from: SENDER, to: address});
+      expect(tokens).toMatchObject([
+        {from: SENDER, to: address},
+        {from: address, to: SENDER},
+      ]);
     },
   );
+
+  it('shows the other token payments when one has no sender', async () => {
+    const destination = ME.toRawString();
+    const source_wallet = RECIPIENT_ADDRESS.toRawString();
+    TonScan.getTokenTransactions = jest.fn(async () => ({
+      data: [
+        {amount: '1', source: null, source_wallet, destination},
+        {amount: '2', source: null, source_wallet: null, destination},
+        {amount: '3', source: OTHER.toRawString(), source_wallet, destination},
+      ],
+    }));
+    const rows = await TonChain().getTokenTransactions({
+      address: ME.toString(),
+      contractAddress: RECIPIENT,
+    });
+    expect(rows.map(row => [row.amount, row.from])).toEqual([
+      ['1', RECIPIENT_ADDRESS.toString()],
+      ['2', undefined],
+      ['3', SENDER],
+    ]);
+  });
+
+  // The transaction of a token payment moves only the TON for its fee, to the
+  // wallet's own token account.
+  it('says only how a token payment ended', async () => {
+    const paid = {src: ME, dest: RECIPIENT_ADDRESS, isSent: true};
+    TonScan.getTransactionByHash = jest.fn(async () => ({
+      data: [scanned(paid)],
+    }));
+    const ask = () =>
+      TonChain().getTransaction({txHash: 'aa', contractAddress: RECIPIENT});
+    const {data} = await ask();
+    expect(data).toMatchObject({
+      isStatusOnly: true,
+      link: 'aa',
+      status: 'SUCCESS',
+    });
+    for (const field of ['amount', 'from', 'to']) {
+      expect(data).not.toHaveProperty(field);
+    }
+    TonScan.getTransactionByHash.mockResolvedValue({
+      data: [scanned({...paid, action: {success: false}})],
+    });
+    expect((await ask()).data).toMatchObject({status: 'FAILED'});
+  });
 
   it('shows a transaction also when the wallet’s address is not known', async () => {
     await expect(details(scanned({}), undefined)).resolves.toMatchObject({

@@ -76,6 +76,24 @@ const askJettonWalletTwice = async (client, address, isRetry = false) => {
   }
 };
 
+// A payment waits for this check, and the client itself waits 30 s for a node
+// that does not answer.
+const RECEIVER_CHECK_MS = 8000;
+const isJettonWallet = async (client, address) => {
+  let timer;
+  try {
+    const answer = await Promise.race([
+      askJettonWalletTwice(client, address),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), RECEIVER_CHECK_MS);
+      }),
+    ]);
+    return !!answer && !!parseJettonWallet(answer);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 // One TON address has several spellings (TEP-2, raw).
 const isSameTonAddress = (first, second) => {
   try {
@@ -225,15 +243,11 @@ export const TonChain = () => {
     isSameAddress: isSameTonAddress,
     // Whether the address is a token account (jetton wallet) of anybody and
     // any token: only such a contract answers get_wallet_data. Without an
-    // answer, also to a second try, it counts as a wallet: this catches a
-    // mistake, and a node that is down must not stop payments.
+    // answer in time, also to a second try, it counts as a wallet: this catches
+    // a mistake, and a node that is down must not stop payments.
     isTokenAccount: async ({address}) => {
       try {
-        const answer = await askJettonWalletTwice(
-          tonClient(),
-          Address.parse(address),
-        );
-        return !!answer && !!parseJettonWallet(answer);
+        return await isJettonWallet(tonClient(), Address.parse(address));
       } catch (e) {
         return false;
       }
@@ -614,7 +628,7 @@ export const TonChain = () => {
         return [];
       }
     },
-    getTransaction: async ({txHash, address}) => {
+    getTransaction: async ({txHash, address, contractAddress}) => {
       try {
         if (typeof txHash !== 'string' || !txHash) {
           return {data: null};
@@ -633,6 +647,22 @@ export const TonChain = () => {
           return {data: null};
         }
         const item = transactions[0];
+        const executionFailed =
+          item?.description?.compute_ph?.success === false ||
+          item?.description?.action?.success === false;
+        const outcome = executionFailed ? 'FAILED' : 'SUCCESS';
+        const status = isReturned(item?.description?.bounce)
+          ? 'RETURNED'
+          : outcome;
+        const blockNumber = item?.mc_block_seqno ?? null;
+        // A token payment: this transaction moves only the TON for its fee, to
+        // the wallet's own token account. The page keeps the amount and the
+        // receiver it was opened with (helper/transactionDetails.js).
+        if (contractAddress) {
+          return {
+            data: {isStatusOnly: true, link: txHash, status, blockNumber},
+          };
+        }
         let date, to, from, amount;
         from = item?.in_msg?.source
           ? Address.parse(item?.in_msg?.source)?.toString()
@@ -654,10 +684,6 @@ export const TonChain = () => {
             : undefined;
           amount = outMsg?.value || '0';
         }
-        const executionFailed =
-          item?.description?.compute_ph?.success === false ||
-          item?.description?.action?.success === false;
-        const status = executionFailed ? 'FAILED' : 'SUCCESS';
         // toncenter v3 returns the tx hash in base64; tonscan.org expects hex.
         const txHashHex = item?.hash
           ? // eslint-disable-next-line no-undef
@@ -671,12 +697,12 @@ export const TonChain = () => {
             // `data?.link === txHash` check matches.
             link: txHash,
             url: getExplorerTxUrl('ton', txHashHex),
-            status: isReturned(item?.description?.bounce) ? 'RETURNED' : status,
+            status,
             date: date,
             from: withOwnSpelling(from, address),
             to: withOwnSpelling(to, address),
             totalCourse: '0$',
-            blockNumber: item?.mc_block_seqno ?? null,
+            blockNumber,
           },
         };
       } catch (e) {
@@ -693,13 +719,17 @@ export const TonChain = () => {
         const data = Array.isArray(res?.data) ? res?.data : [];
         return data.map(transaction => {
           const txHash = transaction?.transaction_hash;
+          // `source` is who paid, `source_wallet` only their token account.
+          const source = transaction?.source ?? transaction?.source_wallet;
           return {
             amount: transaction?.amount,
             link: txHash,
             url: getExplorerTxUrl('ton', txHash),
             status: 'Unknown',
             date: new Date(transaction?.transaction_now * 1000), //new Date(transaction.raw_data.timestamp),
-            from: Address.parse(transaction?.source_wallet)?.toString(),
+            from: source
+              ? withOwnSpelling(Address.parse(source).toString(), address)
+              : undefined,
             to: withOwnSpelling(
               Address.parse(transaction?.destination)?.toString(),
               address,

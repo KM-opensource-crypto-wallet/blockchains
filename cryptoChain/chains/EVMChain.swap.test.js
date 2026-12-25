@@ -267,6 +267,18 @@ describe('EVMChain swap checks', () => {
       expect(new Set(result.asked)).toEqual(new Set([FIRST, SECOND]));
     });
 
+    // A node that is behind may not know the approval yet: its run fails.
+    it('a good run of the next node counts once its own run failed', async () => {
+      const result = swapWith({
+        [FIRST]: () =>
+          after(5000, () => [{calls: [{status: '0x0', logs: []}]}]),
+        [SECOND]: () => after(100, takesAnotherToken),
+        [THIRD]: () => after(100, takesOnlyTheCoin),
+      });
+      await jest.advanceTimersByTimeAsync(6000);
+      expect(result.message).toMatch(/swap was stopped: .*other than/);
+    });
+
     it('the next answer decides when the 8 s are over', async () => {
       const result = swapWith({
         [FIRST]: () => new Promise(() => {}),

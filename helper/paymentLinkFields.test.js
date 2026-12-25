@@ -1,5 +1,8 @@
 import {parseCryptoQrCodeString} from 'dok-wallet-blockchain-networks/helper';
-import {hasConflictingPaymentFields} from 'dok-wallet-blockchain-networks/helper/paymentLinkFields';
+import {
+  hasConflictingPaymentFields,
+  readMemoField,
+} from 'dok-wallet-blockchain-networks/helper/paymentLinkFields';
 
 const LINK =
   'https://app.dokwallet.com/wallet/home/send/ethereum-eth/send-funds';
@@ -50,5 +53,23 @@ describe('parseCryptoQrCodeString with a field given twice', () => {
     expect(
       parseCryptoQrCodeString('XRP:rAddr?amount=1&dt=2').parameters,
     ).toEqual({amount: '1', dt: '2'});
+  });
+});
+
+describe('readMemoField', () => {
+  const read = query => {
+    const params = new URLSearchParams(query);
+    return readMemoField(name => params.get(name));
+  };
+
+  it.each([
+    ['memo=1', '1'],
+    ['dt=2', '2'],
+    ['tag=3', '3'],
+    ['memo=&dt=2', '2'],
+    ['memo=%20&tag=3', '3'],
+    ['address=A', undefined],
+  ])('of %s is %s', (query, memo) => {
+    expect(read(query)).toBe(memo);
   });
 });

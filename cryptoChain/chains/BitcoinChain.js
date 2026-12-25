@@ -1331,10 +1331,11 @@ const findNeverUsed = async items => {
 // BlueWallet/Electrum. An empty one is not enough: it may have been used and
 // emptied, and using it again ties the payments together. No new address is
 // derived here: the balance refresh keeps GAP_LIMIT unused ones ready, and
-// change must not go to an address the wallet does not list yet. Falls back to
-// the first empty one, then to the sending address for coins without an
-// internal chain (private-key imports). An estimate asks nothing: every address
-// of one type costs the same.
+// change must not go to an address the wallet does not list yet. Nor to one the
+// user added (isCustom): it is of another account, which a restore from the
+// phrase does not look at. Falls back to the first empty one, then to the
+// sending address for coins without an internal chain (private-key imports). An
+// estimate asks nothing: every address of one type costs the same.
 const getChangeAddress = async (
   usedAddresses,
   allDeriveAddresses,
@@ -1349,6 +1350,7 @@ const getChangeAddress = async (
   const internal = allItems
     .filter(
       item =>
+        !item?.isCustom &&
         parsePathTail(item?.derivePath).chainIndex === CHANGE_CHAIN &&
         (item?.privateKey || canSpendXpubDerived),
     )

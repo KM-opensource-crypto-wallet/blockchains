@@ -169,6 +169,10 @@ const getRippleClient = () => {
   return client;
 };
 
+// The form of the answer the history reads (tx_json, hash, close_time_iso).
+// Named in each request, because web's xrpl library asks for the old one.
+const HISTORY_API_VERSION = 2;
+
 export const RippleChain = () => {
   let rippleProvider;
   try {
@@ -266,6 +270,7 @@ export const RippleChain = () => {
         await rippleProvider.connect();
         const data = await rippleProvider.request({
           command: 'account_tx',
+          api_version: HISTORY_API_VERSION,
           account: address,
           ledger_index_min: -1,
           ledger_index_max: -1,
@@ -303,6 +308,7 @@ export const RippleChain = () => {
         const [data, ledgerData] = await Promise.all([
           rippleProvider.request({
             command: 'tx',
+            api_version: HISTORY_API_VERSION,
             transaction: txHash,
             binary: false,
           }),

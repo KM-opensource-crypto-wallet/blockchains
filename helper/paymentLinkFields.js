@@ -19,6 +19,10 @@ const PAYMENT_FIELDS = new Set([
 // Names for the same thing: a code's memo is the first of these it has.
 const MEMO_FIELDS = ['memo', 'dt', 'tag'];
 
+/** The memo or tag of a link: the first of its names that has a value. */
+export const readMemoField = readField =>
+  MEMO_FIELDS.map(readField).find(value => value?.trim());
+
 export const PAYMENT_LINK_CONFLICT_TOAST = {
   type: 'errorToast',
   title: 'Payment link not used',
