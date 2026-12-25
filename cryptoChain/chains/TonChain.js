@@ -51,14 +51,49 @@ const ESTIMATE_SECRET_KEY = Buffer.alloc(64);
 const JETTON_WALLET_MISMATCH_MESSAGE =
   'The token account the network gave does not belong to this wallet and token. Nothing was sent.';
 
-const readJettonWallet = async (client, address) => {
-  const {stack} = await client.runMethod(address, 'get_wallet_data');
-  return {
-    balance: stack.readBigNumber(),
-    owner: stack.readAddress(),
-    token: stack.readAddress(),
-  };
+const JETTON_WALLET_METHOD = 'get_wallet_data';
+const parseJettonWallet = ({stack}) => ({
+  balance: stack.readBigNumber(),
+  owner: stack.readAddress(),
+  token: stack.readAddress(),
+});
+const readJettonWallet = async (client, address) =>
+  parseJettonWallet(await client.runMethod(address, JETTON_WALLET_METHOD));
+
+// The same question, asked once more when the node did not answer. A contract
+// without that method, and an address nobody used yet, do answer: with an exit
+// code. Null: such an answer, or none the second time either.
+const NODE_RETRY_DELAY_MS = 1000;
+const askJettonWalletTwice = async (client, address, isRetry = false) => {
+  try {
+    return await client.runMethod(address, JETTON_WALLET_METHOD);
+  } catch (e) {
+    if (isRetry || /exit_code/.test(e?.message ?? '')) {
+      return null;
+    }
+    await new Promise(resolve => setTimeout(resolve, NODE_RETRY_DELAY_MS));
+    return askJettonWalletTwice(client, address, true);
+  }
 };
+
+// One TON address has several spellings (TEP-2, raw).
+const isSameTonAddress = (first, second) => {
+  try {
+    return Address.parse(first).equals(Address.parse(second));
+  } catch (e) {
+    return false;
+  }
+};
+
+// The screens compare a row's address with the wallet's as text, and the phone
+// writes the wallet's address in another form (UQ…) than the rows (EQ…).
+const withOwnSpelling = (address, ownAddress) =>
+  isSameTonAddress(address, ownAddress) ? ownAddress : address;
+
+// The money went back to the sender. "aborted" does not say that: it is also
+// set for the first payment to a new wallet, which stays there. `bounce` is
+// the bounce phase of the transaction.
+const isReturned = bounce => bounce?.type === 'ok';
 
 const getOwnJettonWallet = async (client, masterAddress, ownerAddress) => {
   const master = client.open(JettonMaster.create(masterAddress));
@@ -187,22 +222,18 @@ export const TonChain = () => {
         return false;
       }
     },
-    // One TON address has several spellings (TEP-2, raw).
-    isSameAddress: (first, second) => {
-      try {
-        return Address.parse(first).equals(Address.parse(second));
-      } catch (e) {
-        return false;
-      }
-    },
+    isSameAddress: isSameTonAddress,
     // Whether the address is a token account (jetton wallet) of anybody and
     // any token: only such a contract answers get_wallet_data. Without an
-    // answer it counts as a wallet: this catches a mistake, and a node that
-    // is down must not stop payments.
+    // answer, also to a second try, it counts as a wallet: this catches a
+    // mistake, and a node that is down must not stop payments.
     isTokenAccount: async ({address}) => {
       try {
-        await readJettonWallet(tonClient(), Address.parse(address));
-        return true;
+        const answer = await askJettonWalletTwice(
+          tonClient(),
+          Address.parse(address),
+        );
+        return !!answer && !!parseJettonWallet(answer);
       } catch (e) {
         return false;
       }
@@ -561,14 +592,17 @@ export const TonChain = () => {
               from = outMessages?.[0]?.info?.src?.toString();
               amount = outMessages?.[0]?.info?.value?.coins?.toString() || '0';
             }
+            const status = from && to ? 'SUCCESS' : 'FAILED';
             return {
               amount: amount,
               link: txHash,
               url: getExplorerTxUrl('ton', txHash),
-              status: from && to ? 'SUCCESS' : 'FAILED',
+              status: isReturned(item?.description?.bouncePhase)
+                ? 'RETURNED'
+                : status,
               date: date,
-              from: from,
-              to: to,
+              from: withOwnSpelling(from, address),
+              to: withOwnSpelling(to, address),
               totalCourse: '0$',
               transactionType: 'regular',
             };
@@ -580,7 +614,7 @@ export const TonChain = () => {
         return [];
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
         if (typeof txHash !== 'string' || !txHash) {
           return {data: null};
@@ -623,6 +657,7 @@ export const TonChain = () => {
         const executionFailed =
           item?.description?.compute_ph?.success === false ||
           item?.description?.action?.success === false;
+        const status = executionFailed ? 'FAILED' : 'SUCCESS';
         // toncenter v3 returns the tx hash in base64; tonscan.org expects hex.
         const txHashHex = item?.hash
           ? // eslint-disable-next-line no-undef
@@ -636,10 +671,10 @@ export const TonChain = () => {
             // `data?.link === txHash` check matches.
             link: txHash,
             url: getExplorerTxUrl('ton', txHashHex),
-            status: executionFailed ? 'FAILED' : 'SUCCESS',
+            status: isReturned(item?.description?.bounce) ? 'RETURNED' : status,
             date: date,
-            from: from,
-            to: to,
+            from: withOwnSpelling(from, address),
+            to: withOwnSpelling(to, address),
             totalCourse: '0$',
             blockNumber: item?.mc_block_seqno ?? null,
           },
@@ -665,7 +700,10 @@ export const TonChain = () => {
             status: 'Unknown',
             date: new Date(transaction?.transaction_now * 1000), //new Date(transaction.raw_data.timestamp),
             from: Address.parse(transaction?.source_wallet)?.toString(),
-            to: Address.parse(transaction?.destination)?.toString(),
+            to: withOwnSpelling(
+              Address.parse(transaction?.destination)?.toString(),
+              address,
+            ),
             totalCourse: '0$',
           };
         });

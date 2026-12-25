@@ -79,6 +79,29 @@ const isXrplSuccess = record =>
   !!record?.validated &&
   (xrplResultCode(record) ?? XRPL_SUCCESS) === XRPL_SUCCESS;
 
+// The amount of a history row in drops: what arrived at its receiver. A
+// partial payment succeeds with any part of its `DeliverMax`, so only the
+// ledger's `delivered_amount` says what that was. Without the partial payment
+// flag `DeliverMax` is exact. An amount in another token (an object) is no
+// XRP. A failed payment shows what it tried to send.
+const PARTIAL_PAYMENT_FLAG = 0x00020000;
+const toDrops = amount =>
+  typeof amount === 'string' && /^\d+$/.test(amount) ? amount : '0';
+const xrplHistoryAmount = record => {
+  const {DeliverMax, Destination, Flags} = record?.tx_json ?? {};
+  if (!isXrplSuccess(record)) {
+    return toDrops(DeliverMax);
+  }
+  if (!Destination) {
+    return '0';
+  }
+  // eslint-disable-next-line no-bitwise
+  const isPartial = (Number(Flags) & PARTIAL_PAYMENT_FLAG) !== 0;
+  return toDrops(
+    record?.meta?.delivered_amount ?? (isPartial ? null : DeliverMax),
+  );
+};
+
 // What submitAndWait throws when the node turned the transaction down for
 // good (a tem code), and when its last ledger closed without it.
 const isXrplRefusal = e => /^Transaction failed, tem/.test(e?.message ?? '');
@@ -253,10 +276,9 @@ export const RippleChain = () => {
         if (Array.isArray(data?.result?.transactions)) {
           return data?.result?.transactions.map(item => {
             const tx = item;
-            const bnValue = BigInt(tx?.tx_json?.DeliverMax || 0);
             const txHash = tx?.hash;
             return {
-              amount: bnValue?.toString(),
+              amount: xrplHistoryAmount(tx),
               link: txHash,
               url: getExplorerTxUrl('ripple', txHash),
               status: isXrplSuccess(item) ? 'SUCCESS' : 'FAIL',
@@ -287,7 +309,6 @@ export const RippleChain = () => {
           rippleProvider.request({command: 'ledger_current'}).catch(() => null),
         ]);
         const tx = data?.result;
-        const bnValue = BigInt(tx?.tx_json?.DeliverMax || 0);
         const blockNumber = tx?.ledger_index ?? null;
         const currentLedger = ledgerData?.result?.ledger_current_index ?? null;
         const confirmations =
@@ -296,7 +317,7 @@ export const RippleChain = () => {
             : null;
         return {
           data: {
-            amount: bnValue?.toString(),
+            amount: xrplHistoryAmount(tx),
             link: txHash,
             url: getExplorerTxUrl('ripple', txHash),
             status: isXrplSuccess(tx) ? 'SUCCESS' : 'FAIL',

@@ -6,7 +6,8 @@
  * native sends bounce only to an active account whose address asks for it,
  * refuse a testnet address, and re-read the balance before Max (the whole
  * balance goes only while it is still what was shown); a send is confirmed once
- * the wallet's seqno has moved past the one it was sent with.
+ * the wallet's seqno has moved past the one it was sent with. The history says
+ * when a payment went back, and writes the wallet's address as the wallet does.
  *
  * Runner: node-env jest config without the uuid mapper (like the Solana
  * suites). Network is stubbed at TonClient.prototype.open.
@@ -25,6 +26,7 @@ import {
 import {keyPairFromSeed} from '@ton/crypto';
 import {TonChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TonChain';
 import {convertToSmallAmount} from 'dok-wallet-blockchain-networks/helper';
+import {TonScan} from 'dok-wallet-blockchain-networks/service/tonScan';
 
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   convertToSmallAmount: jest.fn(),
@@ -632,10 +634,50 @@ describe('TonChain token account as a receiver', () => {
     await expect(isTokenAccount()).resolves.toBe(false);
   });
 
-  it('does not stop a payment while the node cannot be asked', async () => {
-    runMethod.mockRejectedValue(new Error('Network Error'));
-    await expect(isTokenAccount()).resolves.toBe(false);
+  describe('while the node does not answer', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+    const ask = async () => {
+      const asked = isTokenAccount();
+      await jest.advanceTimersByTimeAsync(1000);
+      return asked;
+    };
+
+    it('is asked for once more, and the second answer counts', async () => {
+      runMethod
+        .mockRejectedValueOnce(new Error('Network Error'))
+        .mockResolvedValueOnce(walletData({owner: OTHER, master: OTHER}));
+      await expect(ask()).resolves.toBe(true);
+      expect(runMethod).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not stop a payment after the second try', async () => {
+      runMethod.mockRejectedValue(
+        new Error('Request failed with status code 429'),
+      );
+      await expect(ask()).resolves.toBe(false);
+      expect(runMethod).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('asks a wallet, or an address nobody used yet, only once', async () => {
+    for (const code of [11, -13]) {
+      runMethod.mockClear();
+      runMethod.mockRejectedValue(
+        new Error(`Unable to execute get method. Got exit_code: ${code}`),
+      );
+      await expect(isTokenAccount()).resolves.toBe(false);
+      expect(runMethod).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('is not a text that is no address', async () => {
     await expect(isTokenAccount('not an address')).resolves.toBe(false);
+    expect(runMethod).not.toHaveBeenCalled();
   });
 
   it('knows one address in all its spellings', () => {
@@ -644,6 +686,153 @@ describe('TonChain token account as a receiver', () => {
     expect(isSameAddress(RECIPIENT, RAW)).toBe(true);
     expect(isSameAddress(RECIPIENT, OTHER.toString())).toBe(false);
     expect(isSameAddress(RECIPIENT, 'not an address')).toBe(false);
+  });
+});
+
+// A payment a contract or an unused address could not take goes back to the
+// sender (bounce phase "ok"); one that funds a new wallet is "aborted" as well,
+// but stays.
+describe('TonChain history', () => {
+  const SENDER = OTHER.toString();
+  const ME = wallet.address;
+  // The phone writes the wallet's address in the first form, the web wallet in
+  // the second one.
+  const OWN_SPELLINGS = [ME.toString({bounceable: false}), ME.toString()];
+  const NO_STATE = {type: 'skipped', reason: 'no-state'};
+  const RETURNED = {
+    type: 'generic',
+    aborted: true,
+    computePhase: NO_STATE,
+    bouncePhase: {type: 'ok'},
+  };
+  const listed = ({src = OTHER, dest = ME, description, isSent}) => {
+    const message = {
+      info: {src, dest, createdAt: 1798000000, value: {coins: 1000n}},
+    };
+    return {
+      hash: () => Buffer.alloc(32, 1),
+      inMessage: isSent ? {info: {type: 'external-in', dest: ME}} : message,
+      outMessages: {values: () => (isSent ? [message] : [])},
+      description,
+    };
+  };
+  const scanned = ({src = OTHER, dest = ME, isSent, ...description}) => {
+    const message = {
+      source: src.toRawString(),
+      destination: dest.toRawString(),
+      value: '1000',
+    };
+    return {
+      hash: Buffer.alloc(32, 1).toString('base64'),
+      now: 1798000000,
+      in_msg: isSent ? {source: null, destination: ME.toRawString()} : message,
+      out_msgs: isSent ? [message] : [],
+      description,
+    };
+  };
+  const history = async (items, address = ME.toString()) => {
+    jest
+      .spyOn(TonClient.prototype, 'getTransactions')
+      .mockResolvedValueOnce(items);
+    return TonChain().getTransactions({address});
+  };
+  const details = async (item, address = ME.toString()) => {
+    TonScan.getTransactionByHash = jest.fn(async () => ({data: [item]}));
+    return (await TonChain().getTransaction({txHash: 'aa', address})).data;
+  };
+  afterEach(() => {
+    jest.restoreAllMocks();
+    delete TonScan.getTransactionByHash;
+    delete TonScan.getTokenTransactions;
+  });
+
+  it('says that a payment went back', async () => {
+    const [row] = await history([listed({description: RETURNED})]);
+    expect(row).toMatchObject({status: 'RETURNED', amount: '1000'});
+    await expect(
+      details(
+        scanned({
+          aborted: true,
+          compute_ph: {skipped: true, reason: 'no_state'},
+          bounce: {type: 'ok'},
+        }),
+      ),
+    ).resolves.toMatchObject({status: 'RETURNED', amount: '1000'});
+    // The receiving contract ran and failed first.
+    await expect(
+      details(
+        scanned({
+          aborted: true,
+          compute_ph: {success: false, exit_code: 21},
+          bounce: {type: 'ok'},
+        }),
+      ),
+    ).resolves.toMatchObject({status: 'RETURNED'});
+  });
+
+  it('keeps the first payment to a new wallet, and one that could not go back', async () => {
+    const rows = await history([
+      listed({description: {...RETURNED, bouncePhase: null}}),
+      listed({description: {...RETURNED, bouncePhase: {type: 'no-funds'}}}),
+      listed({description: undefined}),
+    ]);
+    expect(rows.map(row => row.status)).toEqual([
+      'SUCCESS',
+      'SUCCESS',
+      'SUCCESS',
+    ]);
+    const compute_ph = {skipped: true, reason: 'no_state'};
+    await expect(
+      details(scanned({aborted: true, compute_ph})),
+    ).resolves.toMatchObject({status: 'SUCCESS'});
+    await expect(
+      details(scanned({compute_ph, bounce: {type: 'nofunds'}})),
+    ).resolves.toMatchObject({status: 'SUCCESS'});
+    await expect(
+      details(scanned({compute_ph: {success: false}, isSent: true})),
+    ).resolves.toMatchObject({status: 'FAILED'});
+  });
+
+  it.each(OWN_SPELLINGS)(
+    'writes the address of the wallet as the wallet does (%s)',
+    async address => {
+      const sent = {src: ME, dest: OTHER, isSent: true};
+      const [received, paid] = await history(
+        [listed({}), listed(sent)],
+        address,
+      );
+      expect(received).toMatchObject({from: SENDER, to: address});
+      expect(paid).toMatchObject({from: address, to: SENDER});
+      await expect(details(scanned({}), address)).resolves.toMatchObject({
+        from: SENDER,
+        to: address,
+      });
+      await expect(details(scanned(sent), address)).resolves.toMatchObject({
+        from: address,
+        to: SENDER,
+      });
+      TonScan.getTokenTransactions = jest.fn(async () => ({
+        data: [
+          {
+            amount: '5',
+            source_wallet: OTHER.toRawString(),
+            destination: ME.toRawString(),
+          },
+        ],
+      }));
+      const [token] = await TonChain().getTokenTransactions({
+        address,
+        contractAddress: RECIPIENT,
+      });
+      expect(token).toMatchObject({from: SENDER, to: address});
+    },
+  );
+
+  it('shows a transaction also when the wallet’s address is not known', async () => {
+    await expect(details(scanned({}), undefined)).resolves.toMatchObject({
+      from: SENDER,
+      to: ME.toString(),
+    });
   });
 });
 

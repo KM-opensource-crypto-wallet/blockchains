@@ -1214,11 +1214,12 @@ const buildUTXO = async ({
     if (change.gt(0)) {
       const changeAddress =
         ownChangeAddress ||
-        getChangeAddress(
+        (await getChangeAddress(
           usedDerivedAddress,
           deriveAddresses,
           extendedPrivateKey,
-        );
+          isGenerateFee,
+        ));
       tx.addOutput({
         address: changeAddress,
         value: change.toNumber(),
@@ -1298,13 +1299,47 @@ const keepOwnAddresses = (data, ownItems) =>
 const getDeriveAddressByChain = chain_name =>
   `m/${getBitcoinPurpose(chain_name)}'/0'/0'/0/0`;
 
-// Change goes to the first unused internal-chain address (…/1/i), like
-// BlueWallet/Electrum. Falls back to the sending address for coins without
-// an internal chain (private-key imports).
-const getChangeAddress = (
+// The first of these addresses that surely has no history. Undefined when all
+// of them were used, or when nobody can tell in time: the caller then picks one
+// itself, because a payment must not fail over this.
+const ADDRESS_USAGE_TIMEOUT_MS = 8000;
+const findNeverUsed = async items => {
+  if (!items.length || !isAddressUsageScanAvailable()) {
+    return undefined;
+  }
+  let timer;
+  try {
+    const usage = await Promise.race([
+      fetchBitcoinAddressUsage({addresses: items.map(item => item.address)}),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('no answer in time')),
+          ADDRESS_USAGE_TIMEOUT_MS,
+        );
+      }),
+    ]);
+    return items.find(item => usage?.[item.address] === false);
+  } catch (e) {
+    console.warn('bitcoin change address lookup failed', e?.message);
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+// Change goes to the first never used internal-chain address (…/1/i), like
+// BlueWallet/Electrum. An empty one is not enough: it may have been used and
+// emptied, and using it again ties the payments together. No new address is
+// derived here: the balance refresh keeps GAP_LIMIT unused ones ready, and
+// change must not go to an address the wallet does not list yet. Falls back to
+// the first empty one, then to the sending address for coins without an
+// internal chain (private-key imports). An estimate asks nothing: every address
+// of one type costs the same.
+const getChangeAddress = async (
   usedAddresses,
   allDeriveAddresses,
   extendedPrivateKey,
+  isEstimate,
 ) => {
   const allItems = Array.isArray(allDeriveAddresses) ? allDeriveAddresses : [];
   const spendingSet = new Set((usedAddresses || []).map(item => item?.address));
@@ -1322,11 +1357,13 @@ const getChangeAddress = (
         parsePathTail(a?.derivePath).addressIndex -
         parsePathTail(b?.derivePath).addressIndex,
     );
-  const unused = internal.find(
+  const empty = internal.filter(
     item => !(Number(item?.balance) > 0) && !spendingSet.has(item?.address),
   );
+  const neverUsed = isEstimate ? undefined : await findNeverUsed(empty);
   return (
-    unused?.address ||
+    neverUsed?.address ||
+    empty[0]?.address ||
     internal[0]?.address ||
     usedAddresses?.[0]?.address ||
     allItems[0]?.address

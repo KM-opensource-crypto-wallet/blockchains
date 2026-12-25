@@ -511,4 +511,93 @@ describe('RippleChain.send', () => {
       ]);
     });
   });
+
+  describe('the amount in the history', () => {
+    const PARTIAL_PAYMENT = 0x00020000;
+    const TOKEN = {currency: 'USD', issuer: TO, value: '5'};
+    const record = ({
+      max = '50000000000',
+      delivered,
+      code = 'tesSUCCESS',
+      ...tx
+    }) => ({
+      hash: 'A',
+      validated: true,
+      close_time_iso: '2026-12-25T00:00:00Z',
+      ledger_index: 1,
+      meta: {TransactionResult: code, delivered_amount: delivered},
+      tx_json: {Account: TO, Destination: FROM, DeliverMax: max, ...tx},
+    });
+    const listAmount = async item => {
+      mockClient.request.mockResolvedValueOnce({
+        result: {transactions: [item]},
+      });
+      const [row] = await RippleChain().getTransactions({address: FROM});
+      return row?.amount;
+    };
+    const detailsAmount = async item => {
+      mockClient.request
+        .mockResolvedValueOnce({result: item})
+        .mockResolvedValueOnce({result: {ledger_current_index: 5}});
+      return (await RippleChain().getTransaction({txHash: 'A'})).data?.amount;
+    };
+
+    it.each([
+      [
+        'what arrived, not the most a partial payment may deliver',
+        {delivered: '1', Flags: PARTIAL_PAYMENT},
+        '1',
+      ],
+      ['a normal payment in full', {delivered: '50000000000'}, '50000000000'],
+      [
+        'nothing for a partial payment that does not say what arrived',
+        {Flags: PARTIAL_PAYMENT},
+        '0',
+      ],
+      [
+        'nothing when the ledger does not know what arrived',
+        {delivered: 'unavailable', Flags: PARTIAL_PAYMENT},
+        '0',
+      ],
+      ['the exact amount when only the flag is missing', {}, '50000000000'],
+      ['no XRP for a payment in a token', {max: TOKEN, delivered: TOKEN}, '0'],
+      [
+        'no XRP for a token that was not paid out',
+        {max: TOKEN, code: 'tecPATH_DRY'},
+        '0',
+      ],
+      [
+        'the amount a failed payment tried to send',
+        {code: 'tecUNFUNDED_PAYMENT'},
+        '50000000000',
+      ],
+      ['no amount for a transaction that is no payment', {max: null}, '0'],
+      [
+        'what a deleted account paid out',
+        {max: null, delivered: '19000000'},
+        '19000000',
+      ],
+      [
+        'no amount when the money did not go to a receiver (a cashed check)',
+        {max: null, delivered: '19000000', Destination: undefined},
+        '0',
+      ],
+    ])('shows %s', async (_, fields, amount) => {
+      await expect(listAmount(record(fields))).resolves.toBe(amount);
+      await expect(detailsAmount(record(fields))).resolves.toBe(amount);
+    });
+
+    it('keeps the other rows beside a token payment', async () => {
+      mockClient.request.mockResolvedValueOnce({
+        result: {
+          transactions: [
+            record({delivered: '7'}),
+            record({max: TOKEN, delivered: TOKEN}),
+          ],
+        },
+      });
+      const history = await RippleChain().getTransactions({address: FROM});
+      expect(history.map(item => item.amount)).toEqual(['7', '0']);
+    });
+  });
 });
