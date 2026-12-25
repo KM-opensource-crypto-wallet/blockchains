@@ -508,6 +508,14 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
         ...payload,
       });
     },
+    // What the token itself takes on a transfer; null where the chain has no
+    // way to tell.
+    getTokenTransferFee: async payload =>
+      (await chain.getTokenTransferFee?.({
+        contractAddress: token.contractAddress,
+        decimal: token.decimal,
+        ...payload,
+      })) ?? null,
     getEstimateFeeForPendingTransaction: async payload =>
       await chain?.getEstimateFeeForPendingTransaction({
         fromAddress: wallet.address,

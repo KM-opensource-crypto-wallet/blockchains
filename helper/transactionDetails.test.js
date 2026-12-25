@@ -1,4 +1,4 @@
-import {withOnChainStatus} from './transactionDetails';
+import {isSettledStatus, withOnChainStatus} from './transactionDetails';
 
 /**
  *   npx jest dok-wallet-blockchain-networks/helper/transactionDetails.test.js
@@ -21,6 +21,23 @@ const STATUS = {
   blockTimestamp: '0x6553f100',
   confirmations: 3,
 };
+
+describe('isSettledStatus', () => {
+  // EVM, Hedera, XRP and Stellar write FAIL, the other chains FAILED.
+  it.each(['SUCCESS', 'success', 'FAILED', 'FAIL', 'RETURNED'])(
+    'is true for %s',
+    status => {
+      expect(isSettledStatus(status)).toBe(true);
+    },
+  );
+
+  it.each(['PENDING', 'QUEUE', 'Unknown', '', undefined, null])(
+    'is false for %s',
+    status => {
+      expect(isSettledStatus(status)).toBe(false);
+    },
+  );
+});
 
 describe('withOnChainStatus', () => {
   it('takes the status and block, and keeps what the page already shows', () => {

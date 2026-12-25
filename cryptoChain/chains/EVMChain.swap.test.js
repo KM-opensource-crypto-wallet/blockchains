@@ -6,6 +6,10 @@
  */
 import {JsonRpcProvider} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
+import {
+  getFreeRPCUrl,
+  getPremiumRPCUrl,
+} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 
 jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
@@ -208,6 +212,141 @@ describe('EVMChain swap checks', () => {
     await expect(swapCoin()).rejects.toThrow(
       /The swap was stopped: the simulation of it could not be read/,
     );
+  });
+
+  // A node has 3 s for itself, then the next one is asked too.
+  describe('when the first node is slow', () => {
+    const FIRST = 'http://127.0.0.1:11';
+    const SECOND = 'http://127.0.0.1:12';
+    const THIRD = 'http://127.0.0.1:13';
+    const takesOnlyTheCoin = () => [
+      {calls: [{status: '0x1', logs: [transferLog(NATIVE_LOG, 10n ** 18n)]}]},
+    ];
+    const after = (ms, answer) =>
+      new Promise(resolve => setTimeout(() => resolve(answer()), ms));
+    // What each node answers to eth_simulateV1, by its address.
+    const swapWith = answers => {
+      getPremiumRPCUrl.mockReturnValue(FIRST);
+      getFreeRPCUrl.mockReturnValue([SECOND, THIRD]);
+      const asked = [];
+      jest
+        .spyOn(JsonRpcProvider.prototype, 'send')
+        .mockImplementation(async function (method) {
+          const {url} = this._getConnection();
+          if (method === 'eth_simulateV1') {
+            asked.push(url);
+            return answers[url]();
+          }
+          if (method === 'eth_estimateGas') {
+            return '0x30d40';
+          }
+          throw new Error(`offline: ${method}`);
+        });
+      const result = {asked, message: null};
+      swapCoin().catch(e => {
+        result.message = e.message;
+      });
+      return result;
+    };
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => {
+      jest.useRealTimers();
+      getPremiumRPCUrl.mockReturnValue('http://127.0.0.1:9');
+      getFreeRPCUrl.mockReturnValue([]);
+    });
+
+    it('its answer still decides, not the one of a faster node', async () => {
+      const result = swapWith({
+        [FIRST]: () => after(5000, takesAnotherToken),
+        [SECOND]: () => after(100, takesOnlyTheCoin),
+        [THIRD]: () => after(100, takesOnlyTheCoin),
+      });
+      await jest.advanceTimersByTimeAsync(6000);
+      expect(result.message).toMatch(/swap was stopped: .*other than/);
+      // One good answer in hand: no other node gets to see the swap.
+      expect(new Set(result.asked)).toEqual(new Set([FIRST, SECOND]));
+    });
+
+    // A node that is behind may not know the approval yet: its run fails.
+    it('a good run of the next node counts once its own run failed', async () => {
+      const result = swapWith({
+        [FIRST]: () =>
+          after(5000, () => [{calls: [{status: '0x0', logs: []}]}]),
+        [SECOND]: () => after(100, takesAnotherToken),
+        [THIRD]: () => after(100, takesOnlyTheCoin),
+      });
+      await jest.advanceTimersByTimeAsync(6000);
+      expect(result.message).toMatch(/swap was stopped: .*other than/);
+    });
+
+    const failedRun = () => [{calls: [{status: '0x0', logs: []}]}];
+
+    // The failed run shows nothing, the node asked meanwhile still may.
+    it('its failed run waits for the node that was already asked', async () => {
+      const result = swapWith({
+        [FIRST]: () => after(4000, failedRun),
+        [SECOND]: () => after(2000, takesAnotherToken),
+        [THIRD]: () => after(100, takesOnlyTheCoin),
+      });
+      await jest.advanceTimersByTimeAsync(4500);
+      expect(result.message).toBeNull();
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(result.message).toMatch(/swap was stopped: .*other than/);
+      expect(new Set(result.asked)).toEqual(new Set([FIRST, SECOND]));
+    });
+
+    it('its failed run does not wait longer than the 8 s', async () => {
+      const result = swapWith({
+        [FIRST]: () => after(4000, failedRun),
+        [SECOND]: () => new Promise(() => {}),
+        [THIRD]: () => new Promise(() => {}),
+      });
+      await jest.advanceTimersByTimeAsync(7900);
+      expect(result.message).toBeNull();
+      await jest.advanceTimersByTimeAsync(200);
+      expect(result.message).not.toBeNull();
+      expect(result.message).not.toMatch(/swap was stopped/);
+    });
+
+    it('the next answer decides when the 8 s are over', async () => {
+      const result = swapWith({
+        [FIRST]: () => new Promise(() => {}),
+        [SECOND]: () => after(100, takesAnotherToken),
+        [THIRD]: () => after(100, takesOnlyTheCoin),
+      });
+      await jest.advanceTimersByTimeAsync(7900);
+      expect(result.message).toBeNull();
+      await jest.advanceTimersByTimeAsync(200);
+      expect(result.message).toMatch(/swap was stopped: .*other than/);
+    });
+  });
+
+  // Before the next cases: one of them switches the test off for this node.
+  it('logs a swap that no node could test, and only such a swap', async () => {
+    const {logger} = require('services/logger');
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    rpc(() => {
+      throw Object.assign(new Error('node is down'), {
+        error: {code: -32000, message: 'header not found'},
+      });
+    });
+    await swapCoin().catch(() => {});
+    expect(warn).toHaveBeenCalledWith('swap.not_simulated', {
+      chain: 'ethereum',
+    });
+    warn.mockClear();
+    rpc(() => [
+      {calls: [{status: '0x1', logs: [transferLog(NATIVE_LOG, 10n ** 18n)]}]},
+    ]);
+    await swapCoin().catch(() => {});
+    expect(warn).not.toHaveBeenCalled();
+    // The run failed, so what the swap moves is not known either.
+    rpc(() => [{calls: [{status: '0x0', logs: []}]}]);
+    await swapCoin().catch(() => {});
+    expect(warn).toHaveBeenCalledWith('swap.not_simulated', {
+      chain: 'ethereum',
+      reason: 'reverted',
+    });
   });
 
   it.each([

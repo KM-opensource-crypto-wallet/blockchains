@@ -3,7 +3,12 @@ import {
   getCoin,
   getHashString,
 } from 'dok-wallet-blockchain-networks/cryptoChain';
-import {createAsyncThunk, createSlice, current} from '@reduxjs/toolkit';
+import {
+  createAsyncThunk,
+  createSlice,
+  current,
+  original,
+} from '@reduxjs/toolkit';
 import {
   extractVaultPayload,
   hydrateWalletSecrets as hydrateAllWalletsSecrets,
@@ -19,6 +24,12 @@ import {
   setUpdateTransactionSubmitting,
 } from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
 import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
+import {
+  keepRateOfCurrency,
+  withoutRate,
+} from 'dok-wallet-blockchain-networks/helper/coinRate';
+import {setLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
+import {getLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSelectors';
 import {recordSentAddress} from 'dok-wallet-blockchain-networks/redux/sentAddressHistory/sentAddressHistorySlice';
 import {
   countContractRepairs,
@@ -80,6 +91,7 @@ import {
   MAYBE_SENT_MESSAGE,
   MAYBE_SENT_TITLE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
   calculatePrice,
@@ -266,6 +278,38 @@ const pickCatalogFields = source => {
 const keepCatalogFields = (snapshot, stored) =>
   stored ? {...snapshot, ...pickCatalogFields(stored)} : snapshot;
 
+const byCoinId = coins => new Map((coins || []).map(coin => [coin?._id, coin]));
+
+// What the user, or the coin's own page, can change while a refresh of all
+// coins runs. That refresh asks for none of these lists, so a change is newer.
+const CHANGED_MEANWHILE_FIELDS = [
+  'isInWallet',
+  'deriveAddresses',
+  'transactions',
+  'recentTransaction',
+  'staking',
+  'stakingInfo',
+  'UTXOs',
+  'listOfUnClaimedDeposits',
+  'isDelegationAvailable',
+];
+const pickChangedMeanwhile = (started, stored) => {
+  const fields = {};
+  if (!started) {
+    return fields;
+  }
+  CHANGED_MEANWHILE_FIELDS.forEach(field => {
+    if (started[field] !== stored[field]) {
+      fields[field] = stored[field];
+    }
+  });
+  // "The old addresses were searched" goes with the list that has them.
+  if ('deriveAddresses' in fields) {
+    fields.isLegacyScanDone = stored.isLegacyScanDone;
+  }
+  return fields;
+};
+
 const refreshCoinsFromCatalog = (coins, catalog) => {
   if (!Array.isArray(catalog) || !catalog.length) {
     return coins;
@@ -310,19 +354,57 @@ const reassignCurrentWalletIfHiddenState = state => {
   }
 };
 
-const refreshCoinData = (dispatch, currentCoin, txHash = null) => {
+// The wallet a payment comes from: the one it names (a swap), else the one
+// that holds the coin (a sale names no wallet). The open wallet goes first.
+const findPayingWallet = (state, coin, namedWallet) => {
+  if (namedWallet) {
+    return (
+      findWalletByClientId(state.wallets, namedWallet.clientId) ?? namedWallet
+    );
+  }
+  const holdsCoin = wallet =>
+    !!wallet?.coins?.some(
+      item => item?._id === coin?._id && item?.address === coin?.address,
+    );
+  const activeWallet = selectCurrentWallet(state);
+  if (!coin?.address || holdsCoin(activeWallet)) {
+    return activeWallet;
+  }
+  return (
+    state.wallets.allWallets.find(
+      wallet => !isWalletHiddenAndLocked(wallet) && holdsCoin(wallet),
+    ) ?? activeWallet
+  );
+};
+
+// After a payment. `walletClientId`: the wallet that paid. It need not be the
+// open one, and the same coin has the same _id in every wallet.
+const refreshCoinData = (
+  {dispatch, getState},
+  currentCoin,
+  txHash = null,
+  walletClientId = undefined,
+) => {
   const routeName = MainNavigation.getCurrentRouteName();
   if (routeName === 'TransactionList' || routeName === '/home/transactions') {
     dispatch(
       refreshCurrentCoin({
         currentCoin,
+        walletClientId,
         fetchTransaction: true,
       }),
     );
   } else if (routeName === 'TransactionDetails') {
-    dispatch(refreshCurrentCoin({currentCoin, txHash}));
+    dispatch(refreshCurrentCoin({currentCoin, walletClientId, txHash}));
   } else {
-    dispatch(refreshCoins());
+    dispatch(refreshCoins({walletClientId}));
+    // A swap can pay out to the open wallet.
+    if (
+      walletClientId &&
+      walletClientId !== selectCurrentWalletClientId(getState())
+    ) {
+      dispatch(refreshCoins());
+    }
   }
 };
 
@@ -926,7 +1008,16 @@ export const refreshCoins = createAsyncThunk(
           is_imported: currentWallet?.isBackedup,
         });
       }
-      return {coinData: resp, currentWalletClientId};
+      // The user may have changed the currency while this was running.
+      const currencyNow = getLocalCurrency(thunkAPI.getState()) || 'USD';
+      return {
+        coinData: resp.map(coin =>
+          keepRateOfCurrency(coin, localCurrency, currencyNow),
+        ),
+        currentWalletClientId,
+        // As they were when this refresh started.
+        startedWith: oldCoins,
+      };
     } catch (e) {
       console.error('Error in refreshCoins', e);
       return thunkAPI.rejectWithValue('Something went wrong refreshCoins');
@@ -938,11 +1029,16 @@ export const refreshCurrentCoin = createAsyncThunk(
   'wallets/refreshCurrentCoin',
   async (refreshData, thunkAPI) => {
     const currentState = thunkAPI.getState();
-    // Optional wallet override (e.g. the Exchange screen's from-asset can
-    // live in a non-current wallet). Default keeps every existing caller on
-    // the current wallet.
-    const currentWallet =
-      refreshData?.currentWallet || selectCurrentWallet(currentState);
+    // Optional wallet override, as an object or by clientId (e.g. the Exchange
+    // screen's from-asset can live in a non-current wallet). Default keeps
+    // every existing caller on the current wallet.
+    const namedWallet = refreshData?.walletClientId
+      ? findWalletByClientId(currentState.wallets, refreshData.walletClientId)
+      : refreshData?.currentWallet;
+    if (refreshData?.walletClientId && !namedWallet) {
+      return null;
+    }
+    const currentWallet = namedWallet || selectCurrentWallet(currentState);
     const currentCoin =
       refreshData?.currentCoin || selectCurrentCoin(currentState);
     const isFetchTransactions = refreshData?.fetchTransaction || false;
@@ -953,8 +1049,8 @@ export const refreshCurrentCoin = createAsyncThunk(
     const isFetchDelegation = refreshData?.isFetchDelegation || false;
     // The parent (gas) coin must come from the same wallet as the coin
     // being refreshed.
-    const allCoins = refreshData?.currentWallet
-      ? (refreshData.currentWallet.coins || []).filter(coin => coin?.isInWallet)
+    const allCoins = namedWallet
+      ? (namedWallet.coins || []).filter(coin => coin?.isInWallet)
       : selectUserCoins(currentState);
     const parentCoin = getNativeCoinByTokenCoin(allCoins, currentCoin);
     const validatedChainName = validateSupportedChain(currentCoin?.chain_name);
@@ -991,11 +1087,24 @@ export const refreshCurrentCoin = createAsyncThunk(
         false,
       );
     }
+    // The user may have changed the currency while this was running.
+    const currencyNow = getLocalCurrency(thunkAPI.getState()) || 'USD';
     return {
-      updatedCurrentCoin,
-      updatedNativeCoin,
-      // Lets the reducer write into the wallet that was actually refreshed.
+      updatedCurrentCoin: keepRateOfCurrency(
+        updatedCurrentCoin,
+        localCurrency,
+        currencyNow,
+      ),
+      updatedNativeCoin: keepRateOfCurrency(
+        updatedNativeCoin,
+        localCurrency,
+        currencyNow,
+      ),
+      // Lets the reducer write into the wallet that was actually refreshed,
+      // and only over the address that was refreshed.
       walletClientId: currentWallet?.clientId,
+      refreshedAddress: currentCoin?.address,
+      refreshedNativeAddress: parentCoin?.address,
     };
   },
 );
@@ -1453,6 +1562,7 @@ export const handleUnclaimedData = createAsyncThunk(
         thunkAPI.dispatch(
           refreshCurrentCoin({
             currentCoin,
+            walletClientId: existingCurrentWalletClientId,
             isFetchUnclaimDeposit: true,
           }),
         );
@@ -2032,7 +2142,12 @@ export const walletConnect = createAsyncThunk(
           // own history lookup; other chains return protocol-specific objects.
           const txHash =
             typeof tx === 'string' && isEVMChain(chain_name) ? tx : null;
-          refreshCoinData(thunkAPI.dispatch, currentCoin, txHash);
+          refreshCoinData(
+            thunkAPI,
+            currentCoin,
+            txHash,
+            currentWallet?.clientId,
+          );
         }
       } else {
         // Otherwise the dApp's request is left unanswered forever — no
@@ -2160,14 +2275,23 @@ export const sendFunds = createAsyncThunk(
       const router = txData?.router;
       const currentCoin = txData?.currentCoin;
       const currentWallet = txData?.currentWallet;
-      const nativeCoin = await getNativeCoin(
+      // Some chains (Cardano, THORChain, Filecoin) sign with the phrase they are
+      // given, so it is the phrase of the wallet that pays: a swap or a sale can
+      // come from another wallet than the active one.
+      const payingWallet = findPayingWallet(
         currentState,
         currentCoin,
         currentWallet,
       );
+      const nativeCoin = await getNativeCoin(
+        currentState,
+        currentCoin,
+        payingWallet,
+      );
       if (!nativeCoin) {
         return null;
       }
+      const phrase = payingWallet?.phrase;
       const transferData = getTransferData(currentState);
       // Last line of client-side quote freshness before anything is signed:
       // the Transfer screen enforces the same window at its button and
@@ -2210,7 +2334,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             numberOfStakeAccount: txData?.numberOfStakeAccount,
             stakingBalance: txData?.stakingBalance,
@@ -2226,7 +2350,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             numberOfStakeAccount: txData?.numberOfStakeAccount,
             stakingBalance: txData?.stakingBalance,
@@ -2246,7 +2370,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             transactionFee: transferData?.transactionFee,
             nonce: txData?.nonce ?? transferData?.nonce,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             stakingAddress: txData?.stakingAddress,
             resourceType: txData?.resourceType,
@@ -2261,7 +2385,7 @@ export const sendFunds = createAsyncThunk(
             gasFee: transferData?.gasFee,
             estimateGas: transferData?.estimateGas,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             stakingAddress: txData?.stakingAddress,
             memo: txData?.memo,
@@ -2274,7 +2398,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             validatorPubKey: txData?.validatorPubKey,
             stakingAddress: txData?.stakingAddress,
             memo: txData?.memo,
@@ -2314,7 +2438,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
-            phrase: txData?.phrase,
+            phrase,
             memo: txData?.memo,
             selectedUTXOs: transferData?.selectedUTXOs,
           });
@@ -2561,21 +2685,24 @@ export const sendFunds = createAsyncThunk(
             },
           });
         }
-        // A batch's currentCoin is coinInfo, a slim snapshot of the first
-        // item's coin (no deriveAddresses, add-time address).
         // refreshCurrentCoin replaces the wallet coin with a snapshot built
-        // from what it is given, so refresh the live coin instead.
-        if (txData?.isBatchTransaction) {
-          const liveCoin = selectCurrentWallet(
-            thunkAPI.getState(),
-          )?.coins?.find(item => item?._id === currentCoin?._id);
-          if (liveCoin) {
-            refreshCoinData(thunkAPI.dispatch, liveCoin, tx_hash);
-          } else {
-            thunkAPI.dispatch(refreshCoins());
-          }
+        // from what it is given, so it gets the live coin of the wallet that
+        // paid. The wait above is long: another wallet may be open by now. (A
+        // batch's currentCoin is only coinInfo, a slim snapshot of the first
+        // item's coin: no deriveAddresses, add-time address.)
+        const liveWallet = findWalletByClientId(
+          thunkAPI.getState().wallets,
+          payingWallet?.clientId,
+        );
+        const liveCoin = liveWallet?.coins?.find(
+          item => item?._id === currentCoin?._id,
+        );
+        if (liveCoin) {
+          refreshCoinData(thunkAPI, liveCoin, tx_hash, liveWallet.clientId);
         } else {
-          refreshCoinData(thunkAPI.dispatch, txData.currentCoin, tx_hash);
+          thunkAPI.dispatch(
+            refreshCoins({walletClientId: liveWallet?.clientId}),
+          );
         }
         const isDropped = confirmTransaction?.status === 'dropped';
         const status =
@@ -2728,7 +2855,7 @@ export const sendFunds = createAsyncThunk(
         showToast({
           type: 'errorToast',
           title: 'Polkadot warning',
-          message: 'Receiver address should have minimum 1 DOT',
+          message: POLKADOT_RECEIVER_MESSAGE,
         });
         return;
       }
@@ -2906,7 +3033,7 @@ export const sendPendingTransactions = createAsyncThunk(
             },
           });
         }
-        refreshCoinData(thunkAPI.dispatch, null);
+        refreshCoinData(thunkAPI, null);
       } else {
         isFromUpdateScreen
           ? thunkAPI.dispatch(setUpdateTransactionSubmitting(false))
@@ -2978,6 +3105,8 @@ const initialState = {
   // while refreshAllWalletsCoins is on the same wallet); only the latest may
   // write its coins. Transient: walletsPersistTransform resets it on rehydrate.
   refreshCoinsRequestIds: {},
+  // Goes up each time a currency change drops the rates of every wallet.
+  ratesDroppedCount: 0,
 };
 
 export const refreshAllWalletsCoins = createAsyncThunk(
@@ -2986,32 +3115,41 @@ export const refreshAllWalletsCoins = createAsyncThunk(
     const clientIds = selectVisibleWallets(thunkAPI.getState()).map(
       wallet => wallet.clientId,
     );
-    let failed = 0;
+    const ratesDropped = () => thunkAPI.getState().wallets.ratesDroppedCount;
+    let failed;
+    let droppedBefore;
     try {
       // Sequential on purpose: each wallet's coins already fan out in
       // parallel inside refreshCoins, so running wallets back-to-back keeps
       // the RPC load bounded to one wallet at a time. Each wallet is written
       // to the store as soon as it finishes (refreshCoins.fulfilled).
-      for (const clientId of clientIds) {
-        // Re-read at its turn: an earlier wallet's refresh takes a while, and
-        // the user may have deleted/hidden this one or toggled its coins in
-        // the meantime. Passing a stale object would write those coins back.
-        const wallet = selectVisibleWallets(thunkAPI.getState()).find(
-          item => item.clientId === clientId,
-        );
-        if (!wallet) {
-          continue;
+      // Once more when the currency changed meanwhile, also when it is back at
+      // the first one: that dropped the rates of the wallets already done.
+      do {
+        failed = 0;
+        droppedBefore = ratesDropped();
+        for (const clientId of clientIds) {
+          // Re-read at its turn: an earlier wallet's refresh takes a while,
+          // and the user may have deleted/hidden this one or toggled its coins
+          // in the meantime. Passing a stale object would write those coins
+          // back.
+          const wallet = selectVisibleWallets(thunkAPI.getState()).find(
+            item => item.clientId === clientId,
+          );
+          if (!wallet) {
+            continue;
+          }
+          thunkAPI.dispatch(setRefreshingWalletClientId(wallet.clientId));
+          try {
+            await thunkAPI
+              .dispatch(refreshCoins({walletClientId: wallet.clientId}))
+              .unwrap();
+          } catch (e) {
+            // refreshCoins already logged and breadcrumbed the failure.
+            failed += 1;
+          }
         }
-        thunkAPI.dispatch(setRefreshingWalletClientId(wallet.clientId));
-        try {
-          await thunkAPI
-            .dispatch(refreshCoins({walletClientId: wallet.clientId}))
-            .unwrap();
-        } catch (e) {
-          // refreshCoins already logged and breadcrumbed the failure.
-          failed += 1;
-        }
-      }
+      } while (droppedBefore !== ratesDropped());
     } finally {
       thunkAPI.dispatch(setRefreshingWalletClientId(null));
     }
@@ -4263,6 +4401,16 @@ export const walletsSlice = createSlice({
     },
   },
   extraReducers: builder => {
+    // Every rate is in the old currency now; the next refresh of a wallet
+    // brings the new ones.
+    builder.addCase(setLocalCurrency, state => {
+      state.allWallets = (state.allWallets || []).map(wallet =>
+        Array.isArray(wallet?.coins)
+          ? {...wallet, coins: wallet.coins.map(withoutRate)}
+          : wallet,
+      );
+      state.ratesDroppedCount = (state.ratesDroppedCount ?? 0) + 1;
+    });
     builder.addCase(refreshAllWalletsCoins.pending, state => {
       state.isRefreshingAllWallets = true;
     });
@@ -4294,7 +4442,7 @@ export const walletsSlice = createSlice({
         // that finishes even later is still recognised as stale.
         return;
       }
-      const currentWallet = getWalletByClientId(state, clientId);
+      const currentWallet = findWalletByClientId(state, clientId);
       // Hidden since the refresh started: these coins still carry its keys.
       if (currentWallet?.hideSettings?.isHidden) {
         return;
@@ -4303,15 +4451,29 @@ export const walletsSlice = createSlice({
         // A refresh that started before repairKnownBadContracts (e.g. an
         // interval running behind the lock screen) returns snapshots with the
         // bad contract; keep the repaired coin instead of undoing the repair.
-        const storedById = new Map(
-          (currentWallet.coins || []).map(coin => [coin?._id, coin]),
-        );
-        const coins = coinData.map(coin => {
-          const stored = storedById.get(coin?._id);
-          return isStaleBeforeRepair(coin, stored)
-            ? stored
-            : keepCatalogFields(coin, stored);
-        });
+        const refreshedById = byCoinId(coinData);
+        const startedById = byCoinId(payload.startedWith);
+        // `original`: the stored objects themselves, to see which changed.
+        const storedCoins = original(currentWallet)?.coins || [];
+        const coins = storedCoins
+          // A coin of a chain this version does not know is dropped. One that
+          // was added since the refresh started is not.
+          .filter(
+            stored =>
+              refreshedById.has(stored?._id) || !startedById.has(stored?._id),
+          )
+          .map(stored => {
+            const refreshed = refreshedById.get(stored?._id);
+            const started = startedById.get(stored?._id);
+            return !refreshed ||
+              isStaleBeforeRepair(refreshed, stored) ||
+              (started && started.address !== stored.address)
+              ? stored
+              : {
+                  ...keepCatalogFields(refreshed, stored),
+                  ...pickChangedMeanwhile(started, stored),
+                };
+          });
         currentWallet.coins = coins;
         currentWallet.chain_existing_coin = extractChainExistingCoins(
           currentWallet.chain_existing_coin,
@@ -4378,38 +4540,41 @@ export const walletsSlice = createSlice({
         const foundIndex = allCoins.findIndex(
           item => item?._id === updatedCurrentCoin?._id,
         );
-        if (foundIndex !== -1) {
-          // Same guard as refreshCoins.fulfilled: a snapshot taken before the
-          // coin's contract was repaired must not overwrite the repaired coin.
-          if (!isStaleBeforeRepair(updatedCurrentCoin, allCoins[foundIndex])) {
-            allCoins[foundIndex] = keepCatalogFields(
-              updatedCurrentCoin,
-              allCoins[foundIndex],
-            );
-          }
-          if (updatedNativeCoin) {
-            const foundNativeCoinIndex = allCoins.findIndex(
-              item => item?._id === updatedNativeCoin?._id,
-            );
-            if (foundNativeCoinIndex !== -1) {
-              allCoins[foundNativeCoinIndex] = keepCatalogFields(
-                updatedNativeCoin,
-                allCoins[foundNativeCoinIndex],
-              );
-            }
-          }
-          currentWallet.coins = allCoins;
-          currentWallet.chain_existing_coin = extractChainExistingCoins(
-            currentWallet.chain_existing_coin,
-            allCoins,
-          );
-        } else {
-          currentWallet.coins = allCoins;
-          currentWallet.chain_existing_coin = extractChainExistingCoins(
-            currentWallet.chain_existing_coin,
-            allCoins,
+        // The same coin has the same _id in every wallet. A snapshot of
+        // another address (another wallet's coin, or the address the user had
+        // before) is not this coin's.
+        if (
+          foundIndex === -1 ||
+          allCoins[foundIndex]?.address !== payload.refreshedAddress
+        ) {
+          return;
+        }
+        // Same guard as refreshCoins.fulfilled: a snapshot taken before the
+        // coin's contract was repaired must not overwrite the repaired coin.
+        if (!isStaleBeforeRepair(updatedCurrentCoin, allCoins[foundIndex])) {
+          allCoins[foundIndex] = keepCatalogFields(
+            updatedCurrentCoin,
+            allCoins[foundIndex],
           );
         }
+        const foundNativeCoinIndex = updatedNativeCoin
+          ? allCoins.findIndex(item => item?._id === updatedNativeCoin?._id)
+          : -1;
+        if (
+          foundNativeCoinIndex !== -1 &&
+          allCoins[foundNativeCoinIndex]?.address ===
+            payload.refreshedNativeAddress
+        ) {
+          allCoins[foundNativeCoinIndex] = keepCatalogFields(
+            updatedNativeCoin,
+            allCoins[foundNativeCoinIndex],
+          );
+        }
+        currentWallet.coins = allCoins;
+        currentWallet.chain_existing_coin = extractChainExistingCoins(
+          currentWallet.chain_existing_coin,
+          allCoins,
+        );
       }
     });
     builder.addCase(fetchTransactionByHash.fulfilled, (state, {payload}) => {

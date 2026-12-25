@@ -289,7 +289,11 @@ describe('hidden wallet thunks', () => {
         undefined,
       ),
       refreshCurrentCoin.fulfilled(
-        {updatedCurrentCoin: REFRESHED, walletClientId: 'b'},
+        {
+          updatedCurrentCoin: REFRESHED,
+          refreshedAddress: HIDDEN_COIN.address,
+          walletClientId: 'b',
+        },
         'r2',
         undefined,
       ),

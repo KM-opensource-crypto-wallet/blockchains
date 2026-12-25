@@ -42,7 +42,8 @@ const contractCall = (contractHex, data) => ({
   },
 });
 
-const nodeReturns = contract => {
+const nodeReturns = (contract, ...results) => {
+  const contractRet = results.length ? results[0] : 'SUCCESS';
   TronWeb.mockImplementation(() => ({
     fullNode: {
       instance: {defaults: {}},
@@ -50,8 +51,16 @@ const nodeReturns = contract => {
         if (path === 'wallet/gettransactionbyid') {
           return {
             raw_data: {contract: [contract], timestamp: 1},
-            ret: [{contractRet: 'SUCCESS'}],
+            ret: [{contractRet}],
           };
+        }
+        if (path.endsWith('/transactions')) {
+          const row = {
+            txID: 'tx',
+            raw_data: {contract: [contract], timestamp: 1},
+            ret: [{contractRet}],
+          };
+          return {data: [row]};
         }
         return {};
       }),
@@ -129,5 +138,19 @@ describe('TronChain.getTransaction', () => {
     });
     const trx = await TronChain().getTransaction({txHash: 'tx'});
     expect(trx.data).toMatchObject({amount: '5', to: 'TReceiver'});
+  });
+
+  // Tron names the reason; the screens know only the outcome.
+  it.each([
+    ['SUCCESS', 'SUCCESS'],
+    ['REVERT', 'FAILED'],
+    ['OUT_OF_ENERGY', 'FAILED'],
+    [undefined, undefined],
+  ])('a result %s is shown as %s, page and list', async (result, status) => {
+    nodeReturns(contractCall(USDT_HEX, transferData(7000000n)), result);
+    const {data} = await TronChain().getTransaction({txHash: 'tx'});
+    expect(data.status).toBe(status);
+    const [row] = await TronChain().getTransactions({address: 'TOwner'});
+    expect(row.status).toBe(status);
   });
 });

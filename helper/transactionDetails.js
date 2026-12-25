@@ -1,3 +1,11 @@
+// How a transaction can have ended. Some chains write FAIL (EVM, Hedera, XRP,
+// Stellar), the others FAILED.
+const SETTLED_STATUSES = new Set(['SUCCESS', 'FAILED', 'FAIL', 'RETURNED']);
+
+/** Whether the outcome is final: nothing to ask for again, and not pending. */
+export const isSettledStatus = status =>
+  SETTLED_STATUSES.has(String(status).toUpperCase());
+
 /**
  * A token's transaction page can be about a call that is not a transfer of that
  * token: a stake, an unstake, a claim. The chain then answers `isStatusOnly`

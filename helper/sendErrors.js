@@ -15,9 +15,26 @@ export const MAYBE_SENT_TITLE = 'Payment not confirmed';
 export const MAYBE_SENT_MESSAGE =
   'We could not confirm this payment. It may have been sent: check your history before you try again.';
 
+/** A token whose decimals on the network are not the ones the wallet shows. */
+export const TOKEN_DECIMALS_CHANGED_MESSAGE =
+  'This token now reports different decimals from the ones the wallet shows, so the amount cannot be sent as shown. Nothing was sent.';
+
 /** A refusal before signing, shown to the user as it is. */
 export const notSentError = message =>
   Object.assign(new Error(message), {userTitle: NOT_SENT_TITLE});
+
+/**
+ * For chains whose library signs for whatever phrase it is given: refuses,
+ * before anything is signed, a phrase that is not the one of the sending
+ * address.
+ */
+export const refuseOtherWalletPhrase = (phraseAddress, from) => {
+  if (!phraseAddress || phraseAddress !== from) {
+    throw notSentError(
+      'The keys of this wallet do not belong to the sending address. Nothing was sent.',
+    );
+  }
+};
 
 export const ALREADY_SENT_TITLE = 'Already sent';
 export const ALREADY_SENT_MESSAGE =

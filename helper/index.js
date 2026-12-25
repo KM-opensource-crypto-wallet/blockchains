@@ -18,6 +18,7 @@ import {
   decodeBatchExecuteCalls,
   decodeEvmCalldata,
 } from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+import {hasConflictingPaymentFields} from 'dok-wallet-blockchain-networks/helper/paymentLinkFields';
 import axios from 'axios';
 dayjs.extend(duration);
 
@@ -71,7 +72,12 @@ export function debounce(callback, timer) {
   };
 }
 
+// `hasConflict`: the code names a field twice with different values, so there
+// is nothing to pay in the answer.
 export function parseCryptoQrCodeString(qrCodeString) {
+  if (hasConflictingPaymentFields(qrCodeString)) {
+    return {hasConflict: true};
+  }
   const parts = qrCodeString.split(':');
   if (parts.length !== 2) {
     return {address: qrCodeString};

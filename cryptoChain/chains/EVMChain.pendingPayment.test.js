@@ -89,12 +89,28 @@ jest.mock('ethers', () => {
     Transaction,
   };
 });
-// The pending list reports back to the store; only the calls matter here.
-jest.mock('redux/store', () => ({store: {dispatch: jest.fn()}}), {
-  virtual: true,
-});
+// The saved list of waiting payments, changed as the slice changes it.
+let mockSavedPayments = [];
+jest.mock(
+  'redux/store',
+  () => ({
+    store: {
+      dispatch: change => {
+        mockSavedPayments = change(mockSavedPayments);
+      },
+    },
+  }),
+  {virtual: true},
+);
 jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
-  setPendingTransactions: jest.fn(payload => payload),
+  setPendingTransactions:
+    ({value}) =>
+    () =>
+      value,
+  removePendingTransactions:
+    ({value}) =>
+    saved =>
+      saved.filter(item => item.hash !== value),
 }));
 jest.mock('ethers-decode-error', () => ({
   ErrorDecoder: {
@@ -105,8 +121,10 @@ jest.mock('ethers-decode-error', () => ({
 }));
 jest.mock('@metamask/eth-sig-util', () => ({signTypedData: jest.fn()}));
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
+// Empty unless a test adds the explorer of a chain.
+const mockEvmServices = {};
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
-  EvmServices: {},
+  EvmServices: mockEvmServices,
 }));
 jest.mock('dok-wallet-blockchain-networks/service/stakingProvider', () => ({
   EvmStakingProvider: {},
@@ -122,7 +140,11 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
 }));
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   convertToSmallAmount: jest.fn(),
-  deleteItemAtIndex: jest.fn(),
+  // Changes the list it is given, like the real one.
+  deleteItemAtIndex: (list, index) => ({
+    deletedObject: list.splice(index, 1)[0],
+    updatedArray: list,
+  }),
   getExplorerTxUrl: jest.fn(),
   isEip1559NotSupported: jest.fn(() => false),
   isEip7702SupportedChain: jest.fn(() => false),
@@ -345,6 +367,240 @@ describe('EVMChain pending payment record', () => {
         value: '1000',
         isLocallyVerified: false,
       });
+    });
+  });
+
+  describe('pending payments and the history of the address', () => {
+    const OTHER_HASH = '0x' + 'cd'.repeat(32);
+    const historyRow = change => ({
+      hash: OTHER_HASH,
+      nonce: '7',
+      from: OTHER,
+      to: FROM,
+      value: '1',
+      timeStamp: '1700000000',
+      confirmations: '3',
+      txreceipt_status: '1',
+      input: '0x',
+      ...change,
+    });
+    const LISTS = [
+      ['getTransactions', {}],
+      ['getTokenTransactions', {contractAddress: TO, decimal: 6}],
+    ];
+    const pendingLinks = async (method, extra, rows) => {
+      mockEvmServices.ethereum = {getTransactions: async () => ({data: rows})};
+      const list = await loadChain().chain[method]({
+        address: FROM,
+        key: 'key',
+        pendingTransactions: [
+          {hash: HASH, date: '2026-12-24T00:00:00.000Z', sent: SAVED},
+        ],
+        ...extra,
+      });
+      return list.filter(item => item.status === 'PENDING').map(i => i.link);
+    };
+    afterEach(() => {
+      delete mockEvmServices.ethereum;
+    });
+
+    it.each(LISTS)(
+      '%s keeps a payment when somebody else used the same nonce',
+      async (method, extra) => {
+        expect(await pendingLinks(method, extra, [historyRow()])).toEqual([
+          HASH,
+        ]);
+      },
+    );
+
+    it.each(LISTS)(
+      "%s drops a payment once the wallet's own transaction took its nonce",
+      async (method, extra) => {
+        expect(
+          await pendingLinks(method, extra, [
+            historyRow({from: FROM, to: OTHER}),
+          ]),
+        ).toEqual([]);
+      },
+    );
+
+    describe('a payment sent while the history is read', () => {
+      const NEW_PAYMENT = {hash: '0x' + 'ef'.repeat(32)};
+      const sendAnother = () => {
+        mockSavedPayments = [NEW_PAYMENT, ...mockSavedPayments];
+      };
+      beforeEach(() => {
+        mockSavedPayments = [{hash: HASH, date: 'd1', sent: SAVED}];
+      });
+      const readHistory = (method, extra) =>
+        loadChain().chain[method]({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: mockSavedPayments,
+          ...extra,
+        });
+
+      it.each(LISTS)(
+        '%s keeps it when the history settles an older one',
+        async (method, extra) => {
+          mockEvmServices.ethereum = {
+            getTransactions: async () => {
+              sendAnother();
+              return {data: [historyRow({hash: HASH, from: FROM, to: TO})]};
+            },
+          };
+          await readHistory(method, extra);
+          expect(mockSavedPayments).toEqual([NEW_PAYMENT]);
+        },
+      );
+
+      it.each(LISTS)(
+        '%s keeps the older one too when the history cannot be read',
+        async (method, extra) => {
+          mockEvmServices.ethereum = {
+            getTransactions: async () => ({
+              data: [
+                historyRow({hash: HASH, from: FROM, to: TO}),
+                historyRow({value: 'not a number'}),
+              ],
+            }),
+          };
+          const shown = await readHistory(method, extra);
+          expect(shown.map(({link}) => link)).toEqual([HASH]);
+          expect(mockSavedPayments.map(({hash}) => hash)).toEqual([HASH]);
+        },
+      );
+
+      // Not shown, it would look as if nothing was sent, and be paid again.
+      it.each(
+        LISTS.flatMap(([method, extra]) => [
+          [method, 'does not answer', extra, async () => undefined],
+          [
+            method,
+            'fails',
+            extra,
+            async () => {
+              throw new Error('explorer down');
+            },
+          ],
+        ]),
+      )(
+        '%s shows it while the explorer %s',
+        async (method, _, extra, getTransactions) => {
+          mockEvmServices.ethereum = {getTransactions};
+          const shown = await readHistory(method, extra);
+          expect(shown.map(({link}) => link)).toEqual([HASH]);
+        },
+      );
+
+      describe('a payment that is done', () => {
+        const setReceipt = status => {
+          for (const url of [PROXY_URL, FREE_1]) {
+            providers[url].getTransactionReceipt = jest.fn(async () => ({
+              status,
+            }));
+          }
+        };
+
+        // Missing, it would look as if nothing was sent, and be paid again.
+        it.each(
+          LISTS.flatMap(([method, extra]) => [
+            [method, 'does not answer', extra, async () => undefined],
+            [
+              method,
+              'fails',
+              extra,
+              async () => {
+                throw new Error('explorer down');
+              },
+            ],
+            [
+              method,
+              'sends a row that cannot be read',
+              extra,
+              async () => ({data: [historyRow({value: 'not a number'})]}),
+            ],
+          ]),
+        )(
+          '%s shows it as done while the explorer %s',
+          async (method, _, extra, getTransactions) => {
+            setReceipt(1);
+            mockEvmServices.ethereum = {getTransactions};
+            const shown = await readHistory(method, extra);
+            expect(shown).toHaveLength(1);
+            expect(shown[0]).toMatchObject({
+              link: HASH,
+              status: 'SUCCESS',
+              to: TO,
+              amount: '1000',
+              date: 'd1',
+            });
+            // Nothing left to speed up or cancel.
+            expect(shown[0].extraPendingTransactionData).toBeUndefined();
+            expect(mockSavedPayments.map(({hash}) => hash)).toEqual([HASH]);
+          },
+        );
+
+        it('shows a failed one as failed', async () => {
+          setReceipt(0);
+          mockEvmServices.ethereum = {getTransactions: async () => undefined};
+          const shown = await readHistory('getTransactions', {});
+          expect(shown.map(({status}) => status)).toEqual(['FAIL']);
+        });
+
+        it.each(LISTS)(
+          '%s shows it once and forgets it when the history lists it',
+          async (method, extra) => {
+            setReceipt(1);
+            mockEvmServices.ethereum = {
+              getTransactions: async () => ({
+                data: [historyRow({hash: HASH, from: FROM, to: TO})],
+              }),
+            };
+            const shown = await readHistory(method, extra);
+            expect(shown.map(({link}) => link)).toEqual([HASH]);
+            expect(mockSavedPayments).toEqual([]);
+          },
+        );
+      });
+
+      it('keeps it when a node says an older one is done', async () => {
+        for (const url of [PROXY_URL, FREE_1]) {
+          providers[url].getTransactionReceipt = jest.fn(async () => {
+            sendAnother();
+            return {status: 1};
+          });
+        }
+        mockEvmServices.ethereum = {getTransactions: async () => ({data: []})};
+        await readHistory('getTransactions', {});
+        expect(mockSavedPayments).toEqual([NEW_PAYMENT]);
+      });
+    });
+
+    // An explorer lists a token transfer only when it happened, the newest ones
+    // with no confirmations yet.
+    it.each(['0', '1', undefined])(
+      'shows a token payment with %s confirmations as done',
+      async confirmations => {
+        mockEvmServices.ethereum = {
+          getTransactions: async () => ({data: [historyRow({confirmations})]}),
+        };
+        const [row] = await loadChain().chain.getTokenTransactions({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: [],
+          ...LISTS[1][1],
+        });
+        expect(row).toMatchObject({link: OTHER_HASH, status: 'SUCCESS'});
+      },
+    );
+
+    it('keeps a token payment when a token reports an empty transfer in the name of the wallet', async () => {
+      expect(
+        await pendingLinks('getTokenTransactions', LISTS[1][1], [
+          historyRow({from: FROM, to: OTHER, value: '0'}),
+        ]),
+      ).toEqual([HASH]);
     });
   });
 

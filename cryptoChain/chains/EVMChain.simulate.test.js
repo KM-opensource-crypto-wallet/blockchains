@@ -164,6 +164,41 @@ describe('EVMChain.simulateWalletConnectCalls', () => {
     expect(providers[FREE_1].send).toHaveBeenCalledTimes(2);
   });
 
+  // A node that is a block behind, or lost an old state, says "not found" or
+  // "not available" too. It has the method: it is asked again next time.
+  it.each([
+    'header not found',
+    'method eth_simulateV1 failed: header not found',
+    'missing trie node: state is not available',
+    'block does not exist',
+    "Quota exceeded for method eth_simulateV1. You don't have enough credits",
+    'Too many requests for method eth_simulateV1, please do not retry yet',
+  ])('asks a node again after a passing "%s"', async message => {
+    providers[PROXY_URL].send
+      .mockRejectedValueOnce(rpcError(-32000, message))
+      .mockResolvedValue(ANSWER);
+    providers[FREE_1].send.mockResolvedValue(ANSWER);
+    const chain = loadChain();
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    expect(providers[PROXY_URL].send).toHaveBeenCalledTimes(2);
+    expect(providers[FREE_1].send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'Method not found',
+    'Unsupported method: eth_simulateV1',
+    'eth_simulateV1 is not available on your plan',
+    'The method eth_simulateV1 is not whitelisted',
+  ])('does not ask a node again after "%s"', async message => {
+    providers[PROXY_URL].send.mockRejectedValue(rpcError(-32000, message));
+    providers[FREE_1].send.mockResolvedValue(ANSWER);
+    const chain = loadChain();
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    await chain.simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    expect(providers[PROXY_URL].send).toHaveBeenCalledTimes(1);
+  });
+
   it('answers null when no node has the method', async () => {
     providers[PROXY_URL].send.mockRejectedValue(rpcError(-32601, 'Method not found'));
     providers[FREE_1].send.mockRejectedValue(
@@ -182,6 +217,88 @@ describe('EVMChain.simulateWalletConnectCalls', () => {
       loadChain().simulateWalletConnectCalls({from: FROM, calls: [CALL]}),
     ).rejects.toThrow();
     expect(showToast).not.toHaveBeenCalled();
+  });
+
+  describe('with a node that does not answer', () => {
+    const silent = () => new Promise(() => {});
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('asks the next node well within the 8 s a swap waits', async () => {
+      providers[PROXY_URL].send.mockImplementation(silent);
+      providers[FREE_1].send.mockResolvedValue(ANSWER);
+      const run = loadChain().simulateWalletConnectCalls({
+        from: FROM,
+        calls: [CALL],
+      });
+      await jest.advanceTimersByTimeAsync(4000);
+      await expect(Promise.race([run, 'no answer yet'])).resolves.toEqual(
+        ANSWER,
+      );
+    });
+
+    it('still takes the answer of a slow node when the next one cannot help', async () => {
+      providers[PROXY_URL].send.mockImplementation(
+        () => new Promise(resolve => setTimeout(() => resolve(ANSWER), 6000)),
+      );
+      providers[FREE_1].send.mockRejectedValue(
+        rpcError(-32601, 'Method not found'),
+      );
+      const run = loadChain().simulateWalletConnectCalls({
+        from: FROM,
+        calls: [CALL],
+      });
+      await jest.advanceTimersByTimeAsync(6100);
+      await expect(Promise.race([run, 'no answer yet'])).resolves.toEqual(
+        ANSWER,
+      );
+    });
+  });
+
+  // A node that is behind may not know the approval yet, so its run fails. It
+  // must not decide while a node asked before it is still busy.
+  describe('when a run fails', () => {
+    const FAILED = [{calls: [{status: '0x0', logs: []}]}];
+    const after = (ms, value) => () =>
+      new Promise((resolve, reject) =>
+        setTimeout(
+          () => (value instanceof Error ? reject(value) : resolve(value)),
+          ms,
+        ),
+      );
+    const simulate = () =>
+      loadChain().simulateWalletConnectCalls({from: FROM, calls: [CALL]});
+    const soFar = run => Promise.race([run, Promise.resolve('no answer yet')]);
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('waits for the slow node asked before it', async () => {
+      providers[PROXY_URL].send.mockImplementation(after(4000, ANSWER));
+      providers[FREE_1].send.mockImplementation(after(200, FAILED));
+      const run = simulate();
+      await jest.advanceTimersByTimeAsync(3500);
+      await expect(soFar(run)).resolves.toBe('no answer yet');
+      await jest.advanceTimersByTimeAsync(1000);
+      await expect(soFar(run)).resolves.toEqual(ANSWER);
+    });
+
+    it('takes the failed run once the node before it has no answer', async () => {
+      providers[PROXY_URL].send.mockImplementation(
+        after(4000, new Error('request timeout')),
+      );
+      providers[FREE_1].send.mockImplementation(after(200, FAILED));
+      const run = simulate();
+      await jest.advanceTimersByTimeAsync(4500);
+      await expect(soFar(run)).resolves.toEqual(FAILED);
+    });
+
+    it('takes the failed run of the first node at once', async () => {
+      providers[PROXY_URL].send.mockImplementation(after(200, FAILED));
+      const run = simulate();
+      await jest.advanceTimersByTimeAsync(300);
+      await expect(soFar(run)).resolves.toEqual(FAILED);
+      expect(providers[FREE_1].send).not.toHaveBeenCalled();
+    });
   });
 
   it('treats an answer without calls as a node failure', async () => {

@@ -25,6 +25,9 @@ jest.mock('@xchainjs/xchain-thorchain', () => ({
       this.config = config;
       mockClients.push(this);
     }
+    async getAddressAsync() {
+      return 'thor1sender';
+    }
     async transfer() {
       return 'TXID';
     }
@@ -112,6 +115,7 @@ describe('THORChain nodes', () => {
 
   it('sends through the RPC list node only', async () => {
     const txid = await ThorChain().send({
+      from: 'thor1sender',
       to: 'thor1other',
       amount: '1',
       phrase: 'test phrase',

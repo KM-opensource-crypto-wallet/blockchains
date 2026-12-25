@@ -15,6 +15,7 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AccountType,
   ExtensionType,
+  InterestBearingMintConfigStateLayout,
   MINT_SIZE,
   MintLayout,
   TOKEN_2022_PROGRAM_ID,
@@ -143,6 +144,33 @@ const transferFee = (basisPoints, maximumFee) => {
     data,
   );
   return extension(ExtensionType.TransferFeeConfig, data);
+};
+
+// ScaledUiAmount (extension 25): authority, multiplier, when the new one
+// starts, new multiplier. Written by hand: the web app's token library does
+// not know this extension.
+const multiplier = (current, next = current, startsAt = 0) => {
+  const data = Buffer.alloc(56);
+  AUTHORITY.toBuffer().copy(data, 0);
+  data.writeDoubleLE(current, 32);
+  data.writeBigInt64LE(BigInt(startsAt), 40);
+  data.writeDoubleLE(next, 48);
+  return extension(25, data);
+};
+
+const interest = (averageRate, currentRate) => {
+  const data = Buffer.alloc(InterestBearingMintConfigStateLayout.span);
+  InterestBearingMintConfigStateLayout.encode(
+    {
+      rateAuthority: AUTHORITY,
+      initializationTimestamp: 1700000000,
+      preUpdateAverageRate: averageRate,
+      lastUpdateTimestamp: 1700000000,
+      currentRate,
+    },
+    data,
+  );
+  return extension(ExtensionType.InterestBearingConfig, data);
 };
 
 const transferHook = programId => {
@@ -450,6 +478,48 @@ describe('Solana token payments', () => {
         /^The token does not belong to a Solana token program/,
       ),
     });
+  });
+
+  const PAST = Math.floor(Date.now() / 1000) - 3600;
+  const FUTURE = Math.floor(Date.now() / 1000) + 30 * 86400;
+  const setMint = extensions =>
+    setAccounts([
+      [
+        MINT,
+        accountInfo(
+          mintData({extensions: [extensions]}),
+          TOKEN_2022_PROGRAM_ID,
+        ),
+      ],
+    ]);
+
+  // The network counts such a token in other units than the wallet shows, so
+  // the amount typed is not the amount the receiver sees.
+  it.each([
+    ['has a multiplier', multiplier(10)],
+    ['has a new multiplier in effect', multiplier(1, 10, PAST)],
+    ['gets a multiplier later', multiplier(1, 5, FUTURE)],
+    ['has a multiplier that ends later', multiplier(10, 1, FUTURE)],
+    ['earns interest', interest(0, 500)],
+    ['earned interest before', interest(500, 0)],
+  ])('refuses a token that %s', async (_, extensions) => {
+    setMint(extensions);
+    await expect(prepare()).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+      message: expect.stringMatching(/^The token shows its amounts/),
+    });
+  });
+
+  it.each([
+    ['multiplier is 1', multiplier(1)],
+    ['multiplier went back to 1', multiplier(10, 1, PAST)],
+    ['interest rate was never set', interest(0, 0)],
+  ])('sends a token whose %s', async (_, extensions) => {
+    setMint(extensions);
+    const {transactionMessage} = await prepare();
+    expect(programsOf(transactionMessage)).toContain(
+      TOKEN_2022_PROGRAM_ID.toBase58(),
+    );
   });
 
   it('keeps compute budget instructions after the transfer', async () => {

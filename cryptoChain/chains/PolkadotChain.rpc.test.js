@@ -79,6 +79,8 @@ const GENESIS = `0x${'91'.repeat(32)}`;
 const fakeApi = ({free = '5000000000', overrides = {}} = {}) => {
   const signedTx = {signed: true};
   const api = {
+    // Units are not converted here (see the helper double above).
+    consts: {balances: {existentialDeposit: '1'}},
     query: {
       system: {
         account: jest.fn().mockResolvedValue({data: {free}}),

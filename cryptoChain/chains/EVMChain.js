@@ -17,6 +17,7 @@ import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmT
 import {
   isPendingPaymentRecord,
   isSamePendingPayment,
+  isSettledBy,
   rememberLocallySignedEvmTransaction,
 } from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {
@@ -56,7 +57,9 @@ import {
   isMaybeSent,
   markMaybeSent,
   notSentError,
+  TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {logger} from 'services/logger';
 import {
   BATCH_MAX_CALLS,
   toEthersTransactionRequest,
@@ -367,12 +370,14 @@ const mayHaveTakenBroadcast = (error, message) => {
   );
 };
 
+// Smallest units as text without a trailing ".0".
+const toPlainAmount = (units, decimals) =>
+  ethers.formatUnits(units, decimals).replace(/\.0$/, '');
+
 const INVALID_RECEIVER_MESSAGE =
   'The receiving address is missing or not valid. Nothing was sent.';
 const SEND_BALANCE_SHORT_MESSAGE =
   'Your balance no longer covers this amount and the network fee. Nothing was sent. Check the amount and try again.';
-const TOKEN_DECIMALS_CHANGED_MESSAGE =
-  'This token now reports different decimals from the ones the wallet shows, so the amount cannot be sent as shown. Nothing was sent.';
 const NETWORK_FEE_UP_MESSAGE =
   'The network fee went up. Check the new fee and try again.';
 
@@ -437,9 +442,17 @@ const signWithinQuote = ({tx, neededFeeCap}, quoted) => {
 const SIMULATE_UNSUPPORTED_URLS = new Set();
 // How long a swap waits for the nodes' simulation before it goes on with the
 // call checks only.
-const SWAP_SIMULATION_TIMEOUT_MS = 8000;
+const SIMULATION_TIMEOUT_MS = 8000;
+// How long one node has for itself. After that the next one is asked too, so
+// a node that does not answer cannot use up the time of all.
+const SIMULATION_NODE_TURN_MS = 3000;
+// The node does not have the method. Only a message about the method counts,
+// and not one about a block or its state ("header not found") or about a used
+// up quota: that passes, and the node can run the next simulation.
 const SIMULATE_UNSUPPORTED_MESSAGE =
-  /not (available|supported|found)|does not exist|method .*not/i;
+  /(method|eth_simulateV1)\b.*(\bnot\b|n't\b|unsupported|disabled)|(unsupported|unknown|invalid) (rpc )?method/i;
+const PASSING_NODE_MESSAGE =
+  /\b(header|block|state|trie|quota|credits?|rate limit|too many requests)\b/i;
 
 // The gas and fee fields of a transaction a simulation can be given, so the
 // run sees the gas left and gas price the signed transaction will have.
@@ -466,7 +479,11 @@ const isSimulateUnsupported = e => {
   const rpcError = e?.error ?? e?.info?.error;
   const code = rpcError?.code ?? e?.code;
   const message = String(rpcError?.message ?? e?.message ?? '');
-  return code === -32601 || SIMULATE_UNSUPPORTED_MESSAGE.test(message);
+  return (
+    code === -32601 ||
+    (SIMULATE_UNSUPPORTED_MESSAGE.test(message) &&
+      !PASSING_NODE_MESSAGE.test(message))
+  );
 };
 
 export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
@@ -899,12 +916,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }
   };
 
-  const fetchPendingTransactions = async ({
-    pendingTransactions,
-    key,
-    dispatch,
-    setPendingTransactions,
-  }) => {
+  // The saved payments as rows: `waiting`, and `done` for those a node has a
+  // receipt of (`doneHashes`).
+  const fetchPendingTransactions = async ({pendingTransactions}) => {
+    const waiting = [];
+    const done = [];
+    const doneHashes = [];
     const tempPendingTransactions = Array.isArray(pendingTransactions)
       ? pendingTransactions
       : [];
@@ -914,19 +931,18 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           safeGetTransactionStatus(item?.hash),
         ),
       );
-      const transactionDataArray = [];
-      const fetchTransactionsData = [];
-      for (let i = 0; i < statuses.length; i++) {
-        const status = statuses[i];
-        const tempTransaction = tempPendingTransactions[i];
-        if (!status) {
-          transactionDataArray.push(tempTransaction);
-          fetchTransactionsData.push(
-            safeGetTransactionData(tempTransaction?.hash),
-          );
+      const receipts = {};
+      statuses.forEach((receipt, i) => {
+        const hash = tempPendingTransactions[i]?.hash;
+        if (receipt) {
+          doneHashes.push(hash);
+          receipts[String(hash).toLowerCase()] = receipt;
         }
-      }
-      dispatch(setPendingTransactions({key, value: transactionDataArray}));
+      });
+      const transactionDataArray = tempPendingTransactions;
+      const fetchTransactionsData = transactionDataArray.map(item =>
+        safeGetTransactionData(item?.hash),
+      );
 
       if (fetchTransactionsData.length) {
         let transactionResp = await Promise.all(fetchTransactionsData);
@@ -941,7 +957,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           }
           return aNonce - bNonce;
         });
-        const finalPendingTransactionData = [];
         for (let i = 0; i < transactionResp.length; i++) {
           const item = transactionResp[i];
           // The node answers were sorted by nonce above, so the stored entry
@@ -977,14 +992,25 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             const amount = decodeTx?.value || source.value?.toString();
             const toAddress = decodeTx?.toAddress || source.to;
 
-            const tempItem = {
+            const receipt = receipts[txHash?.toLowerCase?.()];
+            const row = {
               amount: amount,
               link: txHash,
               url: getExplorerTxUrl(chain_name, txHash),
-              status: i === 0 ? 'PENDING' : 'QUEUE',
               date: transactionData.date, //new Date(transaction.raw_data.timestamp),
               from: source.from,
               to: toAddress,
+            };
+            if (receipt) {
+              done.push({
+                ...row,
+                status: Number(receipt.status) === 0 ? 'FAIL' : 'SUCCESS',
+              });
+              continue;
+            }
+            waiting.push({
+              ...row,
+              status: waiting.length ? 'QUEUE' : 'PENDING',
               extraPendingTransactionData: {
                 txHash: txHash,
                 nonce: source.nonce,
@@ -994,47 +1020,34 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 to: source.to,
                 isLocallyVerified: !!saved,
               },
-            };
-            finalPendingTransactionData.push(tempItem);
+            });
           }
         }
-        return {
-          pendingTransactionsData: finalPendingTransactionData,
-          pendingTransactionsHash: transactionDataArray,
-        };
       }
-      dispatch(setPendingTransactions({key, value: []}));
-      return {pendingTransactionsData: [], pendingTransactionsHash: []};
-    } else {
-      return {pendingTransactionsData: [], pendingTransactionsHash: []};
     }
+    return {waiting, done, doneHashes};
   };
 
   const getPendingTransactions = async ({pendingTransactions, key}) => {
     const {store} = require('redux/store');
     const {
-      setPendingTransactions,
+      removePendingTransactions,
     } = require('dok-wallet-blockchain-networks/redux/wallets/walletsSlice');
-    const dispatch = store.dispatch;
-    const {pendingTransactionsHash, pendingTransactionsData} =
-      await fetchPendingTransactions({
-        pendingTransactions,
-        key,
-        setPendingTransactions,
-        dispatch,
-      });
-
-    let tempPendingTransactions = Array.isArray(pendingTransactionsData)
-      ? pendingTransactionsData
-      : [];
-    let tempPendingTransactionsHash = Array.isArray(pendingTransactionsHash)
-      ? pendingTransactionsHash
-      : [];
+    // Takes one payment off the saved list as it is then: the list given here
+    // can be older, and writing it back would lose a payment sent meanwhile.
+    const removePending = hash => {
+      store.dispatch(removePendingTransactions({key, value: hash}));
+    };
+    const {waiting, done, doneHashes} = await fetchPendingTransactions({
+      pendingTransactions,
+    });
     return {
-      pendingTransactionsData: tempPendingTransactions,
-      pendingTransactionsHash: tempPendingTransactionsHash,
-      dispatch,
-      setPendingTransactions,
+      pendingTransactionsData: waiting,
+      // What is shown while the history cannot be read: without them it would
+      // look as if nothing was sent.
+      savedPayments: [...waiting, ...done],
+      doneHashes,
+      removePending,
     };
   };
   const retryWithUrls = async (cb, defaultResponse) => {
@@ -1414,7 +1427,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // and fee fields the calls carry (SIMULATED_CALL_FIELDS), so a contract
   // cannot tell the run from the real transaction by those; a node that
   // refuses that run gets the plain one.
-  const simulateCalls = async ({from, calls, likeLatestBlock = false}) => {
+  // With `timeUp` (a promise), the order of the nodes counts until it
+  // resolves: see `pickAnswer`.
+  const simulateCalls = async ({
+    from,
+    calls,
+    likeLatestBlock = false,
+    timeUp = null,
+  }) => {
     const paramsWith = blockOverrides => [
       {
         blockStateCalls: [
@@ -1461,11 +1481,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       }
     };
     let lastError = null;
-    for (const url of allRpcUrls) {
-      const key = `${chain_name}|${url}`;
-      if (SIMULATE_UNSUPPORTED_URLS.has(key)) {
-        continue;
-      }
+    // The node's answer, or null when it has none. Never throws.
+    const askNode = async url => {
       try {
         const provider = createRpcProvider(url);
         const likeBlock = likeLatestBlock
@@ -1481,43 +1498,107 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         lastError = new Error('eth_simulateV1 answer without calls');
       } catch (e) {
         if (isSimulateUnsupported(e)) {
-          SIMULATE_UNSUPPORTED_URLS.add(key);
+          SIMULATE_UNSUPPORTED_URLS.add(`${chain_name}|${url}`);
         } else {
           lastError = e;
         }
       }
+      return null;
+    };
+    // One node after the other. A slow one keeps running while the next is
+    // asked, and the first answer counts. A run where a call failed counts
+    // only when no node asked before it is still busy: a node that is behind
+    // may not know the approval yet, so its run fails.
+    // With `timeUp` that is so for a good run too, until the time is up: a
+    // faster node must not decide about a swap while a preferred one may
+    // still show why to refuse it. Once that one's run failed, it shows nothing:
+    // the nodes already asked have until then to show something.
+    let isTimeUp = false;
+    timeUp?.then(() => {
+      isTimeUp = true;
+    });
+    let onAnswer;
+    const answered = new Promise(resolve => {
+      onAnswer = resolve;
+    });
+    const isGoodRun = answer =>
+      answer[0].calls.every(call => Number(call?.status) === 1);
+    const runs = [];
+    const findGoodRun = () =>
+      runs.find(run => run.answer && isGoodRun(run.answer));
+    const pickAnswer = () => {
+      const first = runs.find(run => run.answer || !run.isDone);
+      const mayBeLater = !timeUp || isTimeUp || first?.answer;
+      const good = mayBeLater && findGoodRun();
+      if (!good && timeUp && !isTimeUp && runs.some(run => !run.isDone)) {
+        return null;
+      }
+      return (good || first)?.answer ?? null;
+    };
+    const stopWaiting = timeUp ? [answered, timeUp] : [answered];
+    for (const url of allRpcUrls) {
+      if (SIMULATE_UNSUPPORTED_URLS.has(`${chain_name}|${url}`)) {
+        continue;
+      }
+      // Enough is known once the nodes asked before have had their time.
+      if (isTimeUp || findGoodRun()) {
+        break;
+      }
+      const run = {answer: null, isDone: false};
+      runs.push(run);
+      run.finished = askNode(url).then(answer => {
+        run.answer = answer;
+        run.isDone = true;
+        if (pickAnswer()) {
+          onAnswer();
+        }
+      });
+      let timer;
+      const turnOver = new Promise(resolve => {
+        timer = setTimeout(resolve, SIMULATION_NODE_TURN_MS);
+      });
+      await Promise.race([run.finished, turnOver, ...stopWaiting]);
+      clearTimeout(timer);
+      const answer = pickAnswer();
+      if (answer) {
+        return answer;
+      }
     }
-    if (lastError) {
+    await Promise.race([
+      Promise.all(runs.map(run => run.finished)),
+      ...stopWaiting,
+    ]);
+    const answer = pickAnswer();
+    if (!answer && lastError) {
       throw lastError;
     }
-    return null;
+    return answer;
   };
 
   // What a provider's swap would move, from the same simulation, for the
   // wallet's account, run like the transaction `tx` that will be signed (its
   // gas limit and fees, in a block like the latest). Null when no node can
   // run it, the nodes fail or do not answer within 8 s: the call checks
-  // still apply.
+  // still apply. The nodes decide in their order; what a later one showed
+  // counts when the 8 s are over.
   const simulateSwap = async ({from, swapData, tx}) => {
     let timer;
     try {
-      const answer = await Promise.race([
-        simulateCalls({
-          from,
-          calls: [
-            {
-              to: swapData.to,
-              data: swapData.data,
-              value: ethers.toQuantity(BigInt(swapData.value || 0)),
-              ...simulatedCallFieldsOf(tx),
-            },
-          ],
-          likeLatestBlock: true,
+      const answer = await simulateCalls({
+        from,
+        calls: [
+          {
+            to: swapData.to,
+            data: swapData.data,
+            value: ethers.toQuantity(BigInt(swapData.value || 0)),
+            ...simulatedCallFieldsOf(tx),
+          },
+        ],
+        likeLatestBlock: true,
+        timeUp: new Promise(resolve => {
+          timer = setTimeout(resolve, SIMULATION_TIMEOUT_MS);
         }),
-        new Promise(resolve => {
-          timer = setTimeout(() => resolve(null), SWAP_SIMULATION_TIMEOUT_MS);
-        }),
-      ]);
+      });
       return answer ? parseEvmSimulation(answer, {account: from}) : null;
     } catch (e) {
       return null;
@@ -1526,7 +1607,91 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }
   };
 
+  // What a token itself takes on a transfer (a fee of the token, not of the
+  // network): {tokenFee, receiverGets} in the token's own units, or null when
+  // it takes nothing or no exact answer can be had. Runs the transfer on a
+  // node and reads both balances before and after it, because some tokens
+  // report only what arrives in their transfer event.
+  const getTokenTransferFee = async ({
+    from,
+    to,
+    contractAddress,
+    amount,
+    decimal,
+  }) => {
+    let timer;
+    try {
+      const decimals = Number(decimal ?? NaN);
+      if (
+        !ethers.isAddress(to) ||
+        !ethers.isAddress(from) ||
+        to.toLowerCase() === from.toLowerCase() ||
+        !Number.isInteger(decimals)
+      ) {
+        return null;
+      }
+      const value = BigInt(convertToSmallAmount(amount, decimals));
+      if (value <= 0n) {
+        return null;
+      }
+      const token = new ethers.Interface(localErc20ABI);
+      const balanceOf = address => ({
+        to: contractAddress,
+        data: token.encodeFunctionData('balanceOf', [address]),
+        value: '0x0',
+      });
+      const answer = await Promise.race([
+        simulateCalls({
+          from,
+          calls: [
+            balanceOf(from),
+            balanceOf(to),
+            {
+              to: contractAddress,
+              data: token.encodeFunctionData('transfer', [to, value]),
+              value: '0x0',
+            },
+            balanceOf(from),
+            balanceOf(to),
+          ],
+          likeLatestBlock: true,
+        }),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(null), SIMULATION_TIMEOUT_MS);
+        }),
+      ]);
+      const results = answer?.[0]?.calls;
+      if (!results?.every(result => BigInt(result?.status ?? 0) === 1n)) {
+        return null;
+      }
+      // Throws for an answer that is not one number.
+      const balanceAt = index =>
+        ethers.AbiCoder.defaultAbiCoder().decode(
+          ['uint256'],
+          results[index].returnData,
+        )[0];
+      const left = balanceAt(0) - balanceAt(3);
+      const received = balanceAt(4) - balanceAt(1);
+      const fee = left - received;
+      // Tokens that count in shares round a transfer by a unit or two.
+      const isRounding = fee <= 2n && decimals >= 6;
+      if (left <= 0n || received < 0n || fee <= 0n || isRounding) {
+        return null;
+      }
+      return {
+        tokenFee: toPlainAmount(fee, decimals),
+        receiverGets: toPlainAmount(received, decimals),
+      };
+    } catch (e) {
+      console.error('Error in getTokenTransferFee', e?.message);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   return {
+    getTokenTransferFee,
     isValidAddress: ({address}) => {
       return ethers.isAddress(address);
     },
@@ -1905,30 +2070,32 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         }
       }, '0'),
     getTransactions: async ({address, pendingTransactions, key}) => {
+      let savedPayments = [];
       try {
-        const {
-          pendingTransactionsData,
-          pendingTransactionsHash,
-          dispatch,
-          setPendingTransactions,
-        } = await getPendingTransactions({pendingTransactions, key});
-        let tempPendingTransactions = pendingTransactionsData;
+        const pending = await getPendingTransactions({
+          pendingTransactions,
+          key,
+        });
+        savedPayments = pending.savedPayments;
+        let tempPendingTransactions = pending.pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           chain_name,
           address,
         });
-        const removePendingTransactions = [];
+        const settledHashes = [...pending.doneHashes];
         if (Array.isArray(transactions?.data)) {
           const batchContractAddress =
             BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
           const transactionsData = transactions?.data.map(item => {
             const bnValue = BigInt(item?.value);
             const txHash = item?.hash;
-            const nonce = item?.nonce;
             const foundIndex = tempPendingTransactions.findIndex(
               pendingTransaction =>
-                pendingTransaction?.extraPendingTransactionData?.nonce?.toString() ===
-                nonce?.toString(),
+                isSettledBy(
+                  pendingTransaction?.extraPendingTransactionData,
+                  item,
+                  {address},
+                ),
             );
 
             if (foundIndex !== -1) {
@@ -1937,7 +2104,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 foundIndex,
               );
               if (deletedObject && Array.isArray(updatedArray)) {
-                removePendingTransactions.push(
+                settledHashes.push(
                   deletedObject?.extraPendingTransactionData?.txHash,
                 );
                 tempPendingTransactions = updatedArray;
@@ -1969,28 +2136,19 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
-          if (removePendingTransactions.length) {
-            const deletedPendingTransactions = pendingTransactionsHash.filter(
-              item =>
-                removePendingTransactions.findIndex(
-                  subItem =>
-                    subItem?.toLowerCase() === item.hash?.toLowerCase(),
-                ) === -1,
-            );
-            dispatch(
-              setPendingTransactions({key, value: deletedPendingTransactions}),
-            );
-          }
+          // Only now: after an unreadable row above the payment is still shown
+          // from the saved list, so it must also stay in it.
+          settledHashes.forEach(pending.removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
           ];
           return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
         }
-        return [...tempPendingTransactions];
+        return savedPayments;
       } catch (e) {
         console.error(`error getting transactions for ether ${e}`);
-        return [];
+        return savedPayments;
       }
     },
     getTransaction: async ({txHash, contractAddress}) => {
@@ -2198,32 +2356,34 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       pendingTransactions,
       key,
     }) => {
+      let savedPayments = [];
       try {
-        const {
-          pendingTransactionsData,
-          pendingTransactionsHash,
-          dispatch,
-          setPendingTransactions,
-        } = await getPendingTransactions({pendingTransactions, key});
-        let tempPendingTransactions = pendingTransactionsData;
+        const pending = await getPendingTransactions({
+          pendingTransactions,
+          key,
+        });
+        savedPayments = pending.savedPayments;
+        let tempPendingTransactions = pending.pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           address,
           contractAddress,
           decimals: decimal,
           chain_name,
         });
-        const removePendingTransactions = [];
+        const settledHashes = [...pending.doneHashes];
         if (Array.isArray(transactions?.data)) {
           const batchContractAddress =
             BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name];
           const transactionsData = transactions?.data.map(item => {
             const bnValue = BigInt(item?.value);
             const txHash = item?.hash;
-            const nonce = item?.nonce;
             const foundIndex = tempPendingTransactions.findIndex(
               pendingTransaction =>
-                pendingTransaction?.extraPendingTransactionData?.nonce?.toString() ===
-                nonce?.toString(),
+                isSettledBy(
+                  pendingTransaction?.extraPendingTransactionData,
+                  item,
+                  {address, isToken: true},
+                ),
             );
 
             if (foundIndex !== -1) {
@@ -2232,7 +2392,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 foundIndex,
               );
               if (deletedObject && Array.isArray(updatedArray)) {
-                removePendingTransactions.push(
+                settledHashes.push(
                   deletedObject?.extraPendingTransactionData?.txHash,
                 );
                 tempPendingTransactions = updatedArray;
@@ -2251,7 +2411,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               amount: bnValue.toString(),
               link: txHash,
               url: getExplorerTxUrl(chain_name, txHash),
-              status: Number(item?.confirmations) >= 1 ? 'SUCCESS' : 'FAIL',
+              // A failed transaction writes no transfer: a listed one happened,
+              // also while the explorer counts no confirmations yet.
+              status: 'SUCCESS',
               date: item?.timeStamp * 1000, //new Date(transaction.raw_data.timestamp),
               from: item?.from,
               to: item?.to,
@@ -2262,28 +2424,19 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               confirmations: item?.confirmations ?? null,
             };
           });
-          if (removePendingTransactions.length) {
-            const deletedPendingTransactions = pendingTransactionsHash.filter(
-              item =>
-                removePendingTransactions.findIndex(
-                  subItem =>
-                    subItem?.toLowerCase() === item.hash?.toLowerCase(),
-                ) === -1,
-            );
-            dispatch(
-              setPendingTransactions({key, value: deletedPendingTransactions}),
-            );
-          }
+          // Only now: after an unreadable row above the payment is still shown
+          // from the saved list, so it must also stay in it.
+          settledHashes.forEach(pending.removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
           ];
           return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
         }
-        return [];
+        return savedPayments;
       } catch (e) {
         console.error(`error getting token transactions for ether ${e}`);
-        return [];
+        return savedPayments;
       }
     },
     // WalletConnect eth_signTransaction / eth_sendTransaction. The payload's
@@ -3856,8 +4009,18 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           // Only at signing: before the approval a token swap cannot run, and
           // the fee estimate is polled. Run with the gas limit and fees of
           // the transaction about to be signed.
+          const result = await simulateSwap({from, swapData, tx});
+          // Both go on: a failed run shows nothing of what the swap moves.
+          if (!result) {
+            logger.warn('swap.not_simulated', {chain: chain_name});
+          } else if (result.status === 'reverted') {
+            logger.warn('swap.not_simulated', {
+              chain: chain_name,
+              reason: 'reverted',
+            });
+          }
           refuseSwapOutflows({
-            result: await simulateSwap({from, swapData, tx}),
+            result,
             amount,
             contractAddress,
             decimal,

@@ -11,6 +11,7 @@ import {
   getSpeedUpCheck,
   isPendingPaymentRecord,
   isSamePendingPayment,
+  isSettledBy,
   needsSpeedUpCheck,
   rememberLocallySignedEvmTransaction,
   SPEED_UP_BATCH_NOTICE,
@@ -415,5 +416,70 @@ describe('getSignedPaymentAmount', () => {
       getSignedPaymentAmount(signed({value: '1', data: '0x'}), coin),
     ).toBeNull();
     expect(getSignedPaymentAmount(null, {symbol: 'ETH'})).toBeNull();
+  });
+});
+
+describe('isSettledBy', () => {
+  const pending = {txHash: HASH, nonce: 7};
+  const row = change => ({
+    hash: '0x' + 'cd'.repeat(32),
+    nonce: '7',
+    from: FROM,
+    to: TO,
+    value: '1000',
+    ...change,
+  });
+
+  it('is settled by its own transaction', () => {
+    expect(
+      isSettledBy(
+        pending,
+        row({hash: HASH.toUpperCase().replace('0X', '0x')}),
+        {
+          address: FROM,
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it("is settled by the wallet's own transaction that took its nonce", () => {
+    const ownAddress = '0xAbCd222222222222222222222222222222222222';
+    expect(
+      isSettledBy(pending, row({from: ownAddress.toLowerCase()}), {
+        address: ownAddress,
+      }),
+    ).toBe(true);
+  });
+
+  it('is not settled by a transaction somebody else sent', () => {
+    expect(
+      isSettledBy(pending, row({from: TO, to: FROM}), {address: FROM}),
+    ).toBe(false);
+  });
+
+  it('is not settled by another transaction of the wallet', () => {
+    expect(isSettledBy(pending, row({nonce: '8'}), {address: FROM})).toBe(
+      false,
+    );
+  });
+
+  // Anyone can make a token report a transfer of 0 "from" any address.
+  it('is not settled by an empty token transfer in the name of the wallet', () => {
+    expect(
+      isSettledBy(pending, row({value: '0'}), {address: FROM, isToken: true}),
+    ).toBe(false);
+    expect(isSettledBy(pending, row(), {address: FROM, isToken: true})).toBe(
+      true,
+    );
+  });
+
+  it('is not settled when a nonce or a sender is missing', () => {
+    expect(
+      isSettledBy({txHash: HASH}, row({nonce: undefined}), {address: FROM}),
+    ).toBe(false);
+    expect(
+      isSettledBy(pending, row({from: undefined}), {address: undefined}),
+    ).toBe(false);
+    expect(isSettledBy(undefined, undefined, {})).toBe(false);
   });
 });

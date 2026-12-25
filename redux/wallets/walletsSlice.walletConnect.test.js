@@ -194,6 +194,33 @@ describe('walletConnect thunk: review binding for EVM transactions', () => {
     );
   });
 
+  it('refreshes the wallet that signed, also when another one was opened meanwhile', async () => {
+    const {tx, digest} = reviewed();
+    const state = makeState(pendingRequest());
+    const wallets = {
+      allWallets: [wallet, {...wallet, clientId: 'client2'}],
+      currentWalletClientId: 'client1',
+    };
+    store = configureMockStore([thunk])(() => ({...state, wallets}));
+    executor.sendRawTransaction.mockImplementationOnce(async () => {
+      wallets.currentWalletClientId = 'client2';
+      return '0xhash';
+    });
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+        }),
+      ),
+    );
+    const refresh = store
+      .getActions()
+      .find(({type}) => type === 'wallets/refreshCoins/pending');
+    expect(refresh.meta.arg).toEqual({walletClientId: 'client1'});
+  });
+
   it('refuses and replies 5000 when the digest does not match the pending request', async () => {
     const {tx} = reviewed();
     await store.dispatch(

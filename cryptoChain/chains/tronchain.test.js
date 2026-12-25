@@ -566,6 +566,55 @@ describe('TronChain', () => {
       ).rejects.toThrow(error);
     });
 
+    // The amount is scaled with the decimals the wallet shows. A token that
+    // has others on the network would send another amount than the one shown.
+    const sendWithDecimals = (decimal, onChain) => {
+      tronWeb.contract = jest.fn(() => ({
+        decimals: () => ({call: jest.fn(async () => onChain)}),
+      }));
+      return instance.sendToken({
+        contractAddress: 'contractAddress',
+        to: 'to',
+        from: 'from',
+        amount: '1.5',
+        privateKey: 'privateKey',
+        decimal,
+      });
+    };
+    const sentUnits = () =>
+      tronWeb.transactionBuilder.triggerSmartContract.mock.calls[0][3][1].value;
+
+    it.each([
+      ['differ from those of the wallet', 6, 18n],
+      ['are not known to the wallet', undefined, 6],
+      ['cannot be read as a number', 6, undefined],
+    ])('sends nothing when the decimals %s', async (_, mine, onChain) => {
+      await expect(sendWithDecimals(mine, onChain)).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+      });
+      expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+    });
+
+    it('scales the amount with the decimals of the token', async () => {
+      await sendWithDecimals('18', 18n);
+      expect(sentUnits()).toBe('1500000000000000000');
+    });
+
+    it('sends whole units of a token without decimals', async () => {
+      tronWeb.contract = jest.fn(() => ({
+        decimals: () => ({call: jest.fn(async () => 0)}),
+      }));
+      await instance.sendToken({
+        contractAddress: 'contractAddress',
+        to: 'to',
+        from: 'from',
+        amount: '3',
+        privateKey: 'privateKey',
+        decimal: 0,
+      });
+      expect(sentUnits()).toBe('3');
+    });
+
     // The fee limit is what the call may burn at most. It follows a
     // simulation of the same call instead of a fixed 1,000 TRX.
     const feeLimitOfSend = async () => {

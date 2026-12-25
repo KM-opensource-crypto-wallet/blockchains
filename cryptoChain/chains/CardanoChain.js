@@ -18,6 +18,7 @@ import {
 import {
   broadcastStep,
   isMaybeSent,
+  refuseOtherWalletPhrase,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // Created on first SDK use so balance/transaction reads — which are plain
@@ -156,6 +157,7 @@ export const CardanoChain = () => {
           type: 'mnemonic',
           words: phrase.split(' '),
         });
+        refuseOtherWalletPhrase(await wallet.getChangeAddress(), from);
         const unsignedTx = await buildTransaction({
           wallet,
           from,

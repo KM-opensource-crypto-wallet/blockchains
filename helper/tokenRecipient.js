@@ -1,3 +1,4 @@
+import {getAddress, isAddress} from 'ethers';
 import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 /*
@@ -8,12 +9,14 @@ import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // 0x addresses mean the same in any letter case and with or without leading
 // zeros; an Aptos coin type ("0x..::module::Name") belongs to the account
-// before the "::". Other addresses are compared as they are.
+// before the "::". The send form also accepts an EVM address without its 0x and
+// in the ICAP form ("XE.."). Other addresses are compared as they are.
 const normalizeAddress = address => {
   const trimmed = String(address ?? '').trim();
-  return /^0x/i.test(trimmed)
-    ? trimmed.split('::')[0].toLowerCase().replace(/^0x0*/, '0x')
-    : trimmed;
+  const spelled = isAddress(trimmed) ? getAddress(trimmed) : trimmed;
+  return /^0x/i.test(spelled)
+    ? spelled.split('::')[0].toLowerCase().replace(/^0x0*/, '0x')
+    : spelled;
 };
 
 /**

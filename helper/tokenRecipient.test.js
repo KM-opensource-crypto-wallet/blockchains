@@ -4,6 +4,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/helper/tokenRecipient.test.js
  */
+import {getIcapAddress} from 'ethers';
 import {
   isTokenOwnAddress,
   refuseTokenRecipient,
@@ -22,6 +23,20 @@ describe('isTokenOwnAddress', () => {
     expect(own(USDT, USDT.toLowerCase())).toBe(true);
     expect(own(USDT, ` ${USDT} `)).toBe(true);
     expect(own(USDT, FRIEND)).toBe(false);
+  });
+
+  it('knows a 0x address in every spelling the send form accepts', () => {
+    const bare = USDT.slice(2);
+    expect(own(USDT, bare)).toBe(true);
+    expect(own(USDT, bare.toLowerCase())).toBe(true);
+    expect(own(bare, USDT)).toBe(true);
+    expect(own(USDT, getIcapAddress(USDT))).toBe(true);
+    expect(own(USDT, FRIEND.slice(2))).toBe(false);
+    expect(own(USDT, getIcapAddress(FRIEND))).toBe(false);
+    // Leading zeros are still left out on both sides.
+    const zeros = `0x${'0'.repeat(38)}ab`;
+    expect(own(zeros, zeros.slice(2))).toBe(true);
+    expect(own('0xab', zeros.slice(2))).toBe(true);
   });
 
   it('compares other addresses exactly', () => {

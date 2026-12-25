@@ -1,10 +1,123 @@
 import BigNumber from 'bignumber.js';
-import {isBitcoinChain} from 'dok-wallet-blockchain-networks/helper';
+import {
+  getCustomizePublicAddress,
+  isBitcoinChain,
+} from 'dok-wallet-blockchain-networks/helper';
+import {removeInvisibleCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
+
+// A token's contract for comparing: EVM contracts are hex, any letter case is
+// the same one; other chains' addresses are exact. '' for a coin.
+const contractKey = contract => {
+  const text = String(contract ?? '').trim();
+  return /^0x[0-9a-f]{40}$/i.test(text) ? text.toLowerCase() : text;
+};
+
+// The coin on its network, whatever its contract.
+const tickerKey = coin =>
+  `${coin?.chain_name}_${String(coin?.symbol ?? '').toUpperCase()}`;
+
+// The same for two symbols that read the same on the screen: no spaces, no
+// characters that are drawn as nothing, wide letters as normal ones.
+const shownTickerKey = coin =>
+  removeInvisibleCharacters(tickerKey(coin).normalize('NFKC')).replace(
+    /\s/g,
+    '',
+  );
+
+// Names one asset. Anyone can create a token with the symbol of another one
+// on the same network, so a token is named by its contract too.
+export const getSwapCoinKey = coin => {
+  const contract = contractKey(coin?.contractAddress);
+  return contract ? `${tickerKey(coin)}_${contract}` : tickerKey(coin);
+};
+
+// The rows of the swap's coin picker: every asset that is switched on in one
+// of the wallets, once. `contract_label` is set only when another row has the
+// same symbol (as shown) and network, so the user can tell the two apart.
+export const buildSwapCoinOptions = allWallets => {
+  const coins = new Map();
+  for (const wallet of allWallets ?? []) {
+    for (const coin of wallet?.coins ?? []) {
+      const key = getSwapCoinKey(coin);
+      if (coin?.isInWallet && !coins.has(key)) {
+        coins.set(key, coin);
+      }
+    }
+  }
+  const tickers = [...coins.values()].map(shownTickerKey);
+  return [...coins].map(([value, coin]) => {
+    const hasTwin =
+      tickers.filter(ticker => ticker === shownTickerKey(coin)).length > 1;
+    return {
+      value,
+      options: {
+        title: coin.name,
+        symbol: coin.symbol,
+        decimal: coin.decimal,
+        currencyRate: coin.currencyRate,
+        chain_symbol: coin.chain_symbol,
+        contract_address: coin.contractAddress,
+        ...(hasTwin && coin.contractAddress
+          ? {contract_label: getCustomizePublicAddress(coin.contractAddress)}
+          : {}),
+        icon: coin.icon,
+        chain_name: coin.chain_name,
+        chain_display_name:
+          coin.type === 'token' || isBitcoinChain(coin.chain_name)
+            ? coin.chain_display_name
+            : '',
+      },
+      label: coin.name,
+    };
+  });
+};
+
+// The wallets that can take part in a swap of the picked option, and the one
+// selected at first: the current wallet when it has the asset switched on.
+export const getSwapCoinDetails = ({
+  option,
+  allWallets,
+  currentWalletClientId,
+}) => {
+  const wantedKey = getSwapCoinKey({
+    chain_name: option?.options?.chain_name,
+    symbol: option?.options?.symbol,
+    contractAddress: option?.options?.contract_address,
+  });
+  const possibleCoinDetails = [];
+  let selected = null;
+  for (const walletDetails of allWallets ?? []) {
+    const coinDetails = walletDetails?.coins?.find(
+      coin => coin?.isInWallet && getSwapCoinKey(coin) === wantedKey,
+    );
+    if (!coinDetails) {
+      continue;
+    }
+    const entry = {
+      label: `${walletDetails?.walletName}: ${getCustomizePublicAddress(
+        coinDetails.address,
+      )}`,
+      value: coinDetails.address,
+      options: {coinDetails, walletDetails},
+    };
+    possibleCoinDetails.push(entry);
+    if (walletDetails.clientId === currentWalletClientId) {
+      selected = entry;
+    }
+  }
+  selected = selected ?? possibleCoinDetails[0];
+  return {
+    possibleCoinDetails,
+    selectedCoinDetails: selected?.options?.coinDetails ?? {},
+    selectedWalletDetails: selected?.options?.walletDetails ?? {},
+  };
+};
 
 // One canonical key per trading pair, used to store per-provider minimums.
 // Returns null when either side is incomplete so callers never write under
 // a "null"/"undefined" key. Keyed by chain_name, not chain_symbol — symbols
-// collide across chains (ETH on ethereum/arbitrum/base).
+// collide across chains (ETH on ethereum/arbitrum/base) — and by contract,
+// because two tokens of one network can have the same symbol.
 export const buildExchangePairKey = (fromAsset, toAsset) => {
   const fromSymbol = fromAsset?.symbol;
   const fromNetwork = fromAsset?.chain_name;
@@ -13,7 +126,7 @@ export const buildExchangePairKey = (fromAsset, toAsset) => {
   if (!fromSymbol || !fromNetwork || !toSymbol || !toNetwork) {
     return null;
   }
-  return `${fromNetwork}:${fromSymbol}__${toNetwork}:${toSymbol}`;
+  return `${getSwapCoinKey(fromAsset)}__${getSwapCoinKey(toAsset)}`;
 };
 
 const toPositiveBN = value => {

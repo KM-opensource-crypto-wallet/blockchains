@@ -8,9 +8,13 @@
 import {ThorChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/ThorChain';
 
 const mockTransfer = jest.fn();
+const mockGetAddress = jest.fn(async () => 'thor1sender');
 jest.mock('@xchainjs/xchain-thorchain', () => ({
   AssetRuneNative: {symbol: 'RUNE'},
-  Client: jest.fn(() => ({transfer: mockTransfer})),
+  Client: jest.fn(() => ({
+    transfer: mockTransfer,
+    getAddressAsync: mockGetAddress,
+  })),
 }));
 jest.mock('@xchainjs/xchain-client', () => ({Network: {Mainnet: 'mainnet'}}));
 jest.mock('@xchainjs/xchain-util', () => ({
@@ -31,7 +35,12 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
 jest.mock('utils/wlData', () => ({WL_APP_NAME: 'Wallet'}), {virtual: true});
 
 const send = () =>
-  ThorChain().send({to: 'thor1receiver', amount: '1', phrase: 'words'});
+  ThorChain().send({
+    from: 'thor1sender',
+    to: 'thor1receiver',
+    amount: '1',
+    phrase: 'words',
+  });
 
 describe('ThorChain send', () => {
   beforeEach(() => {
@@ -45,6 +54,16 @@ describe('ThorChain send', () => {
   it('returns the transaction id', async () => {
     mockTransfer.mockResolvedValue('TXID');
     await expect(send()).resolves.toBe('TXID');
+  });
+
+  // The library signs for whatever phrase it gets: with another wallet's
+  // phrase, that wallet would pay.
+  it('refuses when the phrase is not the one of the sending address', async () => {
+    mockGetAddress.mockResolvedValueOnce('thor1otherwallet');
+    const error = await send().catch(e => e);
+    expect(error.userTitle).toBe('Transaction not sent');
+    expect(error.maybeSent).toBeUndefined();
+    expect(mockTransfer).not.toHaveBeenCalled();
   });
 
   it('reports a send the node took but no block showed in time as maybe sent', async () => {

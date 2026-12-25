@@ -422,3 +422,71 @@ describe('sendFunds onSent', () => {
     expect(titles()).not.toContain('caller failed');
   });
 });
+
+// A swap can pay from another wallet than the active one. ADA and RUNE sign
+// with the phrase they are given, so it must be the paying wallet's.
+describe('sendFunds phrase', () => {
+  const adaCoin = {
+    _id: 'ada',
+    chain_name: 'cardano',
+    type: 'coin',
+    address: 'addr1second',
+    symbol: 'ADA',
+  };
+  const second = {
+    clientId: 'client2',
+    phrase: 'second words',
+    coins: [adaCoin],
+  };
+  const makeTwoWalletStore = () =>
+    configureMockStore([thunk])({
+      ...makeStore().getState(),
+      wallets: {
+        allWallets: [{...wallet, phrase: 'active words'}, second],
+        currentWalletClientId: 'client1',
+      },
+    });
+  const phraseUsed = async txData => {
+    const nativeCoin = {send: jest.fn(async () => null)};
+    getCoin.mockResolvedValue(nativeCoin);
+    await makeTwoWalletStore().dispatch(
+      sendFunds({currentCoin: adaCoin, to: TO, amount: '1', ...txData}),
+    );
+    return nativeCoin.send.mock.calls[0][0].phrase;
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+    console.log.mockRestore();
+  });
+
+  it('is the phrase of the wallet the swap pays from, not of the active one', async () => {
+    await expect(
+      phraseUsed({
+        isExchange: true,
+        currentWallet: second,
+        phrase: 'active words',
+      }),
+    ).resolves.toBe('second words');
+  });
+
+  it('comes from the stored wallet when the screen holds a copy without it', async () => {
+    await expect(
+      phraseUsed({
+        isExchange: true,
+        currentWallet: {clientId: 'client2', coins: [adaCoin]},
+      }),
+    ).resolves.toBe('second words');
+  });
+
+  it('comes from the active wallet when no wallet is named', async () => {
+    await expect(phraseUsed({currentWallet: null})).resolves.toBe(
+      'active words',
+    );
+  });
+});
