@@ -1730,8 +1730,8 @@ export const CHAIN_CONFIG = {
     supported: true,
     chain_loader: 'zcash',
     scan: {
-      sandbox: 'https://testnet.cipherscan.app',
-      production: 'https://cipherscan.app',
+      sandbox: 'https://testnet.zecblock.com',
+      production: 'https://zecblock.com',
       txPath: 'tx',
     },
     // ZecBlock /v1 API (successor of the deprecated Cipherscan API hosts).
