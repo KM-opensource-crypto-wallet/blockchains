@@ -259,6 +259,7 @@ export const addBatchTransaction = createAsyncThunk(
         transactionId: payload?.transactionId,
         transferData,
         calls,
+        // No key: findBatchPayer takes it from the wallet when it is needed.
         coinInfo: {
           _id: selectedCoin?._id,
           chain_name: selectedCoin?.chain_name,
@@ -274,7 +275,6 @@ export const addBatchTransaction = createAsyncThunk(
           status: selectedCoin?.status,
           isInWallet: selectedCoin?.isInWallet,
           address: selectedCoin?.address,
-          privateKey: selectedCoin?.privateKey,
           totalCourse: selectedCoin?.totalCourse,
           currencyRate: selectedCoin?.currencyRate,
           totalAmount: selectedCoin?.totalAmount,

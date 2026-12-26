@@ -161,8 +161,8 @@ export const sanitizeSellCrypto = sellCrypto => {
   };
 };
 
-// `coinInfo` copies the selected coin's privateKey on purpose (in-memory
-// signing); every persisted copy of a transaction list drops it.
+// `coinInfo` copied the selected coin's privateKey in older versions; every
+// persisted copy of a transaction list drops it.
 const sanitizeBatchTransactionList = list =>
   Array.isArray(list)
     ? list.map(tx =>

@@ -1223,8 +1223,10 @@ export const isNewerVersion = (v1, v2) => {
     : false;
 };
 
+// The contract is part of it: two tokens of one network can share a symbol.
 export const createBalanceKey = coinInfo => {
-  return `${coinInfo?.chain_name?.toLowerCase()}_${coinInfo?.symbol?.toLowerCase()}_${coinInfo?.address?.toLowerCase()}`;
+  const contract = coinInfo?.contractAddress?.toLowerCase() || '';
+  return `${coinInfo?.chain_name?.toLowerCase()}_${coinInfo?.symbol?.toLowerCase()}_${coinInfo?.address?.toLowerCase()}_${contract}`;
 };
 
 export const isValidEVMTransactionHash = hash => {

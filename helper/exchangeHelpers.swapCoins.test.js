@@ -125,6 +125,28 @@ describe('swap coin picker', () => {
     ]);
   });
 
+  // Turning the swap around names the coin by its address only.
+  it.each([
+    ['the open wallet of two with the same address', '0x2', 'b'],
+    ['the wallet that has the address', '0x1', 'a'],
+  ])('keeps %s', (_, address, wanted) => {
+    const wallets = [
+      wallet('a', [token({address: '0x2'})]),
+      wallet('b', [token({address: '0x2'})]),
+    ];
+    if (wanted === 'a') {
+      wallets[0].coins[0].address = '0x1';
+    }
+    const [option] = buildSwapCoinOptions(wallets);
+    const details = getSwapCoinDetails({
+      option,
+      allWallets: wallets,
+      currentWalletClientId: 'b',
+      chosen: {address},
+    });
+    expect(details.selectedWalletDetails.clientId).toBe(wanted);
+  });
+
   it('selects nothing when no wallet has the coin any more', () => {
     const [option] = buildSwapCoinOptions([wallet('a', [token()])]);
     expect(pick(option, [wallet('a', [fake])])).toEqual({
@@ -145,5 +167,38 @@ describe('buildExchangePairKey', () => {
   it('is null for an incomplete pair', () => {
     expect(buildExchangePairKey({}, coin())).toBeNull();
     expect(buildExchangePairKey(coin(), null)).toBeNull();
+  });
+});
+
+// Coming back to the swap screen, or turning the swap around, put the open
+// wallet in place of the one the user had picked.
+describe('the wallet picked before', () => {
+  const [option] = buildSwapCoinOptions([wallet('a', [coin()])]);
+  const inB = coin({address: '0x2222222222222222222222222222222222222222'});
+  const wallets = [wallet('a', [coin()]), wallet('b', [inB])];
+  const pickWith = (chosen, allWallets = wallets) =>
+    getSwapCoinDetails({
+      option,
+      allWallets,
+      currentWalletClientId: 'a',
+      chosen,
+    }).selectedWalletDetails.clientId;
+
+  it('stays picked, by wallet or by address', () => {
+    expect(pickWith({walletClientId: 'b'})).toBe('b');
+    expect(pickWith({address: inB.address})).toBe('b');
+  });
+
+  it.each([
+    ['nothing was picked', undefined, wallets],
+    ['nothing is known of it', {}, wallets],
+    [
+      'the coin was switched off there',
+      {walletClientId: 'b'},
+      [wallets[0], wallet('b', [{...inB, isInWallet: false}])],
+    ],
+    ['the wallet is gone', {walletClientId: 'b'}, [wallets[0]]],
+  ])('is the open wallet when %s', (_, chosen, allWallets) => {
+    expect(pickWith(chosen, allWallets)).toBe('a');
   });
 });

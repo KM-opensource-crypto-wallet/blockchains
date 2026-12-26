@@ -69,12 +69,16 @@ export const SELL_WALLET_MISSING_MESSAGE =
 // CURRENT wallet's phrase and sign from the wrong wallet, so a missing live
 // wallet is `null` and the thunk refuses to continue. The coin may fall back
 // to the stub (address/display fields only) because resolveWallet re-derives
-// it from the live wallet.
+// it from the live wallet. A wallet hidden meanwhile counts as gone: its keys
+// are sealed.
 const resolveLiveSellContext = (state, requestDetails) => {
   const storedWallet = requestDetails?.selectedFromWallet;
   const storedAsset = requestDetails?.selectedFromAsset;
   const liveWallet = state.wallets?.allWallets?.find(
-    wallet => wallet?.clientId && wallet.clientId === storedWallet?.clientId,
+    wallet =>
+      wallet?.clientId &&
+      wallet.clientId === storedWallet?.clientId &&
+      !wallet.hideSettings?.isHidden,
   );
   const coins = Array.isArray(liveWallet?.coins) ? liveWallet.coins : [];
   const liveCoin =
@@ -132,6 +136,8 @@ const initiateTransfer = async (payload, thunkAPI) => {
   } catch (e) {
     console.error('Error in initiateSellCryptoTransfer', e);
     dispatch(setSellCryptoError(e?.message));
+    // Nothing of an earlier payment may stay on the confirm screen.
+    dispatch(updateCurrentTransferData({currentCoin: null}));
     // Both apps navigate to the Transfer/confirm screen without awaiting this
     // thunk; that screen renders transferData.customError when the transfer
     // is not marked successful, so surface the reason there too.

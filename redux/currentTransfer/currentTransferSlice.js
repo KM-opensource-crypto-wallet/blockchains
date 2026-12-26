@@ -5,12 +5,15 @@ import {
   getNativeCoin,
 } from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {
+  findBatchPayer,
+  findPayingWallet,
   selectCurrentCoin,
   selectCurrentWallet,
   selectUserCoins,
   getPendingTransactions,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
+import {getPickedUtxos} from 'dok-wallet-blockchain-networks/helper/pickedUtxos';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import BigNumber from 'bignumber.js';
 import {showToast} from 'utils/toast';
@@ -70,6 +73,8 @@ const initialState = {
     estimateGas: null,
     gasFee: null,
     maxPriorityFeePerGas: null,
+    // Batches only: what the account that pays has for the fee.
+    feeBalance: null,
     isMax: false,
     customError: '',
     selectedUTXOsValue: undefined,
@@ -155,6 +160,70 @@ const isCurrentEstimate = thunkAPI =>
   getTransferData(thunkAPI.getState())?.estimateRequestId ===
   thunkAPI.requestId;
 
+// What the confirm screen shows when the fee could not be worked out; ''
+// for a reason that is not written for the user.
+const getEstimateFailureReason = e => {
+  const message = e?.message;
+  if (message === 'polkadot_receiver_should_1_dot') {
+    return POLKADOT_RECEIVER_MESSAGE;
+  }
+  return isSwapBlockingError(message) ||
+    message?.startsWith('The') ||
+    message?.startsWith('Insufficient balance')
+    ? message
+    : '';
+};
+
+const isSameAccountCoin = (a, b) =>
+  !!a && a._id === b?._id && a.address === b?.address;
+
+const SWAP_COIN_CHANGED_MESSAGE =
+  'The coin of this swap was changed after the order was made. Nothing was sent. Go back and start the swap again.';
+
+// The wallet and the coin that pay this transfer: a fee worked out for the
+// coin that is open at the moment would be signed into the payment.
+const findPayer = (state, payload, transfer) => {
+  if (payload?.isBatchTransaction && transfer?.transactionsData?.length) {
+    return findBatchPayer(state, transfer.transactionsData[0]);
+  }
+  const {selectedCoin, selectedWallet} = payload || {};
+  if (
+    payload?.isExchange &&
+    selectedCoin &&
+    transfer?.currentCoin &&
+    !isSameAccountCoin(selectedCoin, transfer.currentCoin)
+  ) {
+    throw new Error(SWAP_COIN_CHANGED_MESSAGE);
+  }
+  const named =
+    selectedCoin ||
+    payload?.currentCoin ||
+    transfer?.currentCoin ||
+    selectCurrentCoin(state);
+  const wallet = findPayingWallet(state, named, selectedWallet);
+  return {
+    wallet,
+    // The wallet's own copy knows the addresses and balances found since.
+    coin:
+      selectedCoin ||
+      wallet?.coins?.find(item => isSameAccountCoin(item, named)) ||
+      named,
+  };
+};
+
+// What the account of a batch has for the fee. The wallet may show another of
+// its accounts. null: no answer, then the screen goes by the shown one.
+const readBatchFeeBalance = async (nativeCoin, {address, chain_name}) => {
+  try {
+    const balance = await nativeCoin.chain.getBalance({address, chain_name});
+    // A node answers with a text; the number 0 stands for "no node answered".
+    return typeof balance === 'string' ? parseBalance(balance, 18) : null;
+  } catch (e) {
+    console.error('Error in the balance of the batch account', e);
+    return null;
+  }
+};
+
 export const calculateEstimateFee = createAsyncThunk(
   'currentTransfer/calculateEstimateFee',
   async (payload, thunkAPI) => {
@@ -164,8 +233,11 @@ export const calculateEstimateFee = createAsyncThunk(
       dispatch(setEstimateRequestId(thunkAPI.requestId));
       const currentState = thunkAPI.getState();
       const transfer = payload?.transferData || getTransferData(currentState);
-      const currentCoin =
-        payload?.currentCoin || selectCurrentCoin(currentState);
+      const {wallet: payingWallet, coin: currentCoin} = findPayer(
+        currentState,
+        payload,
+        transfer,
+      );
       const chain_name = currentCoin?.chain_name;
       const bitcoinFeeMultiplier = getBitcoinFeeMultiplier(currentState);
       const litecoinFeeMultiplier = getLitecoinFeeMultiplier(currentState);
@@ -175,8 +247,6 @@ export const calculateEstimateFee = createAsyncThunk(
       const bitcoinCashFeeMultiplier =
         getBitcoinCashFeeMultiplier(currentState);
       const zcashFeeMultiplier = getZcashFeeMultiplier(currentState);
-      const selectedWallet = payload?.selectedWallet;
-      const selectedCoin = payload?.selectedCoin;
 
       const isSwap = !!(payload?.isExchange && transfer?.swapData);
 
@@ -200,8 +270,8 @@ export const calculateEstimateFee = createAsyncThunk(
 
       const nativeCoin = await getNativeCoin(
         currentState,
-        selectedCoin,
-        selectedWallet,
+        currentCoin,
+        payingWallet,
       );
       if (!nativeCoin) {
         // setCurrentTransferLoading(true) already ran, so returning
@@ -209,11 +279,13 @@ export const calculateEstimateFee = createAsyncThunk(
         // and make the error view unreachable.
         if (isCurrentEstimate(thunkAPI)) {
           dispatch(setCurrentTransferSuccess(false));
+          dispatch(setCurrentTransferCustomError(''));
         }
         return null;
       }
 
       let respData;
+      let feeBalance = null;
       if (payload?.isCreateStaking) {
         respData = await nativeCoin?.getEstimateFeeForStaking({
           ...payload,
@@ -232,7 +304,10 @@ export const calculateEstimateFee = createAsyncThunk(
       } else if (payload?.isStakingRewards) {
         respData = await nativeCoin?.getEstimateFeeForStakingRewards(payload);
       } else if (payload?.isBatchTransaction) {
-        respData = await nativeCoin?.getEstimateFeeForBatchTransaction(payload);
+        [respData, feeBalance] = await Promise.all([
+          nativeCoin.getEstimateFeeForBatchTransaction(payload),
+          readBatchFeeBalance(nativeCoin, currentCoin),
+        ]);
       } else if (isSwap) {
         respData = await nativeCoin?.getEstimateSwapFee({
           ...payload,
@@ -260,6 +335,7 @@ export const calculateEstimateFee = createAsyncThunk(
       if (!respData || respData.fee == null) {
         console.error('Estimate returned no fee', {chain_name, respData});
         dispatch(setCurrentTransferSuccess(false));
+        dispatch(setCurrentTransferCustomError(''));
         return null;
       }
       const estimateGas = respData?.estimateGas;
@@ -271,11 +347,11 @@ export const calculateEstimateFee = createAsyncThunk(
       const nonce = respData?.nonce;
       const feesOptions = respData?.feesOptions;
       const l1Fees = respData?.l1Fees || 0;
-      const allUserCoins = selectUserCoins(currentState);
-      const foundCoin = allUserCoins.find(
+      const foundCoin = payingWallet?.coins?.find(
         item =>
-          item?.symbol === transfer?.currentCoin?.chain_symbol &&
-          item?.chain_name === transfer?.currentCoin?.chain_name,
+          item?.isInWallet &&
+          item?.symbol === currentCoin?.chain_symbol &&
+          item?.chain_name === chain_name,
       );
       const currencyRate = foundCoin?.currencyRate || '0';
       const currencyRateBN = new BigNumber(currencyRate);
@@ -307,6 +383,7 @@ export const calculateEstimateFee = createAsyncThunk(
           l1Fees,
           currencyRate,
           nonce,
+          feeBalance,
         }),
       );
       if (isSwap) {
@@ -363,30 +440,26 @@ export const calculateEstimateFee = createAsyncThunk(
         return null;
       }
       dispatch(setCurrentTransferSuccess(false));
+      // Always the reason of this try, never the one of an earlier try.
+      const reason = getEstimateFailureReason(e);
+      dispatch(setCurrentTransferCustomError(reason));
       if (isSwapBlockingError(e?.message)) {
         // Expired quote caught by the fee simulation (e.g. the Transfer
         // screen's 10s poll while the user idles). Surface it on-screen and
         // rethrow — unlike other estimate errors — so awaiting flows
         // (estimateExchangeFee, the approval thunks) stop before Transfer.
-        dispatch(setCurrentTransferCustomError(e?.message));
         throw e;
       }
-      if (e?.message?.startsWith('The')) {
-        dispatch(setCurrentTransferCustomError(e?.message));
-      }
-      if (e?.message === 'polkadot_receiver_should_1_dot') {
-        showToast({
-          type: 'errorToast',
-          title: 'Polkadot warning',
-          message: POLKADOT_RECEIVER_MESSAGE,
-        });
-      }
-      if (e?.message?.startsWith('Insufficient balance')) {
-        showToast({
-          type: 'errorToast',
-          title: 'Low Balance',
-          message: e?.message,
-        });
+      const toastTitle =
+        e?.message === 'polkadot_receiver_should_1_dot'
+          ? 'Polkadot warning'
+          : e?.message?.startsWith('Insufficient balance')
+          ? 'Low Balance'
+          : null;
+      // `isRefresh`: the confirm screen asks again every 10 seconds and shows
+      // the reason itself.
+      if (toastTitle && !payload?.isRefresh) {
+        showToast({type: 'errorToast', title: toastTitle, message: reason});
       }
     }
   },
@@ -416,7 +489,11 @@ export const fetchTokenTransferFee = createAsyncThunk(
       return null;
     }
     try {
-      const nativeCoin = await getNativeCoin(getState(), coin);
+      const nativeCoin = await getNativeCoin(
+        getState(),
+        coin,
+        findPayingWallet(getState(), coin),
+      );
       const tokenTransferFee = await nativeCoin?.getTokenTransferFee?.({
         from: coin.address,
         to: transfer.toAddress,
@@ -620,15 +697,37 @@ export const fetchTransactionData = createAsyncThunk(
   },
 );
 
+// A transfer that names its coin keeps only the picked coins of that coin.
+const withOwnPicks = (transferData, coin) =>
+  coin
+    ? {...transferData, ...getPickedUtxos(coin, transferData)}
+    : transferData;
+
+// The user has chosen a fee: an estimate that is still on its way was asked
+// before that, so its answer must not replace the fee on screen.
+const dropRunningEstimate = transferData => {
+  if (transferData.isLoading) {
+    transferData.estimateRequestId = null;
+    transferData.isLoading = false;
+    transferData.success = true;
+  }
+};
+
 export const currentTransferSlice = createSlice({
   name: 'currentTransfer',
   initialState,
   reducers: {
     setCurrentTransferData(state, {payload}) {
-      state.transferData = {...state.transferData, ...payload};
+      state.transferData = withOwnPicks(
+        {...state.transferData, ...payload},
+        payload?.currentCoin,
+      );
     },
     updateCurrentTransferData(state, {payload}) {
-      state.transferData = {...initialState.transferData, ...payload};
+      state.transferData = withOwnPicks(
+        {...initialState.transferData, ...payload},
+        payload?.currentCoin,
+      );
     },
     clearSelectedUTXOs(state) {
       state.transferData.selectedUTXOsValue = undefined;
@@ -671,6 +770,7 @@ export const currentTransferSlice = createSlice({
       state.transferData.currencyRate = payload?.currencyRate;
       state.transferData.maxPriorityFeePerGas = payload?.maxPriorityFeePerGas;
       state.transferData.l1Fees = payload?.l1Fees;
+      state.transferData.feeBalance = payload?.feeBalance ?? null;
       if (payload?.nonce != null) {
         state.transferData.nonce = payload?.nonce;
       }
@@ -681,6 +781,9 @@ export const currentTransferSlice = createSlice({
     setCurrentTransferCustomError(state, {payload}) {
       state.transferData.customError = payload;
     },
+    keepShownFees(state) {
+      dropRunningEstimate(state.transferData);
+    },
     updateFees(state, {payload}) {
       const gasPrice = payload?.gasPrice;
       const l1Fees = state.transferData?.l1Fees;
@@ -688,6 +791,7 @@ export const currentTransferSlice = createSlice({
         console.error('Gas price not provided');
         return;
       }
+      dropRunningEstimate(state.transferData);
       const isEVM = payload?.convertedChainName === 'ethereum';
       const gasPriceBN = new BigNumber(
         isEVM
@@ -811,6 +915,7 @@ export const {
   setCurrentTransferAmount,
   setCurrentTransferSuccess,
   setCurrentTransferCustomError,
+  keepShownFees,
   updateFees,
   setPendingTransferData,
   setPendingTransferLoading,

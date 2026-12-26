@@ -35,6 +35,7 @@ import BigNumber from 'bignumber.js';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {refreshCurrentCoin} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {findPayingWallet} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {ethers} from 'ethers';
 import bs58 from 'bs58';
@@ -65,6 +66,9 @@ const initialState = {
   selectedFromAsset: null,
   selectedToAsset: null,
   selectedFromWallet: null,
+  // The open wallet when the coins were picked: with another one open, a
+  // wallet picked before is not kept.
+  openWalletClientId: null,
   possibleFromCoin: [],
   possibleToCoins: [],
   customOption: '',
@@ -101,6 +105,11 @@ const initialState = {
   permitAllowanceData: null,
   permitAllowanceLoading: false,
   permitApproveLoading: false,
+  // The newest request for the data and the fee of each approval.
+  allowanceRequestId: null,
+  approveFeeRequestId: null,
+  permitAllowanceRequestId: null,
+  permitApproveFeeRequestId: null,
   // True while the selected from-asset's live balance is being fetched.
   fromBalanceLoading: false,
 };
@@ -335,7 +344,11 @@ const toAmountInWei = (amountFrom, decimals) =>
   BigInt(convertToSmallAmount(amountFrom.toString(), decimals));
 
 const getNativeCoinOrThrow = async (state, asset, wallet) => {
-  const nativeCoin = await getNativeCoin(state, asset, wallet);
+  const nativeCoin = await getNativeCoin(
+    state,
+    asset,
+    findPayingWallet(state, asset, wallet),
+  );
   if (!nativeCoin) {
     throw new Error('Failed to get native coin');
   }
@@ -351,7 +364,37 @@ const buildApproveFeeFields = result => ({
   estimateGas: result.estimateGas?.toString() ?? null,
   nonce: result.nonce ?? null,
   transactionFee: result.fee,
+  l1Fees: result.l1Fees?.toString() ?? null,
 });
+
+// Each approval keeps the id of the newest request for its data and for its
+// fee: an answer to an older one is dropped, and a fee the user has chosen
+// clears the id of the fee (updateExchangeApproveFees).
+const APPROVAL_FIELDS = {
+  allowance: {data: 'allowanceData', feeRequestId: 'approveFeeRequestId'},
+  permit: {
+    data: 'permitAllowanceData',
+    feeRequestId: 'permitApproveFeeRequestId',
+  },
+};
+
+const isLatestRequest = (thunkAPI, field) =>
+  getExchange(thunkAPI.getState())?.[field] === thunkAPI.requestId;
+
+// The fee goes into the data as it is now, not as it was when it was asked.
+const storeApproveFee = (thunkAPI, fields, result) => {
+  if (!isLatestRequest(thunkAPI, fields.feeRequestId)) {
+    return;
+  }
+  thunkAPI.dispatch(
+    setExchangeFields({
+      [fields.data]: {
+        ...getExchange(thunkAPI.getState())?.[fields.data],
+        ...buildApproveFeeFields(result),
+      },
+    }),
+  );
+};
 
 // Providers round to fewer digits than a coin has (0.01 %). Any other
 // difference is an amount the user did not type.
@@ -363,6 +406,30 @@ const refuseOtherAmount = (amount, typed, symbol) => {
     );
   }
 };
+
+const isSameAccountCoin = (a, b) =>
+  a?._id === b?._id && a?.address === b?.address;
+
+// The confirm screen shows the coins picked on the swap screen. When another
+// one was picked while the order was made, those of the order come back; the
+// same coin keeps its state of now (its balance may be newer).
+const getOrderSelection = (atStart, now) => ({
+  selectedExchangeChain: atStart.selectedExchangeChain,
+  ...(isSameAccountCoin(atStart.selectedFromAsset, now.selectedFromAsset) &&
+  atStart.selectedFromWallet?.clientId === now.selectedFromWallet?.clientId
+    ? {}
+    : {
+        selectedCoinFromOptions: atStart.selectedCoinFromOptions,
+        selectedFromAsset: atStart.selectedFromAsset,
+        selectedFromWallet: atStart.selectedFromWallet,
+      }),
+  ...(isSameAccountCoin(atStart.selectedToAsset, now.selectedToAsset)
+    ? {}
+    : {
+        selectedCoinToOptions: atStart.selectedCoinToOptions,
+        selectedToAsset: atStart.selectedToAsset,
+      }),
+});
 
 export const calculateExchange = createAsyncThunk(
   'exchange/calculateExchange',
@@ -468,6 +535,10 @@ export const calculateExchange = createAsyncThunk(
             : '';
           dispatch(
             setExchangeFields({
+              ...getOrderSelection(
+                getExchange(currentState),
+                getExchange(thunkAPI.getState()),
+              ),
               amountFrom: finalAmount,
               amountTo: finalAmountTo,
               exchangeToName: validName,
@@ -635,7 +706,13 @@ export const fetchExchangeAllowance = createAsyncThunk(
   async (_, thunkAPI) => {
     const dispatch = thunkAPI.dispatch;
     try {
-      dispatch(setExchangeFields({allowanceLoading: true}));
+      dispatch(
+        setExchangeFields({
+          allowanceLoading: true,
+          allowanceRequestId: thunkAPI.requestId,
+          approveFeeRequestId: null,
+        }),
+      );
       const currentState = thunkAPI.getState();
       const {
         selectedFromAsset,
@@ -679,18 +756,22 @@ export const fetchExchangeAllowance = createAsyncThunk(
         // Shown on the approval sheet; approveSwapAllowance approves only this.
         spender,
       };
-      dispatch(
-        setExchangeFields({
-          allowanceLoading: false,
-          allowanceData,
-        }),
-      );
+      if (isLatestRequest(thunkAPI, 'allowanceRequestId')) {
+        dispatch(
+          setExchangeFields({
+            allowanceLoading: false,
+            allowanceData,
+          }),
+        );
+      }
       return allowanceData;
     } catch (error) {
       console.error('Error in fetchExchangeAllowance', error);
-      dispatch(
-        setExchangeFields({allowanceLoading: false, allowanceData: null}),
-      );
+      if (isLatestRequest(thunkAPI, 'allowanceRequestId')) {
+        dispatch(
+          setExchangeFields({allowanceLoading: false, allowanceData: null}),
+        );
+      }
       return thunkAPI.rejectWithValue(error?.message);
     }
   },
@@ -699,8 +780,10 @@ export const fetchExchangeAllowance = createAsyncThunk(
 export const fetchExchangeApproveEstimationFee = createAsyncThunk(
   'exchange/fetchExchangeApproveEstimationFee',
   async (payload, thunkAPI) => {
-    const dispatch = thunkAPI.dispatch;
     try {
+      thunkAPI.dispatch(
+        setExchangeFields({approveFeeRequestId: thunkAPI.requestId}),
+      );
       const currentState = thunkAPI.getState();
       const {
         selectedFromAsset,
@@ -730,11 +813,7 @@ export const fetchExchangeApproveEstimationFee = createAsyncThunk(
         allowance,
         needsReset: allowanceData?.needsReset,
       });
-      dispatch(
-        setExchangeFields({
-          allowanceData: {...allowanceData, ...buildApproveFeeFields(result)},
-        }),
-      );
+      storeApproveFee(thunkAPI, APPROVAL_FIELDS.allowance, result);
     } catch (error) {
       console.error('Error in fetchExchangeApproveEstimationFee', error);
       return thunkAPI.rejectWithValue(error?.message);
@@ -821,7 +900,13 @@ export const fetchExchangePermitAllowance = createAsyncThunk(
   async (_, thunkAPI) => {
     const dispatch = thunkAPI.dispatch;
     try {
-      dispatch(setExchangeFields({permitAllowanceLoading: true}));
+      dispatch(
+        setExchangeFields({
+          permitAllowanceLoading: true,
+          permitAllowanceRequestId: thunkAPI.requestId,
+          permitApproveFeeRequestId: null,
+        }),
+      );
       const currentState = thunkAPI.getState();
       const {
         selectedFromAsset,
@@ -855,21 +940,25 @@ export const fetchExchangePermitAllowance = createAsyncThunk(
         // The router that gets access through Permit2 (as `spender` above).
         spender: swapData?.to,
       };
-      dispatch(
-        setExchangeFields({
-          permitAllowanceLoading: false,
-          permitAllowanceData,
-        }),
-      );
+      if (isLatestRequest(thunkAPI, 'permitAllowanceRequestId')) {
+        dispatch(
+          setExchangeFields({
+            permitAllowanceLoading: false,
+            permitAllowanceData,
+          }),
+        );
+      }
       return permitAllowanceData;
     } catch (error) {
       console.error('Error in fetchExchangePermitAllowance', error);
-      dispatch(
-        setExchangeFields({
-          permitAllowanceLoading: false,
-          permitAllowanceData: null,
-        }),
-      );
+      if (isLatestRequest(thunkAPI, 'permitAllowanceRequestId')) {
+        dispatch(
+          setExchangeFields({
+            permitAllowanceLoading: false,
+            permitAllowanceData: null,
+          }),
+        );
+      }
       return thunkAPI.rejectWithValue(error?.message);
     }
   },
@@ -878,8 +967,10 @@ export const fetchExchangePermitAllowance = createAsyncThunk(
 export const fetchExchangePermitApproveEstimationFee = createAsyncThunk(
   'exchange/fetchExchangePermitApproveEstimationFee',
   async (payload, thunkAPI) => {
-    const dispatch = thunkAPI.dispatch;
     try {
+      thunkAPI.dispatch(
+        setExchangeFields({permitApproveFeeRequestId: thunkAPI.requestId}),
+      );
       const currentState = thunkAPI.getState();
       const {
         selectedFromAsset,
@@ -915,14 +1006,7 @@ export const fetchExchangePermitApproveEstimationFee = createAsyncThunk(
         nonce: nonce,
         permit2Amount,
       });
-      dispatch(
-        setExchangeFields({
-          permitAllowanceData: {
-            ...permitAllowanceData,
-            ...buildApproveFeeFields(result),
-          },
-        }),
-      );
+      storeApproveFee(thunkAPI, APPROVAL_FIELDS.permit, result);
     } catch (error) {
       console.error('Error in fetchExchangePermitApproveEstimationFee', error);
       return thunkAPI.rejectWithValue(error?.message);
@@ -1022,9 +1106,10 @@ export const exchangeSlice = createSlice({
     // price. `target` selects which approval this applies to, since the ERC20 and
     // permit2 approvals each have their own fee.
     updateExchangeApproveFees(state, {payload}) {
-      const target =
-        payload?.target === 'permit' ? 'permitAllowanceData' : 'allowanceData';
-      applyApproveGasPrice(state[target], payload);
+      const fields =
+        APPROVAL_FIELDS[payload?.target === 'permit' ? 'permit' : 'allowance'];
+      applyApproveGasPrice(state[fields.data], payload);
+      state[fields.feeRequestId] = null;
     },
   },
   extraReducers: builder => {

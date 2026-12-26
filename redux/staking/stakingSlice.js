@@ -26,6 +26,9 @@ const initialState = {
   selectedVotes: {},
   allowanceData: null,
   allowanceLoading: false,
+  // The newest requests: an answer to an older one is dropped.
+  allowanceRequestId: null,
+  approveFeeRequestId: null,
   approveLoading: false,
 };
 
@@ -347,37 +350,64 @@ export const stakingSlice = createSlice({
     },
     updateApproveFees(state, {payload}) {
       applyApproveGasPrice(state.allowanceData, payload);
+      // An estimate still on its way was asked before this fee was chosen.
+      state.approveFeeRequestId = null;
     },
   },
   extraReducers: builder => {
-    builder.addCase(fetchStakingAllowance.pending, state => {
+    // The newest request for the allowance and for the fee of its approval
+    // counts; an answer to an older one is dropped.
+    builder.addCase(fetchStakingAllowance.pending, (state, {meta}) => {
       state.allowanceLoading = true;
-    });
-    builder.addCase(fetchStakingAllowance.fulfilled, (state, {payload}) => {
-      state.allowanceLoading = false;
-      state.allowanceData = payload;
-    });
-    builder.addCase(fetchStakingAllowance.rejected, state => {
-      state.allowanceLoading = false;
-      state.allowanceData = null;
+      state.allowanceRequestId = meta.requestId;
+      state.approveFeeRequestId = null;
     });
     builder.addCase(
-      fetchStakingApproveEstimationFee.fulfilled,
-      (state, {payload}) => {
-        state.allowanceData = {...state.allowanceData, ...payload};
+      fetchStakingAllowance.fulfilled,
+      (state, {payload, meta}) => {
+        if (state.allowanceRequestId === meta.requestId) {
+          state.allowanceLoading = false;
+          state.allowanceData = payload;
+        }
       },
     );
-    builder.addCase(fetchStakingApproveEstimationFee.rejected, state => {
-      state.allowanceData = {
-        ...state.allowanceData,
-        gasFee: null,
-        maxPriorityFeePerGas: null,
-        feesOptions: null,
-        estimateGas: null,
-        nonce: null,
-        transactionFee: null,
-      };
+    builder.addCase(fetchStakingAllowance.rejected, (state, {meta}) => {
+      if (state.allowanceRequestId === meta.requestId) {
+        state.allowanceLoading = false;
+        state.allowanceData = null;
+      }
     });
+    builder.addCase(
+      fetchStakingApproveEstimationFee.pending,
+      (state, {meta}) => {
+        state.approveFeeRequestId = meta.requestId;
+      },
+    );
+    builder.addCase(
+      fetchStakingApproveEstimationFee.fulfilled,
+      (state, {payload, meta}) => {
+        if (state.approveFeeRequestId === meta.requestId) {
+          state.allowanceData = {...state.allowanceData, ...payload};
+        }
+      },
+    );
+    builder.addCase(
+      fetchStakingApproveEstimationFee.rejected,
+      (state, {meta}) => {
+        if (state.approveFeeRequestId !== meta.requestId) {
+          return;
+        }
+        state.allowanceData = {
+          ...state.allowanceData,
+          gasFee: null,
+          maxPriorityFeePerGas: null,
+          feesOptions: null,
+          estimateGas: null,
+          nonce: null,
+          transactionFee: null,
+        };
+      },
+    );
     builder.addCase(fetchValidatorByChain.fulfilled, (state, {payload}) => {
       const {validators, selectedVotes} = payload;
       return {

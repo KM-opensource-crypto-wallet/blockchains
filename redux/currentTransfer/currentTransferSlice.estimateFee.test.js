@@ -1,10 +1,18 @@
+import {ethers} from 'ethers';
 import {configureStore} from '@reduxjs/toolkit';
 import {
   calculateEstimateFee,
   currentTransferSlice,
+  keepShownFees,
+  setCurrentTransferCustomError,
+  setCurrentTransferSuccess,
   updateCurrentTransferData,
   updateFees,
 } from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
+import {
+  getBalanceForNativeCoin,
+  PAYING_WALLET_MISSING_MESSAGE,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {showToast} from 'utils/toast';
 
@@ -423,5 +431,281 @@ describe('calculateEstimateFee: a chain that checks what is left', () => {
     });
 
     expect(transfer).toMatchObject({success: false, customError: message});
+  });
+});
+
+// The fee is signed into the payment, so it must be the fee of the coin and
+// the wallet that pay, not of whatever coin was opened last.
+describe('calculateEstimateFee: which coin and wallet the fee is for', () => {
+  const KEY_1 = `0x${'11'.repeat(32)}`;
+  const KEY_2 = `0x${'22'.repeat(32)}`;
+  const ONE = ethers.computeAddress(KEY_1);
+  const TWO = ethers.computeAddress(KEY_2);
+  const coinOf = (chain_name, symbol, extra) => ({
+    _id: symbol,
+    chain_name,
+    symbol,
+    chain_symbol: symbol,
+    type: 'coin',
+    address: `${symbol}-address`,
+    isInWallet: true,
+    totalAmount: '10',
+    currencyRate: '2',
+    ...extra,
+  });
+  const ETH = coinOf('ethereum', 'ETH', {
+    address: ONE,
+    privateKey: KEY_1,
+    deriveAddresses: [
+      {address: ONE, privateKey: KEY_1},
+      {address: TWO, privateKey: KEY_2},
+    ],
+  });
+  const BTC = coinOf('bitcoin', 'BTC');
+  const open = {
+    clientId: 'open',
+    walletName: 'Open',
+    coins: [ETH, BTC],
+    selectedCoin: 'BTC',
+  };
+  const other = {
+    clientId: 'other',
+    walletName: 'Other',
+    coins: [
+      coinOf('ethereum', 'ETH', {address: 'other-eth', currencyRate: '3'}),
+    ],
+  };
+
+  const estimate = async (
+    payload,
+    transferData,
+    allWallets = [open, other],
+    getBalance = async () => 0,
+  ) => {
+    getNativeCoin.mockResolvedValue({
+      chain: {getBalance},
+      getEstimateFee: jest.fn(async () => ({fee: '0.5'})),
+      getEstimateFeeForBatchTransaction: jest.fn(async () => ({fee: '0.5'})),
+    });
+    const store = configureStore({
+      reducer: {
+        currentTransfer: currentTransferSlice.reducer,
+        wallets: (state = {}) => state,
+        cryptoProvider: (state = {}) => state,
+      },
+      preloadedState: {
+        currentTransfer: initial,
+        wallets: {allWallets, currentWalletClientId: 'open'},
+      },
+      middleware: getDefaultMiddleware =>
+        getDefaultMiddleware({serializableCheck: false, immutableCheck: false}),
+    });
+    store.dispatch(updateCurrentTransferData(transferData));
+    const result = await store.dispatch(calculateEstimateFee(payload));
+    return {
+      result,
+      feeBalance: getBalanceForNativeCoin(store.getState()),
+      transfer: store.getState().currentTransfer.transferData,
+      asked: getNativeCoin.mock.calls.map(([, coin, wallet]) => [
+        coin?.symbol,
+        coin?.address,
+        wallet?.clientId,
+      ]),
+    };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => console.error.mockRestore());
+
+  // The confirm screen of a sale names neither coin nor wallet, and another
+  // coin is open.
+  const saleOf = currentCoin => ({currentCoin, amount: '1'});
+  const poll = {
+    amount: '1',
+    selectedWallet: null,
+    selectedCoin: null,
+    currentCoin: null,
+  };
+
+  it('is the coin of the transfer, not the open one', async () => {
+    const {asked, transfer} = await estimate(poll, saleOf(ETH));
+    expect(asked).toEqual([['ETH', ONE, 'open']]);
+    expect(transfer).toMatchObject({success: true, fiatEstimateFee: '1'});
+  });
+
+  it('is the wallet that holds the coin, with its price', async () => {
+    const {asked, transfer} = await estimate(poll, saleOf(other.coins[0]));
+    expect(asked).toEqual([['ETH', 'other-eth', 'other']]);
+    expect(transfer.fiatEstimateFee).toBe('1.5');
+  });
+
+  it('is refused when that wallet was hidden meanwhile', async () => {
+    const {asked, transfer} = await estimate(poll, saleOf(other.coins[0]), [
+      open,
+      {...other, hideSettings: {isHidden: true}},
+    ]);
+    expect(asked).toEqual([]);
+    expect(transfer).toMatchObject({
+      success: false,
+      customError: PAYING_WALLET_MISSING_MESSAGE,
+    });
+  });
+
+  it('is the account of a batch, with its key', async () => {
+    const coinInfo = {...coinOf('ethereum', 'ETH'), address: TWO};
+    const transferData = {
+      currentCoin: coinInfo,
+      isBatchTransaction: true,
+      calls: [{}],
+      transactionsData: [{coinInfo, wallet_id: 'open'}],
+    };
+    const {asked, transfer} = await estimate(
+      {isBatchTransaction: true, calls: [{}], transferData},
+      transferData,
+    );
+    expect(asked).toEqual([['ETH', TWO, 'open']]);
+    expect(getNativeCoin.mock.calls[0][1].privateKey).toBe(KEY_2);
+    expect(transfer.success).toBe(true);
+  });
+
+  // The wallet shows account 1; the batch is paid by account 2.
+  describe('of a batch of tokens', () => {
+    const coinInfo = {
+      ...coinOf('ethereum', 'USDT', {type: 'token', chain_symbol: 'ETH'}),
+      address: TWO,
+    };
+    const transferData = {
+      currentCoin: coinInfo,
+      isBatchTransaction: true,
+      calls: [{}],
+      transactionsData: [{coinInfo, wallet_id: 'open'}],
+    };
+    const wallets = [
+      {
+        ...open,
+        coins: [
+          {...ETH, totalAmount: '7'},
+          {...coinInfo, address: ONE},
+        ],
+      },
+    ];
+    const batch = getBalance =>
+      estimate(
+        {isBatchTransaction: true, calls: [{}], transferData},
+        transferData,
+        wallets,
+        getBalance,
+      );
+
+    it('has the fee compared with its own balance', async () => {
+      const getBalance = jest.fn(async () => '3000000000000000');
+      const {feeBalance} = await batch(getBalance);
+      expect(getBalance.mock.lastCall[0]).toMatchObject({address: TWO});
+      expect(feeBalance).toBe('0.003');
+    });
+
+    it.each([
+      ['no node answered', async () => 0],
+      ['the request failed', async () => Promise.reject(new Error('offline'))],
+    ])('goes by the shown balance when %s', async (_, getBalance) => {
+      const {feeBalance, transfer} = await batch(getBalance);
+      expect(transfer.success).toBe(true);
+      expect(feeBalance).toBe('7');
+    });
+  });
+
+  it('stops a swap whose coin was changed after the order was made', async () => {
+    const swap = {isExchange: true, amount: '1', selectedWallet: open};
+    const changed = await estimate({...swap, selectedCoin: BTC}, saleOf(ETH));
+    expect(changed.asked).toEqual([]);
+    expect(changed.transfer.success).toBe(false);
+    expect(changed.transfer.customError).toMatch(/^The coin of this swap/);
+
+    jest.clearAllMocks();
+    const same = await estimate({...swap, selectedCoin: ETH}, saleOf(ETH));
+    expect(same.asked).toEqual([['ETH', ONE, 'open']]);
+    expect(same.transfer.success).toBe(true);
+  });
+});
+
+// The confirm screen asks for the fee again every 10 seconds.
+describe('calculateEstimateFee: the reason of a failed try', () => {
+  const failWith = async (message, payload, before = '') => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest.fn(async () => {
+        throw new Error(message);
+      }),
+    });
+    const store = makeStore();
+    store.dispatch(setCurrentTransferCustomError(before));
+    await store.dispatch(
+      calculateEstimateFee({amount: '100', currentCoin: trx, ...payload}),
+    );
+    return store.getState().currentTransfer.transferData;
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => console.error.mockRestore());
+
+  it('is shown once, and stays on the screen without more toasts', async () => {
+    const message = 'Insufficient balance to pay the network fee';
+    expect((await failWith(message)).customError).toBe(message);
+    expect(showToast).toHaveBeenCalledTimes(1);
+
+    const again = await failWith(message, {isRefresh: true});
+    expect(again).toMatchObject({success: false, customError: message});
+    expect(showToast).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not the one of an earlier try', async () => {
+    const transfer = await failWith('socket hang up', {}, 'The memo is wrong');
+    expect(transfer).toMatchObject({success: false, customError: ''});
+  });
+});
+
+// A fee the user chose was replaced by an answer asked for before it.
+describe('a chosen fee and an estimate that is still on its way', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it.each([
+    [
+      'typed',
+      () => updateFees({gasPrice: '7', convertedChainName: 'ethereum'}),
+    ],
+    ['kept', () => keepShownFees()],
+  ])('keeps the %s fee', async (_, action) => {
+    const answers = deferredEstimates();
+    const store = makeSendStore('0.5');
+    const first = store.dispatch(calculateEstimateFee(estimatePayload('0.5')));
+    await flush();
+    answers[0]({fee: '0.002', gasFee: 1n, estimateGas: 21000n});
+    await first;
+
+    const late = store.dispatch(calculateEstimateFee(estimatePayload('0.5')));
+    await flush();
+    store.dispatch(action());
+    const chosen = store.getState().currentTransfer.transferData;
+    expect(chosen).toMatchObject({isLoading: false, success: true});
+    answers[1]({fee: '0.009', gasFee: 9n, estimateGas: 21000n});
+    await late;
+
+    const after = store.getState().currentTransfer.transferData;
+    expect(after.transactionFee).toBe(chosen.transactionFee);
+    expect(after.gasFee).toBe(chosen.gasFee);
+    expect(after).toMatchObject({isLoading: false, success: true});
+  });
+
+  // Choosing a fee must not make a failed estimate look good.
+  it('does not turn a failed estimate into a good one', () => {
+    const store = makeSendStore('0.5');
+    store.dispatch(setCurrentTransferSuccess(false));
+    store.dispatch(keepShownFees());
+    expect(store.getState().currentTransfer.transferData.success).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {getChain, getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {getTransferDataEstimateFee} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
@@ -424,6 +424,7 @@ export const fetchBatchTransactionBalances = async (
 ) => {
   const uniqueCoins = {};
   const uniqueCoinDetails = [];
+  const walletIds = []; // The wallet of each entry in uniqueCoinDetails
   const transactionAmounts = {}; // Track total amounts needed per coin using BigNumber
 
   // Process transactions and collect unique coins + required amounts
@@ -433,6 +434,7 @@ export const fetchBatchTransactionBalances = async (
     if (!uniqueCoins[key]) {
       uniqueCoins[key] = true;
       uniqueCoinDetails.push(transaction?.coinInfo);
+      walletIds.push(transaction?.wallet_id);
       transactionAmounts[key] = new BigNumber(0);
     }
 
@@ -441,13 +443,24 @@ export const fetchBatchTransactionBalances = async (
     transactionAmounts[key] = transactionAmounts[key].plus(amount);
   });
 
-  // Fetch current balances
-  const tPromises = uniqueCoinDetails.map(async item => {
-    const chain = await getNativeCoin(currentState, item);
-    const address = item?.address;
-    const contractAddress = item?.contractAddress;
-    const decimal = item?.decimal;
-    const balance = await chain?.getBalance?.({address, contractAddress});
+  // Fetch current balances. Asked by address: the account need not be the
+  // wallet's first one, and a payment of a batch holds no key to find it by.
+  const tPromises = uniqueCoinDetails.map(async (item, index) => {
+    const {chain_name, address, contractAddress, decimal, symbol} = item || {};
+    const customRpcUrl = selectCustomRpcUrlByChainAndWallet(
+      chain_name,
+      walletIds[index],
+    )(currentState);
+    const chain = getChain(chain_name, undefined, customRpcUrl);
+    const balance =
+      item?.type === 'token' && contractAddress
+        ? await chain?.getTokenBalance({
+            address,
+            contractAddress,
+            decimal,
+            symbol,
+          })
+        : await chain?.getBalance({address, chain_name});
     return parseBalance(balance, decimal);
   });
 

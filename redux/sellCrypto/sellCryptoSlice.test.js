@@ -137,14 +137,21 @@ describe('initiateSellCryptoTransfer', () => {
     expect(estimate.selectedWallet).toBe(wallet);
   });
 
-  it('refuses to continue when the live wallet is gone', async () => {
+  it.each([
+    ['is gone', []],
+    [
+      'was hidden meanwhile',
+      [{clientId: 'w1', coins: [liveCoin], hideSettings: {isHidden: true}}],
+    ],
+  ])('refuses to continue when the live wallet %s', async (_, wallets) => {
     const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
     const {dispatched, update, estimate} = await run({
       asset: strippedAsset,
-      wallets: [],
+      wallets,
     });
     spy.mockRestore();
-    expect(update).toBeUndefined();
+    // The confirm screen opens all the same: no earlier payment may be on it.
+    expect(update).toEqual({currentCoin: null});
     expect(estimate).toBeUndefined();
     expect(dispatched).toEqual(
       expect.arrayContaining([

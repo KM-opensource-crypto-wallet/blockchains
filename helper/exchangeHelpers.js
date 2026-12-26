@@ -74,10 +74,14 @@ export const buildSwapCoinOptions = allWallets => {
 
 // The wallets that can take part in a swap of the picked option, and the one
 // selected at first: the current wallet when it has the asset switched on.
+// `chosen` ({walletClientId} or {address}): the wallet picked before. It stays
+// picked while it has the asset, so coming back to the screen or turning the
+// swap around never pays from, or into, another wallet.
 export const getSwapCoinDetails = ({
   option,
   allWallets,
   currentWalletClientId,
+  chosen,
 }) => {
   const wantedKey = getSwapCoinKey({
     chain_name: option?.options?.chain_name,
@@ -85,6 +89,7 @@ export const getSwapCoinDetails = ({
     contractAddress: option?.options?.contract_address,
   });
   const possibleCoinDetails = [];
+  let kept = null;
   let selected = null;
   for (const walletDetails of allWallets ?? []) {
     const coinDetails = walletDetails?.coins?.find(
@@ -101,11 +106,21 @@ export const getSwapCoinDetails = ({
       options: {coinDetails, walletDetails},
     };
     possibleCoinDetails.push(entry);
+    const isChosen = chosen?.walletClientId
+      ? walletDetails.clientId === chosen.walletClientId
+      : !!chosen?.address && coinDetails.address === chosen.address;
+    // Two wallets can hold the same address: the open one goes first.
+    if (
+      isChosen &&
+      (!kept || walletDetails.clientId === currentWalletClientId)
+    ) {
+      kept = entry;
+    }
     if (walletDetails.clientId === currentWalletClientId) {
       selected = entry;
     }
   }
-  selected = selected ?? possibleCoinDetails[0];
+  selected = kept ?? selected ?? possibleCoinDetails[0];
   return {
     possibleCoinDetails,
     selectedCoinDetails: selected?.options?.coinDetails ?? {},

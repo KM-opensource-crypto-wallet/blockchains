@@ -53,6 +53,8 @@ import {
 } from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {
   canDeriveAddresses,
+  findBatchPayer,
+  findPayingWallet,
   getMasterClientId,
   isLastPublicWallet,
   isWalletHiddenAndLocked,
@@ -403,29 +405,6 @@ const reassignCurrentWalletIfHiddenState = state => {
   if (firstVisibleWallet) {
     state.currentWalletClientId = firstVisibleWallet.clientId;
   }
-};
-
-// The wallet a payment comes from: the one it names (a swap), else the one
-// that holds the coin (a sale names no wallet). The open wallet goes first.
-const findPayingWallet = (state, coin, namedWallet) => {
-  if (namedWallet) {
-    return (
-      findWalletByClientId(state.wallets, namedWallet.clientId) ?? namedWallet
-    );
-  }
-  const holdsCoin = wallet =>
-    !!wallet?.coins?.some(
-      item => item?._id === coin?._id && item?.address === coin?.address,
-    );
-  const activeWallet = selectCurrentWallet(state);
-  if (!coin?.address || holdsCoin(activeWallet)) {
-    return activeWallet;
-  }
-  return (
-    state.wallets.allWallets.find(
-      wallet => !isWalletHiddenAndLocked(wallet) && holdsCoin(wallet),
-    ) ?? activeWallet
-  );
 };
 
 // After a payment. `walletClientId`: the wallet that paid. It need not be the
@@ -2444,14 +2423,20 @@ export const sendFunds = createAsyncThunk(
       // Some chains (Cardano, THORChain, Filecoin) sign with the phrase they are
       // given, so it is the phrase of the wallet that pays: a swap or a sale can
       // come from another wallet than the active one.
-      const payingWallet = findPayingWallet(
-        currentState,
-        currentCoin,
-        currentWallet,
-      );
+      const {wallet: payingWallet, coin: payingCoin} =
+        txData?.isBatchTransaction
+          ? findBatchPayer(currentState, txData?.transactionsData?.[0])
+          : {
+              wallet: findPayingWallet(
+                currentState,
+                currentCoin,
+                currentWallet,
+              ),
+              coin: currentCoin,
+            };
       const nativeCoin = await getNativeCoin(
         currentState,
-        currentCoin,
+        payingCoin,
         payingWallet,
       );
       if (!nativeCoin) {

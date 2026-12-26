@@ -6,6 +6,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/redux/wallets/walletsSlice.sendFunds.test.js
  */
+import {ethers} from 'ethers';
 import {thunk} from 'redux-thunk';
 import configureMockStore from 'redux-mock-store';
 import {
@@ -15,6 +16,10 @@ import {
   sendPendingTransactions,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {
+  BATCH_ACCOUNT_MISSING_MESSAGE,
+  PAYING_WALLET_MISSING_MESSAGE,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {showToast} from 'utils/toast';
 import {
@@ -640,9 +645,114 @@ describe('sendFunds phrase', () => {
     ).resolves.toBe('second words');
   });
 
-  it('comes from the active wallet when no wallet is named', async () => {
+  it('comes from the wallet that holds the coin when no wallet is named', async () => {
     await expect(phraseUsed({currentWallet: null})).resolves.toBe(
-      'active words',
+      'second words',
+    );
+  });
+
+  it('comes from the active wallet when it holds the coin', async () => {
+    await expect(
+      phraseUsed({currentCoin: atomCoin, currentWallet: null}),
+    ).resolves.toBe('active words');
+  });
+});
+
+// The open wallet signed and paid in place of the one that was not there.
+describe('sendFunds never pays from another account', () => {
+  const KEY_1 = `0x${'11'.repeat(32)}`;
+  const KEY_2 = `0x${'22'.repeat(32)}`;
+  const ONE = ethers.computeAddress(KEY_1);
+  const TWO = ethers.computeAddress(KEY_2);
+  const run = async (allWallets, txData) => {
+    const nativeCoin = {
+      send: jest.fn(async () => null),
+      sendBatchTransaction: jest.fn(async () => null),
+    };
+    getCoin.mockResolvedValue(nativeCoin);
+    await configureMockStore([thunk])({
+      ...makeStore().getState(),
+      wallets: {allWallets, currentWalletClientId: allWallets[0].clientId},
+    }).dispatch(sendFunds({to: TO, amount: '1', ...txData}));
+    return nativeCoin;
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+    console.log.mockRestore();
+  });
+
+  it('stops a sale whose wallet was hidden meanwhile', async () => {
+    const coin = {...ethCoin, address: TWO};
+    const hidden = {
+      clientId: 'client2',
+      walletName: 'Second',
+      coins: [coin],
+      hideSettings: {isHidden: true},
+    };
+    const nativeCoin = await run([wallet, hidden], {currentCoin: coin});
+
+    expect(getCoin).not.toHaveBeenCalled();
+    expect(nativeCoin.send).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'errorToast',
+        title: 'Transaction not sent',
+        message: PAYING_WALLET_MISSING_MESSAGE,
+      }),
+    );
+  });
+
+  const twoAccounts = {
+    ...ethCoin,
+    address: ONE,
+    privateKey: KEY_1,
+    deriveAddresses: [
+      {address: ONE, privateKey: KEY_1},
+      {address: TWO, privateKey: KEY_2},
+    ],
+  };
+  const batchOf = address => ({
+    currentCoin: {...ethCoin, address},
+    isBatchTransaction: true,
+    calls: [{to: TO, value: '1', data: '0x'}],
+    transactionsData: [
+      {
+        transactionId: 't1',
+        wallet_id: 'client1',
+        coinInfo: {...ethCoin, address},
+        transferData: {amount: '1'},
+      },
+    ],
+  });
+
+  it('signs a batch with the key of its own account', async () => {
+    await run([{...wallet, coins: [twoAccounts]}], batchOf(TWO));
+
+    expect(getCoin).toHaveBeenCalledTimes(1);
+    expect(getCoin.mock.calls[0][1]).toMatchObject({
+      address: TWO,
+      privateKey: KEY_2,
+    });
+  });
+
+  it('stops a batch whose account is not in the wallet any more', async () => {
+    const nativeCoin = await run(
+      [{...wallet, coins: [{...ethCoin, address: ONE, privateKey: KEY_1}]}],
+      batchOf(TWO),
+    );
+
+    expect(nativeCoin.sendBatchTransaction).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Transaction not sent',
+        message: BATCH_ACCOUNT_MISSING_MESSAGE,
+      }),
     );
   });
 });
