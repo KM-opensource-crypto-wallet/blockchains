@@ -15,6 +15,11 @@
  * so the screen and the signature always come from the same data.
  */
 import BigNumber from 'bignumber.js';
+import {
+  describeTime,
+  NO_EXPIRY,
+  PERMIT2_ENDS_AT_ONCE,
+} from 'dok-wallet-blockchain-networks/helper/describeTime';
 import {decodeEvmCalldata} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 import {classifyEvmTxRisk} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {isUnlimitedAmount} from 'dok-wallet-blockchain-networks/helper/unlimitedAmount';
@@ -78,23 +83,6 @@ const describeAmount = value => {
 const isUnlimited = value => {
   const amount = readAmount(value);
   return amount === null || isUnlimitedAmount(amount);
-};
-
-// `zero`: what a 0 means for this field, when it is not a date. DAI's permit
-// has no expiry at 0; a Permit2 allowance set to 0 ends in the block that
-// sets it.
-const NO_EXPIRY = 'No expiry';
-const PERMIT2_ENDS_AT_ONCE = 'When it is used (same block)';
-const describeTime = (seconds, zero) => {
-  if (zero !== undefined && toBigInt(seconds) === 0n) {
-    return zero;
-  }
-  const value = Number(seconds);
-  const date = new Date(value * 1000);
-  if (!Number.isFinite(value) || Number.isNaN(date.getTime())) {
-    return NO_EXPIRY;
-  }
-  return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 };
 
 const isPlainObject = value =>
@@ -401,7 +389,7 @@ const reviewSeaportOrder = (message, walletAddress, {result, raise}) => {
 
 // A Seaport bulk listing: one signature for a whole tree of orders. Places in
 // the tree that are not used hold empty orders. Null for anything else.
-const BULK_ORDER_LIMIT = 10;
+const BULK_ORDER_LIMIT = 50;
 const readBulkOrders = ({primaryType, types}, message) => {
   const fields = primaryType === 'BulkOrder' ? types?.BulkOrder : null;
   if (
@@ -418,23 +406,43 @@ const readBulkOrders = ({primaryType, types}, message) => {
 
 const reviewBulkOrders = (orders, walletAddress, {result, raise}) => {
   result.kind = 'order';
-  const raiseOnce = (level, reason) =>
-    result.reasons.includes(reason) || raise(level, reason);
-  orders.slice(0, BULK_ORDER_LIMIT).forEach((order, index) => {
-    const one = {rows: []};
-    reviewSeaportOrder(order, walletAddress, {result: one, raise: raiseOnce});
-    result.rows.push(
-      ...one.rows.map(row => ({
-        ...row,
-        label: `Order ${index + 1}: ${row.label}`,
-      })),
-    );
+  // Every order is checked, also those without a place on the screen; the ones
+  // with a warning of their own come first.
+  const reviewed = orders.map((order, index) => {
+    const one = {rows: [], index, isRisky: false};
+    reviewSeaportOrder(order, walletAddress, {
+      result: one,
+      raise: (level, reason) => {
+        one.isRisky = one.isRisky || reason !== ORDER_REASON;
+        if (!result.reasons.includes(reason)) {
+          raise(level, reason);
+        }
+      },
+    });
+    return one;
   });
+  [
+    ...reviewed.filter(one => one.isRisky),
+    ...reviewed.filter(one => !one.isRisky),
+  ]
+    .slice(0, BULK_ORDER_LIMIT)
+    .forEach(one =>
+      result.rows.push(
+        ...one.rows.map(row => ({
+          ...row,
+          label: `Order ${one.index + 1}: ${row.label}`,
+        })),
+      ),
+    );
   if (orders.length > BULK_ORDER_LIMIT) {
     result.rows.push({
       label: 'More orders',
       value: `${orders.length - BULK_ORDER_LIMIT} more, see the raw data`,
     });
+    raise(
+      'danger',
+      `This signs ${orders.length} orders, and only ${BULK_ORDER_LIMIT} of them are shown here.`,
+    );
   }
 };
 

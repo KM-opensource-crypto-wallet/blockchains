@@ -29,6 +29,7 @@ const trigger = data =>
     contract_address: CONTRACT_HEX,
     data,
   });
+const KNOWN = [toTronAddress(CONTRACT_HEX).toLowerCase()];
 const row = (review, label) => review.rows.find(r => r.label === label)?.value;
 
 describe('reviewTronTransaction TRC-10 attached to a contract call', () => {
@@ -121,12 +122,151 @@ describe('reviewTronTransaction', () => {
     expect(row(review, 'Amount')).toBe('100');
   });
 
-  it('shows a TRC-20 transfer without a warning', () => {
-    const review = reviewTronTransaction(
-      trigger('a9059cbb' + word('22'.repeat(20)) + word('3e8')),
-    );
+  it('shows a TRC-20 transfer, with a note when the token is not known', () => {
+    const transfer = trigger('a9059cbb' + word('22'.repeat(20)) + word('3e8'));
+    const review = reviewTronTransaction(transfer, undefined, KNOWN);
     expect(review.level).toBe('none');
     expect(row(review, 'Amount')).toBe('1000');
+    expect(review.rows.find(r => r.label === 'Amount').asset).toEqual({
+      contract: toTronAddress(CONTRACT_HEX),
+      amount: '1000',
+    });
+    const unknown = reviewTronTransaction(transfer);
+    expect(unknown.level).toBe('warn');
+    expect(unknown.reasons[0]).toMatch(/does not know this token/);
+    expect(unknown.rows.find(r => r.label === 'Amount').asset).toBeUndefined();
+  });
+
+  it('shows the memo of any transaction', () => {
+    const t = tx('TransferContract', {
+      owner_address: OWNER_HEX,
+      to_address: OTHER_HEX,
+      amount: 1000000,
+    });
+    t.raw_data.data = '6465706f7369742034373131';
+    expect(row(reviewTronTransaction(t), 'Memo')).toBe('deposit 4711');
+    t.raw_data.data = 'ff00';
+    expect(row(reviewTronTransaction(t), 'Memo (hex)')).toBe('ff00');
+    expect(reviewTronTransaction(t).level).toBe('none');
+  });
+
+  it.each(['39509351', 'd73dd623'])(
+    'shows who may spend how much more (%s)',
+    selector => {
+      const call = amount =>
+        reviewTronTransaction(
+          trigger(selector + word('22'.repeat(20)) + amount),
+          undefined,
+          KNOWN,
+        );
+      const some = call(word('64'));
+      expect(some.level).toBe('warn');
+      expect(row(some, 'Spender')).toBe(toTronAddress(OTHER_HEX));
+      expect(row(some, 'Added amount')).toBe('100');
+      expect(some.reasons).toHaveLength(1);
+      const all = call('f'.repeat(64));
+      expect(all.level).toBe('danger');
+      expect(row(all, 'Added amount')).toBe('Unlimited');
+      expect(
+        reviewTronTransaction(trigger(selector + word('22'.repeat(20)))).level,
+      ).toBe('danger');
+    },
+  );
+
+  it('shows a call in the form of a Permit2 approval, still as danger', () => {
+    const review = reviewTronTransaction(
+      trigger(
+        '87517c45' +
+          word('44'.repeat(20)) +
+          word('22'.repeat(20)) +
+          word('64') +
+          word('70dbd880'),
+      ),
+    );
+    expect(review.level).toBe('danger');
+    expect(row(review, 'Token')).toBe(toTronAddress('41' + '44'.repeat(20)));
+    expect(row(review, 'Spender')).toBe(toTronAddress(OTHER_HEX));
+    expect(row(review, 'Amount')).toBe('100');
+    expect(row(review, 'Valid until')).toBe('2030-01-01 00:00 UTC');
+  });
+
+  it('names what a request costs that burns TRX, and its fields', () => {
+    const review = reviewTronTransaction(
+      tx('WitnessCreateContract', {owner_address: OWNER_HEX, url: '6162'}),
+    );
+    expect(review.level).toBe('danger');
+    expect(review.reasons[0]).toMatch(/burns 9,999 TRX/);
+    expect(row(review, 'url')).toBe('ab');
+  });
+
+  // TronWeb signs the fields a type has and ignores every other one.
+  it('shows only fields that are signed, whatever else the site adds', () => {
+    const review = reviewTronTransaction(
+      tx('ParticipateAssetIssueContract', {
+        To: 'your own account',
+        Amount: '1 TRX',
+        Checked: 'Verified by the wallet',
+        owner_address: OWNER_HEX,
+        to_address: OTHER_HEX,
+        asset_name: '31303030323236',
+        amount: 5000000000,
+      }),
+    );
+    expect(review.level).toBe('danger');
+    expect(review.rows.map(item => item.label)).toEqual([
+      'Type',
+      'Account',
+      'to_address',
+      'asset_name',
+      'amount',
+    ]);
+    expect(row(review, 'to_address')).toBe(toTronAddress(OTHER_HEX));
+    expect(row(review, 'asset_name')).toBe('1000226');
+    expect(row(review, 'amount')).toBe('5000 TRX');
+  });
+
+  it('shows the fields of a new contract and marks a cut one', () => {
+    const review = reviewTronTransaction(
+      tx('CreateSmartContract', {
+        owner_address: OWNER_HEX,
+        new_contract: {
+          name: 'Shop',
+          call_value: 2000000,
+          bytecode: 'ab'.repeat(200),
+        },
+      }),
+    );
+    expect(row(review, 'name')).toBe('Shop');
+    expect(row(review, 'call_value')).toBe('2 TRX');
+    expect(row(review, 'bytecode')).toMatch(/…$/);
+  });
+
+  it('refuses a second action, which would be shown but not signed', () => {
+    const request = tx('TransferContract', {
+      owner_address: OWNER_HEX,
+      to_address: OTHER_HEX,
+      amount: 1,
+    });
+    expect(getTronHiddenCallReason(request)).toBeNull();
+    request.raw_data.contract.push(request.raw_data.contract[0]);
+    expect(getTronHiddenCallReason(request)).toMatch(/only sign the first/);
+    expect(reviewTronTransaction(request).blocked).toBe(true);
+  });
+
+  it('names who moves or controls tokens in a call it does not check', () => {
+    const party = word('22'.repeat(20));
+    const moves = reviewTronTransaction(
+      trigger(`23b872dd${word('11'.repeat(20))}${party}${word('07')}`),
+    );
+    expect(moves.level).toBe('danger');
+    expect(row(moves, 'From')).toBe(toTronAddress(OWNER_HEX));
+    expect(row(moves, 'To')).toBe(toTronAddress(OTHER_HEX));
+    expect(row(moves, 'Amount / Token ID')).toBe('7');
+    const all = reviewTronTransaction(trigger(`a22cb465${party}${word('1')}`));
+    expect(row(all, 'Operator')).toBe(toTronAddress(OTHER_HEX));
+    expect(all.reasons.join(' ')).toMatch(/control over every token/);
+    const none = reviewTronTransaction(trigger(`a22cb465${party}${word('0')}`));
+    expect(none.reasons.join(' ')).not.toMatch(/control over every token/);
   });
 
   it('marks a contract call it cannot decode as danger, not blocked', () => {
@@ -162,7 +302,7 @@ describe('reviewTronTransaction call data that is not plain hex', () => {
 
   it('reads plain hex with or without a lower-case 0x prefix', () => {
     for (const data of [transfer, `0x${transfer}`, transfer.toUpperCase()]) {
-      const review = reviewTronTransaction(trigger(data));
+      const review = reviewTronTransaction(trigger(data), undefined, KNOWN);
       expect(row(review, 'Amount')).toBe('1000000000000000000');
       expect(review.level).toBe('none');
     }
@@ -208,7 +348,7 @@ describe('reviewTronTransaction fee limit', () => {
   const withLimit = feeLimit => {
     const request = trigger(transfer);
     request.raw_data.fee_limit = feeLimit;
-    return reviewTronTransaction(request);
+    return reviewTronTransaction(request, undefined, KNOWN);
   };
 
   it('shows the most a contract call may burn in fees', () => {
@@ -356,6 +496,28 @@ describe('staking and delegation rows', () => {
     expect(row(review, 'Amount')).toBe('2.5 TRX');
     expect(row(review, 'Locked for')).toBeUndefined();
     expect(review.level).toBe('none');
+  });
+
+  it.each([
+    [
+      'UnfreezeBalanceV2Contract',
+      {frozen_balance: 1000000, unfreeze_balance: 900000000000},
+    ],
+    [
+      'DelegateResourceContract',
+      {frozen_balance: 1000000, balance: 900000000000},
+    ],
+  ])('reads the amount from the field that %s signs', (type, value) => {
+    const review = reviewTronTransaction(
+      tx(type, {
+        owner_address: OWNER_HEX,
+        resource: 'ENERGY (safe)',
+        ...value,
+      }),
+    );
+    expect(row(review, 'Amount')).toBe('900000 TRX');
+    // TronWeb signs a resource it does not know as bandwidth.
+    expect(row(review, 'Resource')).toBe('BANDWIDTH');
   });
 
   it('shows each vote', () => {

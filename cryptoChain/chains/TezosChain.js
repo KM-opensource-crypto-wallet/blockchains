@@ -14,7 +14,10 @@ import {
   isMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {refuseFeeAboveShown} from 'dok-wallet-blockchain-networks/helper/shownFee';
-import {getTezosSendOperations} from 'dok-wallet-blockchain-networks/helper/tezosTxReview';
+import {
+  getTezosRefusalReason,
+  getTezosSendOperations,
+} from 'dok-wallet-blockchain-networks/helper/tezosTxReview';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
@@ -169,13 +172,10 @@ export const TezosChain = () => {
     // request, and for an account whose key is not on chain yet: its first
     // operation can be estimated only with the key. No keys here.
     estimateWalletConnectFee: async ({signTypeData, account}) => {
-      const operations = getTezosSendOperations(signTypeData);
-      if (
-        !operations.length ||
-        !operations.every(op => op?.kind === 'transaction')
-      ) {
+      if (getTezosRefusalReason(signTypeData, account)) {
         return null;
       }
+      const operations = getTezosSendOperations(signTypeData);
       const manager = await tezosProvider().rpc.getManagerKey(account);
       const publicKey = manager?.key ?? manager;
       if (typeof publicKey !== 'string' || !publicKey) {
@@ -204,16 +204,14 @@ export const TezosChain = () => {
           signer,
           injectorProvider: createBroadcastInjector(tezosProvider()),
         });
-        const data = firstOf(signTypeData);
-        const operations = data?.operations ?? [];
-        const isAllTransactions =
-          operations.length > 0 &&
-          operations.every(op => op?.kind === 'transaction');
-        if (!isAllTransactions) {
-          throw new Error(
-            'tezos_send only supports transaction (transfer) operations',
-          );
+        const refusal = getTezosRefusalReason(
+          signTypeData,
+          await signer.publicKeyHash(),
+        );
+        if (refusal) {
+          throw new Error(refusal);
         }
+        const operations = getTezosSendOperations(signTypeData);
         let result;
         if (operations.length === 1) {
           result = await tezosProvider().contract.transfer(

@@ -109,22 +109,41 @@ const isMisplacedJoiner = (code, before, after) => {
 
 // Tabs and line breaks are fine; other C0/C1 control characters and invisible
 // formatting characters are not readable text.
-export const isPrintable = text => {
-  const codes = Array.from(text, char => char.codePointAt(0));
-  return codes.every((code, index) => {
-    const isControl =
-      (code < 0x20 && code !== 0x0a && code !== 0x0d && code !== 0x09) ||
-      (code >= 0x7f && code <= 0x9f);
-    return (
-      !isControl &&
-      !isInvisibleFormat(code) &&
-      !isMisplacedJoiner(code, codes[index - 1], codes[index + 1])
-    );
-  });
+const isShown = (code, index, codes) => {
+  const isControl =
+    (code < 0x20 && code !== 0x0a && code !== 0x0d && code !== 0x09) ||
+    (code >= 0x7f && code <= 0x9f);
+  return (
+    !isControl &&
+    !isInvisibleFormat(code) &&
+    !isMisplacedJoiner(code, codes[index - 1], codes[index + 1])
+  );
 };
+const codesOf = text => Array.from(text, char => char.codePointAt(0));
+
+export const isPrintable = text => codesOf(text).every(isShown);
+
+/** `text` with a mark such as [U+202E] for every character nobody can see. */
+export const markHiddenCharacters = text =>
+  typeof text !== 'string' || isPrintable(text)
+    ? text
+    : codesOf(text)
+        .map((code, index, codes) =>
+          isShown(code, index, codes)
+            ? String.fromCodePoint(code)
+            : `[U+${code.toString(16).toUpperCase().padStart(4, '0')}]`,
+        )
+        .join('');
+
+// Only a code (a hash or longer, in hex): nobody can tell what it stands for.
+const BARE_CODE = /^\s*(?:0x)?[0-9a-f]{64,}\s*$/i;
+
+/** Whether the user can read what `text` says. */
+export const isReadableText = text =>
+  isPrintable(text) && !BARE_CODE.test(text);
 
 // {digestSized, readable}: digestSized when exactly 32 bytes are signed,
-// readable when those bytes are printable UTF-8 text.
+// readable when those bytes are UTF-8 text the user can read.
 export const reviewEvmSignMessage = message => {
   let bytes;
   try {
@@ -134,7 +153,7 @@ export const reviewEvmSignMessage = message => {
   }
   let readable = false;
   try {
-    readable = isPrintable(toUtf8String(bytes));
+    readable = isReadableText(toUtf8String(bytes));
   } catch (e) {
     readable = false;
   }

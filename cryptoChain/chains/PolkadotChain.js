@@ -1,6 +1,9 @@
 import BigNumber from 'bignumber.js';
 import {
   getPolkadotTxPayload,
+  namesFeeAsset,
+  describePolkadotCall,
+  getPolkadotRefusalReason,
   readPolkadotTip,
 } from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
 import {
@@ -88,17 +91,20 @@ const readExactCall = (api, method) => {
   }
 };
 
-// What a payload signs besides its call: the account's number for it (nonce)
-// and how many blocks it stays valid, null when it never ends. Read with the
-// codec the signature covers, whatever form the site wrote them in.
+// What a payload signs besides its call: the account's number for it (nonce),
+// how many blocks it stays valid, null when it never ends, and the token that
+// pays the fee when it is not the network's coin. Read with the codec the
+// signature covers, whatever form the site wrote them in.
 const readSignedLimits = (api, payload) => {
   try {
-    const {nonce, era} = api.registry.createType('ExtrinsicPayload', payload, {
+    const signed = api.registry.createType('ExtrinsicPayload', payload, {
       version: payload?.version ?? 4,
     });
+    const {nonce, era, assetId} = signed;
     return {
       nonce: nonce.toString(),
       validBlocks: era.isMortalEra ? era.asMortalEra.period.toNumber() : null,
+      ...(assetId?.isSome ? {feeAsset: assetId.unwrap().toHuman()} : {}),
     };
   } catch (e) {
     return {};
@@ -357,10 +363,7 @@ export const PolkadotChain = () => {
             return {unreadable: true};
           }
           return {
-            section: call.section,
-            method: call.method,
-            args: call.args.map(value => value.toString()),
-            argNames: call.meta.args.map(meta => meta.name.toString()),
+            ...describePolkadotCall(call),
             decimals: api.registry.chainDecimals?.[0],
             symbol: api.registry.chainTokens?.[0],
             ...readSignedLimits(api, transactionPayload),
@@ -380,8 +383,12 @@ export const PolkadotChain = () => {
         const call = isConnectedGenesis(api, payload?.genesisHash)
           ? readExactCall(api, payload?.method)
           : null;
-        // `assetId`: the fee is paid in another token.
-        if (!call || tip === null || payload.assetId) {
+        if (
+          !call ||
+          tip === null ||
+          namesFeeAsset(payload) ||
+          getPolkadotRefusalReason(describePolkadotCall(call))
+        ) {
           return null;
         }
         // The network's figure does not count the tip.
@@ -392,8 +399,9 @@ export const PolkadotChain = () => {
       }),
     // WalletConnect polkadot_signTransaction: signs only, the dApp broadcasts.
     // Refuses (business error: no eviction, no other endpoint) a payload whose
-    // genesis is not this chain's, whose `method` is not exactly one call, or
-    // whose tip is not a plain number, before the key is touched.
+    // genesis is not this chain's, whose `method` is not exactly one call or
+    // gives another account rights over this one, or whose tip is not a plain
+    // number, before the key is touched.
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         return await retryFunc(async api => {
@@ -402,8 +410,15 @@ export const PolkadotChain = () => {
             throw new Error(POLKADOT_OTHER_NETWORK_MESSAGE);
           }
           const tip = readPolkadotTip(transactionPayload);
-          if (tip === null || !readExactCall(api, transactionPayload?.method)) {
+          const call = readExactCall(api, transactionPayload?.method);
+          if (tip === null || !call) {
             throw new Error(POLKADOT_UNREADABLE_CALL_MESSAGE);
+          }
+          const refusal = getPolkadotRefusalReason(describePolkadotCall(call));
+          if (refusal) {
+            throw Object.assign(new Error(refusal), {
+              userTitle: 'Transaction not signed',
+            });
           }
           const keyring = new Keyring({ss58Format: 0});
           const keypair = keyring.addFromSeed(

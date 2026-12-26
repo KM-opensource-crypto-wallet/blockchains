@@ -6,6 +6,7 @@
  *   npx jest dok-wallet-blockchain-networks/helper/polkadotTxReview.test.js
  */
 import {
+  getPolkadotRefusalReason,
   getPolkadotTxPayload,
   reviewPolkadotTransaction,
 } from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
@@ -82,17 +83,137 @@ describe('reviewPolkadotTransaction', () => {
 
   it('marks any other call as danger and shows its arguments by name', () => {
     const r = reviewPolkadotTransaction(request(), {
+      section: 'staking',
+      method: 'setPayee',
+      args: [DEST],
+      argNames: ['payee'],
+      decimals: 10,
+      symbol: 'DOT',
+    });
+    expect(row(r, 'Call')).toBe('staking.setPayee');
+    expect(row(r, 'payee')).toBe(DEST);
+    expect(r.level).toBe('danger');
+    expect(r.blocked).toBe(false);
+  });
+
+  it('blocks a call that gives another account rights, wherever it is', () => {
+    const addProxy = {
       section: 'proxy',
       method: 'addProxy',
       args: [DEST, 'Any', '0'],
       argNames: ['delegate', 'proxyType', 'delay'],
-      decimals: 10,
-      symbol: 'DOT',
+    };
+    const batch = calls => ({
+      section: 'utility',
+      method: 'batchAll',
+      args: [`${calls.length} (see below)`],
+      argNames: ['calls'],
+      calls,
     });
-    expect(row(r, 'Call')).toBe('proxy.addProxy');
-    expect(row(r, 'delegate')).toBe(DEST);
-    expect(row(r, 'proxyType')).toBe('Any');
-    expect(r.level).toBe('danger');
+    for (const call of [
+      addProxy,
+      batch([transfer(), addProxy]),
+      batch([batch([addProxy])]),
+    ]) {
+      const r = reviewPolkadotTransaction(request(), {
+        ...call,
+        decimals: 10,
+        symbol: 'DOT',
+      });
+      expect(r.blocked).toBe(true);
+      expect(r.level).toBe('danger');
+      expect(r.reasons.join(' ')).toMatch(/rights over your Polkadot account/);
+      expect(r.rows.map(item => item.value)).toContain(DEST);
+      expect(getPolkadotRefusalReason(call)).toMatch(/proxy\.addProxy/);
+    }
+    expect(
+      getPolkadotRefusalReason({
+        section: 'polkadotXcm',
+        method: 'addAuthorizedAlias',
+        args: [],
+      }),
+    ).toMatch(/rights over your Polkadot account/);
+    // As one of the owners of a shared account.
+    expect(
+      getPolkadotRefusalReason({
+        section: 'multisig',
+        method: 'asMulti',
+        args: [],
+        calls: [addProxy],
+      }),
+    ).toMatch(/rights over the Polkadot account it acts for/);
+    expect(getPolkadotRefusalReason(batch([transfer()]))).toBeNull();
+  });
+
+  it('lists the calls inside a batch', () => {
+    const {decimals, symbol, ...send} = transfer();
+    const remark = {
+      section: 'system',
+      method: 'remark',
+      args: ['0x6869'],
+      argNames: ['remark'],
+    };
+    const batchOf = (...calls) =>
+      reviewPolkadotTransaction(request(), {
+        section: 'utility',
+        method: 'batchAll',
+        args: [`${calls.length} (see below)`],
+        argNames: ['calls'],
+        calls,
+        decimals,
+        symbol,
+      });
+    const payments = batchOf(send, {...send, args: [DEST, '20000000000']});
+    expect(row(payments, 'Call')).toBe('utility.batchAll');
+    expect(row(payments, 'Call 1: Sends')).toBe(`1.5 DOT to ${DEST}`);
+    expect(row(payments, 'Call 2: Sends')).toBe(`2 DOT to ${DEST}`);
+    expect(payments.level).toBe('none');
+    const mixed = batchOf(send, remark);
+    expect(row(mixed, 'Call 2: remark')).toBe('0x6869');
+    expect(mixed.level).toBe('danger');
+    const many = batchOf(...Array(25).fill(send));
+    expect(row(many, 'Call 19: Sends')).toBeDefined();
+    expect(row(many, 'Call 20: Sends')).toBeUndefined();
+    expect(many.level).toBe('danger');
+    expect(many.reasons.join(' ')).toMatch(/more than 20 calls/);
+    const sweep = {section: 'balances', method: 'transferAll', args: [DEST]};
+    const hidden = batchOf(...Array(25).fill(send), sweep);
+    expect(hidden.reasons.join(' ')).toMatch(
+      /sends everything in your account/,
+    );
+    expect(hidden.rows).toHaveLength(many.rows.length);
+  });
+
+  it('shows the token that pays the fee', () => {
+    const own = reviewPolkadotTransaction(request(), transfer());
+    expect(row(own, 'Fee paid in')).toBeUndefined();
+    const other = reviewPolkadotTransaction(request(), {
+      ...transfer(),
+      feeAsset: {parents: '0', interior: {X2: ['50', '1,984']}},
+    });
+    expect(row(other, 'Fee paid in')).toBe(
+      '{"parents":"0","interior":{"X2":["50","1,984"]}}',
+    );
+    expect(other.level).toBe('warn');
+    // Before the call has been read.
+    expect(
+      row(reviewPolkadotTransaction(request({assetId: '0x01'})), 'Fee paid in'),
+    ).toBe('0x01');
+    for (const assetId of [null, '0x', '0x00']) {
+      expect(
+        row(reviewPolkadotTransaction(request({assetId})), 'Fee paid in'),
+      ).toBeUndefined();
+    }
+    // The signed bytes decide once they were read.
+    expect(
+      row(
+        reviewPolkadotTransaction(request({assetId: '0x01'}), {
+          ...transfer(),
+          nonce: '1',
+        }),
+        'Fee paid in',
+      ),
+    ).toBeUndefined();
   });
 
   it('says when the payload is for another network', () => {

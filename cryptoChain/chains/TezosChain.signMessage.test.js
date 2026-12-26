@@ -353,6 +353,28 @@ describe('TezosChain.send', () => {
         destination,
         amount: '1000000',
       });
+      it('sends nothing for a contract call or another account', async () => {
+        const sendIt = signTypeData =>
+          TezosChain().sendRawTransaction({signTypeData, privateKey});
+        await expect(
+          sendIt({
+            operations: [
+              {
+                ...operationOf(TO),
+                parameters: {entrypoint: 'deposit', value: {prim: 'Unit'}},
+              },
+            ],
+          }),
+        ).rejects.toThrow(/calls a contract/);
+        await expect(
+          sendIt({
+            account: 'tz1VSUr8wwNhLAzempoch5d6hLRiTh8Cjcjb',
+            operations: [operationOf(TO)],
+          }),
+        ).rejects.toThrow(/another Tezos account/);
+        expect(injectOperation).not.toHaveBeenCalled();
+      });
+
       const sendForSite = count =>
         TezosChain()
           .sendRawTransaction({

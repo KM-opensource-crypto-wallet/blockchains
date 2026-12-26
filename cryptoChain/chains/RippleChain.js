@@ -25,13 +25,14 @@ import {
   extractXrplTxJson as extractTxJson,
   getXrplNetworkIdReason,
   getXrplOtherAccountReason,
+  getXrplInexactValueReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
 // WalletConnect: a transaction for another account or another network, one
-// that hands over or switches off the account's key, or one whose type cannot
-// be read, is never signed. Returns the tx JSON to sign (its type as a name,
+// that hands over or switches off the account's key, or one whose type or
+// values cannot be read, is never signed. Returns the tx JSON to sign (its type as a name,
 // exactly as the review screen read it, and the wallet's own account).
 const checkedTxJson = (data, walletAddress) => {
   const txJson = extractTxJson(data);
@@ -39,7 +40,8 @@ const checkedTxJson = (data, walletAddress) => {
     getXrplUnreadableTypeReason(txJson) ||
     getXrplOtherAccountReason(txJson, walletAddress) ||
     getXrplNetworkIdReason(txJson) ||
-    getXrplTakeoverReason(txJson);
+    getXrplTakeoverReason(txJson) ||
+    getXrplInexactValueReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }

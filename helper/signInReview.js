@@ -4,13 +4,15 @@
  * the signature can open the user's account at the site the text names, so
  * that site must be the one that asks. Pure, never throws.
  */
-import bs58 from 'bs58';
-import {isHexString, getBytes, toUtf8String} from 'ethers';
+import {toUtf8String} from 'ethers';
 import {
-  decodeTezosSignMessage,
-  unwrapPolkadotBytes,
-} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
+  EVM_MESSAGE_SIGN_METHODS,
+  getPersonalSignBytes,
+} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
+import {readSignMessageText} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
 import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
+
+const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
 const SIGN_IN_WORDS = / wants you to sign in with your /i;
 // Only a web address names a site ("did:key:…" and others do not).
@@ -42,29 +44,16 @@ const hostOf = value => {
   return host.replace(/^www\./, '');
 };
 
-const firstOf = data => (Array.isArray(data) ? data[0] : data);
-const textOf = value => (isHexString(value) ? toUtf8String(value) : value);
-
 // The text a sign-message request signs, read like the signer reads it.
-const MESSAGE_TEXT = {
-  personal_sign: textOf,
-  eth_sign: textOf,
-  solana_signMessage: message => toUtf8String(getBytes(bs58.decode(message))),
-  polkadot_signMessage: data =>
-    unwrapPolkadotBytes(textOf(data?.message ?? data)),
-  tezos_sign: decodeTezosSignMessage,
-  hedera_signMessage: data => data?.message,
-  aptos_signMessage: data => data?.message ?? data,
-  ton_signData: data => firstOf(data)?.text,
-  signMessage: data => firstOf(data)?.message,
-  tron_signMessage: message => message,
-  stellar_signMessage: message => message,
-  xrpl_signMessage: message => message,
-};
-
 const readMessageText = (method, signTypeData) => {
   try {
-    const text = MESSAGE_TEXT[method]?.(signTypeData);
+    if (EVM_MESSAGE_SIGN_METHODS.includes(method)) {
+      return toUtf8String(getPersonalSignBytes(signTypeData));
+    }
+    const text =
+      method === 'ton_signData'
+        ? firstOf(signTypeData)?.text
+        : readSignMessageText(method, signTypeData);
     return typeof text === 'string' ? text : '';
   } catch (e) {
     return '';

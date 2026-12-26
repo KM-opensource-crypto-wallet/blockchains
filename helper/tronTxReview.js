@@ -3,11 +3,22 @@
  * trx.sign rejects a transaction whose raw_data does not match raw_data_hex and
  * txID, so the JSON read here is what gets signed. AccountPermissionUpdate
  * (hands the account to other keys), a contract call given without its data
- * and a transaction of another account are refused; approvals are graded like EVM approvals; contract calls, types
- * and amounts the wallet cannot read are danger.
+ * and a transaction of another account are refused; approvals are graded like
+ * EVM approvals; contract calls, types and amounts the wallet cannot read are
+ * danger. TronWeb ignores fields it does not know, so a field is only shown
+ * when its type really has it: a site could add any other one.
  */
 import bs58 from 'bs58';
 import {getBytes, sha256} from 'ethers';
+import {
+  describeTime,
+  PERMIT2_ENDS_AT_ONCE,
+} from 'dok-wallet-blockchain-networks/helper/describeTime';
+import {memoRow} from 'dok-wallet-blockchain-networks/helper/memoRow';
+import {
+  UNKNOWN_TOKEN_NOTE,
+  UNKNOWN_TOKEN_REASON,
+} from 'dok-wallet-blockchain-networks/helper/tokenReview';
 import {isUnlimitedAmount} from 'dok-wallet-blockchain-networks/helper/unlimitedAmount';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -28,6 +39,105 @@ const RESOURCE_TYPES = [
   'VoteWitnessContract',
   'WithdrawBalanceContract',
 ];
+
+// Types with a fixed price that Tron burns (the network's own settings
+// getAccountUpgradeCost, getAssetIssueFee and getExchangeCreateFee).
+const COSTLY_TYPES = {
+  WitnessCreateContract:
+    'This request makes your account a candidate for Super Representative. Tron burns 9,999 TRX of your balance for it.',
+  AssetIssueContract:
+    'This request creates a new TRC-10 token. Tron burns 1,024 TRX of your balance for it.',
+  ExchangeCreateContract:
+    'This request opens an exchange pair with your tokens. Tron burns 1,024 TRX of your balance for it.',
+};
+// Contract functions besides approve that let someone spend tokens.
+const ADDS_ALLOWANCE = ['39509351', 'd73dd623'];
+const PERMIT2_APPROVE = '87517c45';
+const TRANSFER_FROM = '23b872dd';
+const SET_APPROVAL_FOR_ALL = 'a22cb465';
+const MAX_FIELD_LENGTH = 200;
+
+// The amount field of each staking type (the others have none).
+const RESOURCE_AMOUNTS = {
+  FreezeBalanceContract: 'frozen_balance',
+  FreezeBalanceV2Contract: 'frozen_balance',
+  UnfreezeBalanceV2Contract: 'unfreeze_balance',
+  DelegateResourceContract: 'balance',
+  UnDelegateResourceContract: 'balance',
+};
+const RESOURCE_RECEIVERS = [
+  'FreezeBalanceContract',
+  'UnfreezeBalanceContract',
+  'DelegateResourceContract',
+  'UnDelegateResourceContract',
+];
+// What TronWeb signs of every other type it knows, and how to show it.
+const TOKEN_FIELDS = {exchange_id: 'number', token_id: 'text', quant: 'number'};
+const SIGNED_FIELDS = {
+  ParticipateAssetIssueContract: {
+    to_address: 'address',
+    asset_name: 'text',
+    amount: 'trx',
+  },
+  WitnessCreateContract: {url: 'text'},
+  WitnessUpdateContract: {update_url: 'text'},
+  CreateSmartContract: {
+    name: 'plain',
+    call_value: 'trx',
+    call_token_value: 'number',
+    token_id: 'plain',
+    consume_user_resource_percent: 'number',
+    origin_energy_limit: 'number',
+    bytecode: 'plain',
+    parameter: 'plain',
+  },
+  ClearABIContract: {contract_address: 'address'},
+  UpdateBrokerageContract: {brokerage: 'number'},
+  AssetIssueContract: {
+    name: 'text',
+    abbr: 'text',
+    description: 'text',
+    url: 'text',
+    total_supply: 'number',
+    trx_num: 'number',
+    num: 'number',
+    precision: 'number',
+    start_time: 'number',
+    end_time: 'number',
+    free_asset_net_limit: 'number',
+    public_free_asset_net_limit: 'number',
+    frozen_supply: 'plain',
+  },
+  AccountCreateContract: {account_address: 'address'},
+  AccountUpdateContract: {account_name: 'text'},
+  SetAccountIdContract: {account_id: 'text'},
+  ProposalCreateContract: {parameters: 'plain'},
+  ProposalDeleteContract: {proposal_id: 'number'},
+  ProposalApproveContract: {proposal_id: 'number', is_add_approval: 'plain'},
+  ExchangeCreateContract: {
+    first_token_id: 'text',
+    first_token_balance: 'number',
+    second_token_id: 'text',
+    second_token_balance: 'number',
+  },
+  ExchangeInjectContract: TOKEN_FIELDS,
+  ExchangeWithdrawContract: TOKEN_FIELDS,
+  ExchangeTransactionContract: {...TOKEN_FIELDS, expected: 'number'},
+  UpdateSettingContract: {
+    contract_address: 'address',
+    consume_user_resource_percent: 'number',
+  },
+  UpdateEnergyLimitContract: {
+    contract_address: 'address',
+    origin_energy_limit: 'number',
+  },
+  UpdateAssetContract: {
+    description: 'text',
+    url: 'text',
+    new_limit: 'number',
+    new_public_limit: 'number',
+  },
+};
 
 const contractsOf = tx =>
   Array.isArray(tx?.raw_data?.contract) ? tx.raw_data.contract : null;
@@ -52,6 +162,10 @@ export const getTronOldFreezeReason = tx =>
 // transaction, so only a hand-made request looks like this.
 export const getTronHiddenCallReason = tx => {
   const contracts = contractsOf(tx) || [];
+  // A Tron transaction holds one; TronWeb signs the first and drops the rest.
+  if (contracts.length > 1) {
+    return 'This request lists several actions, but Tron would only sign the first one.';
+  }
   return contracts.some(contract => {
     const value = contract?.parameter?.value;
     return (
@@ -171,16 +285,20 @@ const describeLock = period => {
 // resource, and whom it lends to.
 const resourceRows = (type, value) => {
   const rows = [];
-  const amount =
-    value.frozen_balance ?? value.unfreeze_balance ?? value.balance;
-  if (amount !== undefined && amount !== null) {
-    rows.push({label: 'Amount', value: formatTrx(amountOf(amount))});
+  if (RESOURCE_AMOUNTS[type]) {
+    rows.push({
+      label: 'Amount',
+      value: formatTrx(amountOf(value[RESOURCE_AMOUNTS[type]])),
+    });
     rows.push({
       label: 'Resource',
-      value: String(value.resource || 'BANDWIDTH'),
+      // Any other text is signed as bandwidth.
+      value: ['ENERGY', 'TRON_POWER'].includes(value.resource)
+        ? value.resource
+        : 'BANDWIDTH',
     });
   }
-  if (value.receiver_address) {
+  if (RESOURCE_RECEIVERS.includes(type) && value.receiver_address) {
     rows.push({
       label: 'Receiver',
       value: toTronAddress(value.receiver_address),
@@ -189,16 +307,73 @@ const resourceRows = (type, value) => {
   if (type === 'DelegateResourceContract' && value.lock) {
     rows.push({label: 'Locked for', value: describeLock(value.lock_period)});
   }
-  (Array.isArray(value.votes) ? value.votes : []).forEach(vote =>
-    rows.push({
-      label: 'Votes',
-      value: `${vote?.vote_count} for ${toTronAddress(vote?.vote_address)}`,
-    }),
-  );
+  if (type === 'VoteWitnessContract') {
+    (Array.isArray(value.votes) ? value.votes : []).forEach(vote =>
+      rows.push({
+        label: 'Votes',
+        value: `${amountOf(vote?.vote_count)} for ${toTronAddress(
+          vote?.vote_address,
+        )}`,
+      }),
+    );
+  }
   return rows;
 };
 
-export const reviewTronTransaction = (tx, walletAddress) => {
+const FIELD_READERS = {
+  address: toTronAddress,
+  number: value => amountOf(value).toString(),
+  trx: value => formatTrx(amountOf(value)),
+  // Tron keeps its texts as hex.
+  text: value =>
+    typeof value === 'string' && PLAIN_HEX.test(value)
+      ? memoRow(value).value
+      : String(value),
+  plain: value =>
+    typeof value === 'object' ? JSON.stringify(value) : String(value),
+};
+const clip = text =>
+  text.length > MAX_FIELD_LENGTH ? `${text.slice(0, MAX_FIELD_LENGTH)}…` : text;
+
+// What is signed of a type the wallet does not check.
+const fieldRows = (type, value) => {
+  // A new contract has its fields one level deeper, as TronWeb reads them.
+  const fields = value.new_contract
+    ? {
+        call_token_value: value.call_token_value,
+        token_id: value.token_id,
+        ...value.new_contract,
+      }
+    : value;
+  return Object.entries(SIGNED_FIELDS[type] ?? {})
+    .filter(([name]) => ![undefined, null, ''].includes(fields[name]))
+    .map(([name, kind]) => ({
+      label: name,
+      value: clip(FIELD_READERS[kind](fields[name])),
+    }));
+};
+
+// What the approvals of all kinds say about their amount.
+const raiseAllowance = (spender, amount, raise, isMore) => {
+  if (isUnlimitedAmount(amount)) {
+    raise(
+      'danger',
+      `Gives ${spender} unlimited access to this token. It can move your entire balance at any time.`,
+    );
+  } else if (amount > 0n) {
+    raise(
+      'warn',
+      `Lets ${spender} spend this amount of the token on your behalf${
+        isMore ? ', on top of what it may spend already' : ''
+      }.`,
+    );
+  }
+};
+const describeAllowance = amount =>
+  isUnlimitedAmount(amount) ? 'Unlimited' : amount.toString();
+
+/** `knownTokens`: getKnownTokenContracts of the signing wallet. */
+export const reviewTronTransaction = (tx, walletAddress, knownTokens) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -232,6 +407,11 @@ export const reviewTronTransaction = (tx, walletAddress) => {
   if (hiddenCall) {
     result.blocked = true;
     raise('danger', `${hiddenCall} It cannot be signed.`);
+  }
+  // The memo: a few payments are only booked for the right person with it.
+  const memo = tx?.raw_data?.data;
+  if (memo) {
+    result.rows.push(memoRow(memo));
   }
   // fee_limit caps what a contract call may burn; other types have none.
   const feeLimit = tx?.raw_data?.fee_limit;
@@ -307,16 +487,22 @@ export const reviewTronTransaction = (tx, walletAddress) => {
         return;
       }
       if (type !== 'TriggerSmartContract') {
+        if (COSTLY_TYPES[type]) {
+          raise('danger', COSTLY_TYPES[type]);
+        }
         raise(
           'danger',
           `This Tron transaction type (${type}) is not checked by the wallet.`,
         );
+        result.rows.push(...fieldRows(type, value));
         return;
       }
-      result.rows.push({
-        label: 'Contract',
-        value: toTronAddress(value.contract_address),
-      });
+      const token = toTronAddress(value.contract_address);
+      const isKnownToken = (knownTokens ?? []).includes(token.toLowerCase());
+      // Shown in whole units for a token of the wallet.
+      const assetOf = amount =>
+        isKnownToken ? {asset: {contract: token, amount: String(amount)}} : {};
+      result.rows.push({label: 'Contract', value: token});
       const data = readTronCallData(value.data);
       if (data === null) {
         result.rows.push({
@@ -345,9 +531,13 @@ export const reviewTronTransaction = (tx, walletAddress) => {
       }
       const isTransfer = selector === 'a9059cbb';
       const isApprove = selector === '095ea7b3';
+      const addsAllowance = ADDS_ALLOWANCE.includes(selector);
       const party = addressWord(data, 0);
       const amount = uintWord(data, 1);
-      if ((isTransfer || isApprove) && (party === null || amount === null)) {
+      if (
+        (isTransfer || isApprove || addsAllowance) &&
+        (party === null || amount === null)
+      ) {
         // Too short to hold the address and the amount: never shown as 0.
         result.rows.push({
           label: isTransfer ? 'Transfer' : 'Approval',
@@ -360,28 +550,32 @@ export const reviewTronTransaction = (tx, walletAddress) => {
       } else if (isTransfer) {
         result.rows.push(
           {label: 'To', value: party},
-          {label: 'Amount', value: amount.toString()},
+          {label: 'Amount', value: amount.toString(), ...assetOf(amount)},
         );
+        if (!isKnownToken) {
+          raise('warn', UNKNOWN_TOKEN_REASON);
+        }
+      } else if (addsAllowance) {
+        result.rows.push(
+          {label: 'Spender', value: party},
+          {
+            label: 'Added amount',
+            value: describeAllowance(amount),
+            ...(isUnlimitedAmount(amount) ? {} : assetOf(amount)),
+          },
+        );
+        raiseAllowance(party, amount, raise, true);
+        if (!isKnownToken) {
+          raise('warn', UNKNOWN_TOKEN_NOTE);
+        }
       } else if (isApprove) {
         const spender = party;
         result.rows.push(
           {label: 'Spender', value: spender},
-          {
-            label: 'Amount',
-            value: isUnlimitedAmount(amount) ? 'Unlimited' : amount.toString(),
-          },
+          {label: 'Amount', value: describeAllowance(amount)},
         );
-        if (isUnlimitedAmount(amount)) {
-          raise(
-            'danger',
-            `Gives ${spender} unlimited access to this token. It can move your entire balance at any time.`,
-          );
-        } else if (amount > 0n) {
-          raise(
-            'warn',
-            `Lets ${spender} spend this amount of the token on your behalf.`,
-          );
-        } else {
+        raiseAllowance(spender, amount, raise);
+        if (amount === 0n) {
           // The same call on an NFT contract gives access to NFT number 0.
           raise(
             'warn',
@@ -390,6 +584,45 @@ export const reviewTronTransaction = (tx, walletAddress) => {
         }
       } else {
         result.rows.push({label: 'Function selector', value: `0x${selector}`});
+        const [spender, allowed, expires] = [
+          addressWord(data, 1),
+          uintWord(data, 2),
+          uintWord(data, 3),
+        ];
+        if (
+          selector === PERMIT2_APPROVE &&
+          party &&
+          spender &&
+          allowed !== null &&
+          expires !== null
+        ) {
+          // The form of a Permit2 approval. No Permit2 address of Tron is
+          // known to the wallet, so the contract stays unchecked (below).
+          result.rows.push(
+            {label: 'Token', value: party},
+            {label: 'Spender', value: spender},
+            {label: 'Amount', value: describeAllowance(allowed)},
+            {
+              label: 'Valid until',
+              value: describeTime(expires, PERMIT2_ENDS_AT_ONCE),
+            },
+          );
+          raiseAllowance(spender, allowed, raise);
+        } else if (selector === TRANSFER_FROM && party && spender) {
+          result.rows.push(
+            {label: 'From', value: party},
+            {label: 'To', value: spender},
+            ...(allowed === null
+              ? []
+              : [{label: 'Amount / Token ID', value: allowed.toString()}]),
+          );
+        } else if (selector === SET_APPROVAL_FOR_ALL && party && amount) {
+          result.rows.push({label: 'Operator', value: party});
+          raise(
+            'danger',
+            `Gives ${party} control over every token you own in this collection.`,
+          );
+        }
         raise(
           'danger',
           'This transaction calls a contract function the wallet cannot check. Only continue if you trust this site.',

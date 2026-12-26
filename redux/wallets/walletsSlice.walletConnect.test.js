@@ -1012,7 +1012,10 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
   const owner = {
     clientId: 'client2',
     phrase: 'y',
-    coins: [bitcoinCoin('own0', [entry('own1', '5')])],
+    coins: [
+      bitcoinCoin('own0', [entry('own1', '5')]),
+      {_id: 'dot', chain_name: 'polkadot', type: 'coin', address: 'dot0'},
+    ],
     walletData: {session1: []},
   };
   const btcExecutor = {
@@ -1104,6 +1107,18 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
     };
     await expect(titleOf(true)).resolves.toBe('Sending transaction');
     await expect(titleOf(false)).resolves.toBe('Signing request');
+  });
+
+  it('says "Signing" for a Polkadot payload, which the site sends itself', async () => {
+    showToast.mockClear();
+    const chainId = 'polkadot:91b171bb158e2d3848fa23a9f1c25182';
+    await approve(
+      'polkadot_signTransaction',
+      {transactionPayload: {}},
+      {chainId},
+      {chainId, chain_name: 'polkadot', walletAddress: 'dot0'},
+    );
+    expect(showToast.mock.calls[0][0].title).toBe('Signing request');
   });
 
   it('passes no Bitcoin account on other chains', async () => {

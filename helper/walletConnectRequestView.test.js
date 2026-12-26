@@ -139,6 +139,29 @@ const typedView = signTypeData =>
 const find = (rows, label) => rows.find(row => row.label === label);
 const labels = rows => rows.map(row => row.label);
 
+describe('a text of the site with line breaks', () => {
+  it('stays one row', () => {
+    const view = buildWalletConnectRequestView({
+      ...base,
+      method: 'tron_signTransaction',
+      signTypeData: {},
+      requestReview: {
+        level: 'none',
+        reasons: [],
+        blocked: false,
+        rows: [
+          {label: 'Memo', value: 'order 5\n\nAmount\r\n0 TRX'},
+          {label: 'Tag', value: '12\u200b34'},
+        ],
+      },
+    });
+    expect(find(view.details.first, 'Tag').value).toBe('12[U+200B]34');
+    expect(find(view.details.first, 'Memo').value).toBe(
+      'order 5 ⏎  ⏎ Amount ⏎ 0 TRX',
+    );
+  });
+});
+
 describe('title', () => {
   it.each([
     [
@@ -270,6 +293,36 @@ describe('details', () => {
     expect(find(first, 'Network')).toMatchObject({value: 'BNB Smart Chain'});
     expect(labels(view.details.more)).toEqual(['Method']);
     expect(view.warning.level).toBe('danger');
+  });
+
+  it('shows a Permit2 approval and an allowance increase in the token itself', () => {
+    const more = new ethers.Interface([
+      'function increaseAllowance(address,uint256)',
+      'function approve(address,address,uint160,uint48)',
+    ]);
+    const permit2 = txView({
+      to: PERMIT2,
+      data: more.encodeFunctionData('approve', [
+        USDT,
+        SPENDER,
+        25n * 10n ** 17n,
+        1893456000,
+      ]),
+    });
+    expect(permit2.title).toBe('Approve');
+    expect(find(permit2.details.first, 'Spender').copy).toBe(SPENDER);
+    expect(find(permit2.details.first, 'Token')).toMatchObject({
+      value: 'USDT',
+      verified: true,
+    });
+    expect(find(permit2.details.first, 'Amount').value).toBe('2.5 USDT');
+    expect(find(permit2.details.first, 'Valid until').value).toMatch(/^2030/);
+    const added = txView({
+      to: USDT,
+      data: more.encodeFunctionData('increaseAllowance', [SPENDER, 10n ** 18n]),
+    });
+    expect(find(added.details.first, 'Added amount').value).toBe('1 USDT');
+    expect(labels(added.details.more)).not.toContain('Spender');
   });
 
   it('formats an ERC-20 approval amount with the token decimals', () => {

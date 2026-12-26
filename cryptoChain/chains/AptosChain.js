@@ -143,10 +143,15 @@ export const AptosChain = () => {
           options,
         });
   };
-  // WalletConnect: a function id the review screen could not read, or one
-  // that hands the account to another key, is never signed.
-  const assertSignable = payload => {
-    const reason = getAptosRefusalReason(payload);
+  // WalletConnect: a function id the review screen could not read, one that
+  // hands the account to others, or a request for another account is never
+  // signed.
+  const assertSignable = (method, data, account) => {
+    const reason = getAptosRefusalReason(
+      method,
+      data,
+      account.accountAddress.toString(),
+    );
     if (reason) {
       throw new Error(`${reason} It was not signed.`);
     }
@@ -299,10 +304,10 @@ export const AptosChain = () => {
     // refuses to sign and without a good test run.
     // No keys: the node skips the check of the sender's key.
     estimateWalletConnectFee: async ({method, signTypeData, account}) => {
-      const payload = getAptosTxPayload(method, signTypeData);
-      if (getAptosRefusalReason(payload)) {
+      if (getAptosRefusalReason(method, signTypeData, account)) {
         return null;
       }
+      const payload = getAptosTxPayload(method, signTypeData);
       const {transaction, testRun} = await buildTransactionFromPayload({
         account: {accountAddress: account},
         payload,
@@ -319,8 +324,12 @@ export const AptosChain = () => {
           'aptos_signTransaction',
           payload?.transactionData,
         );
-        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
+        assertSignable(
+          'aptos_signTransaction',
+          payload?.transactionData,
+          account,
+        );
         const {transaction} = await buildTransactionFromPayload({
           account,
           payload: txPayload,
@@ -347,8 +356,8 @@ export const AptosChain = () => {
           'aptos_signAndSubmitTransaction',
           signTypeData,
         );
-        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
+        assertSignable('aptos_signAndSubmitTransaction', signTypeData, account);
         const {transaction} = await buildTransactionFromPayload({
           account,
           payload: txPayload,

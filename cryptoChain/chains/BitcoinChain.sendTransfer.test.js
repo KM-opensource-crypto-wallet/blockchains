@@ -485,6 +485,14 @@ describe('getAccountAddresses and signMessage with the wallet’s other addresse
     expect(call('signMessage', {message: 'hi'}).address).toBe(walletAddress);
   });
 
+  it('refuses a message that is not text', () => {
+    for (const message of [[72, 105], {text: 'hi'}, 7]) {
+      expect(() => call('signMessage', {message})).toThrow(
+        /message must be text/,
+      );
+    }
+  });
+
   it('refuses to sign for an address that is not the wallet’s', () => {
     expect(() =>
       call('signMessage', {message: 'hi', address: recipient}),

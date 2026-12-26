@@ -2476,8 +2476,11 @@ export const TronChain = () => {
     signMessage: async ({signTypeData, privateKey}) =>
       retryFunc(async tronWeb => {
         try {
-          const payload = signTypeData;
-          const signature = tronWeb.trx.signMessageV2(payload, privateKey);
+          // A list of bytes would be signed too, but never shown as text.
+          if (typeof signTypeData !== 'string') {
+            throw new Error('Invalid tron_signMessage: message must be text');
+          }
+          const signature = tronWeb.trx.signMessageV2(signTypeData, privateKey);
           return {signature};
         } catch (e) {
           console.error('Error in sign tron message', e);

@@ -11,10 +11,13 @@
  *    throwing so the modal can always render something and refuse approval.
  */
 import {ethers} from 'ethers';
+import {describeTime, PERMIT2_ENDS_AT_ONCE} from './describeTime';
+import {UNKNOWN_TOKEN_NOTE} from './tokenReview';
 import {isUnlimitedAmount} from './unlimitedAmount';
 import {
   decodeBatchExecuteCalls,
   decodeEvmCalldata,
+  PERMIT2_STANDARD,
   UNDECODABLE_CALLDATA_WARNING,
 } from './evmCalldata';
 
@@ -310,10 +313,44 @@ const describeArg = value => {
     : text;
 };
 
+// The one address of Permit2, the contract that spends tokens for others.
+const PERMIT2_ADDRESS = '0x000000000022d473030f116ddee9f6b43ac78ba3';
+const MORE_ALLOWANCE_METHODS = ['increaseAllowance', 'increaseApproval'];
+// A call that lets someone spend tokens and is not a plain approve:
+// {token, spender, amount, isMore (added to what is allowed already),
+// expires}, or null. A contract at another address than Permit2 can do
+// anything with a call of the same form.
+const readAllowanceGrant = (tx, decoded) => {
+  const args = decoded.args || {};
+  if (MORE_ALLOWANCE_METHODS.includes(decoded.method)) {
+    return {
+      token: tx.to,
+      spender: String(arg(args, 'spender', '_spender')),
+      amount: String(arg(args, 'addedValue', '_addedValue')),
+      isMore: true,
+    };
+  }
+  if (
+    decoded.standard === PERMIT2_STANDARD &&
+    String(tx.to).toLowerCase() === PERMIT2_ADDRESS
+  ) {
+    return {
+      token: args.token,
+      spender: args.spender,
+      amount: args.amount,
+      isMore: false,
+      expires: describeTime(args.expiration, PERMIT2_ENDS_AT_ONCE),
+    };
+  }
+  return null;
+};
+
 /**
  * `knownTokens`: getKnownTokenContracts of the signing wallet; a contract not
  * in it may be an NFT collection.
- * @returns {{level:'none'|'warn'|'danger', kind:string, reasons:string[], rows:{label:string,value:string}[]}}
+ * `grant` (readAllowanceGrant) comes with the kinds 'approve' and 'revoke'
+ * when the call is not a plain approve.
+ * @returns {{level:'none'|'warn'|'danger', kind:string, reasons:string[], rows:{label:string,value:string}[], grant?:object}}
  */
 export const classifyEvmTxRisk = ({tx, decoded, knownTokens}) => {
   const result = {level: 'none', kind: 'contractCall', reasons: [], rows: []};
@@ -328,6 +365,10 @@ export const classifyEvmTxRisk = ({tx, decoded, knownTokens}) => {
   const args = decoded?.args || {};
   const isKnownToken =
     tx?.to != null && (knownTokens || []).includes(String(tx.to).toLowerCase());
+  const grant =
+    tx?.to != null && decoded?.kind === 'decoded'
+      ? readAllowanceGrant(tx, decoded)
+      : null;
 
   if (tx?.to == null) {
     result.kind = 'contractCreation';
@@ -340,7 +381,45 @@ export const classifyEvmTxRisk = ({tx, decoded, knownTokens}) => {
     if (decoded.selector) {
       result.rows.push({label: 'Selector', value: decoded.selector});
     }
-  } else if (decoded.method === 'approve') {
+  } else if (grant) {
+    const {spender, token, isMore, expires} = grant;
+    const amount = BigInt(grant.amount);
+    result.grant = grant;
+    // Adding nothing takes nothing away.
+    result.kind = amount === 0n && !isMore ? 'revoke' : 'approve';
+    result.rows.push(
+      {label: 'Spender', value: spender},
+      {label: 'Token', value: token},
+      {
+        label: isMore ? 'Added amount' : 'Amount',
+        value: describeAllowance(amount),
+      },
+      ...(expires ? [{label: 'Valid until', value: expires}] : []),
+    );
+    if (isUnlimitedAmount(amount)) {
+      raise(
+        'danger',
+        `Gives ${spender} unlimited access to this token. It can move your entire balance at any time.`,
+      );
+    } else if (amount > 0n) {
+      raise(
+        'warn',
+        isMore
+          ? `Lets ${spender} spend this amount of the token on your behalf, on top of what it may spend already.`
+          : `Lets ${spender} spend this amount of the token on your behalf.`,
+      );
+    }
+    if (
+      result.kind === 'approve' &&
+      !isUnlimitedAmount(amount) &&
+      !(knownTokens || []).includes(String(token).toLowerCase())
+    ) {
+      raise('warn', UNKNOWN_TOKEN_NOTE);
+    }
+  } else if (
+    decoded.method === 'approve' &&
+    decoded.standard !== PERMIT2_STANDARD
+  ) {
     // ERC-20 and ERC-721 share this selector; the decoder labels it ERC-20.
     const spender = arg(args, '_spender', 'to');
     const amount = BigInt(arg(args, '_value', 'tokenId') ?? 0);

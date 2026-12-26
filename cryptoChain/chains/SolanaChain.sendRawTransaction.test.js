@@ -703,12 +703,12 @@ describe('SolanaChain swap checks', () => {
     });
     it.each([
       [
-        'hands a stake account to another address',
+        'lets another address stake from a stake account',
         StakeProgram.authorize({
           stakePubkey: stakeAccount,
           authorizedPubkey: wallet.publicKey,
           newAuthorizedPubkey: recipient,
-          stakeAuthorizationType: StakeAuthorizationLayout.Withdrawer,
+          stakeAuthorizationType: StakeAuthorizationLayout.Staker,
         }).instructions,
         /the Stake program/,
       ],
@@ -753,6 +753,25 @@ describe('SolanaChain swap checks', () => {
         new RegExp(
           `The swap was stopped: it has an instruction for ${program.source}`,
         ),
+      );
+    });
+
+    it('refuses a swap that hands a stake account to another address', async () => {
+      await expect(
+        SolanaChain().getEstimateSwapFee({
+          swapData: providerTx(
+            StakeProgram.authorize({
+              stakePubkey: stakeAccount,
+              authorizedPubkey: wallet.publicKey,
+              newAuthorizedPubkey: recipient,
+              stakeAuthorizationType: StakeAuthorizationLayout.Withdrawer,
+            }).instructions,
+          ),
+          fromAddress: wallet.publicKey.toBase58(),
+          amount: '1',
+        }),
+      ).rejects.toThrow(
+        /The swap was stopped: this request lets another address withdraw/,
       );
     });
   });

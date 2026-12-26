@@ -119,6 +119,119 @@ describe('Polkadot WalletConnect payload', () => {
   });
   afterAll(() => console.error.mockRestore());
 
+  // A call of the real chain, by the codec.
+  const callOf = (section, method, ...args) => {
+    const pallet = registry.metadata.pallets.find(
+      ({name}) => name.toString().toLowerCase() === section,
+    );
+    const variant = registry.lookup
+      .getSiType(pallet.calls.unwrap().type)
+      .def.asVariant.variants.find(({name}) => name.toString() === method);
+    return registry.createType('Call', {
+      callIndex: new Uint8Array([
+        pallet.index.toNumber(),
+        variant.index.toNumber(),
+      ]),
+      args,
+    });
+  };
+
+  it('lists the calls inside a batch and signs it', async () => {
+    const method = callOf('utility', 'batch_all', [
+      registry.createType('Call', METHOD),
+      callOf('system', 'remark', '0x6869'),
+    ]).toHex();
+    const review = await reviewOf({method});
+    expect(review.rows).toEqual(
+      expect.arrayContaining([
+        {label: 'Call', value: 'utility.batchAll'},
+        {label: 'calls', value: '2 (see below)'},
+        {
+          label: 'Call 1: Sends',
+          value: `0.0001 DOT to ${RECEIVER_ADDRESS}`,
+        },
+        {label: 'Call 2: Call', value: 'system.remark'},
+        {label: 'Call 2: remark', value: '0x6869'},
+      ]),
+    );
+    expect(review.blocked).toBe(false);
+    await expect(sign({method})).resolves.toHaveProperty('signature');
+  });
+
+  it('refuses a call that gives another account rights, also inside others', async () => {
+    const addProxy = callOf(
+      'proxy',
+      'add_proxy',
+      {Id: RECEIVER_ADDRESS},
+      'Any',
+      0,
+    );
+    for (const call of [
+      addProxy,
+      callOf('utility', 'batch', [addProxy]),
+      callOf('proxy', 'proxy', {Id: signer.address}, null, addProxy),
+      callOf('multisig', 'as_multi_threshold_1', [RECEIVER_ADDRESS], addProxy),
+    ]) {
+      const method = call.toHex();
+      const review = await reviewOf({method});
+      expect(review.blocked).toBe(true);
+      expect(review.reasons.join(' ')).toMatch(
+        /rights over (your|the) Polkadot/,
+      );
+      expect(review.rows.map(item => item.value)).toContain(RECEIVER_ADDRESS);
+      await expect(sign({method})).rejects.toThrow(
+        /rights over (your|the) Polkadot/,
+      );
+      await expect(
+        PolkadotChain().estimateWalletConnectFee({
+          signTypeData: {transactionPayload: payloadOf({method})},
+          account: signer.address,
+        }),
+      ).resolves.toBeNull();
+    }
+  });
+
+  it('finds a call that gives rights inside a cross-chain program', async () => {
+    const encoded = callOf(
+      'proxy',
+      'add_proxy',
+      {Id: RECEIVER_ADDRESS},
+      'Any',
+      0,
+    ).toHex();
+    const weight = {refTime: 1000000000, proofSize: 100000};
+    const transact = {
+      Transact: {
+        originKind: 'SovereignAccount',
+        requireWeightAtMost: weight,
+        call: {encoded},
+      },
+    };
+    const execute = program =>
+      callOf('xcmpallet', 'execute', {V3: program}, weight).toHex();
+    for (const method of [
+      execute([transact]),
+      execute(['ClearError', {SetAppendix: [transact]}]),
+    ]) {
+      const review = await reviewOf({method});
+      expect(review.blocked).toBe(true);
+      expect(review.reasons.join(' ')).toMatch(/rights over your Polkadot/);
+      await expect(sign({method})).rejects.toThrow(/rights over your Polkadot/);
+    }
+    // Any other program stays what it was: not checked, and signed.
+    const method = execute(['ClearError']);
+    const other = await reviewOf({method});
+    expect(other.blocked).toBe(false);
+    expect(other.level).toBe('danger');
+    await expect(sign({method})).resolves.toHaveProperty('signature');
+  });
+
+  it('pays the fee in DOT when the site names no other token', async () => {
+    const review = await reviewOf({assetId: '0x'});
+    expect(review.rows.map(item => item.label)).not.toContain('Fee paid in');
+    expect(review.level).toBe('none');
+  });
+
   it('signs the call the review shows', async () => {
     const review = await reviewOf({});
     expect(review.level).toBe('none');

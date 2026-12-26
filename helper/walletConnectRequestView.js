@@ -37,6 +37,7 @@
  * request's review and is never a simulation.
  */
 import BigNumber from 'bignumber.js';
+import {markHiddenCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
   readTronAmount,
@@ -146,7 +147,7 @@ const ADDRESS_SHAPE = {
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const NFT_TYPES = ['erc721', 'erc1155', 'trc721', 'trc1155'];
 // Always shown in full, also when the text happens to look like an address.
-const MEMO_LABELS = /^Memo/;
+const MEMO_LABELS = /(^|: |\d )(Memo|Comment)/;
 const DATE_LABELS = /valid until|expires|order period/i;
 const TRC20_TRANSFER = 'a9059cbb';
 
@@ -721,7 +722,19 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
   const consumed = new Set();
   let balanceOf = null;
   const kind = risk?.kind;
-  if (
+  if (risk?.grant) {
+    const {token, spender, amount, isMore, expires} = risk.grant;
+    const info = chain.tokenInfo(token);
+    const label = isMore ? 'Added amount' : 'Amount';
+    rows.push(addressRow('spender', 'Spender', spender));
+    rows.push(tokenRow(token, chain));
+    rows.push({...tokenAmountRow(amount, info), label});
+    if (expires) {
+      rows.push(genericRow({label: 'Valid until', value: expires}, 0, chain));
+    }
+    consumed.add('Spender').add('Token').add(label).add('Valid until');
+    balanceOf = info;
+  } else if (
     (kind === 'approve' || kind === 'revoke') &&
     decoded?.method === 'approve'
   ) {
@@ -915,7 +928,8 @@ const reviewRowsDetails = (input, chain) => {
       return genericRow(row, index, chain);
     }
     const shown = {
-      ...amountRow(row.asset.amount, asset),
+      // Always the exact number: a review names no asset for "Unlimited".
+      ...amountRow(row.asset.amount, asset, true),
       key: `row-${index}`,
       label: row.label,
     };
@@ -1551,6 +1565,23 @@ const rawOf = ({evmReview, batchReview, signTypeData, transactionData}) => {
   return safeJson(transactionData?.params ?? null);
 };
 
+// A row is one line. A line break in a text of the site stays visible as a
+// mark: on the phone the lines after it would look like rows of the wallet.
+// So do characters nobody can see.
+const markLineBreaks = value =>
+  typeof value === 'string'
+    ? markHiddenCharacters(value.replace(/\r\n|[\r\n\u2028\u2029]/g, ' ⏎ '))
+    : value;
+const onOneLine = ({first, more, ...rest}) => {
+  const clean = rows =>
+    rows?.map(row => ({
+      ...row,
+      label: markLineBreaks(row.label),
+      value: markLineBreaks(row.value),
+    }));
+  return {...rest, first: clean(first), more: clean(more)};
+};
+
 export const buildWalletConnectRequestView = input => {
   const chain = createChainContext(input);
   const {method, evmReview, batchReview, nativeCoin, signerName} = input;
@@ -1632,8 +1663,8 @@ export const buildWalletConnectRequestView = input => {
   return {
     title: titleOf(input),
     assets,
-    details,
-    calls,
+    details: onOneLine(details),
+    calls: calls.map(entry => ({...entry, details: onOneLine(entry.details)})),
     warning: buildWarning(input, assets),
     needsAcknowledgement: !!input.gate?.needsAcknowledgement,
     blocked: !!input.gate?.blocked,

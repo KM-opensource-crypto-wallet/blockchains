@@ -419,7 +419,10 @@ describe('TronChain', () => {
             },
           },
         };
-        for (const contracts of [[other], [contract, other]]) {
+        for (const [contracts, reason] of [
+          [[other], /another Tron account/],
+          [[contract, other], /only sign the first one/],
+        ]) {
           const error = await instance[method]({
             payload: {
               transactionData: {...transfer, raw_data: {contract: contracts}},
@@ -429,9 +432,7 @@ describe('TronChain', () => {
             () => null,
             e => e,
           );
-          expect(String(error?.message ?? error)).toMatch(
-            /another Tron account/,
-          );
+          expect(String(error?.message ?? error)).toMatch(reason);
         }
         expect(tronWeb.trx.sign).not.toHaveBeenCalled();
       },

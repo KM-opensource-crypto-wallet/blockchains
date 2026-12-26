@@ -2009,15 +2009,17 @@ export const walletConnect = createAsyncThunk(
           ?.broadcast;
       const isSigningOnly =
         !isBroadcastPsbt &&
-        [
-          'signMessage',
-          'signRawTransaction',
-          'personalSign',
-          'signTypedData',
-          'signAllTransactions',
-          'signPsbt',
-          'getAccounts',
-        ].includes(wcMethod);
+        // Named "send" in the methods list, but the site sends it.
+        (method === 'polkadot_signTransaction' ||
+          [
+            'signMessage',
+            'signRawTransaction',
+            'personalSign',
+            'signTypedData',
+            'signAllTransactions',
+            'signPsbt',
+            'getAccounts',
+          ].includes(wcMethod));
 
       toastId = showToast({
         type: 'progressToast',

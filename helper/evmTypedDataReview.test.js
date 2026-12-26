@@ -803,11 +803,28 @@ describe('reviewEvmTypedData', () => {
 
     it('says how many orders are left out', () => {
       const review = bulk(
-        Array.from({length: 13}, (_, number) => orderOf(number)),
+        Array.from({length: 53}, (_, number) => orderOf(number)),
         'OrderComponents[]',
       );
-      expect(row(review, 'Order 10: You give')).toBe(`NFT ${TOKEN} #9`);
+      expect(row(review, 'Order 50: You give')).toBe(`NFT ${TOKEN} #49`);
       expect(row(review, 'More orders')).toBe('3 more, see the raw data');
+      expect(review.reasons.join(' ')).toMatch(/signs 53 orders, and only 50/);
+    });
+
+    it('checks also the orders it has no place for', () => {
+      const review = bulk(
+        Array.from({length: 53}, (_, number) =>
+          orderOf(number, number === 52 ? SPENDER : undefined),
+        ),
+        'OrderComponents[]',
+      );
+      // The order that pays nothing to this wallet comes first.
+      expect(review.rows[1].label).toMatch(/^Order 53: /);
+      expect(row(review, 'Order 53: Paid to you')).toBe('Nothing');
+      expect(row(review, 'Order 50: You give')).toBeUndefined();
+      expect(review.reasons.join(' ')).toMatch(
+        /Nothing is paid to this wallet/,
+      );
     });
 
     it('shows the plain fields when the tree holds something else', () => {

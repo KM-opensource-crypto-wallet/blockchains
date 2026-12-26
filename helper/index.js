@@ -11,7 +11,6 @@ import {
   BATCH_TRANSACTION_CONTRACT_ADDRESS,
 } from 'dok-wallet-blockchain-networks/config/config';
 
-import bs58 from 'bs58';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {rpcSessionAdapter} from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
 import {
@@ -1135,16 +1134,6 @@ export function isEqualArray(arr1, arr2) {
     frequencyMap[item]--;
   }
   return Object.values(frequencyMap).every(count => count === 0);
-}
-
-export function decodeSolMessage(msg) {
-  try {
-    const buffer = bs58.decode(msg);
-    // eslint-disable-next-line no-undef
-    return Buffer.from(buffer).toString();
-  } catch (e) {
-    return msg;
-  }
 }
 
 export function safelyJsonParse(data) {

@@ -388,6 +388,9 @@ export const BitcoinChain = () => {
       try {
         const data = firstOf(signTypeData);
         const message = data?.message ?? data;
+        if (typeof message !== 'string') {
+          throw new Error('Invalid signMessage: message must be text');
+        }
         const account = openBitcoinAccount({
           privateKey,
           chain_name,

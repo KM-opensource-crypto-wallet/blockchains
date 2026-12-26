@@ -106,7 +106,13 @@ const fakeApi = ({free = '5000000000', overrides = {}} = {}) => {
       setSignedExtensions: jest.fn(),
       createType: jest.fn((type, value) =>
         type === 'Hash' || type === 'Call'
-          ? {toHex: () => value}
+          ? {
+              toHex: () => value,
+              section: 'system',
+              method: 'remark',
+              args: [],
+              meta: {args: []},
+            }
           : {sign: () => ({signature: '0xsig'})},
       ),
     },

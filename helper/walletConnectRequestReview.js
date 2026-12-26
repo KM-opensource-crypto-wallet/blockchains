@@ -63,10 +63,10 @@ const REVIEWERS = {
     reviewBitcoinAddressRequest(bitcoinAddressesOf(request)),
   signMessage: request =>
     reviewBitcoinSignMessage(request.signTypeData, bitcoinAddressesOf(request)),
-  tron_signTransaction: ({signTypeData, walletAddress}) =>
-    reviewTronTransaction(signTypeData, walletAddress),
-  tron_sendTransaction: ({signTypeData, walletAddress}) =>
-    reviewTronTransaction(signTypeData, walletAddress),
+  tron_signTransaction: ({signTypeData, walletAddress, knownTokens}) =>
+    reviewTronTransaction(signTypeData, walletAddress, knownTokens),
+  tron_sendTransaction: ({signTypeData, walletAddress, knownTokens}) =>
+    reviewTronTransaction(signTypeData, walletAddress, knownTokens),
   solana_signTransaction: ({signTypeData, walletAddress}) =>
     reviewSolanaRequest(signTypeData, walletAddress, 'solana_signTransaction'),
   solana_signAndSendTransaction: ({signTypeData, walletAddress}) =>
@@ -93,14 +93,18 @@ const REVIEWERS = {
     reviewHederaRequest(method, signTypeData, decoded),
   hedera_signAndExecuteQuery: ({method, signTypeData}) =>
     reviewHederaRequest(method, signTypeData),
-  ton_sendMessage: ({signTypeData}) => reviewTonTransaction(signTypeData),
+  ton_sendMessage: ({signTypeData, walletAddress, decoded, knownTokens}) =>
+    reviewTonTransaction(signTypeData, {
+      walletAddress,
+      tokens: decoded?.tokens,
+      knownTokens,
+    }),
   ton_signData: ({signTypeData, verifyContext, peerUrl}) =>
     reviewTonSignData(signTypeData, {verifyContext, peerUrl}),
-  tezos_send: ({signTypeData}) => reviewTezosSend(signTypeData),
-  aptos_signTransaction: ({method, signTypeData}) =>
-    reviewAptosTransaction(method, signTypeData),
-  aptos_signAndSubmitTransaction: ({method, signTypeData}) =>
-    reviewAptosTransaction(method, signTypeData),
+  tezos_send: ({signTypeData, walletAddress}) =>
+    reviewTezosSend(signTypeData, walletAddress),
+  aptos_signTransaction: reviewAptosTransaction,
+  aptos_signAndSubmitTransaction: reviewAptosTransaction,
   polkadot_signTransaction: ({signTypeData, decoded}) =>
     reviewPolkadotTransaction(signTypeData, decoded),
 };

@@ -359,6 +359,27 @@ export const TonChain = () => {
         return false;
       }
     },
+    // Which token each of the token accounts holds: {[account]: token}. An
+    // account can claim any token, so it counts only when the token itself
+    // names it as the account of its owner; the others are left out.
+    readTokensOfAccounts: async ({accounts}) => {
+      const tokens = {};
+      await Promise.all(
+        accounts.map(async account => {
+          try {
+            const address = Address.parse(account);
+            const {owner, token} = await readJettonWallet(tonClient(), address);
+            const own = await getOwnJettonWallet(tonClient(), token, owner);
+            if (own.address.equals(address)) {
+              tokens[account] = token.toString();
+            }
+          } catch (e) {
+            console.warn('token of a TON account not available', e?.message);
+          }
+        }),
+      );
+      return tokens;
+    },
     isValidPrivateKey: async ({privateKey}) => {
       try {
         // eslint-disable-next-line no-undef

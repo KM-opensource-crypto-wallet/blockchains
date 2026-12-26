@@ -327,6 +327,82 @@ describe('getEvmTxMaxFeeWei', () => {
   });
 });
 
+describe('allowances that are not a plain approve', () => {
+  const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
+  const more = new ethers.Interface([
+    'function increaseAllowance(address,uint256)',
+    'function increaseApproval(address,uint256)',
+    'function approve(address,address,uint160,uint48)',
+  ]);
+  const rowOf = (risk, label) =>
+    risk.rows.find(row => row.label === label)?.value;
+  const permit2 = (amount, expires, to = PERMIT2) =>
+    classify(
+      baseParams({
+        to,
+        data: more.encodeFunctionData('approve', [
+          TO,
+          SPENDER,
+          amount,
+          expires,
+        ]),
+      }),
+      KNOWN,
+    );
+
+  it.each(['increaseAllowance', 'increaseApproval'])(
+    'shows who may spend how much more: %s',
+    name => {
+      const call = (amount, options) =>
+        classify(
+          baseParams({data: more.encodeFunctionData(name, [SPENDER, amount])}),
+          options,
+        );
+      const some = call(5000000n, KNOWN);
+      expect(some.kind).toBe('approve');
+      expect(some.level).toBe('warn');
+      expect(rowOf(some, 'Spender')).toBe(SPENDER);
+      expect(rowOf(some, 'Added amount')).toBe('5000000');
+      expect(some.reasons.join(' ')).toMatch(/on top of what it may spend/);
+      expect(some.reasons.join(' ')).not.toMatch(/does not know this token/);
+      expect(call(5000000n).reasons.join(' ')).toMatch(
+        /does not know this token/,
+      );
+      // Adding nothing removes nothing.
+      const none = call(0n);
+      expect(none.kind).toBe('approve');
+      expect(none.level).toBe('warn');
+      expect(none.reasons.join(' ')).toMatch(/does not know this token/);
+      const all = call(ethers.MaxUint256, KNOWN);
+      expect(all.level).toBe('danger');
+      expect(rowOf(all, 'Added amount')).toBe('Unlimited');
+    },
+  );
+
+  it('shows the token, the spender, the amount and the end of a Permit2 approval', () => {
+    const some = permit2(7000000n, 1893456000);
+    expect(some.kind).toBe('approve');
+    expect(some.level).toBe('warn');
+    expect(some.grant.token).toBe(TO);
+    expect(rowOf(some, 'Spender')).toBe(SPENDER);
+    expect(rowOf(some, 'Amount')).toBe('7000000');
+    expect(rowOf(some, 'Valid until')).toBe('2030-01-01 00:00 UTC');
+    expect(permit2(2n ** 160n - 1n, 0).level).toBe('danger');
+    expect(rowOf(permit2(1n, 0), 'Valid until')).toMatch(/same block/);
+    const end = permit2(0n, 0);
+    expect(end.kind).toBe('revoke');
+    expect(end.level).toBe('none');
+  });
+
+  it('does not trust the same call on another contract', () => {
+    const fake = permit2(1n, 0, SPENDER);
+    expect(fake.level).toBe('danger');
+    expect(fake.grant).toBeUndefined();
+    expect(fake.kind).toBe('contractCall');
+    expect(rowOf(fake, 'Function')).toBe('approve');
+  });
+});
+
 describe('classifyEvmTxRisk', () => {
   it('treats a plain native transfer as safe with no rows', () => {
     const risk = classify(baseParams({value: '0x1'}));

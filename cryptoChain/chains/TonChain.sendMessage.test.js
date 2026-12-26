@@ -762,6 +762,50 @@ describe('TonChain jetton wallet check', () => {
   });
 });
 
+// The review names the token a site's request sends only when the token itself
+// says that the account it goes through is its own.
+describe('TonChain readTokensOfAccounts', () => {
+  const account = JETTON_WALLET.toString();
+  const read = async ({data, named}) => {
+    jest
+      .spyOn(TonClient.prototype, 'runMethod')
+      .mockImplementation(async () => {
+        if (data instanceof Error) {
+          throw data;
+        }
+        return walletData(data);
+      });
+    const getWalletAddress = jest.fn(async () => named);
+    jest.spyOn(TonClient.prototype, 'open').mockReturnValue({getWalletAddress});
+    const tokens = await TonChain().readTokensOfAccounts({
+      accounts: [account],
+    });
+    return {tokens, getWalletAddress};
+  };
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('gives the token that knows the account, whoever owns it', async () => {
+    const {tokens, getWalletAddress} = await read({
+      data: {owner: OTHER},
+      named: JETTON_WALLET,
+    });
+    expect(tokens).toEqual({[account]: TOKEN.toString()});
+    expect(getWalletAddress.mock.calls[0][0].equals(OTHER)).toBe(true);
+  });
+
+  it('leaves out an account the token does not know, and one without an answer', async () => {
+    const claimed = await read({named: OTHER});
+    expect(claimed.tokens).toEqual({});
+    const silent = await read({data: new Error('Network Error'), named: OTHER});
+    expect(silent.tokens).toEqual({});
+  });
+});
+
 // A token sent to a token account (jetton wallet) instead of the wallet that
 // owns it is lost. The account's own data (get_wallet_data) tells them apart.
 describe('TonChain token account as a receiver', () => {

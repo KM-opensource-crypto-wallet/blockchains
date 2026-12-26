@@ -1,12 +1,12 @@
 /*
  * Review of a Tezos WalletConnect tezos_send request (pure, never throws).
  * TezosChain.sendRawTransaction sends only transfers, and of each operation
- * only its destination and amount, so that is what is shown. Any other kind
- * of operation is refused by the signer and blocked here. Contract call data
- * in the request is not sent, which is flagged: the transfer then does
- * something else than the site intended. A batch also shows how many
- * operations it has and their total, and every transfer to a tz address can
- * burn the cost of creating that account.
+ * only its destination and amount, so that is what is shown. The rest is
+ * refused by the signer and blocked here (getTezosRefusalReason): any other
+ * kind of operation, a contract call (without its data the contract would only
+ * keep the money), and a request for another account. A batch also shows how
+ * many operations it has and their total, and every transfer to a tz address
+ * can burn the cost of creating that account.
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -47,7 +47,39 @@ export const readTezosAmount = amount => {
   return Number.isSafeInteger(mutez) && mutez >= 0 ? mutez : null;
 };
 
-export const reviewTezosSend = signTypeData => {
+// Contract call data, except the empty call that every plain transfer is.
+const isContractCall = ({parameters}) =>
+  parameters !== undefined &&
+  parameters !== null &&
+  !(
+    (parameters.entrypoint ?? 'default') === 'default' &&
+    parameters.value?.prim === 'Unit' &&
+    !parameters.value.args?.length
+  );
+
+/** Why a tezos_send request must not be signed, or null. */
+export const getTezosRefusalReason = (signTypeData, walletAddress) => {
+  const operations = getTezosSendOperations(signTypeData);
+  if (!operations.length) {
+    return 'This Tezos request could not be read.';
+  }
+  if (operations.some(op => op?.kind !== 'transaction')) {
+    return 'This wallet only sends Tezos transfers. This request has another kind of operation, so it cannot be sent.';
+  }
+  if (operations.some(isContractCall)) {
+    return 'This request calls a contract, and this wallet can only send plain Tezos transfers. Without the call the contract would just keep the money, so it cannot be sent.';
+  }
+  const accounts = [firstOf(signTypeData), ...operations].flatMap(item => [
+    item.account,
+    item.source,
+  ]);
+  return walletAddress &&
+    accounts.some(account => account && account !== walletAddress)
+    ? 'This request is for another Tezos account than the connected one, so it cannot be sent.'
+    : null;
+};
+
+export const reviewTezosSend = (signTypeData, walletAddress) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -59,8 +91,12 @@ export const reviewTezosSend = signTypeData => {
   };
   try {
     const operations = getTezosSendOperations(signTypeData);
+    const refusal = getTezosRefusalReason(signTypeData, walletAddress);
+    if (refusal) {
+      result.blocked = true;
+      raise('danger', refusal);
+    }
     if (!operations.length) {
-      raise('danger', 'This Tezos request could not be read.');
       return result;
     }
     let total = 0n;
@@ -72,11 +108,6 @@ export const reviewTezosSend = signTypeData => {
         operations.length > 1 ? `#${index + 1} ${name}` : name;
       if (op?.kind !== 'transaction') {
         result.rows.push({label: label('Operation'), value: String(op?.kind)});
-        result.blocked = true;
-        raise(
-          'danger',
-          'This wallet only sends Tezos transfers. This request has another kind of operation, so it cannot be sent.',
-        );
         return;
       }
       const mutez = readTezosAmount(op.amount);
@@ -97,15 +128,11 @@ export const reviewTezosSend = signTypeData => {
       if (IMPLICIT_ADDRESS.test(op.destination)) {
         implicitDestinations.add(op.destination);
       }
-      if (op.parameters !== undefined && op.parameters !== null) {
+      if (isContractCall(op)) {
         result.rows.push({
-          label: label('Contract call data'),
-          value: 'Not sent by this wallet',
+          label: label('Contract call'),
+          value: String(op.parameters.entrypoint ?? 'Could not be read'),
         });
-        raise(
-          'danger',
-          'This request includes a contract call that this wallet does not send: only the amount is sent to the contract address. Only continue if you know that is what you want.',
-        );
       }
     });
     if (operations.length > 1) {

@@ -6,10 +6,16 @@
  */
 import {
   AddressLookupTableAccount,
+  Authorized,
   ComputeBudgetProgram,
   Keypair,
+  Lockup,
   PublicKey,
+  StakeAuthorizationLayout,
+  StakeProgram,
   SystemProgram,
+  SYSVAR_CLOCK_PUBKEY,
+  SYSVAR_RENT_PUBKEY,
   TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
@@ -63,6 +69,312 @@ const txBase64 = (instructions, payer = wallet.publicKey) =>
 const review = instructions =>
   reviewSolanaRequest({transaction: txBase64(instructions)}, WALLET);
 const row = (r, label) => r.rows.find(x => x.label === label)?.value;
+
+describe('stake accounts', () => {
+  const stake = tokenAccount;
+  const withdrawer = StakeAuthorizationLayout.Withdrawer;
+  const staker = StakeAuthorizationLayout.Staker;
+  const authorize = (stakeAuthorizationType, newAuthorizedPubkey) =>
+    StakeProgram.authorize({
+      stakePubkey: stake,
+      authorizedPubkey: wallet.publicKey,
+      newAuthorizedPubkey,
+      stakeAuthorizationType,
+    }).instructions;
+  // AuthorizeChecked (10) and AuthorizeCheckedWithSeed (11) have no builder.
+  const checked = (index, right, holder) =>
+    new TransactionInstruction({
+      programId: StakeProgram.programId,
+      keys: [stake, SYSVAR_CLOCK_PUBKEY, wallet.publicKey, holder].map(
+        pubkey => ({pubkey, isSigner: false, isWritable: false}),
+      ),
+      data: Buffer.from([index, 0, 0, 0, right, 0, 0, 0]),
+    });
+
+  it.each([
+    ['Authorize', () => authorize(withdrawer, other)],
+    ['AuthorizeChecked', () => [checked(10, 1, other)]],
+    ['AuthorizeCheckedWithSeed', () => [checked(11, 1, other)]],
+    [
+      'AuthorizeWithSeed',
+      () =>
+        StakeProgram.authorizeWithSeed({
+          stakePubkey: stake,
+          authorityBase: wallet.publicKey,
+          authoritySeed: 'x',
+          authorityOwner: SystemProgram.programId,
+          newAuthorizedPubkey: other,
+          stakeAuthorizationType: withdrawer,
+        }).instructions,
+    ],
+  ])('blocks %s of the right to withdraw', (_name, build) => {
+    const instructions = build();
+    const r = review(instructions);
+    expect(r.blocked).toBe(true);
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/withdraw the SOL of one of your/);
+    expect(getSolanaTakeoverReason(txBase64(instructions), WALLET)).toMatch(
+      /stake accounts/,
+    );
+  });
+
+  // The Stake program also takes these without its clock and rent accounts.
+  it.each([
+    ['AuthorizeChecked', 10, 1],
+    ['AuthorizeCheckedWithSeed', 11, 1],
+  ])('finds the new holder of %s in the short form', (_name, index, right) => {
+    const short = (...accounts) =>
+      new TransactionInstruction({
+        programId: StakeProgram.programId,
+        keys: accounts.map(pubkey => ({
+          pubkey,
+          isSigner: false,
+          isWritable: false,
+        })),
+        data: Buffer.from([index, 0, 0, 0, right, 0, 0, 0]),
+      });
+    const mine = wallet.publicKey;
+    // The last one is only who may lift a lock.
+    const taken = [short(stake, mine, other, mine)];
+    expect(review(taken).blocked).toBe(true);
+    expect(getSolanaTakeoverReason(txBase64(taken), WALLET)).toMatch(
+      /stake accounts/,
+    );
+    const own = review([short(stake, mine, mine, other)]);
+    expect(own.blocked).toBe(false);
+    expect(row(own, 'May withdraw now')).toBe(WALLET);
+  });
+
+  it('names who may withdraw from a new account in both forms, and its lock', () => {
+    const initializeChecked = (...accounts) =>
+      review([
+        new TransactionInstruction({
+          programId: StakeProgram.programId,
+          keys: accounts.map(pubkey => ({
+            pubkey,
+            isSigner: false,
+            isWritable: false,
+          })),
+          data: Buffer.from([9, 0, 0, 0]),
+        }),
+      ]);
+    const mine = wallet.publicKey;
+    const holderOf = r => row(r, 'May withdraw');
+    expect(holderOf(initializeChecked(stake, mine, other, mine))).toBe(
+      other.toBase58(),
+    );
+    expect(
+      holderOf(initializeChecked(stake, SYSVAR_RENT_PUBKEY, mine, other)),
+    ).toBe(other.toBase58());
+    const create = lockup =>
+      review(
+        StakeProgram.createAccount({
+          fromPubkey: mine,
+          stakePubkey: stake,
+          authorized: new Authorized(mine, mine),
+          lockup,
+          lamports: 5000000000,
+        }).instructions,
+      );
+    const locked = create(new Lockup(4102444800, 0, other));
+    expect(row(locked, 'Locked until')).toBe('2100-01-01 00:00 UTC');
+    expect(row(locked, 'Can lift the lock')).toBe(other.toBase58());
+    expect(row(create(undefined), 'Locked until')).toBeUndefined();
+    const setLock = review([
+      new TransactionInstruction({
+        programId: StakeProgram.programId,
+        keys: [stake, mine].map(pubkey => ({
+          pubkey,
+          isSigner: false,
+          isWritable: false,
+        })),
+        data: Buffer.concat([
+          Buffer.from([6, 0, 0, 0, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 1]),
+          other.toBuffer(),
+        ]),
+      }),
+    ]);
+    expect(row(setLock, 'Changes the lock of')).toBe(stake.toBase58());
+    expect(row(setLock, 'Locked until')).toBe('epoch 9');
+    expect(row(setLock, 'Can lift the lock')).toBe(other.toBase58());
+  });
+
+  it('lets a stake pool take a stake account in the same transaction only', () => {
+    const POOL_PROGRAM = new PublicKey(
+      'SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy',
+    );
+    const [pool, receiver] = [11, 12].map(
+      seed =>
+        Keypair.fromSeed(Uint8Array.from({length: 32}, () => seed)).publicKey,
+    );
+    const deposit = taken =>
+      new TransactionInstruction({
+        programId: POOL_PROGRAM,
+        keys: [pool, other, other, other, taken, other, other, receiver].map(
+          pubkey => ({pubkey, isSigner: false, isWritable: false}),
+        ),
+        data: Buffer.from([9]),
+      });
+    const give = [...authorize(staker, other), ...authorize(withdrawer, other)];
+    const r = review([...give, deposit(stake)]);
+    expect(r.blocked).toBe(false);
+    expect(r.level).toBe('danger');
+    expect(r.reasons.join(' ')).toMatch(/gives one of your stake accounts/);
+    expect(row(r, 'Stake pool')).toBe(
+      `${pool.toBase58()} takes ${stake.toBase58()}`,
+    );
+    expect(row(r, 'Pool tokens go to')).toBe(receiver.toBase58());
+    expect(
+      getSolanaTakeoverReason(txBase64([...give, deposit(stake)]), WALLET),
+    ).toBeNull();
+    // Another stake account is deposited: this one is only given away.
+    expect(review([...give, deposit(receiver)]).blocked).toBe(true);
+  });
+
+  it('shows the amount of a split', () => {
+    const r = review(
+      StakeProgram.split(
+        {
+          stakePubkey: stake,
+          authorizedPubkey: wallet.publicKey,
+          splitStakePubkey: other,
+          lamports: 1500000000,
+        },
+        0,
+      ).instructions,
+    );
+    expect(row(r, 'Splits a stake account')).toBe(
+      `1.5 SOL of ${stake.toBase58()} to ${other.toBase58()}`,
+    );
+  });
+
+  it('shows who gets the right to stake, and a change to the wallet itself', () => {
+    const r = review(authorize(staker, other));
+    expect(row(r, 'May stake now')).toBe(other.toBase58());
+    expect(row(r, 'Stake account')).toBe(stake.toBase58());
+    expect(r.level).toBe('danger');
+    expect(r.blocked).toBe(false);
+    const own = review(authorize(withdrawer, wallet.publicKey));
+    expect(row(own, 'May withdraw now')).toBe(WALLET);
+    expect(own.blocked).toBe(false);
+  });
+
+  it('shows what is withdrawn, staked and set up', () => {
+    const withdraw = review(
+      StakeProgram.withdraw({
+        stakePubkey: stake,
+        authorizedPubkey: wallet.publicKey,
+        toPubkey: other,
+        lamports: 2500000000,
+      }).instructions,
+    );
+    expect(row(withdraw, 'Withdraws stake')).toBe(
+      `2.5 SOL of ${stake.toBase58()} to ${other.toBase58()}`,
+    );
+    const create = review([
+      ...StakeProgram.createAccount({
+        fromPubkey: wallet.publicKey,
+        stakePubkey: stake,
+        authorized: new Authorized(wallet.publicKey, other),
+        lamports: 5000000000,
+      }).instructions,
+      ...StakeProgram.delegate({
+        stakePubkey: stake,
+        authorizedPubkey: wallet.publicKey,
+        votePubkey: other,
+      }).instructions,
+    ]);
+    expect(row(create, 'New stake account')).toBe(stake.toBase58());
+    expect(row(create, 'May withdraw')).toBe(other.toBase58());
+    expect(row(create, 'Stakes with a validator')).toContain(other.toBase58());
+    expect(create.level).toBe('danger');
+  });
+});
+
+describe('several token instructions in one', () => {
+  const batchOf = (...steps) =>
+    new TransactionInstruction({
+      programId: steps[0].programId,
+      keys: steps.flatMap(step => step.keys),
+      data: Buffer.concat([
+        Buffer.from([255]),
+        ...steps.flatMap(step => [
+          Buffer.from([step.keys.length, step.data.length]),
+          step.data,
+        ]),
+      ]),
+    });
+  const send = createTransferCheckedInstruction(
+    tokenAccount,
+    other,
+    other,
+    wallet.publicKey,
+    2500000n,
+    6,
+  );
+  const handOver = createSetAuthorityInstruction(
+    tokenAccount,
+    wallet.publicKey,
+    AuthorityType.AccountOwner,
+    other,
+  );
+
+  it('shows each of them like one of its own', () => {
+    const r = review([batchOf(send, send)]);
+    expect(r.rows.filter(x => x.label === 'Sends tokens')).toHaveLength(2);
+    expect(row(r, 'Sends tokens')).toMatch(/^2\.5 of /);
+    expect(r.rows.map(x => x.label)).toEqual([
+      ...review([send]).rows.map(x => x.label),
+      'Sends tokens',
+    ]);
+  });
+
+  it('refuses one that hands a token account over', () => {
+    const batch = [batchOf(send, handOver)];
+    expect(review(batch).blocked).toBe(true);
+    expect(getSolanaTakeoverReason(txBase64(batch), WALLET)).toMatch(
+      /hands control of one of your token accounts/,
+    );
+  });
+
+  it('leaves one it cannot read as danger', () => {
+    const cut = batchOf(send, handOver);
+    cut.data = cut.data.slice(0, -1);
+    const r = review([cut]);
+    expect(r.level).toBe('danger');
+    expect(row(r, 'Token instruction')).toMatch(/^#255/);
+  });
+});
+
+describe('memos and unnamed tokens', () => {
+  const memo = data =>
+    new TransactionInstruction({
+      programId: new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'),
+      keys: [],
+      data: Buffer.from(data),
+    });
+
+  it('shows every memo', () => {
+    const r = review([memo('deposit 4711'), memo([0xff, 0x00])]);
+    expect(row(r, 'Memo')).toBe('deposit 4711');
+    expect(row(r, 'Memo (hex)')).toBe('ff00');
+    expect(r.level).toBe('none');
+    const two = reviewSolanaRequest(
+      {transactions: [txBase64([memo('a')]), txBase64([memo('b')])]},
+      WALLET,
+      'solana_signAllTransactions',
+    );
+    expect(row(two, '#2 Memo')).toBe('b');
+  });
+
+  it('says when a transfer does not name its token', () => {
+    const r = review([
+      createTransferInstruction(tokenAccount, other, wallet.publicKey, 5000000),
+    ]);
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/does not name its token/);
+  });
+});
 
 describe('reviewSolanaRequest', () => {
   it('shows a SOL transfer and the decoded fee payer without a warning', () => {
@@ -521,7 +833,8 @@ describe('reviewSolanaRequest', () => {
         6,
       ),
     ]);
-    expect(r.level).toBe('none');
+    // The plain Transfer does not name its token.
+    expect(r.level).toBe('warn');
     const sends = r.rows
       .filter(x => x.label === 'Sends tokens')
       .map(x => x.value);

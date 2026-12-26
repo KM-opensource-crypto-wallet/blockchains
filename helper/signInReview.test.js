@@ -121,6 +121,33 @@ describe('reviewSignInText', () => {
     }
   });
 
+  it.each([
+    ['signMessage', text => ({message: text})],
+    ['signMessage', text => [{message: text}]],
+    // BitcoinChain signs these two as well.
+    ['signMessage', text => text],
+    ['signMessage', text => [text]],
+    ['tron_signMessage', text => text],
+    ['stellar_signMessage', text => text],
+    ['xrpl_signMessage', text => text],
+    ['hedera_signMessage', text => ({message: text})],
+    ['aptos_signMessage', text => ({message: text, nonce: '1'})],
+    ['aptos_signMessage', text => text],
+    ['ton_signData', text => [{type: 'text', text}]],
+    ['solana_signMessage', text => bs58.encode(Buffer.from(text, 'utf8'))],
+    [
+      'tezos_sign',
+      text => ({payload: Buffer.from(text, 'utf8').toString('hex')}),
+    ],
+    ['eth_sign', text => `0x${Buffer.from(text, 'utf8').toString('hex')}`],
+  ])('reads the text of %s like the signer', (method, toParams) => {
+    const result = review(toParams(siteText('app.uniswap.org')), {
+      method,
+      peerUrl: 'https://evil.example',
+    });
+    expect(result.level).toBe('danger');
+  });
+
   it('reads a Polkadot text in its usual <Bytes> frame', () => {
     const framed = `<Bytes>${siteText('app.uniswap.org')}</Bytes>`;
     for (const message of [
