@@ -314,6 +314,7 @@ const pickChangedMeanwhile = (started, stored, asked = []) => {
 // For a coin that moved to another address: what it shows belongs to the old
 // one, until the next refresh.
 const NOTHING_LOADED = {
+  minimumBalance: '0',
   totalAmount: '0',
   totalCourse: '0',
   totalBalance: '0',

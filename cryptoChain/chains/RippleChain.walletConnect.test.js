@@ -4,6 +4,9 @@
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/RippleChain.walletConnect.test.js
  */
+import {ec as EC} from 'elliptic';
+import {deriveAddress, verify} from 'ripple-keypairs';
+import {encodeForSigning} from 'ripple-binary-codec';
 import {RippleChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/RippleChain';
 
 const mockClient = {
@@ -28,6 +31,8 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
 
 // Any valid secp256k1 key works: autofill is mocked, nothing is broadcast.
 const privateKey = '00' + '11'.repeat(32);
+const PUBLIC_KEY =
+  '034F355BDCB7CC0AF728EF3CCEB9615D90684BB5B2CA5F859AB0F0B704075871AA';
 const OTHER = 'rUn84CUYbNjRoTQ6mSW7BVJPSVJNLb1QLo';
 const payload = tx => ({signTypeData: {transaction: {tx_json: tx}}});
 
@@ -241,5 +246,56 @@ describe('RippleChain WalletConnect signing', () => {
         }
       }
     }
+  });
+});
+
+// Keys as the phone gives them: the plain 32 bytes. 1 of 256 starts with ED,
+// which is also how the ledger writes an ed25519 key.
+it.each(['11', 'ed', 'ED', '00'])(
+  'signs for the account of a phone key that starts with %s',
+  async start => {
+    const key = start + 'a7'.repeat(31);
+    const publicKey = new EC('secp256k1')
+      .keyFromPrivate(key, 'hex')
+      .getPublic()
+      .encodeCompressed('hex')
+      .toUpperCase();
+    const signed = await RippleChain().signRawTransaction({
+      payload: payload({
+        TransactionType: 'Payment',
+        Account: deriveAddress(publicKey),
+        Destination: OTHER,
+        Amount: '1',
+      }),
+      privateKey: key,
+    });
+    expect(signed.SigningPubKey).toBe(publicKey);
+    expect(
+      verify(encodeForSigning(signed), signed.TxnSignature, publicKey),
+    ).toBe(true);
+  },
+);
+
+describe('signMessage', () => {
+  const sign = signTypeData =>
+    RippleChain().signMessage({signTypeData, privateKey});
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => console.error.mockRestore());
+
+  it('signs the text of the request', () => {
+    const text = 'Log in to example.org ✓';
+    const hex = Buffer.from(text, 'utf8').toString('hex').toUpperCase();
+    expect(verify(hex, sign(text), PUBLIC_KEY)).toBe(true);
+  });
+
+  it.each([
+    ['no text', undefined],
+    ['an empty text', ''],
+    ['an object', {message: 'hi'}],
+    ['the start of a transaction', 'STX\0\x12'],
+    ['the start of a multi-signed one', 'SMT\0'],
+    ['the start of a payment channel claim', 'CLM\0abc'],
+  ])('refuses %s', (_, value) => {
+    expect(() => sign(value)).toThrow();
   });
 });

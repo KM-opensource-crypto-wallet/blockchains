@@ -33,7 +33,10 @@ import {
 import {TonScan} from 'dok-wallet-blockchain-networks/service/tonScan';
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {WL_APP_NAME} from 'utils/wlData';
-import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  broadcastStep,
+  TOKEN_DECIMALS_CHANGED_MESSAGE,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // Normalized external message hash (TEP-467): the stable identifier a wallet
 // can compute at broadcast time and later resolve to the on-chain transaction
@@ -839,11 +842,21 @@ export const TonChain = () => {
         });
         const walletContract = tonClient().open(wallet);
         const toParseAddress = readTonDestination(to).address;
-        const {address: myJettonWalletAddr} = await getOwnJettonWallet(
-          tonClient(),
-          Address.parse(contractAddress),
-          wallet.address,
-        );
+        const [{address: myJettonWalletAddr}, networkDecimals] =
+          await Promise.all([
+            getOwnJettonWallet(
+              tonClient(),
+              Address.parse(contractAddress),
+              wallet.address,
+            ),
+            TonScan.getTokenDecimals({contractAddress}),
+          ]);
+        // The amount is scaled by the decimals the wallet shows the token
+        // with. Only the index knows the real ones: without its answer the
+        // payment goes on.
+        if (networkDecimals !== null && networkDecimals !== Number(decimal)) {
+          throw notSent(TOKEN_DECIMALS_CHANGED_MESSAGE);
+        }
         let seqno = await walletContract.getSeqno();
         const forwardPayload = beginCell()
           .storeUint(0, 32) // 0 opcode means we have a comment

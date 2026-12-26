@@ -178,6 +178,47 @@ describe('EVMChain.getTransaction', () => {
     expect((await lookup()).data.status).toBe('FAILED');
   });
 
+  describe('a token that takes a fee', () => {
+    const {id, toBeHex, zeroPadValue} = jest.requireActual('ethers');
+    const moved = (to, amount, address = TOKEN.toLowerCase()) => ({
+      address,
+      topics: [
+        id('Transfer(address,address,uint256)'),
+        zeroPadValue(FROM, 32),
+        zeroPadValue(to, 32),
+      ],
+      data: toBeHex(amount, 32),
+    });
+    const amountWith = async logs => {
+      nodeReturns({to: TOKEN, data: transferData(5000n), blockNumber: 100});
+      setReceipt({...receiptOf(1), logs});
+      const {data} = await loadChain().getTransaction({
+        txHash: HASH,
+        contractAddress: TOKEN,
+      });
+      expect(data).toMatchObject({to: RECEIVER, status: 'SUCCESS'});
+      return data.amount;
+    };
+
+    it('shows what the receiver got', async () => {
+      expect(
+        await amountWith([
+          moved(OTHER_TOKEN, 250n),
+          moved(RECEIVER, 9n, OTHER_TOKEN),
+          moved(RECEIVER, 4750n),
+        ]),
+      ).toBe('4750');
+    });
+
+    it('shows the amount of the call when the token reports no transfer', async () => {
+      expect(await amountWith([])).toBe('5000');
+      expect(await amountWith(undefined)).toBe('5000');
+      expect(await amountWith([{address: TOKEN, topics: [], data: '0x'}])).toBe(
+        '5000',
+      );
+    });
+  });
+
   it('shows only the coin amount on the coin page', async () => {
     nodeReturns({to: OTHER_TOKEN, data: transferData(5000n)});
     const chain = loadChain();

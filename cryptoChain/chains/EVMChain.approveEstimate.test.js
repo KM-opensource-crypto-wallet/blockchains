@@ -41,8 +41,8 @@ const node = estimateError => {
   });
 };
 
-const estimateApprove = needsReset =>
-  EVMChain('ethereum').getEstimateFeForAllowanceApprove({
+const estimateApprove = (needsReset, chain = 'ethereum') =>
+  EVMChain(chain).getEstimateFeForAllowanceApprove({
     from: FROM,
     contractAddress: TOKEN,
     spenderAddress: SPENDER,
@@ -53,8 +53,8 @@ const estimateApprove = needsReset =>
     needsReset,
   });
 
-const estimatePermit2 = () =>
-  EVMChain('ethereum').getEstimateFeeForPermitApprove({
+const estimatePermit2 = (chain = 'ethereum') =>
+  EVMChain(chain).getEstimateFeeForPermitApprove({
     from: FROM,
     contractAddress: TOKEN,
     spenderAddress: PERMIT2,
@@ -105,4 +105,28 @@ describe('EVMChain approval estimates', () => {
     // 2 × 66000 gas × 10 gwei
     expect(result.fee).toBe('0.00132');
   });
+
+  // A rollup adds the cost of its L1 data, which is asked for the whole
+  // transaction, the coin it sends included. An approval sends none.
+  it.each(['base', 'optimism'])(
+    'gives a fee with the L1 part on %s',
+    async chain => {
+      node(TIMEOUT());
+      const call = jest
+        .spyOn(JsonRpcProvider.prototype, 'call')
+        .mockResolvedValue(`0x${1000n.toString(16).padStart(64, '0')}`);
+      for (const [estimate, contract, callData] of [
+        [() => estimateApprove(false, chain), TOKEN, '095ea7b3'],
+        [() => estimatePermit2(chain), PERMIT2, '87517c45'],
+      ]) {
+        const result = await estimate();
+        expect(result.estimateGas).toBe(FALLBACK_LIMIT);
+        expect(result.l1Fees).toBeGreaterThan(0n);
+        // Asked for the approval as it is sent: to its contract, with its data.
+        const asked = call.mock.calls.at(-1)[0].data;
+        expect(asked).toContain(callData);
+        expect(asked).toContain(contract.slice(2).toLowerCase());
+      }
+    },
+  );
 });

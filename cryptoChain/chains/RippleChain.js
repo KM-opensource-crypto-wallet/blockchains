@@ -9,6 +9,7 @@ import {
   getExplorerTxUrl,
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
+import {getAmountAfterFee} from 'dok-wallet-blockchain-networks/helper/availableAmount';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
@@ -113,6 +114,40 @@ const xrplRefusalMessage = e =>
 const isXrplExpiry = e =>
   /greater than the transaction's LastLedgerSequence/.test(e?.message ?? '');
 
+// What every account must keep, and more for each object it owns (a trust
+// line, an offer, …), in XRP. The node reports both; these are used when an
+// answer leaves them out.
+const XRPL_BASE_RESERVE = 1;
+const XRPL_OWNER_RESERVE = 0.2;
+const getBaseReserve = info =>
+  new BigNumber(info?.validated_ledger?.reserve_base_xrp ?? XRPL_BASE_RESERVE);
+const getAccountReserve = (info, account) =>
+  getBaseReserve(info).plus(
+    new BigNumber(
+      info?.validated_ledger?.reserve_inc_xrp ?? XRPL_OWNER_RESERVE,
+    ).multipliedBy(Number(account?.OwnerCount) || 0),
+  );
+
+// The receiver set "a destination tag is needed": the ledger refuses a
+// payment without one, and still charges the fee.
+const REQUIRE_TAG_FLAG = 0x00020000;
+const refuseMissingTag = (receiver, tag) => {
+  // eslint-disable-next-line no-bitwise
+  if (tag === null && (Number(receiver?.Flags) & REQUIRE_TAG_FLAG) !== 0) {
+    throw Object.assign(
+      new Error(
+        'The receiving address needs a destination tag. Add the tag the receiver gave you, then try again.',
+      ),
+      {userTitle: 'This address needs a destination tag'},
+    );
+  }
+};
+
+// What the ledger puts in front of the bytes of a transaction, a payment
+// channel claim, … before it checks a signature: three letters and a zero
+// byte. A message that starts like that could be used as one of them.
+const LEDGER_PREFIX = /^[A-Za-z]{3}\0/;
+
 // Payments signed but not yet known to have landed or expired, by what they
 // send. See helper/signedSendCache.
 const pendingPayments = createSignedSendCache();
@@ -134,7 +169,10 @@ function bytesToHex(bytes) {
 
 function derivePublicKey(privateKey) {
   const keyUpper = privateKey.toUpperCase();
-  if (keyUpper.startsWith('ED')) {
+  // Only 33 bytes that start with ED are an ed25519 key, as ripple-keypairs
+  // reads it. The phone's keys are the plain 32 bytes, and 1 of 256 of those
+  // starts with ED too.
+  if (keyUpper.length === 66 && keyUpper.startsWith('ED')) {
     const ed = new EDDSA('ed25519');
     return (
       'ED' +
@@ -182,6 +220,33 @@ export const RippleChain = () => {
     console.error(`error creating RippleChain ${e}`);
     throw e;
   }
+  // The account as the last closed ledger has it, or null when the ledger
+  // itself says that there is none. Without an answer it throws: the form
+  // would ask for the amount a new account needs.
+  const getAccount = async address => {
+    try {
+      const resp = await rippleProvider.request({
+        command: 'account_info',
+        account: address,
+        ledger_index: 'validated',
+      });
+      const account = resp?.result?.account_data;
+      if (!account) {
+        throw new Error('The answer of the node has no account data');
+      }
+      return account;
+    } catch (e) {
+      if (
+        e?.data?.error === 'actNotFound' ||
+        /account not found/i.test(e?.message ?? '')
+      ) {
+        return null;
+      }
+      throw e;
+    }
+  };
+  const getServerInfo = async () =>
+    (await rippleProvider.request({command: 'server_info'}))?.result?.info;
   // The transaction with this hash if the ledger has included it, else null.
   // Any other failure (the node cannot be asked) is thrown: without an
   // answer nothing new may be signed.
@@ -239,27 +304,52 @@ export const RippleChain = () => {
         return '0';
       }
     },
-    getEstimateFee: async ({toAddress, amount, minimumBalance}) => {
+    // The part of the balance the account cannot send, in XRP.
+    getMinimumBalance: async ({address}) => {
+      await rippleProvider.connect();
+      const [info, account] = await Promise.all([
+        getServerInfo(),
+        getAccount(address),
+      ]);
+      return account ? getAccountReserve(info, account).toString() : '0';
+    },
+    getEstimateFee: async ({fromAddress, toAddress, amount, memo}) => {
       try {
-        const isAccountExist = await RippleChain().isAccountExist(toAddress);
-        const localMinimumBalance = minimumBalance || 10;
-        if (
-          !isAccountExist &&
-          new BigNumber(amount).lt(new BigNumber(localMinimumBalance))
-        ) {
+        await rippleProvider.connect();
+        const [info, sender, receiver] = await Promise.all([
+          getServerInfo(),
+          fromAddress ? getAccount(fromAddress) : null,
+          getAccount(toAddress),
+        ]);
+        const loadFactor = info?.load_factor || 1;
+        const baseFee = info?.validated_ledger?.base_fee_xrp || 0.00001;
+        const finalAmount = new BigNumber(baseFee).multipliedBy(loadFactor);
+        const reserve = getAccountReserve(info, sender);
+        const spendable = sender
+          ? BigNumber.max(
+              new BigNumber(sender.Balance).shiftedBy(-6).minus(reserve),
+              0,
+            )
+          : null;
+        const newAccountMinimum = getBaseReserve(info);
+        const sent = getAmountAfterFee({amount, spendable, fee: finalAmount});
+        if (!receiver && sent.lt(newAccountMinimum)) {
           throw Error(
-            `The account does not exist on the ripple so transaction must be greater than or equal to ${localMinimumBalance} XRP`,
+            `The account does not exist on the ripple so transaction must be greater than or equal to ${newAccountMinimum} XRP${
+              sent.lt(amount)
+                ? `. This account can send ${sent.toFixed()} XRP.`
+                : ''
+            }`,
           );
         }
-        await rippleProvider.connect();
-        const data = await rippleProvider.request({command: 'server_info'});
-        const loadFactor = data?.result?.info?.load_factor || 1;
-        const baseFee =
-          data?.result?.info?.validated_ledger?.base_fee_xrp || 0.00001;
-        const finalAmount = new BigNumber(baseFee).multipliedBy(loadFactor);
+        refuseMissingTag(receiver, parseXrpDestinationTag(memo));
         return {
           fee: finalAmount?.toString(),
           gasFee: finalAmount?.toString(),
+          ...(sender && {
+            minimumBalance: reserve.toString(),
+            spendableBalance: spendable.toFixed(),
+          }),
         };
       } catch (e) {
         console.error('Error in gas fee for ripple', e);
@@ -390,8 +480,16 @@ export const RippleChain = () => {
         throw e;
       }
     },
-    signMessage: ({message, privateKey}) => {
+    signMessage: ({signTypeData: message, privateKey}) => {
       try {
+        if (typeof message !== 'string' || !message) {
+          throw new Error('Invalid or missing message in XRPL signing request');
+        }
+        if (LEDGER_PREFIX.test(message)) {
+          throw new Error(
+            'This message could be used as a transaction. It was not signed.',
+          );
+        }
         // eslint-disable-next-line no-undef
         const messageHex = Buffer.from(message, 'utf8')
           .toString('hex')
@@ -447,6 +545,9 @@ export const RippleChain = () => {
           }
         }
         if (!pending) {
+          if (tag === null) {
+            refuseMissingTag(await getAccount(to), tag);
+          }
           const ledgerAtSign = await rippleProvider.getLedgerIndex();
           const transaction = {
             TransactionType: 'Payment',
@@ -505,23 +606,6 @@ export const RippleChain = () => {
         return {status: 'failed', hash: transaction?.result?.hash};
       }
       return true;
-    },
-    isAccountExist: async address => {
-      try {
-        await rippleProvider.connect();
-        const balances = await rippleProvider.getBalances(address);
-        return !!balances;
-      } catch (e) {
-        // Only the ledger's own answer says that there is no such account.
-        // Without an answer the form would ask for the amount a new one needs.
-        if (
-          e?.data?.error === 'actNotFound' ||
-          /account not found/i.test(e?.message ?? '')
-        ) {
-          return false;
-        }
-        throw e;
-      }
     },
   };
 };

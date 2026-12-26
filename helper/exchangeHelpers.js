@@ -3,6 +3,7 @@ import {
   getCustomizePublicAddress,
   isBitcoinChain,
 } from 'dok-wallet-blockchain-networks/helper';
+import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availableAmount';
 import {removeInvisibleCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
 // A token's contract for comparing: EVM contracts are hex, any letter case is
@@ -151,7 +152,7 @@ const toPositiveBN = value => {
 
 // Pre-fill for the amount input when a pair is picked: roughly targetUsd
 // worth of the from-coin (so most providers clear their minimums), capped at
-// the user's balance. Falls back to slightly above the lowest known provider
+// what the user can spend. Falls back to slightly above the lowest known provider
 // minimum when no fiat rate is available, and to '' when nothing sensible
 // can be derived. Only ever used when the amount field is empty — a typed
 // amount is never overwritten.
@@ -161,7 +162,7 @@ export const getSmartDefaultAmount = ({
   targetUsd = 100,
 }) => {
   const rate = toPositiveBN(fromAsset?.currencyRate);
-  const balance = toPositiveBN(fromAsset?.totalAmount);
+  const balance = toPositiveBN(getAvailableAmount(fromAsset));
   let amountBN = rate ? new BigNumber(targetUsd).dividedBy(rate) : null;
   if (!amountBN) {
     const minBN = toPositiveBN(lowestMinimum);

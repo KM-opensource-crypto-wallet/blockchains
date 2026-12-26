@@ -5,7 +5,11 @@
  *
  * Runner: node-env jest config (same as SolanaChain.sendRawTransaction).
  */
-import {Connection} from '@solana/web3.js';
+import {Connection, PublicKey} from '@solana/web3.js';
+import {
+  getAssociatedTokenAddressSync,
+  TOKEN_PROGRAM_ID,
+} from '@solana/spl-token';
 import {SolanaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -119,6 +123,46 @@ const solTransfer = {
   },
 };
 
+const address = seed =>
+  new PublicKey(Uint8Array.from({length: 32}, () => seed)).toBase58();
+const OWNER = address(3);
+const SOURCE = address(4);
+const SECOND = address(5);
+const STRANGERS_EMPTY = address(6);
+
+// The list of the USDC of OWNER. `accounts`: token account → signatures,
+// newest first; `transactions`: signature → transaction.
+const history = (accounts, transactions) => {
+  const proto = Connection.prototype;
+  const list = Object.keys(accounts).map(pubkey => ({
+    pubkey: new PublicKey(pubkey),
+    account: {
+      owner: TOKEN_PROGRAM_ID,
+      data: {parsed: {info: {tokenAmount: {amount: '0'}}}},
+    },
+  }));
+  ['getTokenAccountsByOwner', 'getParsedTokenAccountsByOwner'].forEach(method =>
+    jest.spyOn(proto, method).mockResolvedValue({value: list}),
+  );
+  jest
+    .spyOn(proto, 'getSignaturesForAddress')
+    .mockImplementation(async account =>
+      accounts[account.toBase58()].map(signature => ({
+        signature,
+        blockTime: transactions[signature].blockTime,
+      })),
+    );
+  jest
+    .spyOn(proto, 'getParsedTransactions')
+    .mockImplementation(async signatures =>
+      signatures.map(signature => transactions[signature]),
+    );
+  return SolanaChain().getTokenTransactions({
+    address: OWNER,
+    contractAddress: USDC,
+  });
+};
+
 const nodeReturns = parsed =>
   jest
     .spyOn(Connection.prototype, 'getParsedTransaction')
@@ -147,6 +191,111 @@ describe('SolanaChain.getTransaction', () => {
         status: 'SUCCESS',
       });
     }
+  });
+
+  // 0.9 and 0.6 from two accounts of the wallet, sent as one payment.
+  const fromTwoAccounts = () => {
+    const payment = tokenTransfer({mint: USDC, checked: true});
+    const {instructions} = payment.transaction.message;
+    const part = (amount, info) => ({
+      ...instructions[0],
+      parsed: {
+        ...instructions[0].parsed,
+        info: {
+          ...instructions[0].parsed.info,
+          tokenAmount: {amount},
+          ...info,
+        },
+      },
+    });
+    payment.transaction.message.instructions = [
+      part('900000'),
+      part('600000', {source: 'SecondAta'}),
+      // Other people's payments in the same transaction do not count.
+      part('7', {authority: RECEIVER}),
+      part('8', {destination: 'OtherAta'}),
+      part('9', {mint: FAKE_MINT}),
+    ];
+    payment.transaction.signatures = [SIG];
+    return payment;
+  };
+
+  it('adds up a payment taken from several accounts, on its page and in the list', async () => {
+    nodeReturns(fromTwoAccounts());
+    const {data} = await SolanaChain().getTransaction({
+      txHash: SIG,
+      contractAddress: USDC,
+    });
+    expect(data).toMatchObject({
+      amount: '1500000',
+      from: SENDER,
+      to: RECEIVER,
+    });
+    await expect(
+      history({[SOURCE]: [SIG]}, {[SIG]: fromTwoAccounts()}),
+    ).resolves.toMatchObject([{amount: '1500000', to: RECEIVER}]);
+  });
+
+  describe('the list of a token', () => {
+    const received = (signature, blockTime) => {
+      const payment = tokenTransfer({mint: USDC, checked: true});
+      const {info} = payment.transaction.message.instructions[0].parsed;
+      info.authority = 'Stranger';
+      info.tokenAmount.amount = String(blockTime);
+      payment.meta.postTokenBalances[1].owner = OWNER;
+      payment.transaction.signatures = [signature];
+      return {...payment, blockTime};
+    };
+
+    it('reads all accounts of the wallet, newest first', async () => {
+      const rows = await history(
+        {
+          [STRANGERS_EMPTY]: [],
+          [SOURCE]: ['old', 'both'],
+          [SECOND]: ['new', 'both'],
+        },
+        {
+          old: received('old', 100),
+          both: received('both', 200),
+          new: received('new', 300),
+        },
+      );
+      expect(rows.map(({link, to}) => [link, to])).toEqual([
+        ['new', OWNER],
+        ['both', OWNER],
+        ['old', OWNER],
+      ]);
+    });
+
+    it('is empty without an account, and leaves out transfers of other tokens', async () => {
+      await expect(history({}, {})).resolves.toEqual([]);
+      const other = {
+        ...tokenTransfer({mint: FAKE_MINT, checked: true}),
+      };
+      other.transaction.signatures = [SIG];
+      await expect(history({[SOURCE]: [SIG]}, {[SIG]: other})).resolves.toEqual(
+        [],
+      );
+    });
+
+    it('asks for a few accounts only, the usual one always', async () => {
+      const many = Object.fromEntries(
+        Array.from({length: 30}, (_, i) => [
+          new PublicKey(Uint8Array.from({length: 32}, () => 40 + i)).toBase58(),
+          [],
+        ]),
+      );
+      const usual = getAssociatedTokenAddressSync(
+        new PublicKey(USDC),
+        new PublicKey(OWNER),
+      ).toBase58();
+      await history({...many, [usual]: []}, {});
+      const asked = Connection.prototype.getSignaturesForAddress.mock.calls.map(
+        ([account]) => account.toBase58(),
+      );
+      expect(asked).toHaveLength(6);
+      expect(asked).toContain(usual);
+    });
   });
 
   it('gives no data on a token page for a transfer of another mint', async () => {

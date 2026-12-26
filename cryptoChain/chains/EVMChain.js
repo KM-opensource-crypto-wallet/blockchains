@@ -276,6 +276,9 @@ function decodeBatchTotalAmount(input) {
 }
 
 const TRANSFER_SELECTOR = '0xa9059cbb'; // transfer(address,uint256)
+// Transfer(address,address,uint256)
+const TRANSFER_EVENT =
+  '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 let erc20TransferIface;
 const erc20TransferInterface = {
   parseTransaction: tx =>
@@ -891,6 +894,48 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }
   };
 
+  // What a receiver got of a token in this transaction, by the token's own
+  // Transfer events: a token that takes a fee moves less than the call asks
+  // for. Null when there is no such event.
+  const getReceivedAmount = (receipt, contractAddress, receiver) => {
+    const events = (receipt?.logs ?? []).filter(
+      log =>
+        log?.address?.toLowerCase() === contractAddress.toLowerCase() &&
+        log.topics?.length === 3 &&
+        log.topics[0] === TRANSFER_EVENT &&
+        log.topics[2]?.slice(-40).toLowerCase() ===
+          receiver?.slice(-40).toLowerCase(),
+    );
+    try {
+      return events.length
+        ? events.reduce((sum, log) => sum + BigInt(log.data), 0n).toString()
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // The amount is scaled by the decimals the wallet shows the token with. A
+  // contract that now reports others would make the same number mean a
+  // different amount, so nothing is signed or put into a batch.
+  const refuseChangedDecimals = async (contractAddress, decimal) => {
+    const decimals = Number(decimal);
+    const onChainDecimals = await retryFunc(async evmProvider =>
+      new ethers.Contract(
+        contractAddress,
+        localErc20ABI,
+        evmProvider,
+      ).decimals(),
+    );
+    if (
+      !Number.isInteger(decimals) ||
+      decimals < 0 ||
+      BigInt(decimals) !== BigInt(onChainDecimals)
+    ) {
+      throw notSentError(TOKEN_DECIMALS_CHANGED_MESSAGE);
+    }
+  };
+
   const createRpcProvider = (url, isTransaction) => {
     const finalUrl =
       isTransaction && isRpcProxyUrl(url) ? `${url}?isTransaction=true` : url;
@@ -1410,7 +1455,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     fromAddress,
     toAddress,
     estimateGas,
-    value,
+    // Approvals pay no coin; the L1 fee of a rollup needs the number.
+    value = 0n,
     erc20TokenContract,
     twiceFee,
     additionalL1FeePercentage,
@@ -1418,6 +1464,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     isFetchNonce,
     existingNonce,
     ignoreFetchingNonce,
+    // The call data of an approval, for the L1 fee of a rollup.
+    data,
   }) => {
     const {gasPrice, feesOptions, maxPriorityFeePerGas, baseFeePerGas} =
       await getEtherGasPrice(feesType, evmProvider);
@@ -1450,6 +1498,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         erc20TokenContract,
         additionalL1FeePercentage,
         nonce: currentNonce,
+        data,
       });
     }
     const safeEstimateGas = estimateGas != null ? BigInt(estimateGas) : 0n;
@@ -2043,6 +2092,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     },
     createTokenCall: async ({contractAddress, toAddress, amount, decimals}) => {
       try {
+        await refuseChangedDecimals(contractAddress, decimals);
         const erc20Interface = new ethers.Interface(erc20Abi);
         const finalAmount = convertToSmallAmount(amount, decimals);
         return [
@@ -2305,7 +2355,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const txAmount = batchTokenTransfer
           ? batchTokenTransfer.amount
           : erc20Transfer
-          ? erc20Transfer.value
+          ? getReceivedAmount(
+              receipt,
+              contractAddress,
+              erc20Transfer.toAddress,
+            ) ?? erc20Transfer.value
           : isBatchTx
           ? decodeBatchTotalAmount(tx.data)
           : tx.value.toString();
@@ -2979,24 +3033,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       nonce,
     }) => {
       try {
-        // The amount is scaled by the decimals the wallet shows the token
-        // with. A contract that now reports others would make the same
-        // number mean a different amount, so the send stops.
+        await refuseChangedDecimals(contractAddress, decimal);
         const decimals = Number(decimal);
-        const onChainDecimals = await retryFunc(async evmProvider =>
-          new ethers.Contract(
-            contractAddress,
-            localErc20ABI,
-            evmProvider,
-          ).decimals(),
-        );
-        if (
-          !Number.isInteger(decimals) ||
-          decimals < 0 ||
-          BigInt(decimals) !== BigInt(onChainDecimals)
-        ) {
-          throw notSentError(TOKEN_DECIMALS_CHANGED_MESSAGE);
-        }
         const tx = await retryFunc(async evmProvider => {
           const walletSigner = new ethers.Wallet(privateKey).connect(
             evmProvider,
@@ -3938,10 +3976,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           feesType,
           evmProvider,
           fromAddress: from,
-          toAddress: spenderAddress,
+          toAddress: contractAddress,
           estimateGas: finalEstimateGas,
           isFetchNonce: nonce == null,
           existingNonce: existingNonce,
+          data: tokenContract.interface.encodeFunctionData('approve', [
+            spenderAddress,
+            amountInWei,
+          ]),
         });
         return {
           ...obj,
@@ -4191,14 +4233,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           PERMIT2_ABI,
           evmProvider,
         );
+        const approval = [
+          contractAddress,
+          swapTo,
+          amountInWei,
+          BigInt(Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60), // 30 days
+        ];
         let estimateGas = await estimateApprovalGas(() =>
-          permit2Contract.approve.estimateGas(
-            contractAddress,
-            swapTo,
-            amountInWei,
-            BigInt(Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60), // 30 days
-            {from},
-          ),
+          permit2Contract.approve.estimateGas(...approval, {from}),
         );
 
         if (permit2Amount > 0n && permit2Amount < amountInWei) {
@@ -4214,6 +4256,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           estimateGas: finalEstimateGas,
           isFetchNonce: nonce == null,
           existingNonce: existingNonce,
+          data: permit2Contract.interface.encodeFunctionData(
+            'approve',
+            approval,
+          ),
         });
         return {
           ...obj,

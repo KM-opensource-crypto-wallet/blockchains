@@ -450,6 +450,41 @@ describe('SolanaChain swap checks', () => {
       expect(simulate).not.toHaveBeenCalled();
     });
 
+    // A provider's transaction takes the tokens from the usual account only.
+    it.each([
+      [1400000, /^The swap was stopped: only 1400000 of this token/],
+      [2000000, /^expired$/],
+    ])(
+      'says why the test run failed with %d in the usual account',
+      async (inUsual, reason) => {
+        simulate.mockResolvedValue({value: {err: {InstructionError: [0, 1]}}});
+        jest
+          .spyOn(Connection.prototype, 'getParsedTokenAccountsByOwner')
+          .mockResolvedValue({
+            value: [
+              [recipient, 5000000],
+              [ownAccount, inUsual],
+            ].map(([pubkey, amount]) => ({
+              pubkey,
+              account: {
+                owner: TOKEN_PROGRAM,
+                data: {
+                  parsed: {info: {tokenAmount: {amount: String(amount)}}},
+                },
+              },
+            })),
+          });
+        await expect(
+          SolanaChain().swap({
+            swapData: providerTx([sendFrom(ownAccount, 2000000)]),
+            from: fromAddress,
+            privateKey,
+            ...tokenSwap,
+          }),
+        ).rejects.toThrow(reason);
+      },
+    );
+
     it('checks every transaction of the swap before signing the first', async () => {
       const leg = providerTx(sendSol(600000000));
       await expect(

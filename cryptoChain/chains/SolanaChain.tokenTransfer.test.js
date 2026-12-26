@@ -223,6 +223,16 @@ const prepare = ({decimals = 6, memo} = {}) =>
 const programsOf = message =>
   message.instructions.map(ix => ix.programId.toBase58());
 
+// The wallet's accounts of the token, as the node lists them.
+let walletAccounts;
+const held = (address, amount, state = 'initialized') => ({
+  pubkey: address,
+  account: {
+    data: {parsed: {info: {state, tokenAmount: {amount: String(amount)}}}},
+  },
+});
+const otherAccount = seed => key(seed).publicKey;
+
 describe('Solana token payments', () => {
   let getAccountInfo;
 
@@ -239,9 +249,127 @@ describe('Solana token payments', () => {
       blockhash: bs58.encode(Uint8Array.from({length: 32}, () => 3)),
       lastValidBlockHeight: 100,
     });
+    walletAccounts = [];
+    jest
+      .spyOn(Connection.prototype, 'getParsedTokenAccountsByOwner')
+      .mockImplementation(async () => ({value: walletAccounts}));
   });
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  describe('a balance spread over several accounts of the wallet', () => {
+    const usual = () => ata(wallet.publicKey, TOKEN_PROGRAM_ID);
+    const sent = async options => {
+      const {transactionMessage} = await prepare(options);
+      return transactionMessage.instructions
+        .filter(ix => ix.programId.equals(TOKEN_PROGRAM_ID))
+        .map(ix => decodeTransferInstruction(ix, TOKEN_PROGRAM_ID))
+        .map(({keys, data}) => [keys.source.pubkey.toBase58(), data.amount]);
+    };
+    beforeEach(() => {
+      setAccounts([[MINT, accountInfo(mintData(), TOKEN_PROGRAM_ID)]]);
+    });
+
+    it('counts all of them', async () => {
+      walletAccounts = [
+        held(otherAccount(21), 5),
+        held(usual(), 1000000),
+        held(otherAccount(22), 0),
+      ];
+      await expect(
+        SolanaChain().getTokenBalance({
+          address: wallet.publicKey.toBase58(),
+          contractAddress: MINT.toBase58(),
+        }),
+      ).resolves.toBe('1000005');
+      walletAccounts = [];
+      await expect(
+        SolanaChain().getTokenBalance({
+          address: wallet.publicKey.toBase58(),
+          contractAddress: MINT.toBase58(),
+        }),
+      ).resolves.toBe('0');
+    });
+
+    it('pays from the usual account when it covers the amount', async () => {
+      walletAccounts = [
+        held(otherAccount(21), 9000000),
+        held(usual(), 1500000),
+      ];
+      expect(await sent()).toEqual([[usual().toBase58(), 1500000n]]);
+    });
+
+    it('pays from one other account that covers the amount', async () => {
+      walletAccounts = [
+        held(usual(), 5),
+        held(otherAccount(21), 2000000, 'frozen'),
+        held(otherAccount(22), 2000000),
+      ];
+      expect(await sent()).toEqual([[otherAccount(22).toBase58(), 1500000n]]);
+    });
+
+    it('pays from several when none covers the amount, never more than it', async () => {
+      walletAccounts = [
+        held(otherAccount(21), 300000),
+        held(usual(), 500000),
+        held(otherAccount(22), 900000),
+      ];
+      expect(await sent({memo: 'invoice 7'})).toEqual([
+        [usual().toBase58(), 500000n],
+        [otherAccount(22).toBase58(), 900000n],
+        [otherAccount(21).toBase58(), 100000n],
+      ]);
+    });
+
+    it('says so when more accounts are needed than fit into one payment', async () => {
+      walletAccounts = Array.from({length: 8}, (_, i) =>
+        held(otherAccount(30 + i), 200000),
+      );
+      await expect(prepare()).rejects.toThrow(
+        /^The tokens are spread over 8 accounts.*You can send up to 1200000 now\.$/,
+      );
+    });
+
+    it('names what is left when a part is frozen', async () => {
+      walletAccounts = [
+        held(usual(), 1000000),
+        held(otherAccount(21), 500000, 'frozen'),
+      ];
+      await expect(prepare()).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+        message: expect.stringMatching(/frozen.*You can send up to 1000000\.$/),
+      });
+    });
+
+    it('says so when the memo does not fit beside so many accounts', async () => {
+      setAccounts([[MINT, accountInfo(mintData(), TOKEN_2022_PROGRAM_ID)]]);
+      walletAccounts = Array.from({length: 6}, (_, i) =>
+        held(otherAccount(30 + i), 250000),
+      );
+      await expect(prepare({memo: 'x'.repeat(100)})).rejects.toMatchObject({
+        userTitle: 'Transaction not sent',
+        message: expect.stringMatching(/^The tokens are spread .*shorter memo/),
+      });
+      const {transactionMessage} = await prepare({memo: 'x'.repeat(60)});
+      expect(programsOf(transactionMessage)).toHaveLength(13);
+    });
+
+    it('repeats the memo before each Token-2022 transfer', async () => {
+      setAccounts([[MINT, accountInfo(mintData(), TOKEN_2022_PROGRAM_ID)]]);
+      walletAccounts = [
+        held(otherAccount(21), 1000000),
+        held(otherAccount(22), 900000),
+      ];
+      const {transactionMessage} = await prepare({memo: 'ref 42'});
+      expect(programsOf(transactionMessage)).toEqual([
+        ATA_PROGRAM,
+        MEMO_PROGRAM,
+        TOKEN_2022_PROGRAM_ID.toBase58(),
+        MEMO_PROGRAM,
+        TOKEN_2022_PROGRAM_ID.toBase58(),
+      ]);
+    });
   });
 
   it('sends a classic SPL token as before: classic program, new account, plain transfer', async () => {
@@ -542,5 +670,17 @@ describe('Solana token payments', () => {
       COMPUTE_BUDGET,
       COMPUTE_BUDGET,
     ]);
+  });
+});
+
+describe('SolanaChain.isValidAddress', () => {
+  it.each([
+    ['a wallet address', wallet.publicKey.toBase58(), true],
+    ['an account of a program', ata(recipient, TOKEN_PROGRAM_ID), false],
+    ['another network', '0x2222222222222222222222222222222222222222', false],
+    ['some text', 'not an address!', false],
+    ['nothing', undefined, false],
+  ])('%s', (_, address, expected) => {
+    expect(SolanaChain().isValidAddress({address})).toBe(expected);
   });
 });

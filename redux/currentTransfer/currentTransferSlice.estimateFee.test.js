@@ -237,6 +237,105 @@ describe('calculateEstimateFee: the typed amount is a ceiling', () => {
   });
 });
 
+// XRP and Stellar keep a part of the balance in the account. The chain reads it
+// with each estimate and has taken it off `spendableBalance`.
+describe('calculateEstimateFee: what the network keeps back', () => {
+  const xrp = {
+    _id: 'xrp',
+    chain_name: 'ripple',
+    chain_symbol: 'XRP',
+    symbol: 'XRP',
+    type: 'coin',
+    totalAmount: '20',
+  };
+  const estimate = async (transferData, answer) => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest.fn(async () => ({
+        fee: '0.00001',
+        minimumBalance: '1.2',
+        spendableBalance: '18.8',
+        ...answer,
+      })),
+    });
+    const store = makeSendStore('1');
+    store.dispatch(
+      updateCurrentTransferData({
+        currentCoin: xrp,
+        initialAmount: transferData.amount,
+        ...transferData,
+      }),
+    );
+    await store.dispatch(
+      calculateEstimateFee({...estimatePayload('1'), currentCoin: xrp}),
+    );
+    return store.getState().currentTransfer.transferData;
+  };
+
+  it.each([
+    ['', {}],
+    [', once, when the coin holds an older value too', {minimumBalance: '1.2'}],
+  ])('takes it off Max%s', async (_, extra) => {
+    const transfer = await estimate({
+      currentCoin: {...xrp, ...extra},
+      amount: '20',
+      sendsAll: true,
+      isSendFunds: true,
+    });
+    expect(transfer).toMatchObject({
+      amount: '18.79999',
+      isMax: true,
+      success: true,
+    });
+  });
+
+  it('leaves a typed amount that fits alone', async () => {
+    const transfer = await estimate({amount: '18', isSendFunds: true});
+    expect(transfer).toMatchObject({amount: '18', isMax: false, success: true});
+  });
+
+  it('says what stays when nothing can be sent', async () => {
+    const transfer = await estimate(
+      {amount: '1', isSendFunds: true},
+      {spendableBalance: '0'},
+    );
+    expect(transfer).toMatchObject({
+      success: false,
+      customError:
+        'The network keeps 1.2 XRP in this account. You can send up to 0 XRP.',
+    });
+  });
+
+  // The receiver of an order counts on its amount.
+  it('refuses an order it would have to lower, and says how much is possible', async () => {
+    const transfer = await estimate({amount: '19'});
+    expect(transfer).toMatchObject({
+      amount: '19',
+      success: false,
+      customError:
+        'The network keeps 1.2 XRP in this account. You can send up to 18.79999 XRP.',
+    });
+    await expect(estimate({amount: '18'})).resolves.toMatchObject({
+      amount: '18',
+      success: true,
+    });
+  });
+
+  it('shows the reason a chain wrote for the user', async () => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: async () => {
+        throw Object.assign(new Error('A tag is needed.'), {
+          userTitle: 'This address needs a tag',
+        });
+      },
+    });
+    const store = makeSendStore('1');
+    await store.dispatch(calculateEstimateFee(estimatePayload('1')));
+    expect(store.getState().currentTransfer.transferData.customError).toBe(
+      'A tag is needed.',
+    );
+  });
+});
+
 describe('calculateEstimateFee: answers that arrive late', () => {
   beforeEach(() => {
     jest.clearAllMocks();

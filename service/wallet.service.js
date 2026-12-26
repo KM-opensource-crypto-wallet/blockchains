@@ -145,6 +145,13 @@ export const getCoinSnapshot = async (
         balance = (await nativeCoin.getBalance?.()) || 0;
       }
     }
+    // XRP and Stellar keep a part of the balance back. Without an answer the
+    // last known part stays.
+    const minimumBalance = skipData
+      ? undefined
+      : await nativeCoin.getMinimumBalance?.().catch(e => {
+          console.warn('Could not read the minimum balance', e);
+        });
     let listOfUnClaimedDeposits;
     if (
       isFetchUnclaimDeposit &&
@@ -214,6 +221,9 @@ export const getCoinSnapshot = async (
       if (legacyScanDone || wallet?.isLegacyFree) {
         newCoin.isLegacyScanDone = true;
       }
+    }
+    if (minimumBalance !== undefined) {
+      newCoin.minimumBalance = minimumBalance;
     }
     if (listOfUnClaimedDeposits !== undefined) {
       newCoin.listOfUnClaimedDeposits = listOfUnClaimedDeposits;

@@ -124,17 +124,16 @@ const initialState = {
 // Max (`sendsAll`, the form's whole available amount) is the balance as it
 // is now, less the coin's reserve, so it follows the fee and the balance both
 // ways. Other flows keep their amount unless it no longer fits.
+// `reserve` is what the balance still holds of that reserve.
 // Returns {amount, isMax}; `amount` is null when it stays as it is.
-const fitCoinAmount = ({transfer, balanceBN, feeBN}) => {
+const fitCoinAmount = ({transfer, balanceBN, feeBN, reserve}) => {
   const amountBN = new BigNumber(transfer?.amount);
   const maxAmountBN = balanceBN.minus(feeBN);
   if (transfer?.isSendFunds) {
     const typedBN = new BigNumber(transfer?.initialAmount);
     const hasTyped = typedBN.isFinite() && typedBN.gt(0);
     let capBN = hasTyped ? typedBN : amountBN;
-    const availableBN = balanceBN.minus(
-      new BigNumber(transfer?.currentCoin?.minimumBalance || 0),
-    );
+    const availableBN = balanceBN.minus(new BigNumber(reserve || 0));
     if (transfer?.sendsAll && availableBN.gt(capBN)) {
       capBN = availableBN;
     }
@@ -168,6 +167,7 @@ const getEstimateFailureReason = e => {
     return POLKADOT_RECEIVER_MESSAGE;
   }
   return isSwapBlockingError(message) ||
+    e?.userTitle ||
     message?.startsWith('The') ||
     message?.startsWith('Insufficient balance')
     ? message
@@ -415,8 +415,35 @@ export const calculateEstimateFee = createAsyncThunk(
         );
         const fitted =
           latest?.currentCoin?.type !== 'token'
-            ? fitCoinAmount({transfer: latest, balanceBN, feeBN: feeAmountBN})
+            ? fitCoinAmount({
+                transfer: latest,
+                balanceBN,
+                feeBN: feeAmountBN,
+                // A chain that reads the reserve (XRP, Stellar) has taken it
+                // off its `spendableBalance`.
+                reserve: respData?.minimumBalance
+                  ? 0
+                  : latest?.currentCoin?.minimumBalance,
+              })
             : {amount: null, isMax: false};
+        if (
+          fitted.isMax &&
+          Number(respData?.minimumBalance) > 0 &&
+          (fitted.amount.lte(0) ||
+            // An order or a sale: less than its amount is no payment for it.
+            (!latest?.isSendFunds &&
+              new BigNumber(latest?.amount).gt(balanceBN)))
+        ) {
+          const symbol = latest?.currentCoin?.symbol;
+          throw new Error(
+            `The network keeps ${
+              respData.minimumBalance
+            } ${symbol} in this account. You can send up to ${BigNumber.max(
+              fitted.amount,
+              0,
+            ).toFixed()} ${symbol}.`,
+          );
+        }
         if (fitted.isMax && fitted.amount.lte(0)) {
           // The balance does not cover the fee, so there is nothing to
           // send: report it (the catch below shows "Low Balance") rather

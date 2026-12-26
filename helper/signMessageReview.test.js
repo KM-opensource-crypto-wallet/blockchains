@@ -31,6 +31,7 @@ describe('reviewNonEvmSignMessage', () => {
     ['tezos_sign', [{payload: hex('hello')}]],
     ['aptos_signMessage', {message: 'Welcome to the dApp', nonce: '1'}],
     ['aptos_signMessage', 'Welcome'],
+    ['xrpl_signMessage', 'Log in to site'],
   ])('reads %s text as readable', (method, signTypeData) => {
     expect(reviewNonEvmSignMessage(method, signTypeData)).toEqual({
       digestSized: false,
@@ -46,6 +47,8 @@ describe('reviewNonEvmSignMessage', () => {
     ['tezos_sign', {payload: undefined}],
     ['aptos_signMessage', {message: 'a‮b', nonce: '1'}],
     ['aptos_signMessage', {message: {x: 1}}],
+    ['xrpl_signMessage', 'a\u202Eb'],
+    ['xrpl_signMessage', undefined],
     // The nonce is part of the signed text too.
     ['aptos_signMessage', {message: 'Welcome', nonce: 'a\u202Eb'}],
   ])('flags %s binary or hidden content as unreadable', (method, data) => {

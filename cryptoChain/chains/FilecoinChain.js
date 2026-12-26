@@ -9,7 +9,10 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {getFreeRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {FilScan} from 'dok-wallet-blockchain-networks/service/filScan';
-import {broadcastToServers} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  broadcastToServers,
+  refuseOtherWalletPhrase,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   HttpJsonRpcConnector,
   LotusClient,
@@ -28,6 +31,22 @@ const isFilecoinRefusal = error =>
   !/timeout|timed out|deadline|canceled|already in mpool/i.test(
     error?.message ?? '',
   );
+
+// The library signs with the key it derives from a phrase. A wallet made from
+// a private key has no phrase: its signer gets the key itself.
+const createSigningProvider = async ({client, phrase, privateKey, from}) => {
+  const provider = new MnemonicWalletProvider(client, phrase, derivedPath);
+  if (phrase) {
+    await provider.newAddress();
+    return provider;
+  }
+  const keyPair = keyPairFromPrivateKey(privateKey, IS_SANDBOX ? 't' : 'f');
+  refuseOtherWalletPhrase(keyPair.address, from);
+  const signer = provider.getSigner();
+  signer.addresses = [from];
+  signer.privKeys = {[from]: keyPair.privateKey.padStart(64, '0')};
+  return provider;
+};
 
 export const FilecoinChain = chain_name => {
   const allRpcUrls = getFreeRPCUrl(chain_name);
@@ -211,18 +230,19 @@ export const FilecoinChain = chain_name => {
       from,
       amount,
       phrase,
+      privateKey,
       estimateGas: {nonce, gasLimit, gasFeeCap, gasPremium},
     }) => {
       try {
         // Signed once, with the nonce of the estimate: every node gets the
         // same message, so a second one can never be a second payment. The
         // library's createMessage asks for a new nonce when it is 0.
-        const walletProvider = new MnemonicWalletProvider(
-          new LotusClient(new HttpJsonRpcConnector(allRpcUrls[0])),
+        const walletProvider = await createSigningProvider({
+          client: new LotusClient(new HttpJsonRpcConnector(allRpcUrls[0])),
           phrase,
-          derivedPath,
-        );
-        await walletProvider.newAddress();
+          privateKey,
+          from,
+        });
         const signedMessage = await walletProvider.signMessage({
           To: to,
           From: from,

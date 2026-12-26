@@ -42,7 +42,7 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
   rpcSessionAdapter: jest.fn(),
 }));
 jest.mock('dok-wallet-blockchain-networks/service/tonScan', () => ({
-  TonScan: {},
+  TonScan: {getTokenDecimals: jest.fn(async () => null)},
 }));
 jest.mock('utils/wlData', () => ({WL_APP_NAME: 'DOK Wallet'}), {
   virtual: true,
@@ -604,6 +604,25 @@ describe('TonChain jetton wallet check', () => {
     expect(opened.send).toHaveBeenCalledTimes(1);
     const [message] = opened.createTransfer.mock.calls[0][0].messages;
     expect(message.info.dest.equals(JETTON_WALLET)).toBe(true);
+  });
+
+  it('sends nothing when the token has other decimals on the network', async () => {
+    stubNode();
+    TonScan.getTokenDecimals.mockResolvedValueOnce(9);
+    await expect(sendToken()).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+      message: expect.stringMatching(/different decimals/),
+    });
+    expect(opened.send).not.toHaveBeenCalled();
+    expect(TonScan.getTokenDecimals).toHaveBeenCalledWith({
+      contractAddress: TOKEN.toString(),
+    });
+    // The same number, and no answer from the index.
+    for (const answer of [6, null]) {
+      TonScan.getTokenDecimals.mockResolvedValueOnce(answer);
+      await sendToken();
+    }
+    expect(opened.send).toHaveBeenCalledTimes(2);
   });
 
   it('sends nothing to a testnet address', async () => {

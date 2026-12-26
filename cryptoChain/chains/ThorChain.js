@@ -17,7 +17,11 @@ const THOR_BROADCAST_FAILED = /can not broadcast transaction/i;
 export const ThorChain = () => {
   return {
     isValidAddress: ({address}) => {
-      return decode(address).prefix === 'thor';
+      try {
+        return decode(address).prefix === 'thor';
+      } catch {
+        return false;
+      }
     },
     getBalance: async ({address}) => {
       try {

@@ -4,7 +4,7 @@
  * review screen shows the same "unreadable code" warning and acknowledgement.
  * Decodes the bytes each chain actually signs: Solana base58, Polkadot hex or
  * text (without the <Bytes> wrapper), a Tezos Micheline string or raw hex
- * payload, and the Aptos message text.
+ * payload, and the Aptos and XRP message texts.
  */
 import bs58 from 'bs58';
 import {getBytes, isHexString, toUtf8Bytes, toUtf8String} from 'ethers';
@@ -63,6 +63,8 @@ const readable = {
     const text = toUtf8String(bytes);
     return isPrintable(unwrapPolkadotBytes(text));
   },
+  xrpl_signMessage: message =>
+    typeof message === 'string' && isPrintable(message),
   tezos_sign: data => decodeTezosSignMessage(data) !== null,
   // AptosChain.signMessage signs both the message and the nonce (normalised
   // the same way here), so both must be readable.

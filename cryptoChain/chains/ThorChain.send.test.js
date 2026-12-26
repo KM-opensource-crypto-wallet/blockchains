@@ -21,7 +21,6 @@ jest.mock('@xchainjs/xchain-util', () => ({
   assetAmount: jest.fn(value => value),
   assetToBase: jest.fn(value => value),
 }));
-jest.mock('bech32-buffer', () => ({decode: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/thorChain', () => ({
   ThorChainService: {},
 }));
@@ -94,5 +93,21 @@ describe('ThorChain send', () => {
     );
     const lookup = await send().catch(e => e);
     expect(lookup.maybeSent).toBeUndefined();
+  });
+});
+
+describe('ThorChain.isValidAddress', () => {
+  it.each([
+    [
+      'a THORChain address',
+      'thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt',
+      true,
+    ],
+    ['one wrong letter', 'thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxs', false],
+    ['another network', '0x2222222222222222222222222222222222222222', false],
+    ['some text', 'not an address', false],
+    ['nothing', undefined, false],
+  ])('%s', (_, address, expected) => {
+    expect(ThorChain().isValidAddress({address})).toBe(expected);
   });
 });

@@ -364,6 +364,24 @@ describe('EVMChain sendToken', () => {
     expect(transferAmount()).toBe(1500000n);
   });
 
+  it('puts only an amount with the decimals of the token into a batch', async () => {
+    const createCall = decimals =>
+      EVMChain('ethereum').createTokenCall({
+        contractAddress: TOKEN,
+        toAddress: TO,
+        amount: '1.5',
+        decimals,
+      });
+    node({decimals: 6n});
+    const [target, value, data] = await createCall(6);
+    expect([target, value]).toEqual([TOKEN, '0']);
+    expect(BigInt(`0x${data.slice(-64)}`)).toBe(1500000n);
+    await expect(createCall(18)).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+    });
+    await expect(createCall(undefined)).rejects.toThrow(/different decimals/);
+  });
+
   it.each([
     ['the contract reports other decimals', {decimals: 18n}, {}],
     [

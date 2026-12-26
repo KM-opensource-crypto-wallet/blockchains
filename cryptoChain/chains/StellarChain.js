@@ -13,6 +13,7 @@ import {
   isValidStringWithValue,
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
+import {getAmountAfterFee} from 'dok-wallet-blockchain-networks/helper/availableAmount';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
@@ -54,6 +55,18 @@ const isHorizonRefusal = e =>
   e?.response?.status === 400 &&
   e.response.data?.extras?.result_codes?.transaction !== 'tx_bad_seq';
 
+// The account, or null when Horizon itself says that there is none.
+const loadAccountOrNull = async (server, address) => {
+  try {
+    return await server.loadAccount(address);
+  } catch (e) {
+    if (e?.name === 'NotFoundError' || e?.response?.status === 404) {
+      return null;
+    }
+    throw e;
+  }
+};
+
 // SEP-29: an account that needs a memo on every payment (an exchange's shared
 // deposit account, for example) says so in its data entry
 // config.memo_required = "1" (base64 "MQ=="). A payment without a memo to it
@@ -61,18 +74,9 @@ const isHorizonRefusal = e =>
 // account Horizon does not know yet has no such entry; any other failure to
 // read the account is thrown.
 const MEMO_REQUIRED_VALUE = 'MQ==';
-const refuseMissingMemo = async (server, to, memo) => {
-  if (!to || isValidStringWithValue(memo)) {
+const refuseMissingMemo = (account, memo) => {
+  if (isValidStringWithValue(memo)) {
     return;
-  }
-  let account;
-  try {
-    account = await server.loadAccount(to);
-  } catch (e) {
-    if (e instanceof StellarSdk.NotFoundError || e?.response?.status === 404) {
-      return;
-    }
-    throw e;
   }
   if (account?.data_attr?.['config.memo_required'] === MEMO_REQUIRED_VALUE) {
     throw Object.assign(
@@ -83,6 +87,30 @@ const refuseMissingMemo = async (server, to, memo) => {
     );
   }
 };
+
+// An account must keep two base reserves, and one more for each object it owns
+// or pays for (a trust line, an offer, a signer, …). What its open offers sell
+// cannot be sent either. In XLM.
+const USUAL_BASE_RESERVE = 0.5;
+const readBaseReserve = async server => {
+  const ledgers = await server
+    .ledgers()
+    .order('desc')
+    .limit(1)
+    .call()
+    .catch(() => null);
+  const stroops = Number(ledgers?.records?.[0]?.base_reserve_in_stroops);
+  return stroops > 0 ? stroops / 10000000 : USUAL_BASE_RESERVE;
+};
+const getNativeBalance = account =>
+  account?.balances?.find(item => item.asset_type === 'native');
+const getAccountMinimum = (account, baseReserve) =>
+  new BigNumber(2)
+    .plus(account?.subentry_count || 0)
+    .plus(account?.num_sponsoring || 0)
+    .minus(account?.num_sponsored || 0)
+    .multipliedBy(baseReserve)
+    .plus(getNativeBalance(account)?.selling_liabilities || 0);
 
 // WalletConnect: a transaction that changes who can sign for the account is
 // never signed.
@@ -252,12 +280,50 @@ export const StellarChain = () => {
         throw e;
       }
     },
-    getEstimateFee: async ({toAddress, memo} = {}) => {
+    // The part of the balance the account cannot send, in XLM.
+    getMinimumBalance: async ({address}) => {
+      const [account, baseReserve] = await Promise.all([
+        loadAccountOrNull(stellarProvider, address),
+        readBaseReserve(stellarProvider),
+      ]);
+      return account ? getAccountMinimum(account, baseReserve).toString() : '0';
+    },
+    getEstimateFee: async ({fromAddress, toAddress, amount, memo} = {}) => {
       try {
-        await refuseMissingMemo(stellarProvider, toAddress, memo);
-        const fee = await stellarProvider.fetchBaseFee();
+        const [fee, baseReserve, sender, receiver] = await Promise.all([
+          stellarProvider.fetchBaseFee(),
+          readBaseReserve(stellarProvider),
+          fromAddress ? loadAccountOrNull(stellarProvider, fromAddress) : null,
+          toAddress ? loadAccountOrNull(stellarProvider, toAddress) : null,
+        ]);
+        refuseMissingMemo(receiver, memo);
+        const feeInXlm = new BigNumber(fee).dividedBy(10000000);
+        const minimumBalance = getAccountMinimum(sender, baseReserve);
+        const spendable = sender
+          ? BigNumber.max(
+              new BigNumber(getNativeBalance(sender)?.balance || 0).minus(
+                minimumBalance,
+              ),
+              0,
+            )
+          : null;
+        const newAccountMinimum = new BigNumber(baseReserve).multipliedBy(2);
+        const sent = getAmountAfterFee({amount, spendable, fee: feeInXlm});
+        if (toAddress && !receiver && sent.lt(newAccountMinimum)) {
+          throw new Error(
+            `The receiving address is not active yet: the first payment to it must be at least ${newAccountMinimum} XLM.${
+              sent.lt(amount)
+                ? ` This account can send ${sent.toFixed()} XLM.`
+                : ''
+            }`,
+          );
+        }
         return {
-          fee: new BigNumber(fee).dividedBy(10000000).toString(),
+          fee: feeInXlm.toString(),
+          ...(sender && {
+            minimumBalance: minimumBalance.toString(),
+            spendableBalance: spendable.toFixed(),
+          }),
         };
       } catch (e) {
         console.error('Error in gas fee for stellar', e);
@@ -391,18 +457,18 @@ export const StellarChain = () => {
         if (!pending) {
           // Checked for each payment that is signed; an earlier attempt is
           // looked up first, because it may have landed.
-          await refuseMissingMemo(stellarProvider, to, memo);
+          const receiver = await loadAccountOrNull(stellarProvider, to);
+          refuseMissingMemo(receiver, memo);
           const fee = await stellarProvider.fetchBaseFee();
           const sourceKeypair = StellarSdk.Keypair.fromSecret(privateKey);
           const sourceAccount = await stellarProvider.loadAccount(from);
-          const isExist = await StellarChain().checkUserExistOrNot(to);
           const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
             fee,
             networkPassphrase: config.STELLAR_NETWORK,
           })
             // Add a payment operation to the transaction
             .addOperation(
-              isExist
+              receiver
                 ? StellarSdk.Operation.payment({
                     destination: to,
                     asset: StellarSdk.Asset.native(),
@@ -472,18 +538,6 @@ export const StellarChain = () => {
 
     waitForConfirmation: async ({transaction}) => {
       return true;
-    },
-    checkUserExistOrNot: async address => {
-      try {
-        return await stellarProvider.loadAccount(address);
-      } catch (e) {
-        // Only Horizon's own 404 says that there is no such account.
-        if (e?.response?.status !== 404 && e?.name !== 'NotFoundError') {
-          throw e;
-        }
-        console.error('Error account not exist.So creating new account');
-        return false;
-      }
     },
   };
 };
