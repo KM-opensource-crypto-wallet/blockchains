@@ -119,3 +119,26 @@ describe('CosmosChain.getEstimateFee', () => {
     expect(mockClient.sendTokens).not.toHaveBeenCalled();
   });
 });
+
+// Anybody can send worthless tokens. The list of all balances comes in pages,
+// so with many of them ATOM is not on the first one.
+describe('the balance', () => {
+  it('is asked for ATOM alone', async () => {
+    mockFetch.mockImplementation(async url =>
+      url ===
+      `https://cosmos_rest.test/cosmos/bank/v1beta1/balances/${FROM}/by_denom?denom=uatom`
+        ? {balance: {denom: 'uatom', amount: '1500000'}}
+        : {balances: [{denom: 'ibc/SPAM', amount: '9'}]},
+    );
+    await expect(CosmosChain().getBalance({address: FROM})).resolves.toBe(
+      '1500000',
+    );
+  });
+
+  it('is 0 for an account without ATOM, and without an answer', async () => {
+    mockFetch.mockResolvedValue({balance: null});
+    await expect(CosmosChain().getBalance({address: FROM})).resolves.toBe('0');
+    mockFetch.mockRejectedValue(new Error('timeout'));
+    await expect(CosmosChain().getBalance({address: FROM})).resolves.toBe('0');
+  });
+});

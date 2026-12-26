@@ -1,3 +1,4 @@
+import {Buffer} from 'buffer';
 import {
   getTronFeeLimit,
   TRON_MAX_FEE_LIMIT_SUN,
@@ -485,6 +486,24 @@ describe('TronChain', () => {
     });
   });
 
+  // A memo is text of any language: exchanges read it as UTF-8.
+  it.each(['invoice 42', 'Zahlung für Müller', '支付 7', '🙂'])(
+    'writes the memo "%s" as UTF-8',
+    async memo => {
+      await instance.send({
+        to: 'to',
+        from: 'from',
+        amount: 1,
+        privateKey: 'key',
+        memo,
+      });
+      const [, hex, format] =
+        tronWeb.transactionBuilder.addUpdateData.mock.calls[0];
+      expect(format).toBe('hex');
+      expect(Buffer.from(hex, 'hex').toString('utf8')).toBe(memo);
+    },
+  );
+
   describe('send', () => {
     it('signs once and returns the broadcast result', async () => {
       const result = await instance.send({
@@ -805,6 +824,13 @@ describe('TronChain', () => {
     });
     const swap = swapData =>
       instance.swap({swapData, from: WALLET, amount: '1', privateKey: 'key'});
+    beforeEach(() => {
+      tronWeb.trx.getChainParameters = jest.fn().mockResolvedValue([
+        {key: 'getTransactionFee', value: 1000},
+        {key: 'getEnergyFee', value: 420},
+        {key: 'getMemoFee', value: 1000000},
+      ]);
+    });
 
     it('refuses a swap for another account before asking a node', async () => {
       await expect(swap(relaySwap({owner_address: ROUTER}))).rejects.toThrow(
@@ -824,14 +850,14 @@ describe('TronChain', () => {
     // what gets signed.
     describe('a swap the node builds', () => {
       const nodeBuilds = (value, simulation = {result: {result: true}}) =>
-        tronWeb.fullNode.request.mockImplementation(async path =>
+        tronWeb.fullNode.request.mockImplementation(async (path, request) =>
           path === 'wallet/triggerconstantcontract'
             ? simulation
             : {
                 transaction: {
                   txID: 'txid1',
                   raw_data: {
-                    fee_limit: 1000000000,
+                    fee_limit: request.fee_limit,
                     contract: [
                       {
                         type: 'TriggerSmartContract',
@@ -856,6 +882,69 @@ describe('TronChain', () => {
         nodeBuilds({});
         await expect(swap(relaySwap())).resolves.toMatchObject({result: true});
         expect(tronWeb.trx.sign).toHaveBeenCalled();
+      });
+
+      // A failed swap burns up to its fee limit. The screen shows it as "Max
+      // Fee", so it is what is signed.
+      describe('the most it can burn', () => {
+        const ran = energy_used => ({result: {result: true}, energy_used});
+        const signedLimit = () =>
+          tronWeb.trx.sign.mock.calls[0][0].raw_data.fee_limit;
+        const maxFeeShown = async swapData => {
+          tronWeb.trx.getAccountResources = jest.fn().mockResolvedValue({});
+          const {maxFee} = await instance.getEstimateSwapFee({
+            swapData: swapData ?? relaySwap(),
+            fromAddress: WALLET,
+            amount: '1',
+          });
+          return maxFee;
+        };
+        const signWith = maxNetworkFee =>
+          instance.swap({
+            swapData: relaySwap(),
+            from: WALLET,
+            amount: '1',
+            privateKey: 'key',
+            maxNetworkFee,
+          });
+        beforeEach(() => {
+          tronWeb.fromSun = jest.fn(sun => String(Number(sun) / 1e6));
+          TronWeb.toSun = jest.fn(trx => String(Number(trx) * 1e6));
+        });
+        afterEach(() => {
+          delete TronWeb.toSun;
+        });
+
+        it('comes from the test run, on the screen and in the signature', async () => {
+          // 200,000 energy x 420 sun = 84 TRX, times three.
+          nodeBuilds({}, ran(200000));
+          const shown = await maxFeeShown();
+          expect(shown).toBe('252');
+          await signWith(shown);
+          expect(signedLimit()).toBe(252000000);
+        });
+
+        it('is never signed above the one on the screen', async () => {
+          nodeBuilds({}, ran(210000));
+          await signWith('252');
+          expect(signedLimit()).toBe(252000000);
+        });
+
+        it('stops a swap that now needs more than that', async () => {
+          nodeBuilds({}, ran(610000));
+          await expect(signWith('252')).rejects.toMatchObject({
+            userTitle: 'Network fee changed',
+          });
+          expect(tronWeb.trx.sign).not.toHaveBeenCalled();
+        });
+
+        it('is 1,000 TRX when the test run says nothing', async () => {
+          nodeBuilds(
+            {},
+            {result: {result: true, message: 'aa'}, energy_used: 9},
+          );
+          await expect(maxFeeShown()).resolves.toBe('1000');
+        });
       });
 
       it('refuses to sign a different transaction', async () => {
@@ -1106,12 +1195,27 @@ describe('TronChain', () => {
       tronWeb.trx.getAccount.mockImplementation(async address =>
         address === 'to' ? {} : {balance: STALE_SENDER_SUN, create_time: 1},
       );
+      tronWeb.trx.getAccountResources = jest
+        .fn()
+        .mockResolvedValue({freeNetLimit: 600, freeNetUsed: 0});
       TronWeb.fromSun = jest.fn(sun => String(Number(sun) / 1e6));
     });
     afterEach(() => {
       delete TronWeb.fromSun;
     });
 
+    const knownReceiver = account => {
+      tronWeb.trx.getUnconfirmedAccount.mockImplementation(async address => ({
+        address: `41${address}`,
+        balance: SENDER_SUN,
+        ...account,
+      }));
+      tronWeb.transactionBuilder.sendTrx.mockResolvedValue({
+        raw_data: {},
+        raw_data_hex: 'ab'.repeat(100),
+        txID: 'txid1',
+      });
+    };
     const estimate = memo =>
       instance.getEstimateFee({
         fromAddress: 'from',
@@ -1128,20 +1232,33 @@ describe('TronChain', () => {
     it('treats a recipient activated in the latest blocks as existing', async () => {
       // Activated a few blocks ago: the head knows it, the solidity node not
       // yet. With 600 free bandwidth the transfer itself costs nothing.
-      tronWeb.trx.getUnconfirmedAccount.mockImplementation(async () => ({
-        balance: SENDER_SUN,
-        create_time: 1,
-      }));
-      tronWeb.trx.getAccountResources = jest
-        .fn()
-        .mockResolvedValue({freeNetLimit: 600, freeNetUsed: 0});
-      tronWeb.transactionBuilder.sendTrx.mockResolvedValue({
-        raw_data: {},
-        raw_data_hex: 'ab'.repeat(100),
-        txID: 'txid1',
-      });
-
+      knownReceiver({create_time: 1});
       await expect(estimate()).resolves.toMatchObject({fee: '0'});
+    });
+
+    // The account of a contract (an exchange's deposit address, for example)
+    // has no create_time. It is there, so nothing is charged for it.
+    it('treats a contract as an existing recipient', async () => {
+      knownReceiver({type: 'Contract'});
+      await expect(estimate()).resolves.toMatchObject({fee: '0'});
+    });
+
+    it('gives no fee while the recipient cannot be read', async () => {
+      tronWeb.trx.getUnconfirmedAccount.mockRejectedValue(new Error('timeout'));
+      await expect(estimate()).rejects.toThrow('timeout');
+    });
+
+    // Bandwidth from staking pays the 0.1 TRX part, the free one does not.
+    it('charges less for a new recipient when staked bandwidth is there', async () => {
+      tronWeb.trx.getAccountResources.mockResolvedValue({
+        freeNetLimit: 600,
+        NetLimit: 305,
+      });
+      await expect(estimate()).resolves.toMatchObject({fee: '1'});
+      // The memo makes the payment longer than that.
+      await expect(estimate('invoice 42')).resolves.toMatchObject({
+        fee: '2.1',
+      });
     });
 
     it('adds the memo fee for a new recipient too', async () => {
@@ -1157,6 +1274,89 @@ describe('TronChain', () => {
       await expect(estimate()).resolves.toMatchObject({
         spendableBalance: '25',
       });
+    });
+  });
+
+  // Read from the transfer events of a test run (Tron nodes run one call).
+  describe('getTokenTransferFee', () => {
+    const WALLET = 'TJCo98saj6WND61g1uuKwJ9GMWMT9WkJFo';
+    const WALLET_HEX = '5a52e96bacdabb82fd05763e25335261b270efcb';
+    const TOKEN = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    const TOKEN_HEX = 'a614f803b6fd780986a42c78ec9c7f77e6ded13c';
+    const TO = 'TWd4WrZ9wn84f5x1hZhL4DHvk738ns5jwb';
+    const TO_HEX = 'e28b3cfd4e0e909077821478e9fcb86b84be786e';
+    const COLLECTOR_HEX = '7'.repeat(40);
+    const moved = (from, to, units, address = TOKEN_HEX) => ({
+      address,
+      topics: [
+        'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+        from.padStart(64, '0'),
+        to.padStart(64, '0'),
+      ],
+      data: BigInt(units).toString(16).padStart(64, '0'),
+    });
+    const read = (logs, extra) => {
+      tronWeb.transactionBuilder.triggerConstantContract = jest
+        .fn()
+        .mockResolvedValue({result: {result: true}, logs});
+      return instance.getTokenTransferFee({
+        from: WALLET,
+        to: TO,
+        contractAddress: TOKEN,
+        amount: '100',
+        decimal: 6,
+        ...extra,
+      });
+    };
+    beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+    afterEach(() => console.error.mockRestore());
+
+    it('gives what the token takes and what arrives', async () => {
+      await expect(
+        read([
+          moved(WALLET_HEX, TO_HEX, 98000000),
+          moved(WALLET_HEX, COLLECTOR_HEX, 2000000),
+        ]),
+      ).resolves.toEqual({tokenFee: '2', receiverGets: '98'});
+      // Only what arrives has an event.
+      await expect(
+        read([moved(WALLET_HEX, TO_HEX, 98000000)]),
+      ).resolves.toEqual({tokenFee: '2', receiverGets: '98'});
+      // The fee is taken on top of the amount.
+      await expect(
+        read([
+          moved(WALLET_HEX, TO_HEX, 100000000),
+          moved(WALLET_HEX, COLLECTOR_HEX, 2000000),
+        ]),
+      ).resolves.toEqual({tokenFee: '2', receiverGets: '100'});
+    });
+
+    it('says nothing for a token without a fee', async () => {
+      await expect(
+        read([moved(WALLET_HEX, TO_HEX, 100000000)]),
+      ).resolves.toBeNull();
+    });
+
+    it('says nothing when it is not clear', async () => {
+      // No event, one of another token, and a node that gives no answer.
+      await expect(read([])).resolves.toBeNull();
+      await expect(
+        read([moved(WALLET_HEX, TO_HEX, 98000000, '6'.repeat(40))]),
+      ).resolves.toBeNull();
+      await expect(read([], {decimal: undefined})).resolves.toBeNull();
+      await expect(read([], {amount: '0'})).resolves.toBeNull();
+      tronWeb.transactionBuilder.triggerConstantContract.mockRejectedValue(
+        noAnswer(),
+      );
+      await expect(
+        instance.getTokenTransferFee({
+          from: WALLET,
+          to: TO,
+          contractAddress: TOKEN,
+          amount: '100',
+          decimal: 6,
+        }),
+      ).resolves.toBeNull();
     });
   });
 

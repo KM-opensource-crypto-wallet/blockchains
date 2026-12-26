@@ -1191,7 +1191,7 @@ export async function fetchRequest(url, options) {
       body?.title ||
       body?.error ||
       (typeof body === 'string' && body.trim().slice(0, 200));
-    const detail = typeof candidate === 'string' ? errorMessage : null;
+    const detail = typeof errorMessage === 'string' ? errorMessage : null;
     if (detail) {
       e.message = `${detail} (status ${e.response.status})`;
     }

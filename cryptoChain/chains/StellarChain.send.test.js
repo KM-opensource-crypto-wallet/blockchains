@@ -57,6 +57,12 @@ beforeEach(() => {
   });
 });
 
+// Horizon's fee_stats: what the payments of the last ledgers were charged.
+const feeStats = (p95 = '100') => ({
+  last_ledger_base_fee: '100',
+  fee_charged: {p50: '100', p95},
+});
+
 describe('StellarChain.send', () => {
   let sequence;
   beforeEach(() => {
@@ -64,8 +70,8 @@ describe('StellarChain.send', () => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     sequence = 100;
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(
@@ -92,7 +98,9 @@ describe('StellarChain.send', () => {
     ).fee;
 
   it('signs the fee that was shown, not one that is asked again', async () => {
-    StellarSdk.Horizon.Server.prototype.fetchBaseFee.mockResolvedValue(50000);
+    StellarSdk.Horizon.Server.prototype.feeStats.mockResolvedValue(
+      feeStats('50000'),
+    );
     await StellarChain().send(payment({transactionFee: '0.0000123'}));
     expect(signedFee()).toBe('123');
   });
@@ -292,8 +300,8 @@ describe('StellarChain: the same payment sent again while another send still wai
     jest.spyOn(console, 'error').mockImplementation(() => {});
     sequence = 100;
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(
@@ -379,8 +387,8 @@ describe('StellarChain memo required by the receiver', () => {
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     loadAccount = jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(async id =>
@@ -469,8 +477,8 @@ describe('StellarChain receiver that cannot be looked up', () => {
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(async id =>
@@ -516,8 +524,8 @@ describe('StellarChain: what an account must keep', () => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     accounts = {[me]: account(), [other]: account()};
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(async id => {
@@ -565,6 +573,29 @@ describe('StellarChain: what an account must keep', () => {
       minimumBalance: minimum,
       spendableBalance: String(10 - Number(minimum)),
     });
+  });
+
+  // A busy network takes the payments that offer most. It charges only what is
+  // needed, so the offer is the most the payment can cost.
+  it.each([
+    ['100', '0.00001'],
+    ['6649', '0.0006649'],
+    ['90000000', '0.1'],
+    [undefined, '0.00001'],
+    ['50', '0.00001'],
+  ])('offers what others were charged (%s stroops)', async (p95, fee) => {
+    const stats = feeStats(p95);
+    if (p95 === undefined) {
+      delete stats.fee_charged;
+    }
+    StellarSdk.Horizon.Server.prototype.feeStats.mockResolvedValue(stats);
+    await expect(
+      StellarChain().getEstimateFee({
+        fromAddress: me,
+        toAddress: other,
+        amount: '1',
+      }),
+    ).resolves.toMatchObject({fee});
   });
 
   it('is nothing for an account that does not exist yet', async () => {

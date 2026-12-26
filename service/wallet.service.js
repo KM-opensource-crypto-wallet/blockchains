@@ -145,8 +145,8 @@ export const getCoinSnapshot = async (
         balance = (await nativeCoin.getBalance?.()) || 0;
       }
     }
-    // XRP and Stellar keep a part of the balance back. Without an answer the
-    // last known part stays.
+    // XRP, Stellar and Polkadot keep a part of the balance back. Without an
+    // answer the last known part stays.
     const minimumBalance = skipData
       ? undefined
       : await nativeCoin.getMinimumBalance?.().catch(e => {

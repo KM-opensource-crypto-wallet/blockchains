@@ -5,7 +5,11 @@
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/ThorChain.send.test.js
  */
-import {ThorChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/ThorChain';
+import {
+  THOR_FEE_UNKNOWN_MESSAGE,
+  ThorChain,
+} from 'dok-wallet-blockchain-networks/cryptoChain/chains/ThorChain';
+import {ThorChainService} from 'dok-wallet-blockchain-networks/service/thorChain';
 
 const mockTransfer = jest.fn();
 const mockGetAddress = jest.fn(async () => 'thor1sender');
@@ -22,16 +26,15 @@ jest.mock('@xchainjs/xchain-util', () => ({
   assetToBase: jest.fn(value => value),
 }));
 jest.mock('dok-wallet-blockchain-networks/service/thorChain', () => ({
-  ThorChainService: {},
+  ThorChainService: {getBaseThorFee: jest.fn()},
 }));
 jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
   getRPCUrl: jest.fn(() => 'https://thornode.test'),
 }));
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   getExplorerTxUrl: jest.fn(),
-  parseBalance: jest.fn(),
+  parseBalance: jest.fn((value, decimals) => Number(value) / 10 ** decimals),
 }));
-jest.mock('utils/wlData', () => ({WL_APP_NAME: 'Wallet'}));
 
 const send = () =>
   ThorChain().send({
@@ -40,6 +43,29 @@ const send = () =>
     amount: '1',
     phrase: 'words',
   });
+
+describe('ThorChain fee', () => {
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => console.error.mockRestore());
+
+  it('is the one of the network', async () => {
+    ThorChainService.getBaseThorFee.mockResolvedValue('2000000');
+    await expect(ThorChain().getEstimateFee({})).resolves.toMatchObject({
+      fee: '0.02',
+    });
+  });
+
+  // The network always takes one: 0 only says that nobody answered.
+  it.each([[0], ['0'], [undefined], [null], ['abc']])(
+    'is not shown when it is %s',
+    async answer => {
+      ThorChainService.getBaseThorFee.mockResolvedValue(answer);
+      await expect(ThorChain().getEstimateFee({})).rejects.toThrow(
+        THOR_FEE_UNKNOWN_MESSAGE,
+      );
+    },
+  );
+});
 
 describe('ThorChain send', () => {
   beforeEach(() => {
@@ -53,6 +79,21 @@ describe('ThorChain send', () => {
   it('returns the transaction id', async () => {
     mockTransfer.mockResolvedValue('TXID');
     await expect(send()).resolves.toBe('TXID');
+  });
+
+  // Everybody can read a memo: the name of the app does not belong in it.
+  it('writes no memo the user did not type', async () => {
+    mockTransfer.mockResolvedValue('TXID');
+    await send();
+    expect(mockTransfer.mock.calls[0][0].memo).toBe('');
+    await ThorChain().send({
+      from: 'thor1sender',
+      to: 'thor1receiver',
+      amount: '1',
+      phrase: 'words',
+      memo: '1234',
+    });
+    expect(mockTransfer.mock.calls[1][0].memo).toBe('1234');
   });
 
   // The library signs for whatever phrase it gets: with another wallet's

@@ -31,8 +31,8 @@ import {
   rpcSessionAdapter,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
 import {TonScan} from 'dok-wallet-blockchain-networks/service/tonScan';
+import {TON_TEST_ADDRESS_MESSAGE} from 'dok-wallet-blockchain-networks/helper/tonTxReview';
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
-import {WL_APP_NAME} from 'utils/wlData';
 import {
   broadcastStep,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
@@ -116,6 +116,59 @@ const withOwnSpelling = (address, ownAddress) =>
 // the bounce phase of the transaction.
 const isReturned = bounce => bounce?.type === 'ok';
 
+const srcOf = item => item?.inMessage?.info?.src;
+const nanoOf = info => info?.value?.coins ?? 0n;
+
+// The payments of `transactions` (all of one account) that came back. The
+// bounce is written at the receiver; here it is a payment of its own, marked
+// as bounced, from the same address and never of more money. It belongs to the
+// latest message to that address before it that asked to come back. A request
+// of a site can send several messages at once: its row shows the first one, so
+// only that one counts for the row.
+const findReturnedPayments = transactions => {
+  const sent = transactions
+    .filter(item => !srcOf(item))
+    .flatMap(item =>
+      (item?.outMessages?.values?.() ?? []).map((message, index) => ({
+        item,
+        index,
+        info: message?.info,
+      })),
+    )
+    .filter(({info}) => info?.dest && info.bounce !== false);
+  const cameBack = new Set();
+  transactions
+    .filter(item => item?.inMessage?.info?.bounced && srcOf(item))
+    .sort((a, b) => (a.lt < b.lt ? -1 : 1))
+    .forEach(back => {
+      const [message] = sent
+        .filter(
+          candidate =>
+            !cameBack.has(candidate) &&
+            candidate.item.lt < back.lt &&
+            isSameTonAddress(
+              candidate.info.dest.toString(),
+              srcOf(back).toString(),
+            ) &&
+            nanoOf(candidate.info) >= nanoOf(back.inMessage.info),
+        )
+        // The latest payment; in one payment the message closest in amount.
+        .sort((a, b) =>
+          a.item === b.item
+            ? Number(nanoOf(a.info) - nanoOf(b.info))
+            : a.item.lt < b.item.lt
+            ? 1
+            : -1,
+        );
+      if (message) {
+        cameBack.add(message);
+      }
+    });
+  return new Set(
+    [...cameBack].filter(({index}) => index === 0).map(({item}) => item),
+  );
+};
+
 const getOwnJettonWallet = async (client, masterAddress, ownerAddress) => {
   const master = client.open(JettonMaster.create(masterAddress));
   const address = await master.getWalletAddress(ownerAddress);
@@ -191,9 +244,7 @@ const broadcastTransfer = async (client, {wallet, seqno, transfer, hash}) => {
 const readTonDestination = to => {
   const friendly = Address.isFriendly(to) ? Address.parseFriendly(to) : null;
   if (friendly?.isTestOnly && !IS_SANDBOX) {
-    throw notSent(
-      'The address is a TON testnet address. Use a mainnet address.',
-    );
+    throw notSent(TON_TEST_ADDRESS_MESSAGE);
   }
   return friendly ?? {address: Address.parse(to), isBounceable: false};
 };
@@ -204,6 +255,24 @@ const readTonDestination = to => {
 const shouldBounce = async (client, destination) =>
   destination.isBounceable &&
   (await client.getContractState(destination.address))?.state === 'active';
+
+// The text a payment carries: the user's, or none. It is public.
+const textOf = memo => (isValidStringWithValue(memo) ? memo : undefined);
+
+// The part of a token payment that is passed on to the receiver.
+const storeForwardPayload = memo => builder => {
+  const text = textOf(memo);
+  if (text === undefined) {
+    builder.storeBit(0);
+    return;
+  }
+  builder.storeBit(1).storeRef(
+    beginCell()
+      .storeUint(0, 32) // 0 opcode means we have a comment
+      .storeStringTail(text)
+      .endCell(),
+  );
+};
 
 const getNormalizedExtMessageHash = (walletAddress, transferBody) => {
   const message = external({to: walletAddress, body: transferBody});
@@ -342,9 +411,19 @@ export const TonChain = () => {
             );
           }
         }
+        // The rules of our own payments: no test address, and money for a
+        // contract that fails comes back when its address asks for that.
+        const destinations = request.messages.map(msg =>
+          readTonDestination(msg.address),
+        );
+        const bounces = await Promise.all(
+          destinations.map(destination =>
+            shouldBounce(tonClient(), destination),
+          ),
+        );
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
-        const messages = request.messages.map(msg => {
+        const messages = request.messages.map((msg, index) => {
           const body = msg.payload ? Cell.fromBase64(msg.payload) : undefined;
           const init = msg.stateInit
             ? loadStateInit(Cell.fromBase64(msg.stateInit).beginParse())
@@ -354,7 +433,7 @@ export const TonChain = () => {
             value: BigInt(msg.amount),
             body,
             init,
-            bounce: false,
+            bounce: bounces[index],
           });
         });
         const transfer = walletContract.createTransfer({
@@ -499,9 +578,7 @@ export const TonChain = () => {
             internal({
               to: toAddress,
               value: BigInt(convertToSmallAmount(amount, 9)),
-              body: isValidStringWithValue(memo)
-                ? memo
-                : `Transfer from ${WL_APP_NAME}`,
+              body: textOf(memo),
               bounce: false,
             }),
           ],
@@ -551,15 +628,6 @@ export const TonChain = () => {
           wallet.address,
         );
         let seqno = await walletContract.getSeqno();
-        const forwardPayload = beginCell()
-          .storeUint(0, 32) // 0 opcode means we have a comment
-          .storeStringTail(
-            isValidStringWithValue(memo)
-              ? memo
-              : `Transfer from ${WL_APP_NAME}`,
-          )
-          .endCell();
-
         const messageBody = beginCell()
           .storeUint(0x0f8a7ea5, 32) // opcode for jetton transfer
           .storeUint(0, 64) // query id
@@ -568,8 +636,7 @@ export const TonChain = () => {
           .storeAddress(wallet.address) // response destination
           .storeBit(0) // no custom payload
           .storeCoins(toNano('0.000000001')) // forward amount - if >0, will send notification message
-          .storeBit(1) // we store forwardPayload as a reference
-          .storeRef(forwardPayload)
+          .store(storeForwardPayload(memo))
           .endCell();
 
         // Send it
@@ -614,6 +681,7 @@ export const TonChain = () => {
         // const transactionsss = await TonScan.getTonTransactions(address);
         // console.log('dasdsa', transactionsss);
         if (Array.isArray(transactions)) {
+          const returned = findReturnedPayments(transactions);
           return transactions?.map(item => {
             const txHash = item.hash()?.toString('hex');
             let date, to, from, amount;
@@ -634,9 +702,10 @@ export const TonChain = () => {
               amount: amount,
               link: txHash,
               url: getExplorerTxUrl('ton', txHash),
-              status: isReturned(item?.description?.bouncePhase)
-                ? 'RETURNED'
-                : status,
+              status:
+                returned.has(item) || isReturned(item?.description?.bouncePhase)
+                  ? 'RETURNED'
+                  : status,
               date: date,
               from: withOwnSpelling(from, address),
               to: withOwnSpelling(to, address),
@@ -674,9 +743,17 @@ export const TonChain = () => {
           item?.description?.compute_ph?.success === false ||
           item?.description?.action?.success === false;
         const outcome = executionFailed ? 'FAILED' : 'SUCCESS';
-        const status = isReturned(item?.description?.bounce)
-          ? 'RETURNED'
-          : outcome;
+        // A payment of ours that came back: the bounce is written at the
+        // receiver, so our own list is asked for the money. The same for a
+        // token payment the wallet's own token account did not take.
+        const cameBack =
+          !item?.in_msg?.source &&
+          !executionFailed &&
+          (await TonScan.hasReturned({transaction: item}));
+        const status =
+          cameBack || isReturned(item?.description?.bounce)
+            ? 'RETURNED'
+            : outcome;
         const blockNumber = item?.mc_block_seqno ?? null;
         // A token payment: this transaction moves only the TON for its fee, to
         // the wallet's own token account. The page keeps the amount and the
@@ -809,9 +886,7 @@ export const TonChain = () => {
             internal({
               to: to,
               value: BigInt(convertToSmallAmount(amount, 9)),
-              body: isValidStringWithValue(memo)
-                ? memo
-                : `Transfer from ${WL_APP_NAME}`,
+              body: textOf(memo),
               bounce,
             }),
           ],
@@ -858,13 +933,6 @@ export const TonChain = () => {
           throw notSent(TOKEN_DECIMALS_CHANGED_MESSAGE);
         }
         let seqno = await walletContract.getSeqno();
-        const forwardPayload = beginCell()
-          .storeUint(0, 32) // 0 opcode means we have a comment
-          .storeStringTail(
-            isValidStringWithValue(memo) ? memo : `${WL_APP_NAME}`,
-          )
-          .endCell();
-
         const messageBody = beginCell()
           .storeUint(0x0f8a7ea5, 32) // opcode for jetton transfer
           .storeUint(0, 64) // query id
@@ -873,8 +941,7 @@ export const TonChain = () => {
           .storeAddress(wallet.address) // response destination
           .storeBit(0) // no custom payload
           .storeCoins(toNano('0.000000001')) // forward amount - if >0, will send notification message
-          .storeBit(1) // we store forwardPayload as a reference
-          .storeRef(forwardPayload)
+          .store(storeForwardPayload(memo))
           .endCell();
 
         // Send it

@@ -183,11 +183,14 @@ export const CosmosChain = () => {
     },
     getBalance: async ({address}) => {
       try {
+        // ATOM alone: the list of all balances comes in pages, and anybody can
+        // fill the first one by sending worthless tokens.
         const data = await fetchRequest(
-          `${getRPCUrl('cosmos_rest')}/cosmos/bank/v1beta1/balances/${address}`,
+          `${getRPCUrl(
+            'cosmos_rest',
+          )}/cosmos/bank/v1beta1/balances/${address}/by_denom?denom=uatom`,
         );
-        const atomObj = data?.balances?.find(item => item.denom === 'uatom');
-        return atomObj?.amount || '0';
+        return data?.balance?.amount || '0';
       } catch (e) {
         console.error('error in get balance from cosmos', e);
         return '0';

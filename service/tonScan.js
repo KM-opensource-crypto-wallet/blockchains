@@ -72,6 +72,34 @@ export const TonScan = {
       console.error('Error in getTransactionsByMessage for ton', e);
     }
   },
+  // Whether the money of this payment came back: the same account got a
+  // bounced message in the same trace, from the first receiver. That is the
+  // one the page shows; a request of a site can pay several.
+  hasReturned: async ({transaction}) => {
+    try {
+      const resp = await TonScanAPI.get('/api/v3/transactions', {
+        params: {
+          account: transaction.account,
+          start_lt: transaction.lt,
+          sort: 'asc',
+          limit: 20,
+        },
+        timeout: 8000,
+      });
+      const receiver = transaction.out_msgs?.[0]?.destination;
+      return !!resp?.data?.transactions?.some(
+        item =>
+          !!item?.trace_id &&
+          item.trace_id === transaction.trace_id &&
+          item.in_msg?.bounced === true &&
+          !!receiver &&
+          item.in_msg.source === receiver,
+      );
+    } catch (e) {
+      console.error('Error in hasReturned for ton', e);
+      return false;
+    }
+  },
   getMasterchainInfo: async () => {
     try {
       const resp = await TonScanAPI.get('/api/v3/masterchainInfo');

@@ -68,6 +68,7 @@ import {
   decodeBatchExecuteCalls,
   describeBatchExecuteError,
 } from 'dok-wallet-blockchain-networks/helper/evmCalldata';
+import {toTokenTransferFee} from 'dok-wallet-blockchain-networks/helper/tokenTransferFee';
 import contractABI from 'dok-wallet-blockchain-networks/abis/contractABI.json';
 import {EvmStakingProvider} from 'dok-wallet-blockchain-networks/service/stakingProvider';
 
@@ -415,10 +416,6 @@ const isFailedTestRun = error =>
     error?.info?.error?.message ??
       (error?.code === 'CALL_EXCEPTION' ? '' : error?.message ?? ''),
   );
-
-// Smallest units as text without a trailing ".0".
-const toPlainAmount = (units, decimals) =>
-  ethers.formatUnits(units, decimals).replace(/\.0$/, '');
 
 const INVALID_RECEIVER_MESSAGE =
   'The receiving address is missing or not valid. Nothing was sent.';
@@ -1782,18 +1779,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           ['uint256'],
           results[index].returnData,
         )[0];
-      const left = balanceAt(0) - balanceAt(3);
-      const received = balanceAt(4) - balanceAt(1);
-      const fee = left - received;
-      // Tokens that count in shares round a transfer by a unit or two.
-      const isRounding = fee <= 2n && decimals >= 6;
-      if (left <= 0n || received < 0n || fee <= 0n || isRounding) {
-        return null;
-      }
-      return {
-        tokenFee: toPlainAmount(fee, decimals),
-        receiverGets: toPlainAmount(received, decimals),
-      };
+      return toTokenTransferFee({
+        left: balanceAt(0) - balanceAt(3),
+        received: balanceAt(4) - balanceAt(1),
+        decimals,
+      });
     } catch (e) {
       console.error('Error in getTokenTransferFee', e?.message);
       return null;

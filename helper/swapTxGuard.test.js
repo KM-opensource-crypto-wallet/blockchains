@@ -470,6 +470,7 @@ describe('refuseChangedTronSwap', () => {
           },
         },
         call: checked,
+        feeLimit: 1000000000,
         from: WALLET,
         amount: '2',
       });
@@ -484,6 +485,12 @@ describe('refuseChangedTronSwap', () => {
     ['a coin value', {call_value: 1}],
   ])('refuses a transaction with %s', (_, value) => {
     expect(built(value)).toThrow(
+      /The swap was stopped: .*not the swap that was checked/,
+    );
+  });
+
+  it('refuses another fee limit than the one that was asked for', () => {
+    expect(built({}, {fee_limit: 999999999})).toThrow(
       /The swap was stopped: .*not the swap that was checked/,
     );
   });

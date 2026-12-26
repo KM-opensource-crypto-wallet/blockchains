@@ -2586,6 +2586,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
+            maxNetworkFee: transferData?.maxNetworkFee,
           })
         : await nativeCoin.send({
             to: txData.to,
@@ -2596,6 +2597,7 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
+            maxNetworkFee: transferData?.maxNetworkFee,
             phrase,
             memo: txData?.memo,
             selectedUTXOs: transferData?.selectedUTXOs,

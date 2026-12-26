@@ -10,7 +10,13 @@ import {
   getTonSignDataOrigin,
   reviewTonSignData,
   reviewTonTransaction,
+  TON_TEST_ADDRESS_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/tonTxReview';
+
+jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
+  ...jest.requireActual('dok-wallet-blockchain-networks/config/config'),
+  IS_SANDBOX: false,
+}));
 
 const addressOf = byte => new Address(0, Buffer.alloc(32, byte));
 const RECIPIENT = addressOf(1).toString();
@@ -40,6 +46,15 @@ describe('reviewTonTransaction', () => {
     expect(row(r, 'Sends')).toBe(`1.5 TON to ${RECIPIENT}`);
     expect(r.level).toBe('none');
     expect(r.blocked).toBe(false);
+  });
+
+  // The app's own payments refuse such an address too.
+  it('blocks an address of the test network', () => {
+    const address = addressOf(1).toString({testOnly: true});
+    const r = send({address: RECIPIENT, amount: '1'}, {address, amount: '1'});
+    expect(r.blocked).toBe(true);
+    expect(r.level).toBe('danger');
+    expect(r.reasons).toContain(TON_TEST_ADDRESS_MESSAGE);
   });
 
   it('reads a bare request object as well as the list form', () => {

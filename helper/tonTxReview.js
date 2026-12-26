@@ -11,11 +11,16 @@
  * will carry is shown, and data that is not text is danger.
  */
 import {Address, Cell} from '@ton/core';
+import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {getTonDomainFromUrl} from 'dok-wallet-blockchain-networks/helper/tonSignData';
 import {
   getWalletConnectRequestOrigin,
   getWalletConnectVerifyStatus,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
+
+// Also what TonChain says when it refuses such an address.
+export const TON_TEST_ADDRESS_MESSAGE =
+  'The address is a TON testnet address. Use a mainnet address.';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const NANO = 1000000000n;
@@ -52,6 +57,11 @@ const readAddress = address => {
     return null;
   }
 };
+
+const isTestOnlyAddress = address =>
+  !IS_SANDBOX &&
+  Address.isFriendly(address) &&
+  Address.parseFriendly(address).isTestOnly;
 
 // {rows, level, reason} for one message body.
 const describePayload = (payload, label) => {
@@ -167,6 +177,10 @@ export const reviewTonTransaction = signTypeData => {
         label: label('Sends'),
         value: `${formatTon(amount)} to ${address}`,
       });
+      if (isTestOnlyAddress(message.address)) {
+        raise('danger', TON_TEST_ADDRESS_MESSAGE);
+        result.blocked = true;
+      }
       if (message.payload) {
         const payload = describePayload(message.payload, label);
         result.rows.push(...payload.rows);

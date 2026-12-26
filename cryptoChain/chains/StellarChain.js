@@ -56,6 +56,18 @@ const isHorizonRefusal = e =>
   e?.response?.status === 400 &&
   e.response.data?.extras?.result_codes?.transaction !== 'tx_bad_seq';
 
+// The most a payment offers for its operation, in stroops. The network takes
+// only what the ledger needs, so an offer above that costs nothing, and one
+// below it is refused while the network is busy. What 95 % of the payments of
+// the last ledgers were charged is enough; never more than 0.1 XLM.
+const MAX_FEE_OFFER_STROOPS = 1000000;
+const readFeeOffer = async server => {
+  const stats = await server.feeStats();
+  const base = Number(stats?.last_ledger_base_fee) || 100;
+  const charged = Number(stats?.fee_charged?.p95) || 0;
+  return Math.max(base, Math.min(charged, MAX_FEE_OFFER_STROOPS));
+};
+
 // The account, or null when Horizon itself says that there is none.
 const loadAccountOrNull = async (server, address) => {
   try {
@@ -271,7 +283,7 @@ export const StellarChain = () => {
     getEstimateFeeForToken: async ({toAddress, contractAddress, symbol}) => {
       try {
         const receiver = await stellarProvider.loadAccount(toAddress);
-        const fee = await stellarProvider.fetchBaseFee();
+        const fee = await readFeeOffer(stellarProvider);
         const balances = receiver.balances;
         const assetData = balances.find(
           item =>
@@ -302,7 +314,7 @@ export const StellarChain = () => {
     getEstimateFee: async ({fromAddress, toAddress, amount, memo} = {}) => {
       try {
         const [fee, baseReserve, sender, receiver] = await Promise.all([
-          stellarProvider.fetchBaseFee(),
+          readFeeOffer(stellarProvider),
           readBaseReserve(stellarProvider),
           fromAddress ? loadAccountOrNull(stellarProvider, fromAddress) : null,
           toAddress ? loadAccountOrNull(stellarProvider, toAddress) : null,

@@ -46,18 +46,44 @@ const getRevealFeeMutez = async (toolkit, signer) => {
 // the same way (getEstimateFee).
 const TEZOS_FEE_MARGIN = 0.1;
 const TEZOS_MIN_FEE_MARGIN_MUTEZ = 100;
+const getTezosCost = (estimate, revealFee) =>
+  new BigNumber(estimate?.suggestedFeeMutez)
+    .plus(estimate?.burnFeeMutez ?? 0)
+    .plus(revealFee);
 const refuseTezosFeeAboveShown = (estimate, transactionFee, revealFee) => {
   const shown = new BigNumber(transactionFee).shiftedBy(6);
   refuseFeeAboveShown({
-    fee: new BigNumber(estimate?.suggestedFeeMutez)
-      .plus(estimate?.burnFeeMutez ?? 0)
-      .plus(revealFee),
+    fee: getTezosCost(estimate, revealFee),
     shown,
     margin: BigNumber.max(
       shown.multipliedBy(TEZOS_FEE_MARGIN),
       TEZOS_MIN_FEE_MARGIN_MUTEZ,
     ),
   });
+};
+
+// The fee that is signed. Max leaves exactly the fee shown, and the estimate
+// of the signed amount can be a mutez or two dearer (a longer number), so
+// what was shown is signed as long as the network takes it.
+const getSignedFeeMutez = (estimate, transactionFee, revealFee) => {
+  const above = getTezosCost(estimate, revealFee).minus(
+    new BigNumber(transactionFee).shiftedBy(6),
+  );
+  const shownFee = new BigNumber(estimate.suggestedFeeMutez).minus(above);
+  return above.gt(0) && shownFee.gte(estimate.minimalFeeMutez)
+    ? shownFee.toNumber()
+    : estimate.suggestedFeeMutez;
+};
+
+// With Max nothing would be left for the fee in the node's test run, and it
+// would fail: then the fee is asked for less than the amount.
+const getTestAmount = amount => {
+  const amountBN = new BigNumber(amount);
+  return (
+    amountBN.gt(1)
+      ? amountBN.minus(1)
+      : amountBN.dividedBy(2).decimalPlaces(6, BigNumber.ROUND_UP)
+  ).toFixed();
 };
 
 // The injection is the broadcast. A node that answers with an error turned
@@ -177,19 +203,21 @@ export const TezosChain = () => {
     getEstimateFee: async ({toAddress, amount, privateKey}) => {
       try {
         const signer = await getSignerConfigure(privateKey);
-        const bnAmount = new BigNumber(amount);
-        let finalAmount = bnAmount.gt(new BigNumber(1))
-          ? bnAmount.minus(new BigNumber(1)).toString()
-          : amount;
         tezosProvider().setProvider({signer: signer});
-        const estimate = await tezosProvider().estimate.transfer({
-          to: toAddress,
-          amount: finalAmount,
-        });
-        const finalFee =
-          Math.max(estimate?.suggestedFeeMutez, estimate?.totalCost) +
-          (await getRevealFeeMutez(tezosProvider(), signer));
-        const fees = parseBalance(finalFee, 6) || '0';
+        const estimateFor = testAmount =>
+          tezosProvider().estimate.transfer({
+            to: toAddress,
+            amount: testAmount,
+          });
+        // The amount itself first: a contract can take only an exact one.
+        const estimate = await estimateFor(amount).catch(() =>
+          estimateFor(getTestAmount(amount)),
+        );
+        const finalFee = getTezosCost(
+          estimate,
+          await getRevealFeeMutez(tezosProvider(), signer),
+        );
+        const fees = parseBalance(finalFee.toFixed(), 6) || '0';
 
         return {
           fee: fees,
@@ -210,16 +238,13 @@ export const TezosChain = () => {
           to,
           amount,
         });
-        refuseTezosFeeAboveShown(
-          estimate,
-          transactionFee,
-          await getRevealFeeMutez(tezosProvider(), signer),
-        );
+        const revealFee = await getRevealFeeMutez(tezosProvider(), signer);
+        refuseTezosFeeAboveShown(estimate, transactionFee, revealFee);
         return await tezosProvider()
           .wallet.transfer({
             to: to,
             amount,
-            fee: estimate.suggestedFeeMutez,
+            fee: getSignedFeeMutez(estimate, transactionFee, revealFee),
             gasLimit: estimate.gasLimit,
             storageLimit: estimate.storageLimit,
           })

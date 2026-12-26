@@ -189,13 +189,68 @@ describe('TezosChain.send', () => {
     it('counts the reveal in the fee shown', async () => {
       estimateTransfer.mockResolvedValue({
         suggestedFeeMutez: 400,
-        totalCost: 380,
+        burnFeeMutez: 0,
       });
       const estimate = () =>
         TezosChain().getEstimateFee({toAddress: TO, amount: '2', privateKey});
-      await expect(estimate()).resolves.toEqual({fee: 734});
+      await expect(estimate()).resolves.toEqual({fee: '734'});
       getManagerKey.mockResolvedValue({key: 'edpkKey'});
-      await expect(estimate()).resolves.toEqual({fee: 400});
+      await expect(estimate()).resolves.toEqual({fee: '400'});
+    });
+  });
+
+  // The least a node takes is 20 mutez below the fee the library suggests.
+  describe('Max', () => {
+    const estimateFor = amount => {
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 400,
+        minimalFeeMutez: 380,
+        burnFeeMutez: 69250,
+        totalCost: 69630,
+      });
+      return TezosChain().getEstimateFee({toAddress: TO, amount, privateKey});
+    };
+
+    it('shows the fee that is signed, for a new address too', async () => {
+      await expect(estimateFor('2')).resolves.toEqual({fee: '69650'});
+      await expect(send('0.06965')).resolves.toBe(operation);
+      expect(walletTransfer.mock.calls[0][0].fee).toBe(400);
+    });
+
+    it('signs the fee that was shown when the new estimate is a little higher', async () => {
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 402,
+        minimalFeeMutez: 382,
+        burnFeeMutez: 69250,
+      });
+      await send('0.06965');
+      expect(walletTransfer.mock.calls[0][0].fee).toBe(400);
+      // Below what a node takes: the new fee.
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 430,
+        minimalFeeMutez: 410,
+        burnFeeMutez: 69250,
+      });
+      await send('0.06965');
+      expect(walletTransfer.mock.calls[1][0].fee).toBe(430);
+    });
+
+    // A contract can want an exact amount.
+    it('asks with the amount itself, and with less when that fails', async () => {
+      const asked = () =>
+        estimateTransfer.mock.calls.map(([{amount}]) => amount);
+      await estimateFor('2.5');
+      expect(asked()).toEqual(['2.5']);
+      for (const [amount, less] of [
+        ['2.5', '1.5'],
+        ['0.9', '0.45'],
+        ['0.000001', '0.000001'],
+      ]) {
+        estimateTransfer.mockClear();
+        estimateTransfer.mockRejectedValueOnce(new Error('balance_too_low'));
+        await expect(estimateFor(amount)).resolves.toEqual({fee: '69650'});
+        expect(asked()).toEqual([amount, less]);
+      }
     });
   });
 

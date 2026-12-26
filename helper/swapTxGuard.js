@@ -395,9 +395,15 @@ export const refuseUnsafeTronRawSwap = ({decoded, ...shown}) => {
 
 // The transaction a node built (wallet/triggersmartcontract) from the checked
 // call `call`; it is what gets signed. It must pass the raw checks above and
-// be that call: same account, contract, data and coin value. Its TRC-10 value
-// is zero by the raw checks, as the checked call's is.
-export const refuseChangedTronSwap = ({transaction, call, ...shown}) => {
+// be that call: same account, contract, data and coin value, with the fee limit
+// that was asked for. Its TRC-10 value is zero by the raw checks, as the
+// checked call's is.
+export const refuseChangedTronSwap = ({
+  transaction,
+  call,
+  feeLimit,
+  ...shown
+}) => {
   const decoded = transaction?.raw_data;
   refuseUnsafeTronRawSwap({decoded, ...shown});
   const built = decoded.contract[0].parameter?.value;
@@ -405,7 +411,8 @@ export const refuseChangedTronSwap = ({transaction, call, ...shown}) => {
     sameTron(built?.owner_address, call?.owner_address) &&
     sameTron(built?.contract_address, call?.contract_address) &&
     readCallData(built?.data) === readCallData(call?.data) &&
-    readUnits(built?.call_value) === readUnits(call?.call_value);
+    readUnits(built?.call_value) === readUnits(call?.call_value) &&
+    readUnits(decoded.fee_limit) === readUnits(feeLimit);
   if (!isSame) {
     refuse('the transaction the node built is not the swap that was checked.');
   }

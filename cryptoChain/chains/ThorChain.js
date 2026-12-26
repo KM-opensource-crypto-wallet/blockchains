@@ -6,11 +6,13 @@ import {
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
-import {WL_APP_NAME} from 'utils/wlData';
 import {
   markMaybeSent,
   refuseOtherWalletPhrase,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+
+export const THOR_FEE_UNKNOWN_MESSAGE =
+  'The network fee could not be read. Check your connection and try again.';
 
 const THOR_BROADCAST_FAILED = /can not broadcast transaction/i;
 
@@ -36,6 +38,11 @@ export const ThorChain = () => {
     getEstimateFee: async () => {
       try {
         const fee = await ThorChainService.getBaseThorFee();
+        // The network always takes its fee: without the number Max would send
+        // too much, and the screen would promise a free payment.
+        if (!(Number(fee) > 0)) {
+          throw new Error(THOR_FEE_UNKNOWN_MESSAGE);
+        }
         const parseFee = parseBalance(fee, 8);
         return {
           fee: parseFee?.toString(),
@@ -66,7 +73,7 @@ export const ThorChain = () => {
             const txid = await thorClient.transfer({
               amount: finalAmount,
               recipient: to,
-              memo: memo || `transfer from ${WL_APP_NAME}`,
+              memo: memo || '',
               asset: AssetRuneNative,
             });
             resolve(txid);

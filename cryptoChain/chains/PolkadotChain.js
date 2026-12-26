@@ -92,9 +92,29 @@ const readExactCall = (api, method) => {
 const getMinimumBalance = api =>
   parseBalance(api.consts.balances.existentialDeposit.toString(), 10);
 
-const getFreeBalance = async (api, address) => {
-  const resp = await api.query.system.account(address);
-  return parseBalance(resp?.data.free?.toString() || '0', 10);
+// What an account holds, in DOT, and which part of it the network keeps: DOT
+// that is locked or staked (what is reserved for the same reason has left
+// `free` already), and at least the minimum while something else on the
+// network needs the account (`consumers`).
+const readAccount = async (api, address) => {
+  const account = await api.query.system.account(address);
+  const read = name =>
+    new BigNumber(
+      parseBalance(account?.data?.[name]?.toString() || '0', 10) || 0,
+    );
+  const free = read('free');
+  const isNeeded =
+    Number(account?.consumers?.toString() || 0) > 0 &&
+    Number(account?.providers?.toString() || 0) <= 1;
+  const kept = BigNumber.min(
+    BigNumber.max(
+      read('frozen').minus(read('reserved')),
+      isNeeded ? getMinimumBalance(api) : 0,
+      0,
+    ),
+    free,
+  );
+  return {free, kept, spendable: free.minus(kept)};
 };
 
 // A new account must get at least the minimum, or the network refuses the
@@ -102,7 +122,7 @@ const getFreeBalance = async (api, address) => {
 const refuseTooLittleForReceiver = async (api, {to, amount}) => {
   if (
     new BigNumber(amount).lt(getMinimumBalance(api)) &&
-    !new BigNumber(await getFreeBalance(api, to)).gt(0)
+    !(await readAccount(api, to)).free.gt(0)
   ) {
     throw new Error('polkadot_receiver_should_1_dot');
   }
@@ -111,12 +131,27 @@ const refuseTooLittleForReceiver = async (api, {to, amount}) => {
 // The transfer is allowed to empty the account (Max does), so the network
 // would take a rest below the minimum without a word. Every payment passes
 // here: also a swap, and a scheduled payment made when the balance was higher.
-const refuseLostRest = async (api, {from, amount, fee}) => {
+// What the network keeps (`kept`) stays there and counts.
+const refuseLostRest = (api, {account, amount, fee}) => {
   const minimum = getMinimumBalance(api);
-  const balance = await getFreeBalance(api, from);
-  if (leavesTooLittleDot({balance, amount, fee, minimum})) {
+  const {spendable: balance, kept} = account;
+  if (leavesTooLittleDot({balance, kept, amount, fee, minimum})) {
     throw notSentError(
       `The payment would leave less than ${minimum} DOT, the least a Polkadot account can hold, and the network would remove the rest. Leave at least ${minimum} DOT or send everything with Max. Nothing was sent.`,
+    );
+  }
+};
+
+// The network takes the fee and then fails a payment of DOT that is locked.
+const refuseMoreThanSpendable = ({account, amount, fee}) => {
+  const {kept, spendable} = account;
+  if (new BigNumber(amount).plus(fee).gt(spendable)) {
+    throw notSentError(
+      `The payment and its fee need more than the ${spendable.toFixed()} DOT this account can send.${
+        kept.gt(0)
+          ? ` ${kept.toFixed()} DOT is staked or locked and must stay.`
+          : ''
+      } Nothing was sent.`,
     );
   }
 };
@@ -215,15 +250,18 @@ const getOrCreateApi = url => {
   return promise;
 };
 
-// A recipient is an SS58 address of a 32-byte account. decodeAddress also
-// passes any hex string through as raw bytes of any length, which is not an
-// address a person can check, so hex is refused.
+// A recipient is a Polkadot address (SS58 prefix 0) of a 32-byte account. The
+// same key has other addresses on other networks (Kusama, Bittensor): paid
+// there, an exchange would not credit the DOT. decodeAddress also passes any
+// hex string through as raw bytes of any length, which is not an address a
+// person can check, so hex is refused.
+const POLKADOT_SS58_PREFIX = 0;
 export const isPolkadotAccountAddress = address => {
   try {
     if (typeof address !== 'string' || /^0x/i.test(address)) {
       return false;
     }
-    return decodeAddress(address).length === 32;
+    return decodeAddress(address, false, POLKADOT_SS58_PREFIX).length === 32;
   } catch {
     return false;
   }
@@ -383,6 +421,9 @@ export const PolkadotChain = () => {
         const resp = await api.query.system.account(address);
         return resp?.data.free?.toString() || '0';
       }, '0'),
+    // The part of the balance the account cannot send, in DOT.
+    getMinimumBalance: async ({address}) =>
+      retryFunc(async api => (await readAccount(api, address)).kept.toFixed()),
     getEstimateFee: async ({toAddress, amount, fromAddress, sendsAll}) => {
       try {
         return await retryFunc(async api => {
@@ -391,11 +432,14 @@ export const PolkadotChain = () => {
             .transferAllowDeath(toAddress, convertToSmallAmount(amount, 10))
             .paymentInfo(fromAddress);
           const fee = parseBalance(info?.partialFee?.toString(), 10);
+          const account = await readAccount(api, fromAddress);
           if (!sendsAll) {
-            await refuseLostRest(api, {from: fromAddress, amount, fee});
+            refuseLostRest(api, {account, amount, fee});
           }
           return {
             fee,
+            minimumBalance: account.kept.toFixed(),
+            spendableBalance: account.spendable.toFixed(),
             estimateGas: '',
             gasFee: '',
           };
@@ -534,13 +578,12 @@ export const PolkadotChain = () => {
         // error can never re-submit the transfer on another endpoint.
         const {api, signedTx} = await retryFunc(async currentApi => {
           await refuseTooLittleForReceiver(currentApi, {to, amount});
+          const account = await readAccount(currentApi, from);
+          const fee = transactionFee || 0;
+          refuseMoreThanSpendable({account, amount, fee});
           // `isMax` also marks an amount that was lowered to leave the fee.
           if (!isMax) {
-            await refuseLostRest(currentApi, {
-              from,
-              amount,
-              fee: transactionFee || 0,
-            });
+            refuseLostRest(currentApi, {account, amount, fee});
           }
           const keyring = new Keyring({ss58Format: 0});
           const keypair = keyring.addFromSeed(

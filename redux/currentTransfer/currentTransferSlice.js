@@ -516,7 +516,7 @@ export const fetchTokenTransferFee = createAsyncThunk(
     const coin = transfer?.currentCoin;
     if (
       coin?.type !== 'token' ||
-      !isEVMChain(coin?.chain_name) ||
+      !(isEVMChain(coin?.chain_name) || coin?.chain_name === 'tron') ||
       transfer?.swapData ||
       transfer?.calls
     ) {
