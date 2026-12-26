@@ -434,9 +434,13 @@ export const ZcashChain = () => {
     // `send` receives back as `gasFee` -- so the generic
     // transactionFee = gasPrice * estimateGas math in currentTransferSlice
     // reproduces calculateZip317Fee's own formula unmodified.
+    // `typedAmount`: what the user typed, when `amount` can be what the last
+    // estimate lowered it to. Fewer coins can pay the lowered one, so the fee
+    // and the amount would jump with every refresh.
     getEstimateFee: async ({
       fromAddress,
       amount,
+      typedAmount,
       feeMultiplier,
       feesType,
       sendsAll,
@@ -464,8 +468,12 @@ export const ZcashChain = () => {
         const marginalFee =
           feesType === 'normal' ? normalMarginalFee : recommendedMarginalFee;
 
-        const amountZatoshi = toZatoshi(amount);
         const available = sumUtxoValues(utxos);
+        const typedZatoshi = toZatoshi(typedAmount || 0);
+        const amountZatoshi =
+          typedAmount && BigInt(typedZatoshi) <= available
+            ? typedZatoshi
+            : toZatoshi(amount);
         // Spending every coin into one output: what `send` builds for "Max",
         // and what is left to do when amount and fee together are more than
         // the coins (the caller then takes the fee off the amount).

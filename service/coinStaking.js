@@ -57,7 +57,11 @@ export const loadStaking = async ({
   price,
   stakingBalance,
 }) => {
-  let staking = listOf(coin?.staking);
+  // The amounts are the last known ones, the price is the one of now.
+  let staking = listOf(coin?.staking).map(item => ({
+    ...item,
+    fiatAmount: multiplyBNWithFixed(item?.amount, price, 2),
+  }));
   try {
     const answer = (await nativeCoin.getStaking?.()) || [];
     const unread = answer

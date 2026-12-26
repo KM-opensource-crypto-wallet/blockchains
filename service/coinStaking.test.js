@@ -57,7 +57,8 @@ describe('loadStaking', () => {
       },
     };
     const first = await load(failing);
-    expect(first.staking).toEqual(coin.staking);
+    // The price can be another one by now, or in another currency.
+    expect(first.staking).toEqual([{...coin.staking[0], fiatAmount: '10.00'}]);
     expect(first.stakingInfo[0]).toEqual(coin.stakingInfo[0]);
     expect(getStakingNotice(first.stakingInfo)).toMatch(/could not be loaded/);
     // Not one more notice with every try.

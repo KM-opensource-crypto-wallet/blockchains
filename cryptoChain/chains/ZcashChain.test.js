@@ -372,6 +372,34 @@ describe('ZcashChain getEstimateFee', () => {
     }
   });
 
+  // A typed amount that does not fit with the fee: the caller lowers it, and
+  // the next estimate is asked with the lowered one. Fewer coins could pay
+  // that, so amount and fee would jump with every refresh.
+  it('keeps the fee of a lowered amount the same when it is asked again', async () => {
+    const zcash = loadZcashChain(false);
+    const {
+      BitcoinFork,
+    } = require('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+    BitcoinFork.getUTXO.mockResolvedValue(
+      [150000000, 30000000, 3000].map((value, i) => ({
+        hash: `${i + 1}`.repeat(64),
+        vout: 0,
+        value,
+      })),
+    );
+    const estimate = (amount, typedAmount) =>
+      zcash.getEstimateFee({fromAddress: 't1from', amount, typedAmount});
+    for (const amount of ['1.8', '1.79988']) {
+      const result = await estimate(amount, '1.8');
+      expect(result.fee).toBe('15000');
+      expect(result.estimateGas).toBe(3);
+    }
+    // The coins were spent elsewhere: what is left decides.
+    expect((await estimate('0.5', '9')).fee).toBe('10000');
+    // Not a payment of the send form.
+    expect((await estimate('0.5')).fee).toBe('10000');
+  });
+
   // The saved balance can be old. The caller fits the amount to this one.
   it('says what the coins hold', async () => {
     const zcash = loadZcashChain(false);

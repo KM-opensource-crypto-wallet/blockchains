@@ -46,7 +46,7 @@ const internalSellCryptoQuote = async (payload, thunkAPI) => {
     return;
   }
   try {
-    endDetailsLookup();
+    activeDetailsLookup = null;
     dispatch(clearTransferAndRequestDetails());
     const resp = await getSellCryptoQuote(payload);
     if (!isLatest()) {
@@ -307,13 +307,17 @@ const getBackendDetails = async requestDetails => {
   };
 };
 
+export const SELL_PAGE_LEFT_MESSAGE =
+  'You left the page before the details of your sale were loaded. Nothing was sent. Please start the sale again.';
+
 // The newest payment details lookup. An older one that ends later changes
 // nothing: it neither replaces nor clears what the newest one stored. A new
 // sale ends it too: its details are of the sale before. So does leaving the
 // sell page: the answer would open the sale over the page the user went to.
+const PAGE_LEFT = 'page_left';
 let activeDetailsLookup = null;
 export const endDetailsLookup = () => {
-  activeDetailsLookup = null;
+  activeDetailsLookup = PAGE_LEFT;
 };
 
 /**
@@ -321,7 +325,8 @@ export const endDetailsLookup = () => {
  * page. `link` is the return link's query for a MoonPay return (it names a
  * transactionId), otherwise undefined. Resolves {ok, error}; nothing is filled
  * in when ok is false. A lookup a newer one replaced resolves
- * {ok: false, superseded: true} and changes nothing.
+ * {ok: false, superseded: true} and changes nothing. One that ended because
+ * the user left the page says so, unless they started something new since.
  */
 const getPaymentDetails = async (link, thunkAPI) => {
   const dispatch = thunkAPI.dispatch;
@@ -330,6 +335,18 @@ const getPaymentDetails = async (link, thunkAPI) => {
   const lookupId = thunkAPI.requestId;
   activeDetailsLookup = lookupId;
   const isActive = () => activeDetailsLookup === lookupId;
+  const endedResult = () => {
+    // A new price request can still wait for its debounce here.
+    const {offersRequestId} = thunkAPI.getState().sellCrypto;
+    const isNewRequest =
+      !!offersRequestId &&
+      offersRequestId !== currentState.sellCrypto.offersRequestId;
+    if (activeDetailsLookup !== PAGE_LEFT || isNewRequest) {
+      return {ok: false, superseded: true};
+    }
+    dispatch(setSellCryptoLoading(false));
+    return {ok: false, error: SELL_PAGE_LEFT_MESSAGE};
+  };
   try {
     dispatch(setSellCryptoError(null));
     dispatch(setSellCryptoLoading(true));
@@ -337,14 +354,14 @@ const getPaymentDetails = async (link, thunkAPI) => {
       ? await getMoonPayReturnDetails(link, requestDetails, isActive)
       : await getBackendDetails(requestDetails);
     if (!isActive()) {
-      return {ok: false, superseded: true};
+      return endedResult();
     }
     dispatch(setTransferDetails(details));
     return {ok: true};
   } catch (e) {
     console.error('Error in getPaymentDetails', e?.message);
     if (!isActive()) {
-      return {ok: false, superseded: true};
+      return endedResult();
     }
     dispatch(setTransferDetails({...initialState.transferDetails}));
     dispatch(setSellCryptoError(e?.message));
@@ -367,7 +384,7 @@ const sellLinkParam = (url, name) => {
 const getUrl = async (payload, thunkAPI) => {
   const dispatch = thunkAPI.dispatch;
   try {
-    endDetailsLookup();
+    activeDetailsLookup = null;
     dispatch(clearTransferAndRequestDetails());
     const resp = await getSellCryptoUrl(payload);
     dispatch(

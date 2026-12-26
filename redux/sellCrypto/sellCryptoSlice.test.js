@@ -21,6 +21,7 @@ jest.mock(
 import {
   clearSellCryptoOffers,
   endDetailsLookup,
+  SELL_PAGE_LEFT_MESSAGE,
   debounceFetchSellCryptoQuote,
   fetchSellCryptoQuote,
   sellCryptoSlice,
@@ -645,7 +646,53 @@ describe('the offers', () => {
     const lookup = store.dispatch(fetchSellCryptoPaymentDetails());
     endDetailsLookup();
     answerDetails({data: {amount: '1', depositAddress: 'Told'}});
-    expect((await lookup).payload).toEqual({ok: false, superseded: true});
+    // The user sold at the provider: a sale that ends here is not silent.
+    expect((await lookup).payload).toEqual({
+      ok: false,
+      error: SELL_PAGE_LEFT_MESSAGE,
+    });
     expect(store.getState().sellCrypto.transferDetails.depositAddress).toBe('');
+    // The page can still be there, under the one that was opened over it.
+    expect(isLoading()).toBe(false);
+  });
+
+  it('keeps loading while a new price request waits for the last key', async () => {
+    let answerDetails;
+    getSellCryptoPaymentDetails.mockReset().mockReturnValue(
+      new Promise(resolve => {
+        answerDetails = resolve;
+      }),
+    );
+    store.dispatch(
+      setRequestDetails({requestId: 'r1', providerName: 'paybis'}),
+    );
+    const lookup = store.dispatch(fetchSellCryptoPaymentDetails());
+    endDetailsLookup();
+    store.dispatch(debounceFetchSellCryptoQuote({amount: '2'}));
+    answerDetails({data: {amount: '1', depositAddress: 'Told'}});
+    expect((await lookup).payload).toEqual({ok: false, superseded: true});
+    expect(isLoading()).toBe(true);
+    store.dispatch(clearSellCryptoOffers());
+    await jest.advanceTimersByTimeAsync(10000);
+  });
+
+  it('says nothing of a sale that was left when a new one is asked', async () => {
+    let answerDetails;
+    getSellCryptoPaymentDetails.mockReset().mockReturnValue(
+      new Promise(resolve => {
+        answerDetails = resolve;
+      }),
+    );
+    store.dispatch(
+      setRequestDetails({requestId: 'r1', providerName: 'paybis'}),
+    );
+    const lookup = store.dispatch(fetchSellCryptoPaymentDetails());
+    endDetailsLookup();
+    const asked = ask('2');
+    answerDetails({data: {amount: '1', depositAddress: 'Told'}});
+    expect((await lookup).payload).toEqual({ok: false, superseded: true});
+    expect(isLoading()).toBe(true);
+    answer(0, 'for 2');
+    await asked;
   });
 });

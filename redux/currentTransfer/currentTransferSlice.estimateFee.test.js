@@ -5,6 +5,7 @@ import {
   currentTransferSlice,
   keepShownFees,
   setCurrentTransferCustomError,
+  setCurrentTransferData,
   setCurrentTransferSuccess,
   updateCurrentTransferData,
   updateFees,
@@ -250,6 +251,46 @@ describe('calculateEstimateFee: the typed amount is a ceiling', () => {
     // Read anew, nothing said: the balance of the coin counts again.
     await store.dispatch(calculateEstimateFee(estimatePayload('0.87')));
     expect(transfer().amount).toBe('0.98');
+  });
+
+  // An order reads its coins with every estimate. At a lower rate a small coin
+  // counts again: an old answer would keep Confirm off.
+  it('goes by the last read for an order', async () => {
+    const store = makeSendStore('0.99');
+    store.dispatch(setCurrentTransferData({isOrder: true, isSendFunds: false}));
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest
+        .fn()
+        .mockResolvedValueOnce({
+          fee: '0.01',
+          estimateGas: 110,
+          spendableBalance: '0.9',
+        })
+        .mockResolvedValueOnce({fee: '0.005', estimateGas: 110}),
+    });
+    const spendable = () =>
+      store.getState().currentTransfer.transferData.spendableBalance;
+
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.99')));
+    expect(spendable()).toBe('0.9');
+    await store.dispatch(
+      calculateEstimateFee({...estimatePayload('0.99'), estimateGas: 110}),
+    );
+    expect(spendable()).toBeNull();
+  });
+
+  it('tells the chain what was typed, also after it was lowered', async () => {
+    const getEstimateFee = jest.fn(async () => ({fee: '0.02'}));
+    getNativeCoin.mockResolvedValue({getEstimateFee});
+    const store = makeSendStore('1');
+    await store.dispatch(calculateEstimateFee(estimatePayload('1')));
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.98')));
+    expect(getEstimateFee).toHaveBeenLastCalledWith(
+      expect.objectContaining({amount: '0.98', typedAmount: '1'}),
+    );
+    store.dispatch(setCurrentTransferData({isOrder: true, isSendFunds: false}));
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.98')));
+    expect(getEstimateFee.mock.lastCall[0].typedAmount).toBeUndefined();
   });
 
   // Zcash takes no payment below 5,000 per action; the signer pays that.

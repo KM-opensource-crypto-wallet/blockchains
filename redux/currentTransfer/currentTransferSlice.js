@@ -337,6 +337,9 @@ export const calculateEstimateFee = createAsyncThunk(
           selectedUTXOs: transfer?.selectedUTXOs,
           // Max: everything goes, so nothing is left behind (Polkadot).
           sendsAll: !!transfer?.sendsAll,
+          typedAmount: transfer?.isSendFunds
+            ? transfer.initialAmount
+            : undefined,
           ...payload,
           // The size of the last try holds all that was left when that was too
           // little to come back; at a higher rate an order would not fit then.
@@ -370,10 +373,12 @@ export const calculateEstimateFee = createAsyncThunk(
       const feesOptions = respData?.feesOptions;
       const l1Fees = respData?.l1Fees || 0;
       // What the payment can spend. A refresh that reuses the size of the
-      // payment (Bitcoin) does not read the coins again.
+      // payment (Bitcoin) does not read the coins again. For an order it does.
       const spendableBalance =
         respData?.spendableBalance ??
-        (payload?.estimateGas ? transfer?.spendableBalance : null);
+        (payload?.estimateGas && !transfer?.isOrder
+          ? transfer?.spendableBalance
+          : null);
       const foundCoin = payingWallet?.coins?.find(
         item =>
           item?.isInWallet &&
