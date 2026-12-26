@@ -93,6 +93,7 @@ import {
   isMaybeSent,
   MAYBE_SENT_MESSAGE,
   MAYBE_SENT_TITLE,
+  waitForSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
@@ -2064,11 +2065,13 @@ export const walletConnect = createAsyncThunk(
         // Broadcast success isn't transaction success — the batch is one
         // atomic on-chain call, so wait for it to mine before telling the
         // dApp it succeeded, otherwise a revert gets reported as a win.
-        batchConfirmation = await nativeCoin.waitForConfirmation({
-          transaction: res,
-          interval: 5000,
-          retries: 15,
-        });
+        batchConfirmation = await waitForSent(() =>
+          nativeCoin.waitForConfirmation({
+            transaction: res,
+            interval: 5000,
+            retries: 15,
+          }),
+        );
         if (batchConfirmation?.status === 'failed') {
           throw new Error('Your batch transaction failed on the network.');
         }
@@ -2252,10 +2255,13 @@ export const walletConnect = createAsyncThunk(
       // Chains attach a protocol error (HIP-820 code 9000 + node status) when
       // the dApp needs more than the generic failure.
       await respondWithError(toWalletConnectError(e));
+      const maybeSent = isMaybeSent(e);
       showToast({
         type: 'errorToast',
-        title: 'Transaction failed',
-        message: e?.status?.toString?.() || e?.message || 'Transaction error',
+        title: maybeSent ? MAYBE_SENT_TITLE : 'Transaction failed',
+        message: maybeSent
+          ? MAYBE_SENT_MESSAGE
+          : e?.status?.toString?.() || e?.message || 'Transaction error',
         toastId,
       });
       return thunkAPI.rejectWithValue(e?.message || 'Unknown error');
@@ -2338,10 +2344,95 @@ const reportSent = (txData, tx_hash) => {
   }
 };
 
+// The payment as the details page shows it until the network has it.
+const buildPendingTransaction = ({txData, currentCoin, tx_hash, amount}) => ({
+  amount,
+  to: txData?.to,
+  from: txData?.from || currentCoin?.address,
+  status: 'PENDING',
+  date: new Date().toISOString(),
+  link: tx_hash,
+  totalCourse: txData?.totalCourse,
+  url: getExplorerTxUrl(currentCoin?.chain_name, tx_hash),
+  currentCoin: currentCoin,
+  isBatchTransaction: txData?.isBatchTransaction || false,
+  isCreateStaking: txData?.isCreateStaking || false,
+  isWithdrawStaking: txData?.isWithdrawStaking || false,
+  isDeactivateStaking: txData?.isDeactivateStaking || false,
+  isStakingRewards: txData?.isStakingRewards || false,
+  isCreateVote: txData?.isCreateVote || false,
+  ...(txData?.isBatchTransaction && {
+    transactionsData: txData?.transactionsData,
+  }),
+  ...((txData?.isCreateStaking ||
+    txData?.isWithdrawStaking ||
+    txData?.isDeactivateStaking ||
+    txData?.isStakingRewards) && {
+    validatorPubKey: txData?.validatorPubKey,
+    validatorName: txData?.validatorName,
+    resourceType: txData?.resourceType,
+  }),
+  ...(txData?.isCreateVote && {
+    displayValidators: txData?.displayValidators,
+  }),
+});
+
+// Opens the payment, or the swap it belongs to, from a message.
+const viewTransactionProps = ({txData, transferData, transaction}) => {
+  if (!txData?.isExchange) {
+    return {
+      onViewTransaction: () => {
+        MainNavigation.navigate({
+          name: 'TransactionDetails',
+          params: {transaction},
+        });
+      },
+    };
+  }
+  // exchangeHistoryId is the backend record's Mongo _id (historyId from
+  // /create-exchange) — the only id valid for every provider; it is null when
+  // the backend skipped persisting the swap.
+  const transactionId = transferData?.exchangeHistoryId;
+  return transactionId
+    ? {
+        onViewTransaction: () => {
+          MainNavigation.navigate({
+            name: 'ExchangeTransactionDetails',
+            params: {transactionId},
+          });
+        },
+      }
+    : {};
+};
+
+// Keeps a payment that left the wallet, or may have, until the history of its
+// address settles it (EVM). `sent` is what this app signed.
+const savePendingPayment = (thunkAPI, currentCoin, tx_hash) => {
+  if (!isPendingTransactionSupportedChain(currentCoin?.chain_name)) {
+    return;
+  }
+  const sent = getLocallySignedEvmTransaction(tx_hash);
+  thunkAPI.dispatch(
+    addPendingTransactions({
+      key: createPendingTransactionKey({
+        chain_name: currentCoin?.chain_name,
+        symbol: currentCoin?.symbol,
+        address: currentCoin?.address,
+      }),
+      value: {
+        hash: tx_hash,
+        date: new Date().toISOString(),
+        ...(sent ? {sent} : {}),
+      },
+    }),
+  );
+};
+
 export const sendFunds = createAsyncThunk(
   'wallets/sendFunds',
   async (txData, thunkAPI) => {
     let toastId;
+    let transferData;
     try {
       //const {walletName, phrase} = walletData;
       const currentState = thunkAPI.getState();
@@ -2367,7 +2458,7 @@ export const sendFunds = createAsyncThunk(
         return null;
       }
       const phrase = payingWallet?.phrase;
-      const transferData = getTransferData(currentState);
+      transferData = getTransferData(currentState);
       // Last line of client-side quote freshness before anything is signed:
       // the Transfer screen enforces the same window at its button and
       // confirm modal, but the user can still race the boundary. The chains'
@@ -2577,37 +2668,12 @@ export const sendFunds = createAsyncThunk(
         const sent = getLocallySignedEvmTransaction(tx_hash);
         const sentAmount =
           getSignedPaymentAmount(sent, currentCoin) ?? txData?.amount;
-        const pendingTransaction = {
+        const pendingTransaction = buildPendingTransaction({
+          txData,
+          currentCoin,
+          tx_hash,
           amount: sentAmount,
-          to: txData?.to,
-          from: txData?.from || currentCoin?.address,
-          status: 'PENDING',
-          date: new Date().toISOString(),
-          link: tx_hash,
-          totalCourse: txData.totalCourse,
-          url: getExplorerTxUrl(currentCoin?.chain_name, tx_hash),
-          currentCoin: currentCoin,
-          isBatchTransaction: txData?.isBatchTransaction || false,
-          isCreateStaking: txData?.isCreateStaking || false,
-          isWithdrawStaking: txData?.isWithdrawStaking || false,
-          isDeactivateStaking: txData?.isDeactivateStaking || false,
-          isStakingRewards: txData?.isStakingRewards || false,
-          isCreateVote: txData?.isCreateVote || false,
-          ...(txData?.isBatchTransaction && {
-            transactionsData: txData?.transactionsData,
-          }),
-          ...((txData?.isCreateStaking ||
-            txData?.isWithdrawStaking ||
-            txData?.isDeactivateStaking ||
-            txData?.isStakingRewards) && {
-            validatorPubKey: txData?.validatorPubKey,
-            validatorName: txData?.validatorName,
-            resourceType: txData?.resourceType,
-          }),
-          ...(txData?.isCreateVote && {
-            displayValidators: txData?.displayValidators,
-          }),
-        };
+        });
         toastId = showToast({
           type: 'progressToast',
           title: `${
@@ -2617,51 +2683,20 @@ export const sendFunds = createAsyncThunk(
             txData?.isExchange ? 'exchange' : ''
           } transaction submitted successfully. Once the transaction completed you will be notified.`,
           autoHide: false,
-          props: {
-            ...(!txData?.isExchange && {
-              onViewTransaction: () => {
-                MainNavigation.navigate({
-                  name: 'TransactionDetails',
-                  params: {transaction: pendingTransaction},
-                });
-              },
-            }),
-            // exchangeHistoryId is the backend record's Mongo _id (historyId
-            // from /create-exchange) — the only id valid for every provider;
-            // it is null when the backend skipped persisting the swap.
-            ...(txData?.isExchange &&
-              transferData?.exchangeHistoryId && {
-                onViewTransaction: () => {
-                  MainNavigation.navigate({
-                    name: 'ExchangeTransactionDetails',
-                    params: {transactionId: transferData.exchangeHistoryId},
-                  });
-                },
-              }),
-          },
+          props: viewTransactionProps({
+            txData,
+            transferData,
+            transaction: pendingTransaction,
+          }),
         });
-        if (isPendingTransactionSupportedChain(currentCoin?.chain_name)) {
-          const key = createPendingTransactionKey({
-            chain_name: currentCoin?.chain_name,
-            symbol: currentCoin?.symbol,
-            address: currentCoin?.address,
-          });
-          thunkAPI.dispatch(
-            addPendingTransactions({
-              key,
-              value: {
-                hash: tx_hash,
-                date: new Date().toISOString(),
-                ...(sent ? {sent} : {}),
-              },
-            }),
-          );
-        }
-        confirmTransaction = await nativeCoin.waitForConfirmation({
-          transaction: res,
-          interval: 5000,
-          retries: 15,
-        });
+        savePendingPayment(thunkAPI, currentCoin, tx_hash);
+        confirmTransaction = await waitForSent(() =>
+          nativeCoin.waitForConfirmation({
+            transaction: res,
+            interval: 5000,
+            retries: 15,
+          }),
+        );
         // The receipt's hash is the tx that actually mined — on a replaced
         // (sped-up / same-nonce sibling) transaction it differs from the
         // broadcast hash reported above, and the backend accepts it as the
@@ -2737,27 +2772,11 @@ export const sendFunds = createAsyncThunk(
                 : `You just sent: ${sentAmount} ${txData?.currentCoin?.symbol}`
             }`,
             toastId,
-            props: {
-              ...(!txData?.isExchange && {
-                onViewTransaction: () => {
-                  MainNavigation.navigate({
-                    name: 'TransactionDetails',
-                    params: {
-                      transaction: {...pendingTransaction, status: 'SUCCESS'},
-                    },
-                  });
-                },
-              }),
-              ...(txData?.isExchange &&
-                transferData?.exchangeHistoryId && {
-                  onViewTransaction: () => {
-                    MainNavigation.navigate({
-                      name: 'ExchangeTransactionDetails',
-                      params: {transactionId: transferData.exchangeHistoryId},
-                    });
-                  },
-                }),
-            },
+            props: viewTransactionProps({
+              txData,
+              transferData,
+              transaction: {...pendingTransaction, status: 'SUCCESS'},
+            }),
           });
         }
         // refreshCurrentCoin replaces the wallet coin with a snapshot built
@@ -2833,7 +2852,8 @@ export const sendFunds = createAsyncThunk(
           extra: sendAttrs,
         });
       }
-      if (isSwapBlockingError(e?.message)) {
+      const maybeSent = isMaybeSent(e);
+      if (isSwapBlockingError(e?.message) && !maybeSent) {
         // Expired quote caught before anything was signed/broadcast — same
         // handling on every chain: no failed-transaction record, back to the
         // Exchange screen for a fresh quote (the on-chain allowance persists,
@@ -2854,13 +2874,32 @@ export const sendFunds = createAsyncThunk(
       }
       // The broadcast step failed, but the network may have the payment:
       // never call it failed, or the user may pay twice.
-      const maybeSent = isMaybeSent(e);
       if (maybeSent) {
+        const currentCoin = txData?.currentCoin;
+        const tx_hash = e.txHash;
         showToast({
           type: 'errorToast',
           title: MAYBE_SENT_TITLE,
           message: MAYBE_SENT_MESSAGE,
+          ...(tx_hash
+            ? {
+                props: viewTransactionProps({
+                  txData,
+                  transferData,
+                  transaction: buildPendingTransaction({
+                    txData,
+                    currentCoin,
+                    tx_hash,
+                    amount: txData?.amount,
+                  }),
+                }),
+              }
+            : {}),
         });
+        if (tx_hash) {
+          // The history then shows it as soon as a node knows it.
+          savePendingPayment(thunkAPI, currentCoin, tx_hash);
+        }
         reportSent(txData, '');
       }
       if (isEVMChain(txData?.currentCoin?.chain_name)) {
@@ -2978,6 +3017,7 @@ export const sendPendingTransactions = createAsyncThunk(
   'wallets/sendPendingTransactions',
   async (payload, thunkAPI) => {
     let toastId;
+    let currentCoin;
     const isFromUpdateScreen = payload?.isFromUpdateScreen;
     try {
       //const {walletName, phrase} = walletData;
@@ -2987,7 +3027,7 @@ export const sendPendingTransactions = createAsyncThunk(
         : thunkAPI.dispatch(setPendingTransferSubmitting(true));
       const navigation = payload?.navigation;
       const router = payload?.router;
-      const currentCoin = selectCurrentCoin(currentState);
+      currentCoin = selectCurrentCoin(currentState);
       const currentWallet = selectCurrentWallet(currentState);
       const nativeCoin = await getNativeCoin(
         currentState,
@@ -3041,32 +3081,16 @@ export const sendPendingTransactions = createAsyncThunk(
             },
           },
         });
-        let key = null;
-        if (isPendingTransactionSupportedChain(currentCoin?.chain_name)) {
-          key = createPendingTransactionKey({
-            chain_name: currentCoin?.chain_name,
-            symbol: currentCoin?.symbol,
-            address: currentCoin?.address,
-          });
-          if (!isFromUpdateScreen) {
-            const sent = getLocallySignedEvmTransaction(tx_hash);
-            thunkAPI.dispatch(
-              addPendingTransactions({
-                key,
-                value: {
-                  hash: tx_hash,
-                  date: new Date().toISOString(),
-                  ...(sent ? {sent} : {}),
-                },
-              }),
-            );
-          }
+        if (!isFromUpdateScreen) {
+          savePendingPayment(thunkAPI, currentCoin, tx_hash);
         }
-        confirmTransaction = await nativeCoin.waitForConfirmation({
-          transaction: res,
-          interval: 5000,
-          retries: 15,
-        });
+        confirmTransaction = await waitForSent(() =>
+          nativeCoin.waitForConfirmation({
+            transaction: res,
+            interval: 5000,
+            retries: 15,
+          }),
+        );
         if (confirmTransaction === 'pending') {
           showToast({
             type: 'warningToast',
@@ -3086,7 +3110,11 @@ export const sendPendingTransactions = createAsyncThunk(
           if (payload?.pendingTxHash) {
             thunkAPI.dispatch(
               removePendingTransactions({
-                key,
+                key: createPendingTransactionKey({
+                  chain_name: currentCoin?.chain_name,
+                  symbol: currentCoin?.symbol,
+                  address: currentCoin?.address,
+                }),
                 value: payload?.pendingTxHash,
               }),
             );
@@ -3140,6 +3168,9 @@ export const sendPendingTransactions = createAsyncThunk(
           title: isMaybeSent(e) ? MAYBE_SENT_TITLE : e.userTitle,
           message: isMaybeSent(e) ? MAYBE_SENT_MESSAGE : e.message,
         });
+        if (isMaybeSent(e) && e.txHash && !isFromUpdateScreen) {
+          savePendingPayment(thunkAPI, currentCoin, e.txHash);
+        }
         return;
       }
       showToast({
@@ -4404,9 +4435,13 @@ export const walletsSlice = createSlice({
         ? state.pendingTransactions[key]
         : [];
       if (key && value) {
+        // The same signed payment can go out again, after a lost answer.
+        const hash = value.hash?.toLowerCase();
         state.pendingTransactions[key] = [
           value,
-          ...previousPendingTransactions,
+          ...previousPendingTransactions.filter(
+            item => !hash || item?.hash?.toLowerCase() !== hash,
+          ),
         ];
       } else {
         console.warn('addPendingTransactions not have correct payload');

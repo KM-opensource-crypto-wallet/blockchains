@@ -7,6 +7,15 @@ import {
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
 import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
 import {
+  isAlreadyKnownError,
+  isElectrumAnswerLost,
+  isMissingInputsError,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinBroadcast';
+import {
+  isMaybeSent,
+  markMaybeSent,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
   isElectrumQueryAvailable,
   runElectrumQuery,
 } from 'utils/electrumTransport';
@@ -72,25 +81,6 @@ export const fetchBitcoinTransaction = withFallback(
 export const fetchBitcoinRawTransaction = async txid =>
   (await Mempool.fetchTransactionHex({chain: 'btc', txid}))?.data;
 
-// A retry can race a broadcast that actually landed (timeout after the
-// server accepted). Both attempts push the SAME signed bytes, so an
-// "already known" rejection means success — return the tx's own id, the
-// same idempotency rule the Tron/EVM chains follow.
-const ALREADY_KNOWN_RE =
-  /already in (the )?(block ?chain|mempool)|txn-already-known|already exists|already_exists|duplicate transaction/i;
-
-const isAlreadyKnownError = e =>
-  ALREADY_KNOWN_RE.test(e?.message || e?.response?.data?.message || '');
-
-// "Inputs missing or spent" is ambiguous: the inputs are gone either because
-// THIS tx already spent them (the broadcast landed) or because a conflicting
-// tx did (a double spend, which will never confirm). The message alone cannot
-// tell those apart, so it must never count as success on its own.
-const MISSING_INPUTS_RE = /bad-txns-inputs-missingorspent|missing inputs/i;
-
-const isMissingInputsError = e =>
-  MISSING_INPUTS_RE.test(e?.message || e?.response?.data?.message || '');
-
 const isTxOnNetwork = async transactionId => {
   try {
     return !!(await fetchBitcoinTransaction({transactionId}));
@@ -104,14 +94,31 @@ const isTxOnNetwork = async transactionId => {
   }
 };
 
+// After a lost answer the user waits already, and "may have been sent" is a
+// true answer too, so the lookup is given up after this time.
+const LOST_ANSWER_LOOKUP_MS = 8000;
+const isFoundInTime = async transactionId => {
+  let timer;
+  const isFound = await Promise.race([
+    isTxOnNetwork(transactionId),
+    new Promise(resolve => {
+      timer = setTimeout(() => resolve(false), LOST_ANSWER_LOOKUP_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  return isFound;
+};
+
 // True only when the signed bytes are already known to the network, so the
 // caller can treat the rejection as the success it actually is.
 const hasBroadcastLanded = async (e, expectedTxid) =>
   isAlreadyKnownError(e) ||
-  (isMissingInputsError(e) && (await isTxOnNetwork(expectedTxid)));
+  (isMissingInputsError(e) && (await isTxOnNetwork(expectedTxid))) ||
+  (isMaybeSent(e) && (await isFoundInTime(expectedTxid)));
 
 export const broadcastBitcoinTransaction = async ({txHex}) => {
   const expectedTxid = bitcoin.Transaction.fromHex(txHex).getId();
+  let electrumAnswerLost = false;
   if (isElectrumQueryAvailable()) {
     try {
       return await runElectrumQuery('broadcast', {txHex});
@@ -119,6 +126,7 @@ export const broadcastBitcoinTransaction = async ({txHex}) => {
       if (await hasBroadcastLanded(e, expectedTxid)) {
         return expectedTxid;
       }
+      electrumAnswerLost = isElectrumAnswerLost(e);
       console.warn(
         'Electrum broadcast failed, falling back to API:',
         e?.message,
@@ -126,19 +134,22 @@ export const broadcastBitcoinTransaction = async ({txHex}) => {
     }
   }
   try {
-    const resp = await BitcoinFork.createTransaction({chain: 'btc', txHex});
-    // The provider retry wrapper returns a null default on failure; the tx
-    // may still be known to the network from the Electrum attempt, so only
-    // a real txid counts.
+    const resp = await BitcoinFork.createTransaction({
+      chain: 'btc',
+      txHex,
+      txid: expectedTxid,
+    });
     if (typeof resp === 'string' && resp.length > 0) {
       return resp;
     }
     throw new Error('Bitcoin broadcast failed');
   } catch (e) {
-    if (await hasBroadcastLanded(e, expectedTxid)) {
+    // Electrum may have passed it on, whatever the other servers say.
+    const error = electrumAnswerLost ? markMaybeSent(e, expectedTxid) : e;
+    if (await hasBroadcastLanded(error, expectedTxid)) {
       return expectedTxid;
     }
-    throw e;
+    throw error;
   }
 };
 

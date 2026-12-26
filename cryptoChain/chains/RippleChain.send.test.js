@@ -613,3 +613,29 @@ describe('RippleChain.send', () => {
     });
   });
 });
+
+describe('RippleChain.isAccountExist', () => {
+  beforeEach(() => {
+    mockClient.getBalances = jest.fn();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => console.error.mockRestore());
+
+  it('says no only when the ledger does not know the account', async () => {
+    mockClient.getBalances.mockResolvedValue([{value: '5'}]);
+    await expect(RippleChain().isAccountExist(TO)).resolves.toBe(true);
+    mockClient.getBalances.mockRejectedValue(
+      Object.assign(new Error('Account not found.'), {
+        data: {error: 'actNotFound'},
+      }),
+    );
+    await expect(RippleChain().isAccountExist(TO)).resolves.toBe(false);
+  });
+
+  it('does not price a payment as one to a new account when the lookup fails', async () => {
+    mockClient.getBalances.mockRejectedValue(new Error('socket closed'));
+    await expect(
+      RippleChain().getEstimateFee({toAddress: TO, amount: '1'}),
+    ).rejects.toThrow('socket closed');
+  });
+});

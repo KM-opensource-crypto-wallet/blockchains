@@ -9,6 +9,7 @@ import {Buffer} from 'buffer';
 import {
   Account,
   Asset,
+  Horizon,
   Keypair,
   Networks,
   Operation,
@@ -50,7 +51,7 @@ describe('StellarChain WalletConnect signing', () => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
   });
   afterEach(() => {
-    console.error.mockRestore();
+    jest.restoreAllMocks();
   });
 
   const addSigner = () =>
@@ -72,6 +73,81 @@ describe('StellarChain WalletConnect signing', () => {
         privateKey: wallet.secret(),
       }),
     ).rejects.toThrow(/who can sign/);
+  });
+
+  describe('a payment the site asks to send', () => {
+    const sendForSite = () =>
+      StellarChain()
+        .sendRawTransaction({
+          signTypeData: xdrOf(
+            Operation.payment({
+              destination: other,
+              asset: Asset.native(),
+              amount: '1',
+            }),
+          ),
+          privateKey: wallet.secret(),
+        })
+        .catch(e => e);
+    const receiver = account =>
+      jest
+        .spyOn(Horizon.Server.prototype, 'loadAccount')
+        .mockImplementation(account);
+    beforeEach(() => {
+      receiver(async () => ({data_attr: {}}));
+    });
+
+    it.each([
+      [
+        'the receiver needs a memo',
+        async () => ({data_attr: {'config.memo_required': 'MQ=='}}),
+      ],
+      [
+        'the receiver could not be looked up',
+        async () => {
+          throw new Error('Network Error');
+        },
+      ],
+    ])('was not sent when %s', async (_, account) => {
+      receiver(account);
+      const error = await sendForSite();
+      expect(error).toBeInstanceOf(Error);
+      expect(error.maybeSent).toBeUndefined();
+    });
+
+    it('is marked as sent when Horizon took it', async () => {
+      jest
+        .spyOn(Horizon.Server.prototype, 'submitTransaction')
+        .mockResolvedValue({successful: true, hash: 'H'});
+      expect(await sendForSite()).toEqual({status: 'success'});
+    });
+
+    it('may have been sent when the answer was lost', async () => {
+      jest
+        .spyOn(Horizon.Server.prototype, 'submitTransaction')
+        .mockRejectedValue(
+          Object.assign(new Error('504'), {response: {status: 504}}),
+        );
+      expect(await sendForSite()).toMatchObject({
+        maybeSent: true,
+        txHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
+    });
+
+    it('was not sent when Horizon refused it', async () => {
+      const refused = Object.assign(new Error('400'), {
+        response: {
+          status: 400,
+          data: {extras: {result_codes: {transaction: 'tx_bad_seq'}}},
+        },
+      });
+      jest
+        .spyOn(Horizon.Server.prototype, 'submitTransaction')
+        .mockRejectedValue(refused);
+      const error = await sendForSite();
+      expect(error.message).toMatch(/^Stellar transaction rejected: /);
+      expect(error.maybeSent).toBeUndefined();
+    });
   });
 
   it('personalSign still signs a payment', () => {

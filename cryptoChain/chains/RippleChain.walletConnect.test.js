@@ -13,7 +13,10 @@ const mockClient = {
   submitAndWait: jest.fn(async () => ({result: {hash: 'H'}})),
   on: jest.fn(),
 };
-jest.mock('xrpl', () => ({Client: jest.fn(() => mockClient)}));
+jest.mock('xrpl', () => ({
+  Client: jest.fn(() => mockClient),
+  hashes: {hashSignedTx: () => 'AB'.repeat(32)},
+}));
 jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
   getRPCUrl: jest.fn(() => 'wss://xrpl.test'),
 }));
@@ -53,6 +56,39 @@ describe('RippleChain WalletConnect signing', () => {
       expect(mockClient.submitAndWait).not.toHaveBeenCalled();
     },
   );
+
+  describe('a payment the site asks to send', () => {
+    const sendForSite = () =>
+      RippleChain()
+        .sendRawTransaction({
+          payload: payload({
+            TransactionType: 'Payment',
+            Destination: OTHER,
+            Amount: '1',
+          }),
+          privateKey,
+        })
+        .catch(e => e);
+
+    it('may have been sent when the answer was lost', async () => {
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('socket closed'),
+      );
+      expect(await sendForSite()).toMatchObject({
+        maybeSent: true,
+        txHash: expect.stringMatching(/^[0-9A-F]{64}$/),
+      });
+    });
+
+    it('was not sent when the network refused it', async () => {
+      mockClient.submitAndWait.mockRejectedValueOnce(
+        new Error('Transaction failed, temMALFORMED: Malformed transaction.'),
+      );
+      const error = await sendForSite();
+      expect(error).toBeInstanceOf(Error);
+      expect(error.maybeSent).toBeUndefined();
+    });
+  });
 
   it('still signs a payment', async () => {
     const signed = await RippleChain().signRawTransaction({

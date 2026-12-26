@@ -1,6 +1,8 @@
 import {BlockCypher} from 'dok-wallet-blockchain-networks/service/bitcoinFork/blockCypher';
 import {Mempool} from './mempool';
 import {commonRetryFunc} from '../../helper';
+import {isAlreadyKnownError} from '../../helper/bitcoinBroadcast';
+import {broadcastToServers, isServerRefusal} from '../../helper/sendErrors';
 import {BlockDaemon} from './blockDaemon';
 import {BlockChair} from './blockChair';
 import {PremiumBlockChair} from './premiumBlockChair';
@@ -96,18 +98,28 @@ export const BitcoinFork = {
       null,
       providerName[chain],
     ),
-  // No defaultResponse: unlike the other calls here, a broadcast failure
-  // must surface the last provider's actual rejection reason (bad-txns-*,
-  // insufficient fee, etc.) rather than being swallowed into a fallback
-  // value -- a caller can't do anything useful with a `null` "did it work?".
-  createTransaction: ({chain, txHex}) =>
-    commonRetryFunc(
+  // The id of the transaction, or an error: the last provider's own reason
+  // (bad-txns-*, insufficient fee, etc.) when every one of them refused it,
+  // else one marked as maybe sent. `txid` is the id of the signed bytes.
+  createTransaction: ({chain, txHex, txid}) =>
+    broadcastToServers(
       providers[chain],
       async provider => {
-        return await provider.createTransaction({chain, txHex});
+        try {
+          const answer = await provider.createTransaction({chain, txHex});
+          if (typeof answer !== 'string' || !answer) {
+            throw new Error('The server did not name the transaction');
+          }
+          return answer;
+        } catch (e) {
+          if (txid && isAlreadyKnownError(e)) {
+            return txid;
+          }
+          throw e;
+        }
       },
-      undefined,
-      providerName[chain],
+      isServerRefusal,
+      txid,
     ),
   getTransaction: ({chain, transactionId, address, derive_addresses}) =>
     commonRetryFunc(

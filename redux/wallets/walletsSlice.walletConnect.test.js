@@ -194,6 +194,32 @@ describe('walletConnect thunk: review binding for EVM transactions', () => {
     );
   });
 
+  it('tells the user and the site that it may have been sent when the answer was lost', async () => {
+    const {tx, digest} = reviewed();
+    executor.sendRawTransaction.mockRejectedValueOnce(
+      Object.assign(new Error('request timeout'), {maybeSent: true}),
+    );
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+        }),
+      ),
+    );
+    expect(errorReply()).toEqual({
+      code: 5000,
+      message: expect.stringMatching(/may have been sent/),
+    });
+    expect(showToast).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        title: 'Payment not confirmed',
+        message: expect.stringMatching(/check your history/),
+      }),
+    );
+  });
+
   it('refreshes the wallet that signed, also when another one was opened meanwhile', async () => {
     const {tx, digest} = reviewed();
     const state = makeState(pendingRequest());
@@ -708,6 +734,29 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
     expect(recordIssuedBatch.mock.invocationCallOrder[0]).toBeLessThan(
       connector.respondSessionRequest.mock.invocationCallOrder[0],
     );
+  });
+
+  it('still answers with the hash when the status of the batch cannot be read', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    getCoin.mockResolvedValue({
+      chain: executor,
+      waitForConfirmation: jest.fn(async () => {
+        throw new Error('429');
+      }),
+    });
+    const store = configureMockStore([thunk])(makeState(pendingBatch()));
+
+    await store.dispatch(sendCalls());
+
+    expect(errorReply()).toBeUndefined();
+    expect(connector.respondSessionRequest).toHaveBeenCalledWith({
+      topic: TOPIC,
+      response: {id: REQUEST_ID, result: BATCH_HASH, jsonrpc: '2.0'},
+    });
+    expect(showToast).toHaveBeenLastCalledWith(
+      expect.objectContaining({title: 'Transaction pending'}),
+    );
+    console.warn.mockRestore();
   });
 
   it('records nothing when the batch reverted', async () => {

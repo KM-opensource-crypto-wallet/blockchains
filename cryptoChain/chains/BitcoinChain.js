@@ -44,6 +44,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/bitcoinTransfer';
 import {computeBitcoinTransferFee} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
 import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
+import {isMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   fetchBitcoinAddressUsage,
   fetchBitcoinBalances,
@@ -913,8 +914,9 @@ export const BitcoinChain = () => {
         }
       } catch (e) {
         console.error('Error in send bitcoin transaction', e);
-        // A refusal written for the user; any other error ends in no hash.
-        if (e?.userTitle) {
+        // A refusal written for the user, or a payment that may be out; any
+        // other error ends in no hash.
+        if (e?.userTitle || isMaybeSent(e)) {
           throw e;
         }
       }

@@ -51,13 +51,20 @@ export const alreadySentError = () =>
     userTitle: ALREADY_SENT_TITLE,
   });
 
-/** Marks an error of the broadcast step (or later): it may have been sent. */
-export const markMaybeSent = error => {
+/**
+ * Marks an error of the broadcast step (or later): it may have been sent.
+ * `txHash` is the id of the signed transaction, where the chain knows it, so
+ * the user can look the payment up.
+ */
+export const markMaybeSent = (error, txHash) => {
   const marked =
     error instanceof Error
       ? error
       : new Error(String(error?.message ?? error ?? 'Broadcast failed'));
   marked.maybeSent = true;
+  if (txHash) {
+    marked.txHash = txHash;
+  }
   return marked;
 };
 
@@ -68,10 +75,68 @@ export const isMaybeSent = error => error?.maybeSent === true;
  * network, so it is marked as maybe sent, except an answer `isRefusal` reads
  * as the node turning the transaction down (then nothing was sent).
  */
-export const broadcastStep = async (broadcast, isRefusal = () => false) => {
+export const broadcastStep = async (
+  broadcast,
+  isRefusal = () => false,
+  txHash,
+) => {
   try {
     return await broadcast();
   } catch (e) {
-    throw isRefusal(e) ? e : markMaybeSent(e);
+    throw isRefusal(e) ? e : markMaybeSent(e, txHash);
+  }
+};
+
+/**
+ * Offers one signed transaction to several servers, one after the other: the
+ * answer of the first that takes it. "Not sent" (the last refusal) only when
+ * every server turned it down. One lost answer is enough for "maybe sent":
+ * that server may have passed it on, whatever the next one says.
+ */
+export const broadcastToServers = async (servers, send, isRefusal, txHash) => {
+  let refusal = null;
+  let lost = null;
+  for (const server of servers) {
+    try {
+      return await send(server);
+    } catch (e) {
+      console.log('Broadcast error of one server:', e?.message ?? e);
+      if (isRefusal(e)) {
+        refusal = e;
+      } else {
+        lost = lost ?? e ?? new Error('Broadcast failed');
+      }
+    }
+  }
+  throw lost ? markMaybeSent(lost, txHash) : refusal;
+};
+
+/**
+ * An HTTP server turned the transaction down: a 4xx, except 408 (it gave up
+ * waiting). Our backend passes the refusal of a server on inside its own 500.
+ */
+export const isServerRefusal = error => {
+  const {status, data} = error?.response ?? {};
+  const relayed =
+    status === 500 && /status code (\d{3})/.exec(JSON.stringify(data ?? ''));
+  const code = Number(relayed ? relayed[1] : status);
+  return code >= 400 && code < 500 && code !== 408;
+};
+
+/**
+ * Waits for a payment that is out. An error here says nothing about the
+ * payment, only that nobody could say what became of it, and so does no
+ * answer at all: 'pending', never a failure. An error that is an answer
+ * carries `isOutcome`.
+ */
+export const waitForSent = async wait => {
+  try {
+    return (await wait()) ?? 'pending';
+  } catch (e) {
+    if (e?.isOutcome) {
+      throw e;
+    }
+    console.warn('The status of a payment could not be read:', e?.message ?? e);
+    return 'pending';
   }
 };

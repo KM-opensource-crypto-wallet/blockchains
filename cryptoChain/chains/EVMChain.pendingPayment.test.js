@@ -424,6 +424,40 @@ describe('EVMChain pending payment record', () => {
       },
     );
 
+    // No node ever got it, so it has no row of its own.
+    describe('a saved payment that no node knows', () => {
+      const savedAfter = async (method, extra, row) => {
+        for (const url of [PROXY_URL, FREE_1]) {
+          providers[url].getTransaction = jest.fn(async () => null);
+        }
+        mockSavedPayments = [{hash: HASH, date: 'd1', sent: SAVED}];
+        mockEvmServices.ethereum = {
+          getTransactions: async () => ({data: [row]}),
+        };
+        await loadChain().chain[method]({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: mockSavedPayments,
+          ...extra,
+        });
+        return mockSavedPayments.map(({hash}) => hash);
+      };
+
+      it.each(LISTS)(
+        '%s forgets it once another payment took its nonce',
+        async (method, extra) => {
+          const row = historyRow({from: FROM, to: OTHER});
+          expect(await savedAfter(method, extra, row)).toEqual([]);
+        },
+      );
+
+      it.each(LISTS)('%s keeps it until then', async (method, extra) => {
+        expect(await savedAfter(method, extra, historyRow())).toEqual([HASH]);
+        const older = historyRow({from: FROM, to: OTHER, nonce: '1'});
+        expect(await savedAfter(method, extra, older)).toEqual([HASH]);
+      });
+    });
+
     describe('a payment sent while the history is read', () => {
       const NEW_PAYMENT = {hash: '0x' + 'ef'.repeat(32)};
       const sendAnother = () => {

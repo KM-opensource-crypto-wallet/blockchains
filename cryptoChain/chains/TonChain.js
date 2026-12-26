@@ -164,8 +164,23 @@ const isTonNodeRefusal = e => {
     /^Received error:/.test(e?.message ?? '')
   );
 };
-const broadcastTransfer = (walletContract, transfer) =>
-  broadcastStep(() => walletContract.send(transfer), isTonNodeRefusal);
+// The first payment of a wallet sets its contract up too. The library asks the
+// network about that inside its own send; asked here, a lookup that fails is
+// not taken for a payment that may be out.
+const broadcastTransfer = async (client, {wallet, seqno, transfer, hash}) => {
+  const isSetUp =
+    seqno > 0 || (await client.isContractDeployed(wallet.address));
+  const message = external({
+    to: wallet.address,
+    init: isSetUp ? undefined : wallet.init,
+    body: transfer,
+  });
+  return broadcastStep(
+    () => client.sendMessage(message),
+    isTonNodeRefusal,
+    hash,
+  );
+};
 
 // TEP-2 address flags. Mainnet software refuses an address marked test-only.
 // A bounceable address asks for the payment to come back when the receiving
@@ -347,7 +362,12 @@ export const TonChain = () => {
           // undefined keeps the SDK default (now + 60s).
           timeout,
         });
-        await walletContract.send(transfer);
+        await broadcastTransfer(tonClient(), {
+          wallet,
+          seqno,
+          transfer,
+          hash: getNormalizedExtMessageHash(wallet.address, transfer),
+        });
         return {boc: transfer.toBoc().toString('base64')};
       } catch (e) {
         console.error('Error in ton sendMessage', e);
@@ -795,7 +815,7 @@ export const TonChain = () => {
         });
 
         const hash = getNormalizedExtMessageHash(wallet.address, transfer);
-        await broadcastTransfer(walletContract, transfer);
+        await broadcastTransfer(tonClient(), {wallet, seqno, transfer, hash});
         return {hash, seqno, walletContract};
       } catch (e) {
         console.error('Error in send ton transaction', e);
@@ -857,7 +877,7 @@ export const TonChain = () => {
           ],
         });
         const hash = getNormalizedExtMessageHash(wallet.address, transfer);
-        await broadcastTransfer(walletContract, transfer);
+        await broadcastTransfer(tonClient(), {wallet, seqno, transfer, hash});
         return {hash, seqno, walletContract};
       } catch (e) {
         console.error('Error in send ton transaction', e);
@@ -875,7 +895,7 @@ export const TonChain = () => {
         console.error('No transaction id found for ton');
         return null;
       }
-      return new Promise((resolve, reject) => {
+      return new Promise(resolve => {
         let numberOfRetries = 0;
         let timer = setInterval(async () => {
           try {
@@ -892,9 +912,12 @@ export const TonChain = () => {
               resolve('pending');
             }
           } catch (e) {
-            clearInterval(timer);
+            // The payment is out: one lost answer is asked for again.
             console.error('Error in get tranaction', e);
-            reject(e);
+            if (numberOfRetries >= 5) {
+              clearInterval(timer);
+              resolve('pending');
+            }
           }
         }, 10000);
       });

@@ -387,6 +387,70 @@ describe('EVMChain swap checks', () => {
     }
   });
 
+  describe('a gas estimate that fails', () => {
+    // As a node answers it: ethers turns every one into "missing revert data".
+    let askedNodes;
+    const answers = error => {
+      askedNodes = new Set();
+      jest
+        .spyOn(JsonRpcProvider.prototype, '_send')
+        .mockImplementation(async function (payload) {
+          const {url} = this._getConnection();
+          return [].concat(payload).map(({id, method}) => {
+            if (method !== 'eth_estimateGas') {
+              return {id, error: {code: -32601, message: 'method not found'}};
+            }
+            askedNodes.add(url);
+            return {id, error};
+          });
+        });
+    };
+    const EXPIRED = /quote.*expired|expired/i;
+    beforeEach(() => getFreeRPCUrl.mockReturnValue(['http://127.0.0.1:10']));
+    afterEach(() => getFreeRPCUrl.mockReturnValue([]));
+    const priceIt = () =>
+      EVMChain('ethereum')
+        .getEstimateSwapFee({
+          swapData: coinSwap,
+          fromAddress: WALLET,
+          amount: '1',
+        })
+        .catch(e => e.message);
+    const signIt = () => swapCoin().catch(e => e.message);
+
+    it.each([
+      ['a revert', {code: 3, message: 'execution reverted', data: '0x'}],
+      [
+        'a revert with a reason',
+        {code: -32000, message: 'execution reverted: Return amount too low'},
+      ],
+      [
+        'too little to pay',
+        {code: -32000, message: 'insufficient funds for transfer'},
+      ],
+    ])('says the quote is over after %s', async (_, error) => {
+      answers(error);
+      expect(await priceIt()).toMatch(EXPIRED);
+      expect(askedNodes.size).toBe(1);
+      expect(await signIt()).toMatch(EXPIRED);
+    });
+
+    it.each([
+      ['a rate limit', {code: -32005, message: 'daily request count exceeded'}],
+      ['a used up plan', {code: -32029, message: 'Too many requests'}],
+      ['a broken node', {code: -32603, message: 'Internal error'}],
+    ])('says that no node answered after %s', async (_, error) => {
+      answers(error);
+      for (const ask of [priceIt, signIt]) {
+        askedNodes.clear();
+        const message = await ask();
+        expect(message).not.toMatch(EXPIRED);
+        expect(message).toMatch(/^The network/);
+        expect(askedNodes.size).toBeGreaterThan(1);
+      }
+    });
+  });
+
   it('refuses to price it, so the screen says why before Confirm', async () => {
     await expect(
       EVMChain('ethereum').getEstimateSwapFee({

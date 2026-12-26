@@ -12,6 +12,7 @@ import {
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
+  broadcastStep,
   markMaybeSent,
   notSentError,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
@@ -371,7 +372,12 @@ export const RippleChain = () => {
         prepared.SigningPubKey = publicKey;
         const encoded = encodeForSigning(prepared);
         prepared.TxnSignature = sign(encoded, privateKey);
-        const result = await rippleProvider.submitAndWait(prepared);
+        const hash = hashes.hashSignedTx(prepared);
+        const result = await broadcastStep(
+          () => submitPayment({tx: prepared, hash}),
+          e => isXrplRefusal(e) || isXrplExpiry(e),
+          hash,
+        );
         const code = xrplResultCode(result?.result);
         if (typeof code === 'string' && code !== XRPL_SUCCESS) {
           throw new Error(
@@ -487,7 +493,7 @@ export const RippleChain = () => {
         // Signed, now or by an earlier press, and not known to be out: the
         // ledger may have the payment.
         if (pending && !isXrplExpiry(e)) {
-          throw markMaybeSent(e);
+          throw markMaybeSent(e, pending.hash);
         }
       }
     },
@@ -506,7 +512,15 @@ export const RippleChain = () => {
         const balances = await rippleProvider.getBalances(address);
         return !!balances;
       } catch (e) {
-        return false;
+        // Only the ledger's own answer says that there is no such account.
+        // Without an answer the form would ask for the amount a new one needs.
+        if (
+          e?.data?.error === 'actNotFound' ||
+          /account not found/i.test(e?.message ?? '')
+        ) {
+          return false;
+        }
+        throw e;
       }
     },
   };

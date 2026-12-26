@@ -559,6 +559,7 @@ export const PolkadotChain = () => {
         return await broadcastStep(
           () => api.rpc.author.submitExtrinsic(signedTx),
           isPolkadotPoolRefusal,
+          signedTx.hash?.toHex(),
         );
       } catch (e) {
         console.error('Error in send polkadot transaction', e);

@@ -78,6 +78,9 @@ const createBroadcastInjector = toolkit => {
   };
 };
 
+// An operation in a block that did nothing.
+const TEZOS_FAILED_STATUSES = new Set(['failed', 'backtracked', 'skipped']);
+
 const buildTransferParams = op => ({
   to: op.destination,
   amount: Number(op.amount),
@@ -132,7 +135,10 @@ export const TezosChain = () => {
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         const signer = await getSignerConfigure(privateKey);
-        tezosProvider().setProvider({signer});
+        tezosProvider().setProvider({
+          signer,
+          injectorProvider: createBroadcastInjector(tezosProvider()),
+        });
         const data = firstOf(signTypeData);
         const operations = data?.operations ?? [];
         const isAllTransactions =
@@ -306,7 +312,7 @@ export const TezosChain = () => {
           console.error('No transaction id found for tezoschain');
           return null;
         }
-        return new Promise((resolve, reject) => {
+        return new Promise(resolve => {
           let numberOfRetries = 0;
           let timer = setInterval(async () => {
             try {
@@ -315,14 +321,20 @@ export const TezosChain = () => {
               if (status?.toString() === 'applied') {
                 clearInterval(timer);
                 resolve(true);
-              } else if (numberOfRetries === retries) {
+              } else if (TEZOS_FAILED_STATUSES.has(status?.toString())) {
+                clearInterval(timer);
+                resolve({status: 'failed'});
+              } else if (numberOfRetries >= retries) {
                 clearInterval(timer);
                 resolve('pending');
               }
             } catch (e) {
-              clearInterval(timer);
+              // The payment is out: one lost answer is asked for again.
               console.error('Error in get transaction status', e);
-              reject(e);
+              if (numberOfRetries >= retries) {
+                clearInterval(timer);
+                resolve('pending');
+              }
             }
           }, interval);
         });

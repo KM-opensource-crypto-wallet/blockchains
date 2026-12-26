@@ -257,11 +257,10 @@ export const AptosChain = () => {
           sender: account.accountAddress,
           payload: txPayload,
         });
-        const committedTransaction =
-          await aptosProvider().signAndSubmitTransaction({
-            signer: account,
-            transaction,
-          });
+        const committedTransaction = await signAndSubmitPayment(
+          account,
+          transaction,
+        );
         return {hash: committedTransaction?.hash};
       } catch (e) {
         console.error('Error in aptos sendRawTransaction', e);
@@ -499,13 +498,18 @@ export const AptosChain = () => {
       }
     },
     waitForConfirmation: async ({transaction}) => {
-      return aptosProvider().waitForTransaction({
+      const result = await aptosProvider().waitForTransaction({
         transactionHash: transaction,
         options: {
-          checkSuccess: true,
+          // With it the library throws for a failed payment as for a lost
+          // answer.
+          checkSuccess: false,
           timeoutSecs: 120,
         },
       });
+      return result?.success === false
+        ? {status: 'failed', hash: transaction}
+        : result;
     },
   };
 };

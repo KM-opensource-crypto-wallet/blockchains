@@ -14,13 +14,14 @@ import {
   PrecheckStatusError,
   PrivateKey,
   Query,
+  ReceiptStatusError,
   Status,
   Transaction,
   TransactionId,
   TransferTransaction,
 } from '@hiero-ledger/sdk';
 import {proto} from '@hiero-ledger/proto';
-import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {markMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   getExplorerTxUrl,
   HEDERA_KEY_MISMATCH_MESSAGE,
@@ -30,6 +31,7 @@ import {
   getHederaMixedPayersReason,
   getHederaTakeoverReason,
   HEDERA_MAX_QUERY_PAYMENT_HBAR,
+  partsOf,
 } from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
 
 /**
@@ -222,6 +224,38 @@ const withJsonRpcError = e => {
     };
   }
   throw e;
+};
+
+// A node's precheck refusal means it was not taken; anything else from here may
+// have reached the network. DUPLICATE_TRANSACTION is not a refusal: after a
+// timeout the SDK sends the same transaction id to the next node, which
+// answers so when an earlier node took it. Of a message sent in parts, the
+// parts before the refused one are out. The SDK refuses a transaction for nodes
+// it does not know before it sends anything.
+const UNKNOWN_NODE_RE = /not included in the Client's node list/;
+const isFirstPart = (transaction, id) =>
+  partsOf(transaction) === 1 ||
+  String(id) === String(transaction._transactionIds?.list?.[0]);
+const executeOnce = async (transaction, client) => {
+  try {
+    return await transaction.execute(client);
+  } catch (e) {
+    const isRefusal =
+      UNKNOWN_NODE_RE.test(e?.message) ||
+      (e instanceof PrecheckStatusError &&
+        e.status !== Status.DuplicateTransaction &&
+        isFirstPart(transaction, e.transactionId));
+    if (isRefusal) {
+      throw e;
+    }
+    let transactionId;
+    try {
+      transactionId = toMirrorTransactionId(transaction.transactionId);
+    } catch (idError) {
+      // It failed before it got an id.
+    }
+    throw markMaybeSent(e, transactionId);
+  }
 };
 
 const encodeQueryResult = result =>
@@ -614,7 +648,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
           transaction.freezeWith(client);
         }
         await transaction.sign(key);
-        const response = await transaction.execute(client);
+        const response = await executeOnce(transaction, client);
         return response.toJSON();
       } catch (e) {
         console.error('Error in hedera signAndExecuteTransaction', e);
@@ -635,7 +669,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         );
         const transaction = Transaction.fromBytes(fromBase64(transactionList));
         client = newClient();
-        const response = await transaction.execute(client);
+        const response = await executeOnce(transaction, client);
         return response.toJSON();
       } catch (e) {
         console.error('Error in hedera executeTransaction', e);
@@ -790,16 +824,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         if (transactionFee) {
           transaction.setMaxTransactionFee(toMaxFeeHbar(transactionFee));
         }
-        // A node's precheck refusal means it was not taken; anything else
-        // from here may have reached the network. DUPLICATE_TRANSACTION is
-        // not a refusal: after a timeout the SDK sends the same transaction
-        // id to the next node, which answers so when an earlier node took it.
-        const response = await broadcastStep(
-          () => transaction.execute(client),
-          e =>
-            e instanceof PrecheckStatusError &&
-            e.status !== Status.DuplicateTransaction,
-        );
+        const response = await executeOnce(transaction, client);
         return {
           transactionId: toMirrorTransactionId(response.transactionId),
           // eslint-disable-next-line no-undef
@@ -820,15 +845,17 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
       try {
         const response = transaction?.response ?? transaction;
         client = getReadOnlyClient();
-        // getReceipt throws ReceiptStatusError on any non-success status.
         const receipt = await response.getReceipt(client);
-        if (receipt.status !== Status.Success) {
-          console.error('Transaction status', receipt?.status);
-          throw new Error('Transaction failed');
-        }
-        return transaction;
+        return receipt.status === Status.Success
+          ? transaction
+          : {status: 'failed'};
       } catch (e) {
         console.error('error in wait for transaction', e);
+        // The network's own answer: it was processed and failed. Any other
+        // error is a receipt that could not be read.
+        if (e instanceof ReceiptStatusError) {
+          return {status: 'failed'};
+        }
         throw e;
       } finally {
         closeClient(client);

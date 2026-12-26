@@ -311,7 +311,7 @@ export const CosmosChain = () => {
         try {
           outcome = await checkEarlierAttempt(client, pending);
         } catch (e) {
-          throw markMaybeSent(e);
+          throw markMaybeSent(e, pending.hash);
         }
         if (outcome === 'landed') {
           pendingPayments.delete(key, pending);
@@ -374,7 +374,7 @@ export const CosmosChain = () => {
             }). Nothing was sent.`,
           );
         }
-        throw markMaybeSent(e);
+        throw markMaybeSent(e, pending.hash);
       }
       pendingPayments.delete(key, pending);
       return pending.hash;

@@ -18,6 +18,22 @@ import {v4} from 'uuid';
 const requestKeyOf = (request, amount) =>
   JSON.stringify([String(request ?? ''), String(amount ?? '')]);
 
+const REFUSED_TAGS = new Set([
+  'InsufficientFunds',
+  'InvalidInput',
+  'InvalidUuid',
+]);
+
+/**
+ * The SDK turned the payment down before it sent anything. The phone's SDK
+ * names its errors with `tag`, the browser's only in the text.
+ */
+export const isLightningRefusal = error =>
+  REFUSED_TAGS.has(error?.tag) ||
+  /^(insufficient funds|invalid (input|uuid))/i.test(
+    String(error?.message ?? error ?? ''),
+  );
+
 export const createPreparedPayments = (limit = 10) => {
   // Keyed by the wallet's SDK connection object, so nothing here holds a
   // recovery phrase and an entry goes away with its connection.
@@ -41,11 +57,24 @@ export const createPreparedPayments = (limit = 10) => {
         return;
       }
       const key = requestKeyOf(request, amount);
-      const idempotencyKey = entries.get(key)?.idempotencyKey ?? v4();
+      const {idempotencyKey = v4(), isMaybeSent = false} =
+        entries.get(key) ?? {};
       entries.delete(key);
-      entries.set(key, {response, idempotencyKey});
+      entries.set(key, {response, idempotencyKey, isMaybeSent});
       if (entries.size > limit) {
-        entries.delete(entries.keys().next().value);
+        // One that may have been sent stays: without its key it would be paid
+        // again. So does the one prepared now.
+        const oldest = [...entries].find(
+          ([other, entry]) => other !== key && !entry.isMaybeSent,
+        );
+        entries.delete(oldest?.[0]);
+      }
+    },
+    /** An attempt at this payment ended without an answer. */
+    markMaybeSent(owner, request, amount) {
+      const entry = entriesOf(owner, false)?.get(requestKeyOf(request, amount));
+      if (entry) {
+        entry.isMaybeSent = true;
       }
     },
     /** The payment prepared for exactly these three, or undefined. */

@@ -309,6 +309,7 @@ const requireOwnTxid = (answer, txid) => {
     throw Object.assign(new Error(ZCASH_BROADCAST_UNCONFIRMED_MESSAGE), {
       userTitle: 'Transaction not confirmed',
       maybeSent: true,
+      txHash: txid,
     });
   }
   return txid;
@@ -537,8 +538,10 @@ export const ZcashChain = () => {
             BitcoinFork.createTransaction({
               chain: CHAIN_CODE,
               txHex: rawTransaction,
+              txid,
             }),
           isZcashBroadcastRefusal,
+          txid,
         );
         return requireOwnTxid(answer, txid);
       } catch (e) {

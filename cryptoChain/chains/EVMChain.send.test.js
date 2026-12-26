@@ -138,6 +138,61 @@ describe('EVMChain send', () => {
     expect(error.maybeSent).toBeUndefined();
   });
 
+  it('is sent when the node took it but did not answer the block number asked beside it', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRestore();
+    const taken = [];
+    jest
+      .spyOn(JsonRpcProvider.prototype, '_perform')
+      .mockImplementation(async ({method, signedTransaction}) => {
+        if (method === 'broadcastTransaction') {
+          taken.push(Transaction.from(signedTransaction).hash);
+          return taken[0];
+        }
+        throw Object.assign(new Error('server response 429'), {
+          code: 'SERVER_ERROR',
+          response: {statusCode: 429},
+        });
+      });
+    const sent = await sendCoin({isMax: false});
+    expect(taken).toHaveLength(1);
+    expect(sent?.hash ?? sent).toBe(taken[0]);
+  });
+
+  // A made-up block number while it waits makes ethers go through every block
+  // since the first one, and the app stands still.
+  it('hears of a block number the node could not give while it waits', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRestore();
+    let isDown = false;
+    jest
+      .spyOn(JsonRpcProvider.prototype, '_perform')
+      .mockImplementation(async ({method, signedTransaction}) => {
+        if (isDown) {
+          throw Object.assign(new Error('server response 429'), {
+            code: 'SERVER_ERROR',
+          });
+        }
+        return method === 'broadcastTransaction'
+          ? Transaction.from(signedTransaction).hash
+          : 24000000;
+      });
+    const {provider} = await sendCoin({isMax: false});
+    isDown = true;
+    // ethers keeps an answer for 250 ms.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await expect(provider.getBlockNumber()).rejects.toThrow('429');
+  });
+
+  it('names the payment that may have been sent', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    const error = await sendCoin().catch(e => e);
+    expect(error.txHash).toBe(signedTx().hash);
+  });
+
   describe('premium and free nodes', () => {
     const refusal = (message, code = 'UNKNOWN_ERROR') =>
       Object.assign(new Error(message), {code});

@@ -16,6 +16,8 @@ import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/st
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
+  broadcastStep,
+  isMaybeSent,
   markMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
@@ -185,12 +187,23 @@ export const StellarChain = () => {
         );
         refuseStellarTakeover(transaction);
         transaction.sign(keypair);
-        await stellarProvider.submitTransaction(transaction);
+        // It looks the receivers up, so it comes before the broadcast step: a
+        // failure here means that nothing was sent.
+        await stellarProvider.checkMemoRequired(transaction);
+        // Submitted once: a 400 always means that the ledger did not take it.
+        await broadcastStep(
+          () =>
+            stellarProvider.submitTransaction(transaction, {
+              skipMemoRequiredCheck: true,
+            }),
+          e => e?.response?.status === 400,
+          transaction.hash().toString('hex'),
+        );
         return {status: 'success'};
       } catch (e) {
         const resultCodes = e?.response?.data?.extras?.result_codes;
         console.error('Error in stellar signAndSubmitXDR', resultCodes ?? e);
-        if (resultCodes) {
+        if (resultCodes && !isMaybeSent(e)) {
           throw new Error(
             `Stellar transaction rejected: ${JSON.stringify(resultCodes)}`,
           );
@@ -452,7 +465,7 @@ export const StellarChain = () => {
         // Signed, now or by an earlier press, and not refused: Stellar may
         // have the payment.
         if (pending && !isHorizonRefusal(e)) {
-          throw markMaybeSent(e);
+          throw markMaybeSent(e, pending.hash);
         }
       }
     },
@@ -464,6 +477,10 @@ export const StellarChain = () => {
       try {
         return await stellarProvider.loadAccount(address);
       } catch (e) {
+        // Only Horizon's own 404 says that there is no such account.
+        if (e?.response?.status !== 404 && e?.name !== 'NotFoundError') {
+          throw e;
+        }
         console.error('Error account not exist.So creating new account');
         return false;
       }

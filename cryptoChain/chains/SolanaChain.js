@@ -52,6 +52,10 @@ import {
   getSolanaTakeoverReason,
 } from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
 import {SWAP_REFUSED_PREFIX} from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
+import {
+  isMaybeSent,
+  markMaybeSent,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {computeSolanaNetworkFee} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
 import {nanoid} from 'nanoid';
 import {
@@ -679,8 +683,7 @@ export const SolanaChain = () => {
     if (transportError || !rejections.length) {
       const error =
         transportError ?? new Error('Failed to broadcast Solana transaction');
-      error.maybeSent = true;
-      throw error;
+      throw markMaybeSent(error, signature);
     }
     const reason =
       rejections.find(message => !isBlockhashNotFoundMessage(message)) ??
@@ -859,7 +862,7 @@ export const SolanaChain = () => {
       try {
         await broadcastRawTransaction({...signed, skipPreflight});
       } catch (e) {
-        if (!e?.maybeSent) {
+        if (!isMaybeSent(e)) {
           if (e?.preflightRejected && !e.blockhashNotFound) {
             console.warn('solana.preflight_failed', e.message);
           }
@@ -1017,34 +1020,31 @@ export const SolanaChain = () => {
         payload?.signTypeData?.transaction,
         Keypair.fromSecretKey(bs58.decode(privateKey), {skipValidation: true}),
       );
-      return retryFunc(async solanaProvider => {
-        try {
-          const finalPayload = payload?.signTypeData?.transaction;
-          const secretKey = bs58.decode(privateKey);
-          const keypair = Keypair.fromSecretKey(secretKey, {
-            skipValidation: true,
-          });
+      try {
+        const finalPayload = payload?.signTypeData?.transaction;
+        const secretKey = bs58.decode(privateKey);
+        const keypair = Keypair.fromSecretKey(secretKey, {
+          skipValidation: true,
+        });
 
-          const txBuffer = Buffer.from(finalPayload, 'base64');
-          const versionedTransaction =
-            VersionedTransaction.deserialize(txBuffer);
-          // Sign in place: rebuilding from `.message` would zero every
-          // signature slot and drop any co-signer signature the dApp already
-          // applied (partially signed multi-signer transactions).
-          versionedTransaction.sign([keypair]);
-          const txHash = await solanaProvider.sendTransaction(
-            versionedTransaction,
-            {
-              skipPreflight: true,
-              preflightCommitment: 'processed',
-            },
-          );
-          return {signature: txHash};
-        } catch (e) {
-          console.error('Error in solana signAndSendTransaction', e);
-          throw e;
-        }
-      });
+        const txBuffer = Buffer.from(finalPayload, 'base64');
+        const versionedTransaction = VersionedTransaction.deserialize(txBuffer);
+        // Sign in place: rebuilding from `.message` would zero every
+        // signature slot and drop any co-signer signature the dApp already
+        // applied (partially signed multi-signer transactions).
+        versionedTransaction.sign([keypair]);
+        const serializedTx = versionedTransaction.serialize();
+        const signature = bs58.encode(versionedTransaction.signatures[0]);
+        // The same bytes to every RPC, and again until they land, as for the
+        // wallet's own sends. The site chose the blockhash, so its deadline
+        // is not known here.
+        await broadcastRawTransaction({serializedTx, signature});
+        rebroadcastUntilSettled({serializedTx, signature});
+        return {signature};
+      } catch (e) {
+        console.error('Error in solana signAndSendTransaction', e);
+        throw e;
+      }
     },
     signMessage: async ({signTypeData, privateKey}) => {
       try {
@@ -2203,9 +2203,12 @@ export const SolanaChain = () => {
             return await executeSwapLeg(legIndex, false);
           }
           if (outcome !== 'confirmed') {
-            throw new Error(
+            const error = new Error(
               'Solana swap transaction was broadcast but its confirmation could not be verified. Check the transaction status before retrying.',
             );
+            throw outcome === 'pending'
+              ? markMaybeSent(error, signature)
+              : error;
           }
         }
         return signature;
@@ -2225,7 +2228,13 @@ export const SolanaChain = () => {
       }
       let lastSignature = null;
       for (let i = 0; i < executables.length; i++) {
-        lastSignature = await executeSwapLeg(i, true);
+        try {
+          lastSignature = await executeSwapLeg(i, true);
+        } catch (e) {
+          // The parts before this one are done: "not sent" would be wrong,
+          // whatever stopped this one.
+          throw i > 0 && !isMaybeSent(e) ? markMaybeSent(e, lastSignature) : e;
+        }
       }
       return lastSignature;
     },

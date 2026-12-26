@@ -436,6 +436,45 @@ describe('TronChain', () => {
       },
     );
 
+    describe('sendRawTransaction', () => {
+      const sendForSite = () =>
+        instance
+          .sendRawTransaction({
+            payload: {transactionData: transfer},
+            privateKey: 'aa'.repeat(32),
+          })
+          .catch(e => e);
+      beforeEach(() => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+      });
+      afterEach(() => console.error.mockRestore());
+
+      it('answers with the id of a payment the node took', async () => {
+        expect(await sendForSite()).toEqual({result: true, txid: 'txid1'});
+      });
+
+      it('never counts a refused payment as sent, also when the answer names an id', async () => {
+        tronWeb.trx.sendRawTransaction.mockResolvedValue({
+          code: 'CONTRACT_VALIDATE_ERROR',
+          txid: 'txid1',
+        });
+        const error = await sendForSite();
+        expect(error).toBeInstanceOf(Error);
+        expect(error.message).toBe('CONTRACT_VALIDATE_ERROR');
+        expect(error.maybeSent).toBeUndefined();
+      });
+
+      it('signs once and says that it may have been sent when the answer was lost', async () => {
+        getPremiumRPCUrl.mockReturnValue('http://premium.test');
+        tronWeb.trx.sendRawTransaction
+          .mockRejectedValueOnce(new Error('socket hang up'))
+          .mockResolvedValue({code: 'CONTRACT_VALIDATE_ERROR'});
+        expect(await sendForSite()).toMatchObject({maybeSent: true});
+        expect(tronWeb.trx.sign).toHaveBeenCalledTimes(1);
+        getPremiumRPCUrl.mockReturnValue('');
+      });
+    });
+
     it('still signs an ordinary transfer', async () => {
       const result = await instance.signRawTransaction({
         payload: {transactionData: transfer},
@@ -491,6 +530,52 @@ describe('TronChain', () => {
           amount: '1.0',
         }),
       ).resolves.toMatchObject({result: true, txid: 'txid1', duplicated: true});
+    });
+
+    describe('over two nodes', () => {
+      const lost = new Error('socket hang up');
+      const busy = Object.assign(new Error('429'), {response: {status: 429}});
+      const refused = {code: 'CONTRACT_VALIDATE_ERROR'};
+      // One answer per node.
+      const nodes = (...answers) => {
+        getPremiumRPCUrl.mockReturnValue('http://premium.test');
+        answers.forEach(answer =>
+          answer instanceof Error
+            ? tronWeb.trx.sendRawTransaction.mockRejectedValueOnce(answer)
+            : tronWeb.trx.sendRawTransaction.mockResolvedValueOnce(answer),
+        );
+        return instance
+          .send({to: 'to', from: 'from', privateKey: 'key', amount: '1.0'})
+          .catch(e => e);
+      };
+      beforeEach(() => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+      });
+      afterEach(() => {
+        console.error.mockRestore();
+        getPremiumRPCUrl.mockReturnValue('');
+      });
+
+      it.each([
+        ['an answer was lost before a refusal', [lost, refused]],
+        ['an answer was lost after a refusal', [refused, lost]],
+        ['a node was too busy', [busy, refused]],
+        ['a node had an error of its own', [{code: 'OTHER_ERROR'}, refused]],
+        ['a node answered nothing', [{}, refused]],
+      ])('may have been sent when %s', async (_, answers) => {
+        expect(await nodes(...answers)).toMatchObject({
+          maybeSent: true,
+          txHash: 'txid1',
+        });
+        expect(tronWeb.trx.sign).toHaveBeenCalledTimes(1);
+      });
+
+      it('was not sent when both refused', async () => {
+        const error = await nodes(refused, {code: 'SIGERROR'});
+        expect(error).toBeInstanceOf(Error);
+        expect(error.maybeSent).toBeUndefined();
+        expect(error.message).toBe('SIGERROR');
+      });
     });
 
     it('rejects when the build step fails on every provider', async () => {
@@ -1096,13 +1181,16 @@ describe('TronChain', () => {
       expect(TronScan.getTransactionByHash).not.toHaveBeenCalled();
     });
 
-    it('rejects with the receipt result when the contract call failed', async () => {
+    it('reports a contract call that failed as failed, with the reason', async () => {
       tronWeb.trx.getUnconfirmedTransactionInfo.mockResolvedValue({
         id: 'txid1',
         receipt: {result: 'OUT_OF_ENERGY'},
       });
 
-      await expect(confirm()).rejects.toBe('OUT_OF_ENERGY');
+      await expect(confirm()).resolves.toEqual({
+        status: 'failed',
+        err: 'OUT_OF_ENERGY',
+      });
     });
 
     it('resolves pending when the transaction never shows up', async () => {

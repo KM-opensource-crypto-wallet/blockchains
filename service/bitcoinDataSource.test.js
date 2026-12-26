@@ -24,14 +24,17 @@ jest.mock('dok-wallet-blockchain-networks/service/dokApi', () => ({
   fetchBitcoinTransactionDetails: jest.fn(),
 }));
 
-jest.mock('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork', () => ({
-  BitcoinFork: {
-    createTransaction: jest.fn(),
-    getTransaction: jest.fn(),
-    getTransactions: jest.fn(),
-    getTransactionFees: jest.fn(),
-  },
-}));
+jest.mock(
+  'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork',
+  () => ({
+    BitcoinFork: {
+      createTransaction: jest.fn(),
+      getTransaction: jest.fn(),
+      getTransactions: jest.fn(),
+      getTransactionFees: jest.fn(),
+    },
+  }),
+);
 
 // The only platform-aware module left; how a query travels is its business.
 jest.mock('utils/electrumTransport', () => ({
@@ -184,6 +187,96 @@ describe('broadcastBitcoinTransaction existing behaviour', () => {
     await expect(broadcastBitcoinTransaction({txHex: TX_HEX})).rejects.toThrow(
       'Bitcoin broadcast failed',
     );
+  });
+});
+
+describe('broadcastBitcoinTransaction with a lost answer', () => {
+  const refused = data =>
+    Object.assign(new Error('Request failed with status code 400'), {
+      response: {status: 400, data},
+    });
+  const send = () => broadcastBitcoinTransaction({txHex: TX_HEX}).catch(e => e);
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  it.each([
+    'Electrum request timeout',
+    'Electrum connection closed',
+    'web electrum broadcast timed out after 20000ms',
+  ])(
+    'may have been sent after "%s", whatever the next servers say',
+    async message => {
+      electrumBroadcastTransaction.mockRejectedValue(new Error(message));
+      BitcoinFork.createTransaction.mockRejectedValue(refused('dust'));
+      expect(await send()).toMatchObject({
+        maybeSent: true,
+        txHash: EXPECTED_TXID,
+      });
+    },
+  );
+
+  it.each([
+    ['refused', 'the transaction was rejected by network rules.', {}],
+    ['refused as text', 'Electrum broadcast rejected: dust', {}],
+    ['was never reached', 'Connection refused', {notReached: true}],
+  ])(
+    'was not sent when Electrum %s and the others refuse',
+    async (_, text, mark) => {
+      electrumBroadcastTransaction.mockRejectedValue(
+        Object.assign(new Error(text), mark),
+      );
+      BitcoinFork.createTransaction.mockRejectedValue(refused('dust'));
+      const error = await send();
+      expect(error).toBeInstanceOf(Error);
+      expect(error.maybeSent).toBeUndefined();
+    },
+  );
+
+  it('is found on the network when a lost answer hid that it was taken', async () => {
+    electrumBroadcastTransaction.mockRejectedValue(
+      Object.assign(new Error('Connection refused'), {notReached: true}),
+    );
+    // The first server took it and did not answer, the next one says "missing
+    // inputs": only the lost answer is reported.
+    BitcoinFork.createTransaction.mockRejectedValue(
+      Object.assign(new Error('timeout'), {maybeSent: true}),
+    );
+    electrumGetTransaction.mockResolvedValue({txid: EXPECTED_TXID});
+    expect(await send()).toBe(EXPECTED_TXID);
+  });
+
+  it('does not wait for a lookup that never ends', async () => {
+    jest.useFakeTimers();
+    electrumBroadcastTransaction.mockRejectedValue(
+      new Error('Electrum request timeout'),
+    );
+    BitcoinFork.createTransaction.mockRejectedValue(refused('dust'));
+    electrumGetTransaction.mockReturnValue(new Promise(() => {}));
+    const result = send();
+    await jest.advanceTimersByTimeAsync(8000);
+    jest.useRealTimers();
+    expect(await result).toMatchObject({maybeSent: true});
+  });
+
+  it('keeps the mark of a server that did not answer', async () => {
+    electrumBroadcastTransaction.mockRejectedValue(
+      new Error('the transaction was rejected by network rules.'),
+    );
+    BitcoinFork.createTransaction.mockRejectedValue(
+      Object.assign(new Error('timeout'), {maybeSent: true}),
+    );
+    expect(await send()).toMatchObject({maybeSent: true});
+  });
+
+  it('reads "already known" from the answer of a server too', async () => {
+    electrumBroadcastTransaction.mockRejectedValue(
+      new Error('Electrum request timeout'),
+    );
+    BitcoinFork.createTransaction.mockRejectedValue(
+      refused('{"code":-27,"message":"Transaction already in block chain"}'),
+    );
+    expect(await send()).toBe(EXPECTED_TXID);
   });
 });
 

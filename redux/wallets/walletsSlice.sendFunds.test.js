@@ -9,9 +9,11 @@
 import {thunk} from 'redux-thunk';
 import configureMockStore from 'redux-mock-store';
 import {
+  addPendingTransactions,
   searchCoinFromCurrency,
   sendFunds,
   sendPendingTransactions,
+  walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {showToast} from 'utils/toast';
@@ -241,6 +243,109 @@ describe('sendFunds messages', () => {
   });
 });
 
+describe('sendFunds after the payment is out', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    ['error', 'log', 'warn'].forEach(method =>
+      jest.spyOn(console, method).mockImplementation(() => {}),
+    );
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  const sendAndWait = async (coin, waitForConfirmation) => {
+    const store = makeStore();
+    const {payload} = await send(store, coin, {
+      send: jest.fn(async () => HASH),
+      waitForConfirmation: jest.fn(waitForConfirmation),
+    });
+    return {store, payload};
+  };
+  const lostAnswer = async () => {
+    throw new Error('Request failed with status code 429');
+  };
+
+  it.each([
+    ['an EVM chain', ethCoin],
+    ['another chain', atomCoin],
+  ])(
+    'says "pending", never failed, when its status cannot be read on %s',
+    async (_, coin) => {
+      const {store, payload} = await sendAndWait(coin, lostAnswer);
+      expect(titles()).toContain('Transaction pending');
+      expect(titles()).not.toContain('Transaction failed');
+      expect(titles()).not.toContain('Something Went wrong');
+      expect(failedRecorded(store)).toBe(false);
+      expect(payload).toEqual({tx_hash: HASH, status: 2});
+    },
+  );
+
+  it('ends the "in progress" message when nobody can say what became of it', async () => {
+    const {payload} = await sendAndWait(atomCoin, async () => null);
+    expect(titles()).toContain('Transaction pending');
+    expect(payload.status).toBe(2);
+  });
+
+  it('still says when the network failed it', async () => {
+    const {payload} = await sendAndWait(atomCoin, async () => ({
+      status: 'failed',
+    }));
+    expect(titles()).toContain('Transaction Failed');
+    expect(payload.status).toBe(1);
+  });
+
+  it('still says when the user cancelled it', async () => {
+    await sendAndWait(ethCoin, async () => {
+      throw Object.assign(new Error('transaction was cancelled'), {
+        isOutcome: true,
+      });
+    });
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({message: 'transaction was cancelled'}),
+    );
+  });
+
+  describe('a payment that may have been sent', () => {
+    const lost = coin => {
+      const store = makeStore();
+      return send(store, coin, {
+        send: jest.fn(async () => {
+          throw markMaybeSent(new Error('request timeout'), HASH);
+        }),
+      }).then(() => store);
+    };
+    const pendingSaved = store =>
+      store
+        .getActions()
+        .filter(action => action.type === 'wallets/addPendingTransactions')
+        .map(action => action.payload.value.hash);
+
+    it('is in the history of an EVM coin', async () => {
+      expect(pendingSaved(await lost(ethCoin))).toEqual([HASH]);
+    });
+
+    it.each([
+      ['an EVM chain', ethCoin],
+      ['another chain', atomCoin],
+    ])('can be opened from the message on %s', async (_, coin) => {
+      await lost(coin);
+      const shown = showToast.mock.calls
+        .map(([arg]) => arg)
+        .find(arg => arg.title === MAYBE_SENT_TITLE);
+      expect(shown.props.onViewTransaction).toEqual(expect.any(Function));
+    });
+
+    it('has nothing to open when its id is not known', async () => {
+      const store = makeStore();
+      await send(store, ethCoin, {
+        send: jest.fn(async () => {
+          throw markMaybeSent(new Error('request timeout'));
+        }),
+      });
+      expect(pendingSaved(store)).toEqual([]);
+    });
+  });
+});
+
 describe('sendPendingTransactions messages', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -313,6 +418,57 @@ describe('sendPendingTransactions messages', () => {
     expect(showToast).toHaveBeenCalledWith(
       expect.objectContaining({title, message: reason}),
     );
+  });
+});
+
+describe('a Speed up or Cancel that is out', () => {
+  let store;
+  beforeEach(() => {
+    showToast.mockClear();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    store = configureMockStore([thunk])({
+      ...makeStore().getState(),
+      wallets: {
+        allWallets: [{...wallet, selectedCoin: 'eth'}],
+        currentWalletClientId: 'client1',
+      },
+    });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    ['is in the history when its answer was lost', {}, [HASH]],
+    // The update page works on a payment that is not in the list.
+    ['is not saved from the update page', {isFromUpdateScreen: true}, []],
+  ])('%s', async (_, payload, saved) => {
+    getCoin.mockResolvedValue({
+      accelerateTransaction: jest.fn(async () => {
+        throw markMaybeSent(new Error('request timeout'), HASH);
+      }),
+    });
+    await store.dispatch(sendPendingTransactions({nonce: 7, ...payload}));
+    expect(titles()).toEqual([MAYBE_SENT_TITLE]);
+    expect(
+      store
+        .getActions()
+        .filter(({type}) => type === 'wallets/addPendingTransactions')
+        .map(({payload: {value}}) => value.hash),
+    ).toEqual(saved);
+  });
+
+  it('is pending, not failed, when its status cannot be read', async () => {
+    getCoin.mockResolvedValue({
+      cancelTransaction: jest.fn(async () => HASH),
+      waitForConfirmation: jest.fn(async () => {
+        throw new Error('429');
+      }),
+    });
+    await store.dispatch(
+      sendPendingTransactions({isCancelTransaction: true, nonce: 7}),
+    );
+    expect(titles()).toContain('Transaction pending');
+    expect(titles()).not.toContain('Cancel failed');
   });
 });
 
@@ -489,4 +645,21 @@ describe('sendFunds phrase', () => {
       'active words',
     );
   });
+});
+
+// The same signed payment can go out again, for example after a lost answer.
+it('lists one payment once, whoever sends it twice', () => {
+  const add = (state, hash, extra) =>
+    walletsSlice.reducer(
+      state,
+      addPendingTransactions({key: 'eth', value: {hash, ...extra}}),
+    );
+  let state = walletsSlice.reducer(undefined, {type: '@@init'});
+  state = add(state, '0xAB', {date: 'd1'});
+  state = add(state, '0xCD', {date: 'd2'});
+  state = add(state, '0xab', {date: 'd3'});
+  expect(state.pendingTransactions.eth).toEqual([
+    {hash: '0xab', date: 'd3'},
+    {hash: '0xCD', date: 'd2'},
+  ]);
 });

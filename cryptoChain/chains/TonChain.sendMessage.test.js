@@ -97,7 +97,7 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     opened = {
       getSeqno: jest.fn(async () => SEQNO),
-      send: jest.fn(async () => {}),
+      send: jest.spyOn(TonClient.prototype, 'sendMessage').mockResolvedValue(),
       createTransfer: jest.fn(args => wallet.createTransfer(args)),
     };
     jest.spyOn(TonClient.prototype, 'open').mockReturnValue(opened);
@@ -120,6 +120,51 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
     expect(args.secretKey).toEqual(keyPair.secretKey);
     expect(readValidUntil(boc)).toBe(validUntil);
     expect(opened.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that it may have been sent when the answer was lost', async () => {
+    opened.send.mockRejectedValue(new Error('timeout'));
+    await expect(
+      TonChain().sendRawTransaction({signTypeData: [request({})], privateKey}),
+    ).rejects.toMatchObject({maybeSent: true});
+  });
+
+  describe('the first payment of a new wallet', () => {
+    const sendFirst = () =>
+      TonChain()
+        .sendRawTransaction({signTypeData: [request({})], privateKey})
+        .catch(e => e);
+    const states = state =>
+      jest
+        .spyOn(TonClient.prototype, 'getContractState')
+        .mockImplementation(state);
+    beforeEach(() => {
+      opened.getSeqno.mockResolvedValue(0);
+    });
+
+    it('sets the wallet up on the network', async () => {
+      states(async () => ({state: 'uninitialized', balance: 1n}));
+      await sendFirst();
+      const {init} = opened.send.mock.calls[0][0];
+      expect(init.code.equals(wallet.init.code)).toBe(true);
+      expect(init.data.equals(wallet.init.data)).toBe(true);
+    });
+
+    it('does not do so twice', async () => {
+      states(async () => ({state: 'active', balance: 1n}));
+      await sendFirst();
+      expect(opened.send.mock.calls[0][0].init).toBeFalsy();
+    });
+
+    it('was not sent when the network does not say whether that is needed', async () => {
+      states(async () => {
+        throw new Error('timeout');
+      });
+      const error = await sendFirst();
+      expect(error.message).toBe('timeout');
+      expect(error.maybeSent).toBeUndefined();
+      expect(opened.send).not.toHaveBeenCalled();
+    });
   });
 
   it('rejects an expired valid_until before reading the seqno or sending', async () => {
@@ -221,7 +266,7 @@ describe('TonChain.send and the fee estimates', () => {
     convertToSmallAmount.mockReturnValue('100000000');
     opened = {
       getSeqno: jest.fn(async () => SEQNO),
-      send: jest.fn(async () => {}),
+      send: jest.spyOn(TonClient.prototype, 'sendMessage').mockResolvedValue(),
       createTransfer: jest.fn(args => wallet.createTransfer(args)),
       getWalletAddress: jest.fn(async () => wallet.address),
     };
@@ -523,7 +568,7 @@ describe('TonChain jetton wallet check', () => {
     convertToSmallAmount.mockReturnValue(1000000n);
     opened = {
       getSeqno: jest.fn(async () => 7),
-      send: jest.fn(async () => {}),
+      send: jest.spyOn(TonClient.prototype, 'sendMessage').mockResolvedValue(),
       createTransfer: jest.fn(args => wallet.createTransfer(args)),
     };
     const master = {getWalletAddress: jest.fn(async () => JETTON_WALLET)};

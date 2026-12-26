@@ -426,3 +426,46 @@ describe('StellarChain memo required by the receiver', () => {
     ).rejects.toThrow('network error');
   });
 });
+
+describe('StellarChain receiver that cannot be looked up', () => {
+  const operationOf = xdr =>
+    StellarSdk.TransactionBuilder.fromXDR(
+      new URLSearchParams(xdr).get('tx'),
+      StellarSdk.Networks.TESTNET,
+    ).operations[0].type;
+  let receiver;
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
+      .mockResolvedValue(100);
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
+      .mockImplementation(async id =>
+        id === wallet.publicKey()
+          ? new StellarSdk.Account(id, '1')
+          : receiver(),
+      );
+    jest.spyOn(axios, 'post').mockResolvedValue({data: {id: 'TXID'}});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('is created only when the ledger does not know it', async () => {
+    receiver = () => {
+      throw notFound();
+    };
+    await StellarChain().send(payment());
+    expect(operationOf(submitted()[0])).toBe('createAccount');
+  });
+
+  it('gets nothing while Horizon does not answer', async () => {
+    receiver = () => {
+      throw Object.assign(new Error('504'), {response: {status: 504}});
+    };
+    // With a memo nothing else reads the receiving account first.
+    await StellarChain()
+      .send(payment({memo: 'x'}))
+      .catch(() => {});
+    expect(axios.post).not.toHaveBeenCalled();
+  });
+});

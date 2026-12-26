@@ -309,6 +309,16 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
     });
   });
 
+  it('says that it may have been sent when the answer was lost', async () => {
+    setCoins({[walletAddress]: [100000]});
+    broadcastBitcoinTransaction.mockRejectedValueOnce(
+      Object.assign(new Error('timeout'), {maybeSent: true}),
+    );
+    await expect(
+      sendTransfer({recipientAddress: recipient, amount: '20000'}),
+    ).rejects.toMatchObject({maybeSent: true, message: 'timeout'});
+  });
+
   it('refuses before sending when the BTC does not cover amount and fee', async () => {
     setCoins({[walletAddress]: [60100]});
     await expect(

@@ -92,30 +92,38 @@ const verifies = (tx, index, publicKey) =>
   );
 
 describe('SolanaChain.sendRawTransaction (solana_signAndSendTransaction)', () => {
-  let sendTransaction;
+  let sendRawTransaction;
+  let statuses;
+  const sendForSite = () =>
+    SolanaChain()
+      .sendRawTransaction({
+        payload: {signTypeData: {transaction: buildPartiallySignedTxBase64()}},
+        privateKey,
+      })
+      .catch(e => e);
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.spyOn(console, 'log').mockImplementation(() => {});
-    sendTransaction = jest
-      .spyOn(Connection.prototype, 'sendTransaction')
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    sendRawTransaction = jest
+      .spyOn(Connection.prototype, 'sendRawTransaction')
       .mockResolvedValue('broadcast-signature');
+    statuses = jest
+      .spyOn(Connection.prototype, 'getSignatureStatuses')
+      .mockResolvedValue({value: [{confirmationStatus: 'finalized'}]});
   });
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
   it('adds the wallet signature while keeping the co-signer signature already on the transaction', async () => {
-    const transaction = buildPartiallySignedTxBase64();
-    const {signature} = await SolanaChain().sendRawTransaction({
-      payload: {signTypeData: {transaction}},
-      privateKey,
-    });
-    expect(signature).toBe('broadcast-signature');
+    const {signature} = await sendForSite();
 
-    expect(sendTransaction).toHaveBeenCalledTimes(1);
-    const [sent, options] = sendTransaction.mock.calls[0];
-    expect(sent).toBeInstanceOf(VersionedTransaction);
+    const [bytes, options] = sendRawTransaction.mock.calls[0];
+    const sent = VersionedTransaction.deserialize(bytes);
     expect(options).toMatchObject({skipPreflight: true});
+    // The id of a transaction is its first signature.
+    expect(signature).toBe(bs58.encode(sent.signatures[0]));
 
     // Both required signatures are present and valid for the same message.
     expect(sent.message.header.numRequiredSignatures).toBe(2);
@@ -129,6 +137,27 @@ describe('SolanaChain.sendRawTransaction (solana_signAndSendTransaction)', () =>
     expect(verifies(sent, 1, wallet.publicKey)).toBe(true);
     // Rebuilding from `.message` would have left slot 0 all zeros.
     expect(sent.signatures[0].some(b => b !== 0)).toBe(true);
+  });
+
+  it('sends the same bytes again until the network has them', async () => {
+    statuses
+      .mockResolvedValueOnce({value: [null]})
+      .mockResolvedValue({value: [{confirmationStatus: 'finalized'}]});
+    await sendForSite();
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    const payloads = sendRawTransaction.mock.calls.map(([bytes]) =>
+      Buffer.from(bytes).toString('base64'),
+    );
+    expect(payloads.length).toBeGreaterThan(1);
+    expect(new Set(payloads).size).toBe(1);
+  });
+
+  it('says that it may have been sent when the answer was lost', async () => {
+    sendRawTransaction.mockRejectedValue(new Error('socket hang up'));
+    expect(await sendForSite()).toMatchObject({
+      maybeSent: true,
+      txHash: expect.any(String),
+    });
   });
 });
 

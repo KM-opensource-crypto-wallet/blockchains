@@ -161,7 +161,10 @@ describe('ElectrumClient per-server batch cap', () => {
  *   'closeOnBatch' handshake ok, then the socket closes when a batch arrives
  *   'connectError' socket errors before the connect callback fires
  */
-const createFailoverHarness = behaviours => {
+const createFailoverHarness = (
+  behaviours,
+  {failure = new Error('ECONNREFUSED')} = {},
+) => {
   const servers = behaviours.map((_b, i) => ({host: `srv${i}`, port: 1}));
   const factoryCalls = [];
   const sockets = [];
@@ -211,7 +214,7 @@ const createFailoverHarness = behaviours => {
     };
     sockets.push(socket);
     if (behaviour === 'connectError') {
-      setImmediate(() => socket.emit('error', new Error('ECONNREFUSED')));
+      setImmediate(() => socket.emit('error', failure));
     } else {
       setImmediate(onConnect);
     }
@@ -239,6 +242,26 @@ describe('ElectrumClient failover', () => {
       'addr-2',
     ]);
     expect(factoryCalls).toEqual(['srv0', 'srv1']);
+  });
+
+  // A payment that was offered then never left the phone.
+  it('says that no server was reached, however the socket reports it', async () => {
+    for (const failure of ['Connection refused', new Error('ENETUNREACH')]) {
+      const {client} = createFailoverHarness(['connectError', 'connectError'], {
+        failure,
+      });
+      const error = await client.request('any').catch(e => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toBe(failure.message ?? failure);
+      expect(error.notReached).toBe(true);
+    }
+  });
+
+  it('does not say so of a server that was reached and then lost', async () => {
+    const {client} = createFailoverHarness(['closeOnBatch']);
+    const error = await client.batchRequest([{method: 'any'}]).catch(e => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.notReached).toBeUndefined();
   });
 
   it('does not rotate on an idle close', async () => {

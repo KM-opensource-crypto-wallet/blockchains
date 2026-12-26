@@ -23,6 +23,13 @@ const BATCH_SIZE = 100;
 // Bounded because the public ElectrumX fallbacks rate-limit on concurrent cost.
 const MAX_INFLIGHT_CHUNKS = 4;
 
+// Nothing was sent to a server. Phones word this in many ways, and some
+// sockets give the reason as a plain text, so it is marked where it happens.
+const notReachedError = reason =>
+  Object.assign(reason instanceof Error ? reason : new Error(String(reason)), {
+    notReached: true,
+  });
+
 export class ElectrumClient {
   constructor({servers, socketFactory} = {}) {
     // No defaults on purpose: the transport that owns the platform owns these.
@@ -80,7 +87,7 @@ export class ElectrumClient {
         this.serverIndex += 1;
       }
     }
-    throw lastError || new Error('No electrum server reachable');
+    throw notReachedError(lastError || 'No electrum server reachable');
   }
 
   _connectTo(server) {
@@ -221,7 +228,7 @@ export class ElectrumClient {
 
   _send(method, params) {
     if (!this.socket) {
-      return Promise.reject(new Error('Electrum not connected'));
+      return Promise.reject(notReachedError('Electrum not connected'));
     }
     const id = this.nextId++;
     const promise = this._registerRequest(id);
@@ -251,7 +258,7 @@ export class ElectrumClient {
     }
     await this.connect();
     if (!this.socket) {
-      throw new Error('Electrum not connected');
+      throw notReachedError('Electrum not connected');
     }
     const payload = [];
     const promises = [];

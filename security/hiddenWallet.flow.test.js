@@ -153,7 +153,8 @@ const secret = {
 const flushAll = async sync => {
   for (let i = 0; i < 5; i++) {
     await sync.flush();
-    await new Promise(resolve => setImmediate(resolve));
+    // Sealing runs beside the queue, on another thread.
+    await new Promise(resolve => setTimeout(resolve, 5));
   }
 };
 

@@ -370,6 +370,49 @@ const mayHaveTakenBroadcast = (error, message) => {
   );
 };
 
+// ethers asks for the block number beside the broadcast and fails both when
+// only that one gets no answer, although the node took the transaction.
+const broadcastRaw = async (evmProvider, signedRaw) => {
+  let blockNumberError = null;
+  const {getBlockNumber} = evmProvider;
+  evmProvider.getBlockNumber = async () => {
+    try {
+      return await getBlockNumber.call(evmProvider);
+    } catch (e) {
+      blockNumberError = e;
+      return 0;
+    }
+  };
+  let resp;
+  try {
+    resp = await evmProvider.broadcastTransaction(signedRaw);
+  } finally {
+    // The answer waits with this provider: a made-up 0 there makes ethers go
+    // through every block since the first one, and the app stands still.
+    evmProvider.getBlockNumber = getBlockNumber;
+  }
+  // Without the block number ethers cannot wait for this answer: the caller
+  // then goes on with the hash.
+  return {resp, isTakenOnly: !!blockNumberError};
+};
+
+const SWAP_TEST_RUN_UNANSWERED_MESSAGE =
+  'The network did not answer the test run of this swap. Please try again.';
+// ethers reports every error of eth_estimateGas as a call that failed
+// ("missing revert data"), a rate limit or a broken node included. Only the
+// node's own words, or data the call returned, say that the swap itself
+// fails.
+const TEST_RUN_FAILED_RE =
+  /revert|insufficient (funds|balance|allowance)|gas required exceeds|exceeds (allowance|balance|block gas limit)|out of gas|invalid opcode|execution (fail|error)|always failing|stack (under|over)flow|bad (instruction|jump)/i;
+const isFailedTestRun = error =>
+  error?.code === 'INSUFFICIENT_FUNDS' ||
+  !!error?.data ||
+  !!error?.reason ||
+  TEST_RUN_FAILED_RE.test(
+    error?.info?.error?.message ??
+      (error?.code === 'CALL_EXCEPTION' ? '' : error?.message ?? ''),
+  );
+
 // Smallest units as text without a trailing ".0".
 const toPlainAmount = (units, decimals) =>
   ethers.formatUnits(units, decimals).replace(/\.0$/, '');
@@ -917,11 +960,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   };
 
   // The saved payments as rows: `waiting`, and `done` for those a node has a
-  // receipt of (`doneHashes`).
+  // receipt of (`doneHashes`). `unknown` are those no node has, which get no
+  // row: one whose answer was lost may never have arrived anywhere.
   const fetchPendingTransactions = async ({pendingTransactions}) => {
     const waiting = [];
     const done = [];
     const doneHashes = [];
+    const unknown = [];
     const tempPendingTransactions = Array.isArray(pendingTransactions)
       ? pendingTransactions
       : [];
@@ -946,6 +991,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
 
       if (fetchTransactionsData.length) {
         let transactionResp = await Promise.all(fetchTransactionsData);
+        transactionDataArray.forEach((saved, i) => {
+          if (!transactionResp[i] && isPendingPaymentRecord(saved?.sent)) {
+            unknown.push({txHash: saved.hash, nonce: saved.sent.nonce});
+          }
+        });
         transactionResp = transactionResp.sort((a, b) => {
           const aNonce = a?.nonce;
           const bNonce = b?.nonce;
@@ -1025,7 +1075,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         }
       }
     }
-    return {waiting, done, doneHashes};
+    return {waiting, done, doneHashes, unknown};
   };
 
   const getPendingTransactions = async ({pendingTransactions, key}) => {
@@ -1038,15 +1088,22 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     const removePending = hash => {
       store.dispatch(removePendingTransactions({key, value: hash}));
     };
-    const {waiting, done, doneHashes} = await fetchPendingTransactions({
-      pendingTransactions,
-    });
+    const {waiting, done, doneHashes, unknown} = await fetchPendingTransactions(
+      {pendingTransactions},
+    );
     return {
       pendingTransactionsData: waiting,
       // What is shown while the history cannot be read: without them it would
       // look as if nothing was sent.
       savedPayments: [...waiting, ...done],
       doneHashes,
+      // Those of `unknown` that this history settles.
+      getSettledUnknown: (history, options) =>
+        unknown
+          .filter(saved =>
+            history.some(item => isSettledBy(saved, item, options)),
+          )
+          .map(({txHash}) => txHash),
       removePending,
     };
   };
@@ -1116,11 +1173,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       const allResp = await Promise.allSettled(
         rpcUrls.map(async rpcUrl => {
           try {
-            const resp = await createRpcProvider(
-              rpcUrl,
-              true,
-            ).broadcastTransaction(signedRaw);
-            return {resp, error: null};
+            const {resp, isTakenOnly} = await broadcastRaw(
+              createRpcProvider(rpcUrl, true),
+              signedRaw,
+            );
+            return {resp, isTakenOnly, error: null};
           } catch (e) {
             return {resp: null, error: e};
           }
@@ -1134,6 +1191,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       let refusal = null;
       for (const item of allResp) {
         const value = item?.value;
+        if (value?.isTakenOnly && value.resp?.hash) {
+          submitted = true;
+          continue;
+        }
         if (value?.resp?.hash && !response) {
           response = value.resp;
           continue;
@@ -1230,7 +1291,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       if (refusal && !maybeSubmitted) {
         throw refusal;
       }
-      throw maybeSubmitted ? markMaybeSent(firstError) : firstError;
+      throw maybeSubmitted
+        ? markMaybeSent(firstError, canonicalHash)
+        : firstError;
     }
   };
 
@@ -1943,9 +2006,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             // This only runs after approvals are settled (calculateExchange
             // defers the swap estimate for approval-flow quotes), so a revert
             // means the quote itself is bad or expired — never price the fee
-            // off a fallback gas limit that hides it.
-            console.error('Swap fee simulation reverted', estimateError);
-            throw new Error(SWAP_QUOTE_EXPIRED_ERROR);
+            // off a fallback gas limit that hides it. A node that did not run
+            // it says nothing about the quote: the next one is asked.
+            console.error('Swap fee simulation failed', estimateError);
+            throw new Error(
+              isFailedTestRun(estimateError)
+                ? SWAP_QUOTE_EXPIRED_ERROR
+                : SWAP_TEST_RUN_UNANSWERED_MESSAGE,
+            );
           }
 
           return await calculateTotalFees({
@@ -2138,7 +2206,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           });
           // Only now: after an unreadable row above the payment is still shown
           // from the saved list, so it must also stay in it.
-          settledHashes.forEach(pending.removePending);
+          settledHashes
+            .concat(pending.getSettledUnknown(transactions.data, {address}))
+            .forEach(pending.removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
@@ -2426,7 +2496,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           });
           // Only now: after an unreadable row above the payment is still shown
           // from the saved list, so it must also stay in it.
-          settledHashes.forEach(pending.removePending);
+          settledHashes
+            .concat(
+              pending.getSettledUnknown(transactions.data, {
+                address,
+                isToken: true,
+              }),
+            )
+            .forEach(pending.removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
             ...transactionsData,
@@ -3062,7 +3139,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       const settleWaitError = async e => {
         if (e?.code === 'TRANSACTION_REPLACED') {
           if (e?.cancelled) {
-            throw new Error('transaction was cancelled');
+            // An answer, not a lost one: helper/sendErrors waitForSent.
+            throw Object.assign(new Error('transaction was cancelled'), {
+              isOutcome: true,
+            });
           }
           // Tx was sped up (higher gas) — replacement confirmed successfully
           return normalizeResult(e?.receipt) || 'pending';
@@ -3951,8 +4031,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             } catch (estimateError) {
               // Simulation reverts ⇒ the on-chain tx would revert too and
               // burn the fee. Most common cause: the quote expired while the
-              // approval was confirming.
-              throw new Error(SWAP_QUOTE_EXPIRED_ERROR);
+              // approval was confirming. A node that did not run it says
+              // nothing about the quote: the next one is asked.
+              throw isFailedTestRun(estimateError)
+                ? new Error(SWAP_QUOTE_EXPIRED_ERROR)
+                : notSentError(SWAP_TEST_RUN_UNANSWERED_MESSAGE);
             }
             // The send-time estimate is authoritative — the stored one can be
             // up to a poll interval stale.

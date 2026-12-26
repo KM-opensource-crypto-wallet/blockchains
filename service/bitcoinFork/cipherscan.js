@@ -197,8 +197,12 @@ export const Cipherscan = {
       return txid;
     } catch (e) {
       const reason = e?.response?.data?.error || e?.message;
-      throw new Error(
-        `Failed to broadcast zcash transaction${reason ? `: ${reason}` : ''}`,
+      // The answer stays on it: it says whether the server refused.
+      throw Object.assign(
+        new Error(
+          `Failed to broadcast zcash transaction${reason ? `: ${reason}` : ''}`,
+        ),
+        {response: e?.response},
       );
     }
   },

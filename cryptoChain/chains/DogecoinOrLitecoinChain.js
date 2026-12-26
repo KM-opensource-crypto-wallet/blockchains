@@ -12,6 +12,7 @@ import {
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
 import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
 import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
+import {isMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {toCashAddress} from 'bchaddrjs';
 
 const chainDetails = {
@@ -181,14 +182,16 @@ export const DogecoinOrLitecoinChain = chain_name => {
           return await BitcoinFork.createTransaction({
             chain: chainDetails[chain_name],
             txHex: built,
+            txid: bitcoin.Transaction.fromHex(built).getId(),
           });
         } else {
           throw new Error('no built found');
         }
       } catch (e) {
         console.error(`Error in send ${chain_name} transaction`, e);
-        // A refusal written for the user; any other error ends in no hash.
-        if (e?.userTitle) {
+        // A refusal written for the user, or a payment that may be out; any
+        // other error ends in no hash.
+        if (e?.userTitle || isMaybeSent(e)) {
           throw e;
         }
       }

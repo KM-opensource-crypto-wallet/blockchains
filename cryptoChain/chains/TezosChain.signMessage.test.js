@@ -241,6 +241,46 @@ describe('TezosChain.send', () => {
       await expect(send('0.0004')).rejects.toMatchObject({maybeSent: true});
     });
 
+    describe('for a site', () => {
+      const operationOf = destination => ({
+        kind: 'transaction',
+        destination,
+        amount: '1000000',
+      });
+      const sendForSite = count =>
+        TezosChain()
+          .sendRawTransaction({
+            signTypeData: {operations: Array(count).fill(operationOf(TO))},
+            privateKey,
+          })
+          .catch(e => e);
+      beforeEach(() => {
+        const setProvider = TezosToolkit.prototype.setProvider;
+        const inject = async () => {
+          const [{injectorProvider}] = setProvider.mock.calls.at(-1);
+          await injectorProvider.inject('signed-bytes');
+          return {hash: 'op1'};
+        };
+        const batch = {withTransfer: () => batch, send: inject};
+        jest
+          .spyOn(TezosToolkit.prototype, 'contract', 'get')
+          .mockReturnValue({transfer: inject, batch: () => batch});
+      });
+
+      it.each([1, 2])('answers with the hash (%s payments)', async count => {
+        injectOperation.mockResolvedValue('op1');
+        expect(await sendForSite(count)).toEqual({operationHash: 'op1'});
+      });
+
+      it.each([1, 2])(
+        'may have been sent when the answer was lost (%s payments)',
+        async count => {
+          injectOperation.mockRejectedValue(new Error('Http request failed'));
+          expect(await sendForSite(count)).toMatchObject({maybeSent: true});
+        },
+      );
+    });
+
     it('reports a node that turned the operation down as not sent', async () => {
       injectOperation.mockRejectedValue(
         Object.assign(new Error('counter_in_the_past'), {status: 500}),

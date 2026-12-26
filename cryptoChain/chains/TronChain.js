@@ -29,6 +29,7 @@ import {
   getTronTakeoverReason,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 import {
+  markMaybeSent,
   notSentError,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
@@ -37,6 +38,20 @@ import {
   computeTronNetworkFee,
   tronTxBandwidthBytes,
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
+
+// A node's answers that do not say it turned the transaction down: an error
+// of its own, or too few neighbours when it wanted to pass it on.
+const TRON_UNCLEAR_CODES = new Set([
+  'OTHER_ERROR',
+  'NOT_ENOUGH_EFFECTIVE_CONNECTION',
+]);
+
+// A 4xx means the node did not take the request. Not so for 408 and 429: the
+// proxy asks its next node after a lost answer and relays what that one says.
+const isTronHttpRefusal = error => {
+  const status = error?.response?.status;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+};
 
 // WalletConnect: a transaction of another account, one that hands the account
 // to other keys, one Tron no longer accepts, or whose contract call the screen
@@ -306,9 +321,12 @@ export const TronChain = () => {
 
   // Broadcasts the SAME signed payload across providers. A DUP rejection or
   // a node that already has the txid is success — never a reason to rebuild.
+  // One lost answer is enough for "maybe sent": that node may have passed the
+  // transaction on, whatever the next one says.
   const broadcastSignedTronTx = async ({signedTx, signedHex, txid}) => {
     const providers = buildTronProviders();
-    let lastError = null;
+    let refusal = null;
+    let lost = null;
     for (let i = 0; i < providers.length; i++) {
       const tronWeb = withRpcSession(new TronWeb(providers[i]));
       try {
@@ -335,10 +353,19 @@ export const TronChain = () => {
           // A non-hex message must not replace the real error.
           message = broadcast?.code || 'Tron broadcast failed';
         }
-        lastError = new Error(message);
+        const error = new Error(message);
+        if (!broadcast?.code || TRON_UNCLEAR_CODES.has(broadcast.code)) {
+          lost = lost ?? error;
+        } else {
+          refusal = error;
+        }
       } catch (e) {
         console.error('Error broadcasting tron tx on provider', i, e);
-        lastError = e;
+        if (isTronHttpRefusal(e)) {
+          refusal = e;
+        } else {
+          lost = lost ?? e;
+        }
       }
       // The response failed or was ambiguous (e.g. a lost HTTP response
       // after the node accepted the tx) — check whether it actually reached
@@ -347,7 +374,10 @@ export const TronChain = () => {
         return {result: true, txid};
       }
     }
-    throw lastError ?? new Error('Failed to broadcast Tron transaction');
+    if (lost) {
+      throw markMaybeSent(lost, txid);
+    }
+    throw refusal ?? new Error('Failed to broadcast Tron transaction');
   };
 
   // Polls for the receipt of a broadcast transaction; transport errors keep
@@ -2286,29 +2316,22 @@ export const TronChain = () => {
     },
     sendRawTransaction: async ({payload, privateKey}) => {
       refuseUnsafeTron(payload?.transactionData, ownAddressOf(privateKey));
-      return retryFunc(async tronWeb => {
-        try {
-          const signedTransaction = await tronWeb.trx.sign(
-            {...payload?.transactionData},
-            privateKey,
-          );
-          const broadcast = await tronWeb.trx.sendRawTransaction(
-            signedTransaction,
-          );
-          if (!broadcast?.result && !broadcast?.txid) {
-            throw new Error(
-              broadcast?.code || 'Tron transaction broadcast failed',
-            );
-          }
-          return {
-            result: !!broadcast?.result,
-            txid: broadcast?.txid || signedTransaction?.txID,
-          };
-        } catch (e) {
-          console.error('Error in tron signAndSendTransaction', e);
-          return Promise.reject(e?.message);
-        }
-      });
+      try {
+        // Signed once: every node gets the same transaction.
+        const signer = new TronWeb(buildTronProviders()[0]);
+        const signedTx = await signer.trx.sign(
+          {...payload?.transactionData},
+          privateKey,
+        );
+        const {txid} = await broadcastSignedTronTx({
+          signedTx,
+          txid: signedTx?.txID,
+        });
+        return {result: true, txid};
+      } catch (e) {
+        console.error('Error in tron signAndSendTransaction', e);
+        throw e;
+      }
     },
 
     waitForConfirmation: async ({transaction, interval = 3000, retries = 5}) =>
@@ -2335,7 +2358,7 @@ export const TronChain = () => {
                 // In a block, but the contract call failed (REVERT,
                 // OUT_OF_ENERGY, ...).
                 clearInterval(timer);
-                reject(result);
+                resolve({status: 'failed', err: result});
               } else if (response?.id) {
                 clearInterval(timer);
                 resolve(response);

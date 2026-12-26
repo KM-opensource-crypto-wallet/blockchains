@@ -259,7 +259,7 @@ const describeTopicMessage = message => {
 // How many transactions one approval sends: the SDK splits a long message (or
 // file content), and signs and sends every part. A final (frozen) transaction
 // holds its parts already, any other is split when it is signed.
-const partsOf = tx =>
+export const partsOf = tx =>
   Math.max(
     tx._transactionIds?.list?.length || 1,
     typeof tx.getRequiredChunks === 'function' ? tx.getRequiredChunks() : 1,
