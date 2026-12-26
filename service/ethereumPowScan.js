@@ -33,7 +33,7 @@ export const EthereumPowScan = {
         to: subItem?.to,
         value: convertToSmallAmount(
           subItem?.amount,
-          decimals || 18,
+          decimals ?? 18,
         )?.toString(),
         contractAddress: subItem?.tokenContractAddress,
       }));

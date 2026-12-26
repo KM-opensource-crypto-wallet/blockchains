@@ -94,6 +94,21 @@ describe('calculateExchange swap memo', () => {
     expect(update.memo).toBe(memoFor(OWN));
   });
 
+  it('stops a swap whose memo asks for another coin', async () => {
+    const {result, update} = await run(memoFor(OWN), {
+      to: {
+        chain_name: 'ethereum',
+        symbol: 'USDT',
+        address: OWN,
+        contractAddress: OTHER,
+      },
+    });
+    expect(result.payload).toBe(
+      'The swap was stopped: its memo asks for another coin than USDT. Choose another provider.',
+    );
+    expect(update).toBeUndefined();
+  });
+
   it('stops a swap whose memo pays out elsewhere', async () => {
     const {result, update} = await run(memoFor(OTHER));
     expect(result.payload).toMatch(/^The swap was stopped: .*another address/);

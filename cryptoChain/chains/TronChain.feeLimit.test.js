@@ -181,6 +181,92 @@ describe('Tron fee limits', () => {
     });
   });
 
+  // What the swap screen shows must also arrive, at the address it names.
+  describe('what the swap pays out', () => {
+    const TRANSFER =
+      'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    const TOKEN = 'TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8';
+    const topicOf = address => hex(address).slice(2).padStart(64, '0');
+    const built = {
+      data: `0x${
+        contractCall({feeLimit: 16000000, data: DATA, callValue: 1000000})
+          .raw_data_hex
+      }`,
+      estimatedFee: '5000000',
+    };
+    const swapTo = (payout, run) => {
+      const answer = rpcSessionAdapter.getMockImplementation();
+      rpcSessionAdapter.mockImplementation(async config => {
+        const response = await answer(config);
+        if (config.url.includes('triggerconstantcontract')) {
+          Object.assign(response.data, run);
+        }
+        return response;
+      });
+      return TronChain().swap({
+        swapData: built,
+        from: ME,
+        privateKey: KEY,
+        amount: '1',
+        payout: {
+          address: ME,
+          symbol: 'USDT',
+          amount: '10',
+          slippage: 1,
+          ...payout,
+        },
+      });
+    };
+    const token = {contractAddress: TOKEN, decimal: 6};
+    const paysToken = (to, units) => ({
+      logs: [
+        {
+          address: hex(TOKEN).slice(2),
+          topics: [TRANSFER, topicOf(ROUTER), topicOf(to)],
+          data: units.toString(16).padStart(64, '0'),
+        },
+      ],
+    });
+
+    it('is sent when the tokens arrive', async () => {
+      await swapTo(token, paysToken(ME, 9950000));
+      await swapTo({...token, address: OTHER}, paysToken(OTHER, 9950000));
+      expect(sent).toHaveLength(2);
+    });
+
+    it.each([
+      ['go to somebody else', paysToken(OTHER, 9950000), /would not arrive at/],
+      ['are missing', {logs: []}, /would not arrive at/],
+      ['are far less', paysToken(ME, 50000), /only 0.05 of the 10 USDT/],
+    ])('is refused when the tokens %s', async (_, run, reason) => {
+      await expect(swapTo(token, run)).rejects.toThrow(reason);
+      expect(sent).toHaveLength(0);
+    });
+
+    // Not every node reports the TRX a contract pays out.
+    it('checks TRX only when the node reports what contracts pay', async () => {
+      const trx = {symbol: 'TRX', contractAddress: null, decimal: 6};
+      await swapTo(trx, {logs: []});
+      expect(sent).toHaveLength(1);
+      const paysTrx = (to, units) => ({
+        logs: [],
+        internal_transactions: [
+          {
+            caller_address: hex(ROUTER),
+            transferTo_address: hex(to),
+            callValueInfo: [{callValue: units}],
+          },
+        ],
+      });
+      await swapTo(trx, paysTrx(ME, 10000000));
+      expect(sent).toHaveLength(2);
+      await expect(swapTo(trx, paysTrx(OTHER, 10000000))).rejects.toThrow(
+        /The swap was stopped/,
+      );
+      expect(sent).toHaveLength(2);
+    });
+  });
+
   it('keeps the reason of a stopped swap when the next node is down', async () => {
     const swapData = {
       type: 'TriggerSmartContract',

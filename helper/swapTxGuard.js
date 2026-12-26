@@ -325,6 +325,77 @@ const refuseOutflows = ({
   }
 };
 
+// Of the amount the swap screen shows, how much must arrive: less the
+// slippage, and less a tenth for tokens that take a fee of their own.
+const PAYOUT_MARGIN = 0.9;
+
+/**
+ * What the swap pays out must arrive where the swap screen says: at `address`,
+ * the wallet's own or the one the user chose. `payout`: {address, symbol,
+ * amount, slippage, contractAddress, decimal} of the coin that is bought;
+ * `units`: what the test run paid to that address, a BigInt.
+ */
+export const refuseMissingPayout = ({payout, units}) => {
+  if (units <= 0n) {
+    refuse(
+      `the ${payout.symbol} would not arrive at ${payout.address}. Choose another provider.`,
+    );
+  }
+  // Without the amount or the digits of the coin only its arrival counts.
+  if (!payout.amount || !Number.isInteger(Number(payout.decimal ?? NaN))) {
+    return;
+  }
+  const shown = new BigNumber(payout.amount);
+  const received = new BigNumber(units.toString()).shiftedBy(
+    -Number(payout.decimal),
+  );
+  const least = shown
+    .multipliedBy(1 - Math.min(Number(payout.slippage) || 0, 100) / 100)
+    .multipliedBy(PAYOUT_MARGIN);
+  if (received.lt(least)) {
+    refuse(
+      `only ${received.toFixed()} of the ${shown.toFixed()} ${
+        payout.symbol
+      } shown would arrive at ${payout.address}. Choose another provider.`,
+    );
+  }
+};
+
+// `result`: the run as the payout address sees it. A run that shows nothing
+// (none, a failed one) is not judged here, as with the outflows above.
+const refuseUnpaidSwap = ({result, payout, coinType, tokenType, same}) => {
+  if (!payout || result?.status !== 'success') {
+    return;
+  }
+  const units = result.changes
+    .filter(({asset}) =>
+      payout.contractAddress
+        ? asset?.type === tokenType &&
+          same(asset.contract, payout.contractAddress)
+        : asset?.type === coinType,
+    )
+    .reduce((sum, {delta}) => sum + BigInt(delta), 0n);
+  refuseMissingPayout({payout, units});
+};
+
+export const refuseUnpaidEvmSwap = ({result, payout}) =>
+  refuseUnpaidSwap({
+    result,
+    payout,
+    coinType: 'native',
+    tokenType: 'erc20',
+    same: sameEvm,
+  });
+
+export const refuseUnpaidTronSwap = ({result, payout}) =>
+  refuseUnpaidSwap({
+    result,
+    payout,
+    coinType: 'native',
+    tokenType: 'trc20',
+    same: sameTron,
+  });
+
 // EVM: `result` from parseEvmSimulation.
 export const refuseSwapOutflows = shown =>
   refuseOutflows({

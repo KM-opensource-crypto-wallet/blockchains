@@ -2363,14 +2363,34 @@ const buildPendingTransaction = ({txData, currentCoin, tx_hash, amount}) => ({
   }),
 });
 
-// Opens the payment, or the swap it belongs to, from a message.
-const viewTransactionProps = ({txData, transferData, transaction}) => {
+// Everyone a payment went to, for the look-alike warning (EVM only, see
+// computeNextAddresses).
+const getReceivers = ({txData, transferData}) =>
+  [
+    {chain_name: txData?.currentCoin?.chain_name, address: txData?.to},
+    ...(txData?.isBatchTransaction ? txData?.transactionsData ?? [] : []).map(
+      item => ({
+        chain_name: item?.coinInfo?.chain_name,
+        address: item?.transferData?.toAddress,
+      }),
+    ),
+    txData?.isExchange ? transferData?.payoutReceiver : null,
+  ].filter(receiver => receiver?.address);
+
+// Opens the payment, or the swap it belongs to, from a message. The paying
+// wallet need not be the open one (a swap, a sale).
+const viewTransactionProps = ({
+  txData,
+  transferData,
+  transaction,
+  walletClientId,
+}) => {
   if (!txData?.isExchange) {
     return {
       onViewTransaction: () => {
         MainNavigation.navigate({
           name: 'TransactionDetails',
-          params: {transaction},
+          params: {transaction, walletClientId},
         });
       },
     };
@@ -2384,7 +2404,7 @@ const viewTransactionProps = ({txData, transferData, transaction}) => {
         onViewTransaction: () => {
           MainNavigation.navigate({
             name: 'ExchangeTransactionDetails',
-            params: {transactionId},
+            params: {transactionId, walletClientId},
           });
         },
       }
@@ -2419,6 +2439,20 @@ export const sendFunds = createAsyncThunk(
   async (txData, thunkAPI) => {
     let toastId;
     let transferData;
+    let payingWalletClientId;
+    // Fire-and-forget swap-history bookkeeping: reports the broadcast
+    // hash (and later the DEX outcome) against the backend record
+    // created by /create-exchange. Must never block or fail the send.
+    const reportExchangeHistory = payload => {
+      if (txData?.isExchange && transferData?.exchangeHistoryId) {
+        reportExchangeTransactionHash(transferData.exchangeHistoryId, {
+          walletClientId: payingWalletClientId,
+          ...payload,
+        }).catch(e =>
+          console.error('Failed to report exchange history', e?.message),
+        );
+      }
+    };
     try {
       //const {walletName, phrase} = walletData;
       const currentState = thunkAPI.getState();
@@ -2441,6 +2475,7 @@ export const sendFunds = createAsyncThunk(
               ),
               coin: currentCoin,
             };
+      payingWalletClientId = payingWallet?.clientId;
       const nativeCoin = await getNativeCoin(
         currentState,
         payingCoin,
@@ -2587,6 +2622,7 @@ export const sendFunds = createAsyncThunk(
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
             maxNetworkFee: transferData?.maxNetworkFee,
+            payout: transferData?.swapPayout,
           })
         : await nativeCoin.send({
             to: txData.to,
@@ -2637,19 +2673,6 @@ export const sendFunds = createAsyncThunk(
 
         let tx_hash = getHashString(res, currentCoin?.chain_name);
         reportSent(txData, tx_hash);
-        // Fire-and-forget swap-history bookkeeping: reports the broadcast
-        // hash (and later the DEX outcome) against the backend record
-        // created by /create-exchange. Must never block or fail the send.
-        const reportExchangeHistory = payload => {
-          if (txData?.isExchange && transferData?.exchangeHistoryId) {
-            reportExchangeTransactionHash(transferData.exchangeHistoryId, {
-              walletClientId: currentWallet?.clientId,
-              ...payload,
-            }).catch(e =>
-              console.error('Failed to report exchange history', e?.message),
-            );
-          }
-        };
         // Broadcast can yield a non-hash value (e.g. an array of mempool
         // candidates) — never report those; the confirmation report below
         // carries the receipt's hash instead.
@@ -2681,6 +2704,7 @@ export const sendFunds = createAsyncThunk(
             txData,
             transferData,
             transaction: pendingTransaction,
+            walletClientId: payingWalletClientId,
           }),
         });
         savePendingPayment(thunkAPI, currentCoin, tx_hash);
@@ -2702,7 +2726,12 @@ export const sendFunds = createAsyncThunk(
         const confirmedHashPayload = isPlausibleTxHash(confirmedHash)
           ? {from_tx_hash: confirmedHash}
           : {};
+        const recordReceivers = () =>
+          getReceivers({txData, transferData}).forEach(receiver =>
+            thunkAPI.dispatch(recordSentAddress(receiver)),
+          );
         if (confirmTransaction === 'pending') {
+          recordReceivers();
           showToast({
             type: 'warningToast',
             title: 'Transaction pending',
@@ -2741,21 +2770,21 @@ export const sendFunds = createAsyncThunk(
               ...confirmedHashPayload,
             });
           }
-          if (txData?.to && isEVMChain(currentCoin?.chain_name)) {
-            thunkAPI.dispatch(
-              recordSentAddress({
-                chain_name: currentCoin?.chain_name,
-                address: txData?.to,
-              }),
-            );
-          }
+          recordReceivers();
+          // The coins of the swap came with this transaction only when it was
+          // to pay them out; otherwise the provider sends them later.
+          const isOnlyDeposit = txData?.isExchange && !transferData?.swapPayout;
           showToast({
             type: 'successToast',
-            title: txData?.isExchange
+            title: isOnlyDeposit
+              ? 'Deposit sent'
+              : txData?.isExchange
               ? 'Exchange Successful'
               : 'Transaction Successful',
             message: `Your transaction completed successfully. ${
-              txData?.isExchange
+              isOnlyDeposit
+                ? `You sent ${sentAmount} ${txData?.currentCoin?.symbol} to the swap provider. The swap is done when the provider has paid out.`
+                : txData?.isExchange
                 ? `You just exchanged: ${sentAmount} ${txData?.currentCoin?.symbol}`
                 : txData?.isBatchTransaction
                 ? 'Batch transactions are completed successfully.'
@@ -2770,6 +2799,7 @@ export const sendFunds = createAsyncThunk(
               txData,
               transferData,
               transaction: {...pendingTransaction, status: 'SUCCESS'},
+              walletClientId: payingWalletClientId,
             }),
           });
         }
@@ -2886,6 +2916,7 @@ export const sendFunds = createAsyncThunk(
                     tx_hash,
                     amount: txData?.amount,
                   }),
+                  walletClientId: payingWalletClientId,
                 }),
               }
             : {}),
@@ -2893,6 +2924,7 @@ export const sendFunds = createAsyncThunk(
         if (tx_hash) {
           // The history then shows it as soon as a node knows it.
           savePendingPayment(thunkAPI, currentCoin, tx_hash);
+          reportExchangeHistory({from_tx_hash: tx_hash});
         }
         reportSent(txData, '');
       }

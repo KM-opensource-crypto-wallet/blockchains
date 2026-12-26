@@ -1,3 +1,5 @@
+import {getOffersNote} from 'dok-wallet-blockchain-networks/helper/offersNote';
+
 // A `|| []` / `|| {}` fallback builds a fresh reference on every call, so
 // useSelector sees a new result for an unchanged state and warns (and rerenders)
 // whenever the slice key is missing. Hand out one stable empty value instead.
@@ -7,6 +9,20 @@ const EMPTY_OBJECT = {};
 
 export const getCryptoProviders = state =>
   state.cryptoProvider.providers || EMPTY_ARRAY;
+// The rows of the buy page: the offers for the picked coin, before that the
+// providers.
+export const getBuyCryptoOffers = state =>
+  state.cryptoProvider.offers ?? getCryptoProviders(state);
+// Why the list of offers is empty; '' while there is nothing to say.
+export const getBuyCryptoOffersNote = state => {
+  const {offersRequestId, offers, loading, error} = state.cryptoProvider;
+  return getOffersNote({
+    isAsked: !!offersRequestId,
+    isLoading: loading,
+    offers,
+    error,
+  });
+};
 export const getCryptoProvidersOTC = state =>
   state.cryptoProvider.shownOTC || false;
 

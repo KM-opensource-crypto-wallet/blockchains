@@ -1,4 +1,5 @@
 import {isEVMChain} from 'dok-wallet-blockchain-networks/helper';
+import {toComparableEvmAddress} from 'dok-wallet-blockchain-networks/helper/addressPoisoning';
 
 // Pure, redux-free logic for the sentAddressHistory slice. Kept separate so it
 // can be unit-tested without importing @reduxjs/toolkit (and its ESM-only immer
@@ -15,7 +16,7 @@ export const computeNextAddresses = (addresses, payload, max) => {
   if (!chainName || !rawAddress || !isEVMChain(chainName)) {
     return addresses;
   }
-  const normalized = rawAddress.trim().toLowerCase();
+  const normalized = toComparableEvmAddress(rawAddress);
   if (!normalized) {
     return addresses;
   }

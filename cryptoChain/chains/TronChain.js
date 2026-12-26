@@ -2,6 +2,7 @@ import {TronWeb, utils as tronUtils} from 'tronweb';
 import {
   refuseChangedTronSwap,
   refuseTronSwapOutflows,
+  refuseUnpaidTronSwap,
   refuseUnsafeTronRawSwap,
   refuseUnsafeTronSwapCall,
   SWAP_REFUSED_PREFIX,
@@ -100,31 +101,52 @@ const refuseUnsafeTronSwap = ({swapData, ...shown}) => {
 // answer `simulation`, or null when nothing was run) moves out of the wallet:
 // only the TRX or token shown, at most the amount shown. Checked when the
 // swap is signed, not in the polled fee estimate.
-const refuseTronSwapSimulation = ({simulation, call, from, ...shown}) => {
+// `payout`: what must arrive, when the swap pays out in this transaction.
+const refuseTronSwapSimulation = ({
+  simulation,
+  call,
+  from,
+  payout,
+  ...shown
+}) => {
   if (!simulation) {
     return;
   }
-  const result = parseTronSimulation(simulation, {
-    account: from,
-    transaction: {
-      raw_data: {
-        contract: [
-          {
-            type: 'TriggerSmartContract',
-            parameter: {
-              value: {
-                owner_address: call.owner_address,
-                contract_address: call.contract_address,
-                // Read by the call checks already (decimal, hex or number).
-                call_value: BigInt(call.call_value || 0).toString(),
-              },
+  const transaction = {
+    raw_data: {
+      contract: [
+        {
+          type: 'TriggerSmartContract',
+          parameter: {
+            value: {
+              owner_address: call.owner_address,
+              contract_address: call.contract_address,
+              // Read by the call checks already (decimal, hex or number).
+              call_value: BigInt(call.call_value || 0).toString(),
             },
           },
-        ],
-      },
+        },
+      ],
     },
+  };
+  refuseTronSwapOutflows({
+    result: parseTronSimulation(simulation, {account: from, transaction}),
+    ...shown,
   });
-  refuseTronSwapOutflows({result, ...shown});
+  // TRX a contract pays out is in the internal transactions, which not every
+  // node reports.
+  if (
+    payout &&
+    (payout.contractAddress || simulation.internal_transactions?.length)
+  ) {
+    refuseUnpaidTronSwap({
+      result: parseTronSimulation(simulation, {
+        account: payout.address,
+        transaction,
+      }),
+      payout,
+    });
+  }
 };
 
 let accountInfo = {};
@@ -2090,6 +2112,7 @@ export const TronChain = () => {
       contractAddress,
       decimal,
       maxNetworkFee,
+      payout,
     }) => {
       const decoded = refuseUnsafeTronSwap({
         swapData,
@@ -2136,6 +2159,8 @@ export const TronChain = () => {
             };
           },
         );
+        // No `payout` check below: Relay takes the coins here and pays the
+        // bought ones in a transaction of its own.
         // The node's answer is what gets signed (trx.sign checks raw_data
         // against raw_data_hex and the txID): it must be the checked call.
         refuseChangedTronSwap({
@@ -2212,6 +2237,7 @@ export const TronChain = () => {
           simulation,
           call: decodedContractValue,
           from,
+          payout,
           amount,
           contractAddress,
           decimal,

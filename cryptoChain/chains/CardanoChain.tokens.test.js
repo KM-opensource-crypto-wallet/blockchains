@@ -59,6 +59,9 @@ const {core} = jest.requireActual('@meshsdk/core');
 const {
   CardanoChain,
 } = require('dok-wallet-blockchain-networks/cryptoChain/chains/CardanoChain');
+const {
+  getSwapMaxAmount,
+} = require('dok-wallet-blockchain-networks/helper/exchangeHelpers');
 
 const utxo = (hashChar, index, lovelace, tokens = []) => ({
   input: {txHash: hashChar.repeat(64), outputIndex: index},
@@ -282,6 +285,32 @@ describe('CardanoChain payments with tokens', () => {
     const tx = decode(mockSigned[0]);
     expect(tx.outputs).toHaveLength(1);
     expectBalanced(tx);
+  });
+});
+
+// The rest must be nothing or enough for a change output.
+it('MAX of a swap leaves enough for the change', async () => {
+  mockUtxos = [utxo('a', 0, 100000000)];
+  const asset = {
+    type: 'coin',
+    chain_name: 'cardano',
+    totalAmount: '100',
+    decimal: 6,
+  };
+  const {fee} = await CardanoChain().getEstimateFee({
+    fromAddress: FROM,
+    toAddress: FROM,
+    amount: getSwapMaxAmount({asset}),
+    sendsAll: true,
+  });
+  const order = {
+    fromAddress: FROM,
+    toAddress: TO,
+    amount: getSwapMaxAmount({asset, fee}),
+  };
+  expect(Number(order.amount)).toBeGreaterThan(98);
+  await expect(CardanoChain().getEstimateFee(order)).resolves.toMatchObject({
+    fee: expect.any(String),
   });
 });
 

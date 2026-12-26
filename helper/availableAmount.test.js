@@ -52,10 +52,14 @@ describe('getKeptBackNote', () => {
 describe('the amount a swap starts with', () => {
   it('is at most what can be spent', () => {
     // 100 dollars would be 50 XRP.
-    expect(getSmartDefaultAmount({fromAsset: xrp})).toBe('18.8');
+    // A network's own coin also leaves a tenth for the fee.
+    expect(getSmartDefaultAmount({fromAsset: xrp})).toBe('16.92');
+    expect(getSmartDefaultAmount({fromAsset: {...xrp, type: 'token'}})).toBe(
+      '18.8',
+    );
     expect(
       getSmartDefaultAmount({fromAsset: {...xrp, minimumBalance: undefined}}),
-    ).toBe('20');
+    ).toBe('18');
     expect(
       getSmartDefaultAmount({fromAsset: {...xrp, totalAmount: '200'}}),
     ).toBe('50');

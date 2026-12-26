@@ -27,6 +27,7 @@ import {
   getTransferFeeConfig,
   unpackMint,
   ACCOUNT_SIZE,
+  NATIVE_MINT,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from '@solana/spl-token';
@@ -50,8 +51,12 @@ import {
   getSolanaFeeFacts,
   getSolanaSwapRefusal,
   getSolanaTakeoverReason,
+  SWAP_SOL_ALLOWANCE_LAMPORTS,
 } from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
-import {SWAP_REFUSED_PREFIX} from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
+import {
+  refuseMissingPayout,
+  SWAP_REFUSED_PREFIX,
+} from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
 import {
   isMaybeSent,
   markMaybeSent,
@@ -2087,6 +2092,7 @@ export const SolanaChain = () => {
       amount,
       contractAddress,
       decimal,
+      payout,
     }) => {
       const executables = getSwapExecutables(swapData);
       const shown = {amount, contractAddress, decimal};
@@ -2095,6 +2101,11 @@ export const SolanaChain = () => {
       const keypair = Keypair.fromSecretKey(secretKey, {
         skipValidation: true,
       });
+
+      // What the swap pays out can come with any of its transactions, so the
+      // accounts are read before the first one is sent.
+      const payoutAccounts = payout ? await getPayoutAccounts(payout) : null;
+      let payoutBefore = null;
 
       const executeSwapLeg = async (legIndex, allowRebuild) => {
         // Prepare (reads only): build + simulate may retry across RPCs —
@@ -2121,10 +2132,42 @@ export const SolanaChain = () => {
             // RPC state that hasn't converged on the prior leg, and
             // throwing mid-route would strand the user's intermediate
             // tokens.
+            if (payoutAccounts && legIndex === 0) {
+              payoutBefore = readPayoutUnits(
+                await solanaProvider.getMultipleAccountsInfo(
+                  payoutAccounts,
+                  'confirmed',
+                ),
+                payout,
+              );
+            }
+            const isPayoutLeg =
+              payoutAccounts && legIndex === executables.length - 1;
             const simulation = await solanaProvider.simulateTransaction(
               built.transaction,
-              {commitment: 'confirmed'},
+              {
+                commitment: 'confirmed',
+                ...(isPayoutLeg && {
+                  accounts: {
+                    encoding: 'base64',
+                    addresses: payoutAccounts.map(key => key.toBase58()),
+                  },
+                }),
+              },
             );
+            const after = simulation?.value?.accounts;
+            if (isPayoutLeg && after && !simulation.value.err) {
+              refuseMissingPayout({
+                payout,
+                units:
+                  readPayoutUnits(after, payout) -
+                  payoutBefore +
+                  // The wallet's own SOL also pays the fee and new accounts.
+                  (!payout.contractAddress && payout.address === from
+                    ? getPayoutAllowance(payout)
+                    : 0n),
+              });
+            }
             if (simulation?.value?.err) {
               console.error(
                 'Solana swap simulation failed',
@@ -2607,6 +2650,46 @@ const getTokenSignatures = async (solanaProvider, owner, mint) => {
     .flat()
     .sort((a, b) => (b.blockTime ?? 0) - (a.blockTime ?? 0));
   return [...new Set(newestFirst.map(({signature}) => signature))].slice(0, 20);
+};
+
+// Where a swap can pay out: the address itself (SOL) and its usual accounts
+// for the token, or for wrapped SOL.
+const getPayoutAccounts = async ({address, contractAddress}) => {
+  const owner = new PublicKey(address);
+  const mint = contractAddress ? new PublicKey(contractAddress) : NATIVE_MINT;
+  const tokenAccounts = await Promise.all(
+    TOKEN_PROGRAM_IDS.map(programId =>
+      getAssociatedTokenAddress(mint, owner, true, programId),
+    ),
+  );
+  return [owner, ...tokenAccounts];
+};
+
+// The amount of a token account is the 8 bytes after its mint and owner.
+const TOKEN_AMOUNT_OFFSET = 64;
+const readTokenUnits = account => {
+  const data = Array.isArray(account?.data) ? account.data[0] : account?.data;
+  const bytes = Buffer.from(data ?? '', 'base64');
+  return bytes.length >= TOKEN_AMOUNT_OFFSET + 8
+    ? bytes.readBigUInt64LE(TOKEN_AMOUNT_OFFSET)
+    : 0n;
+};
+
+// What the accounts of getPayoutAccounts hold, from getMultipleAccountsInfo
+// (bytes) or a test run (base64 text).
+const readPayoutUnits = ([owner, ...tokenAccounts], {contractAddress}) =>
+  tokenAccounts.reduce(
+    (sum, account) => sum + readTokenUnits(account),
+    contractAddress ? 0n : BigInt(owner?.lamports ?? 0),
+  );
+
+// How much less SOL than shown may arrive because the wallet pays the fee and
+// new accounts itself: never so much that a swap that pays nothing passes.
+const getPayoutAllowance = ({amount}) => {
+  const half = new BigNumber(amount ?? NaN).dividedBy(2).multipliedBy(1e9);
+  return half.lt(SWAP_SOL_ALLOWANCE_LAMPORTS.toString())
+    ? BigInt(half.toFixed(0))
+    : SWAP_SOL_ALLOWANCE_LAMPORTS;
 };
 
 // A provider's swap takes the tokens from the usual account only. When its test

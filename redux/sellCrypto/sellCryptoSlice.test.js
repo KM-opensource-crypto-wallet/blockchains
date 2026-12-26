@@ -19,6 +19,12 @@ jest.mock(
 );
 
 import {
+  clearSellCryptoOffers,
+  endDetailsLookup,
+  debounceFetchSellCryptoQuote,
+  fetchSellCryptoQuote,
+  sellCryptoSlice,
+  setRequestDetails,
   initiateSellCryptoTransfer,
   fetchSellCryptoPaymentDetails,
   fetchSellCryptoUrl,
@@ -29,8 +35,14 @@ import {
   SELL_DETAILS_ATTEMPTS,
   SELL_DETAILS_RETRY_MS,
 } from 'dok-wallet-blockchain-networks/redux/sellCrypto/sellCryptoSlice';
+import {configureStore} from '@reduxjs/toolkit';
+import {
+  getSellCryptoOffersNote,
+  getSellCryptoProviders,
+} from 'dok-wallet-blockchain-networks/redux/sellCrypto/sellCryptoSelectors';
 import {
   getSellCryptoPaymentDetails,
+  getSellCryptoQuote,
   getSellCryptoUrl,
 } from 'dok-wallet-blockchain-networks/service/dokApi';
 
@@ -416,18 +428,49 @@ describe('fetchSellCryptoPaymentDetails', () => {
     expect(result).toEqual({ok: false, error: SELL_DETAILS_FAILED_MESSAGE});
   });
 
+  const paybisRequest = {
+    requestId: 'req-1',
+    providerName: 'paybis',
+    selectedFromAsset: {
+      symbol: 'USDT',
+      chain_name: 'tron',
+      address: 'Towner',
+      totalAmount: '5',
+    },
+  };
+
+  // Paybis lets the user pick another coin on its own page.
+  it('shows why the backend refuses an order of another provider', async () => {
+    getSellCryptoPaymentDetails.mockRejectedValue(
+      httpError(400, 'This sale is for BTC, not for the USDT you picked.'),
+    );
+    const {result} = await runDetails(undefined, paybisRequest);
+    expect(result).toEqual({
+      ok: false,
+      error:
+        'This sale is for BTC, not for the USDT you picked. Nothing was sent.',
+    });
+  });
+
+  it.each([
+    ['address', {amount: '1'}],
+    ['amount', {depositAddress: 'Tdeposit'}],
+  ])('refuses an answer without a deposit %s', async (_, data) => {
+    getSellCryptoPaymentDetails.mockResolvedValue({status: 200, data});
+    const {result} = await runDetails(undefined, paybisRequest);
+    expect(result).toEqual({ok: false, error: SELL_DETAILS_FAILED_MESSAGE});
+  });
+
   it('asks the backend by request id for other providers, as before', async () => {
     getSellCryptoPaymentDetails.mockResolvedValue({
       status: 200,
       data: {amount: '1', depositAddress: 'bc1qdeposit', memo: undefined},
     });
-    const {result, details} = await runDetails(undefined, {
-      requestId: 'req-1',
-      providerName: 'paybis',
-    });
+    const {result, details} = await runDetails(undefined, paybisRequest);
     expect(getSellCryptoPaymentDetails).toHaveBeenCalledWith({
       requestId: 'req-1',
       providerName: 'paybis',
+      selectedCoin: {symbol: 'USDT', chain_name: 'tron'},
     });
     expect(result).toEqual({ok: true});
     expect(details).toEqual({
@@ -474,5 +517,135 @@ describe('fetchSellCryptoUrl', () => {
       type: 'sellCrypto/setRequestDetails',
       payload: {externalTransactionId: null, currencyCode: null},
     });
+  });
+});
+
+// The rows must belong to what the form says now.
+describe('the offers', () => {
+  let store;
+  let answers;
+  const rows = () =>
+    getSellCryptoProviders(store.getState()).map(({title}) => title);
+  const note = () => getSellCryptoOffersNote(store.getState());
+  const isLoading = () => store.getState().sellCrypto.loading;
+  const answer = (index, ...titles) =>
+    answers[index].resolve({
+      data: {cryptoProviders: titles.map(title => ({title}))},
+    });
+  const ask = amount => store.dispatch(fetchSellCryptoQuote({amount}));
+
+  beforeEach(() => {
+    answers = [];
+    getSellCryptoQuote
+      .mockReset()
+      .mockImplementation(
+        () => new Promise((resolve, reject) => answers.push({resolve, reject})),
+      );
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    store = configureStore({
+      reducer: {sellCrypto: sellCryptoSlice.reducer},
+      middleware: get => get({serializableCheck: false}),
+    });
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  it('go when the form changes, and an older answer brings none back', async () => {
+    const first = ask('1');
+    answer(0, 'for 1');
+    await first;
+    expect(rows()).toEqual(['for 1']);
+
+    const second = ask('2');
+    expect(rows()).toEqual([]);
+    const third = ask('3');
+    answer(2, 'for 3');
+    await third;
+    answer(1, 'for 2');
+    await second;
+    expect(rows()).toEqual(['for 3']);
+    expect(isLoading()).toBe(false);
+  });
+
+  it('keep loading while only an older answer is there', async () => {
+    const first = ask('1');
+    ask('2');
+    answers[0].reject(new Error('Network Error'));
+    await first;
+    expect(isLoading()).toBe(true);
+    expect(note()).toBe('');
+  });
+
+  it('say when they could not be loaded, and when there are none', async () => {
+    const first = ask('1');
+    answers[0].reject(new Error('Network Error'));
+    await first;
+    expect(note()).toBe(
+      'The offers could not be loaded. Check your connection and try again.',
+    );
+    const second = ask('1');
+    expect(note()).toBe('');
+    answer(1);
+    await second;
+    expect(note()).toBe(
+      'There are no offers for this coin and amount. Try another amount or coin.',
+    );
+  });
+
+  it('stay away once the amount is cleared, also from a waiting request', async () => {
+    jest.useFakeTimers();
+    store.dispatch(debounceFetchSellCryptoQuote({amount: '1'}));
+    expect(isLoading()).toBe(true);
+    store.dispatch(clearSellCryptoOffers());
+    await jest.advanceTimersByTimeAsync(10000);
+    expect(getSellCryptoQuote).not.toHaveBeenCalled();
+    const asked = ask('2');
+    await jest.advanceTimersByTimeAsync(0);
+    store.dispatch(clearSellCryptoOffers());
+    answer(0, 'for 2');
+    await asked;
+    expect(rows()).toEqual([]);
+    expect(isLoading()).toBe(false);
+    expect(note()).toBe('');
+  });
+
+  // The details of the sale before must not end up in the new one.
+  it('end the lookup of the sale before', async () => {
+    let answerDetails;
+    getSellCryptoPaymentDetails.mockReset().mockReturnValue(
+      new Promise(resolve => {
+        answerDetails = resolve;
+      }),
+    );
+    store.dispatch(
+      setRequestDetails({requestId: 'r1', providerName: 'paybis'}),
+    );
+    const lookup = store.dispatch(fetchSellCryptoPaymentDetails());
+    const asked = ask('2');
+    answerDetails({data: {amount: '1', depositAddress: 'Told'}});
+    expect((await lookup).payload).toEqual({ok: false, superseded: true});
+    answer(0, 'for 2');
+    await asked;
+    expect(store.getState().sellCrypto.transferDetails.depositAddress).toBe('');
+    expect(rows()).toEqual(['for 2']);
+  });
+
+  it('end the lookup when the page is left', async () => {
+    let answerDetails;
+    getSellCryptoPaymentDetails.mockReset().mockReturnValue(
+      new Promise(resolve => {
+        answerDetails = resolve;
+      }),
+    );
+    store.dispatch(
+      setRequestDetails({requestId: 'r1', providerName: 'paybis'}),
+    );
+    const lookup = store.dispatch(fetchSellCryptoPaymentDetails());
+    endDetailsLookup();
+    answerDetails({data: {amount: '1', depositAddress: 'Told'}});
+    expect((await lookup).payload).toEqual({ok: false, superseded: true});
+    expect(store.getState().sellCrypto.transferDetails.depositAddress).toBe('');
   });
 });

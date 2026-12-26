@@ -48,6 +48,9 @@ const TOPIC = {
 // eth_simulateV1 with traceTransfers reports coin transfers as ERC-20 style
 // Transfer logs from this address.
 const EVM_NATIVE_LOG_ADDRESS = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+// Networks with EIP-7708 (Arc) write a real log for each coin transfer, from
+// this address. A node can report both: then only the first kind counts.
+const EVM_COIN_LOG_ADDRESS = 'fffffffffffffffffffffffffffffffffffffffe';
 const EVM_TYPES = {fungible: 'erc20', nft: 'erc721', multi: 'erc1155'};
 const TRON_TYPES = {fungible: 'trc20', nft: 'trc721', multi: 'trc1155'};
 const HEX = /^[0-9a-f]*$/;
@@ -229,9 +232,14 @@ export const parseEvmSimulation = (result, {account} = {}) => {
           .filter(log => log.contract.length === 40);
         const native = [];
         const tokenLogs = [];
+        const coinLogAddress = logs.some(
+          log => log.contract === EVM_NATIVE_LOG_ADDRESS,
+        )
+          ? EVM_NATIVE_LOG_ADDRESS
+          : EVM_COIN_LOG_ADDRESS;
         for (const log of logs) {
           if (
-            log.contract === EVM_NATIVE_LOG_ADDRESS &&
+            log.contract === coinLogAddress &&
             log.topics[0] === TOPIC.transfer &&
             log.topics.length === 3
           ) {
@@ -249,7 +257,7 @@ export const parseEvmSimulation = (result, {account} = {}) => {
               move.to,
               move.amount,
             );
-          } else {
+          } else if (log.contract !== EVM_COIN_LOG_ADDRESS) {
             tokenLogs.push(log);
           }
         }

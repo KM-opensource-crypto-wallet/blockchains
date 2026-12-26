@@ -46,6 +46,7 @@ import {
 import {
   PERMIT2_ABI,
   refuseSwapOutflows,
+  refuseUnpaidEvmSwap,
   refuseUnsafeEvmSwap,
   requirePermit2,
   SWAP_REFUSED_PREFIX,
@@ -1690,7 +1691,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // run it, the nodes fail or do not answer within 8 s: the call checks
   // still apply. The nodes decide in their order; what a later one showed
   // counts when the 8 s are over.
-  const simulateSwap = async ({from, swapData, tx}) => {
+  // {result, paid}: the run as the wallet sees it, and as the address the swap
+  // pays out to does (`payoutAddress`, when it pays on this network).
+  const simulateSwap = async ({from, swapData, tx, payoutAddress}) => {
     let timer;
     try {
       const answer = await simulateCalls({
@@ -1708,9 +1711,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           timer = setTimeout(resolve, SIMULATION_TIMEOUT_MS);
         }),
       });
-      return answer ? parseEvmSimulation(answer, {account: from}) : null;
+      return {
+        result: answer ? parseEvmSimulation(answer, {account: from}) : null,
+        paid:
+          answer && payoutAddress
+            ? parseEvmSimulation(answer, {account: payoutAddress})
+            : null,
+      };
     } catch (e) {
-      return null;
+      return {result: null, paid: null};
     } finally {
       clearTimeout(timer);
     }
@@ -2074,7 +2083,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     },
     createCall: async ({toAddress, amount, decimals}) => {
       try {
-        return [toAddress, convertToSmallAmount(amount, decimals || 18), '0x'];
+        return [toAddress, convertToSmallAmount(amount, decimals ?? 18), '0x'];
       } catch (e) {
         console.error('Error in createCall', e);
         throw e;
@@ -2431,7 +2440,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         ).getContract({
           contractAddress: tr?.to,
         });
-        if (contractDetails?.decimals) {
+        if (contractDetails?.decimals != null) {
           contractDetails = {
             ...contractDetails,
             decimals: Number(contractDetails?.decimals),
@@ -2441,7 +2450,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
 
       const amount = decodeTx?.value || tr?.value?.toString();
       const toAddress = decodeTx?.toAddress || tr?.to;
-      const localDecimals = contractDetails?.decimals || decimals;
+      const localDecimals = contractDetails?.decimals ?? decimals;
       const formatAmount = parseBalance(amount, localDecimals);
       return {
         amount: formatAmount,
@@ -4033,6 +4042,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       nonce,
       contractAddress,
       decimal,
+      payout,
     }) => {
       // Outside the try: the error decoder below would rewrite the reason.
       if (swapData) {
@@ -4124,7 +4134,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           // Only at signing: before the approval a token swap cannot run, and
           // the fee estimate is polled. Run with the gas limit and fees of
           // the transaction about to be signed.
-          const result = await simulateSwap({from, swapData, tx});
+          const {result, paid} = await simulateSwap({
+            from,
+            swapData,
+            tx,
+            payoutAddress: payout?.address,
+          });
           // Both go on: a failed run shows nothing of what the swap moves.
           if (!result) {
             logger.warn('swap.not_simulated', {chain: chain_name});
@@ -4140,6 +4155,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             contractAddress,
             decimal,
           });
+          refuseUnpaidEvmSwap({result: paid, payout});
         }
         return await createSendTransaction(new ethers.Wallet(privateKey), tx);
       } catch (e) {

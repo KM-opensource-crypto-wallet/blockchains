@@ -3,6 +3,7 @@ import {captureError} from 'services/logger';
 import {getExchange} from 'dok-wallet-blockchain-networks/redux/exchange/exchangeSelectors';
 import {
   calculateEstimateFee,
+  getFeeSettings,
   updateCurrentTransferData,
 } from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
@@ -18,6 +19,7 @@ import {
   getHederaLedgerAddress,
   HEDERA_UNACTIVATED_MESSAGE,
   isMemoSupportChain,
+  isDexSwap,
 } from 'dok-wallet-blockchain-networks/helper';
 import {requireShownSpender} from 'dok-wallet-blockchain-networks/helper/approvalSpender';
 import {getSwapMemoProblem} from 'dok-wallet-blockchain-networks/helper/swapMemo';
@@ -25,6 +27,7 @@ import {applyApproveGasPrice} from 'dok-wallet-blockchain-networks/helper/approv
 import {
   buildExchangePairKey,
   collectFromAddresses,
+  getSwapMaxAmount,
 } from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
 import {showToast} from 'utils/toast';
 import {
@@ -336,7 +339,7 @@ const getExchangeContext = state => {
     amountFrom,
     transferData,
     swapData: transferData?.swapData,
-    decimals: selectedFromAsset?.decimal || 18,
+    decimals: selectedFromAsset?.decimal ?? 18,
   };
 };
 
@@ -354,6 +357,59 @@ const getNativeCoinOrThrow = async (state, asset, wallet) => {
   }
   return nativeCoin;
 };
+
+const MAX_AMOUNT_TIMEOUT_MS = 6000;
+// Tron takes no payment to the own address: the USDT contract, which every
+// node knows.
+const MAX_AMOUNT_RECEIVERS = {tron: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'};
+
+// The amount MAX fills in. The address that will be paid is not known yet, so
+// the fee is asked for a payment of everything to the wallet's own one.
+// Without an answer in time the whole available amount. Null when the coin or
+// the amount was changed meanwhile: that is what the user wants now.
+export const fetchSwapMaxAmount = createAsyncThunk(
+  'exchange/fetchSwapMaxAmount',
+  async (_, thunkAPI) => {
+    const state = thunkAPI.getState();
+    const {selectedFromAsset, selectedFromWallet, amountFrom} =
+      getExchangeContext(state);
+    const {address, chain_name, type} = selectedFromAsset ?? {};
+    let fee = null;
+    let timer;
+    if (type !== 'token') {
+      try {
+        const nativeCoin = await getNativeCoinOrThrow(
+          state,
+          selectedFromAsset,
+          selectedFromWallet,
+        );
+        const answer = await Promise.race([
+          nativeCoin.getEstimateFee({
+            ...getFeeSettings(state, chain_name),
+            fromAddress: address,
+            toAddress: MAX_AMOUNT_RECEIVERS[chain_name] ?? address,
+            amount: getSwapMaxAmount({asset: selectedFromAsset}),
+            sendsAll: true,
+          }),
+          new Promise(resolve => {
+            timer = setTimeout(resolve, MAX_AMOUNT_TIMEOUT_MS);
+          }),
+        ]);
+        fee = answer?.fee ?? null;
+      } catch (e) {
+        console.error('Error in the fee for the largest swap', e);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const now = getExchangeContext(thunkAPI.getState());
+    return now.selectedFromAsset?._id === selectedFromAsset?._id &&
+      now.selectedFromAsset?.address === address &&
+      now.amountFrom === amountFrom
+      ? getSwapMaxAmount({asset: now.selectedFromAsset, fee})
+      : null;
+  },
+);
 
 // The fee fields both approval sheets merge into their sheet data after an
 // approve-fee estimation. BigInts stringified for the redux store.
@@ -431,6 +487,34 @@ const getOrderSelection = (atStart, now) => ({
       }),
 });
 
+// What must arrive when the swap's own transaction pays out: one the provider
+// built, between two coins of the same network (helper/swapTxGuard
+// refuseMissingPayout). A swap to another network pays out there, later.
+// Bridgers and Relay on Tron (the call the node builds, see TronChain.swap) pay
+// in a transaction of their own.
+const getSwapPayout = ({
+  swapData,
+  providerName,
+  from,
+  to,
+  address,
+  amount,
+  slippage,
+}) =>
+  isDexSwap(swapData) &&
+  swapData.type !== 'TriggerSmartContract' &&
+  providerName?.toLowerCase() !== 'bridgers' &&
+  from?.chain_name === to?.chain_name
+    ? {
+        address,
+        symbol: to?.symbol,
+        amount,
+        slippage: slippage ?? null,
+        contractAddress: to?.contractAddress || null,
+        decimal: to?.decimal,
+      }
+    : null;
+
 export const calculateExchange = createAsyncThunk(
   'exchange/calculateExchange',
   async (_, thunkAPI) => {
@@ -463,7 +547,7 @@ export const calculateExchange = createAsyncThunk(
           selectedFromWallet?.phrase,
           customRPC,
         );
-        const isValidAddress = chain.isValidAddress({
+        const isValidAddress = await chain.isValidAddress({
           address: customAddress,
         });
         if (isValidAddress) {
@@ -505,6 +589,7 @@ export const calculateExchange = createAsyncThunk(
           memo: data?.memo,
           isHex: isBitcoinChain(selectedFromAsset?.chain_name),
           destination: withdrawalAddress,
+          coin: selectedToAsset,
           refundAddresses: getOwnRefundAddresses(selectedFromAsset),
         });
         if (memoProblem) {
@@ -541,6 +626,9 @@ export const calculateExchange = createAsyncThunk(
               ),
               amountFrom: finalAmount,
               amountTo: finalAmountTo,
+              // Offers still on their way are not of this order.
+              quoteRequestId: null,
+              isQuoteFetching: false,
               exchangeToName: validName,
               exchangeToAddress: finalCustomAddress || selectedToAsset?.address,
             }),
@@ -551,12 +639,29 @@ export const calculateExchange = createAsyncThunk(
               // Null it out explicitly: a deposit-address provider must not
               // inherit calldata left behind by a previous DEX quote.
               swapData: data?.swapData || null,
+              swapPayout: getSwapPayout({
+                swapData: data?.swapData,
+                providerName: selectedExchangeChain?.providerName,
+                from: selectedFromAsset,
+                to: selectedToAsset,
+                address: withdrawalAddress,
+                amount: finalAmountTo,
+                slippage: payload.slippage,
+              }),
+              // An own receiver of the user, kept for the look-alike warning.
+              payoutReceiver: finalCustomAddress
+                ? {
+                    chain_name: selectedToAsset?.chain_name,
+                    address: finalCustomAddress,
+                  }
+                : null,
               // Explicit null so a stale history id never survives a re-quote.
               exchangeHistoryId: data?.historyId || null,
               memo: data?.memo || null,
               currentCoin: selectedFromAsset,
               amount: finalAmount,
               isSendFunds: false,
+              isOrder: true,
               // Freshness window for the created transaction, enforced at
               // every commit point on the Transfer screen and in sendFunds.
               // Providers set their own TTL; absent (CEX deposit addresses)

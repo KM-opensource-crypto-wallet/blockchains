@@ -485,6 +485,31 @@ describe('SolanaChain swap checks', () => {
       },
     );
 
+    it('allows wrapped SOL to be unwrapped to the wallet itself', async () => {
+      await expect(
+        estimate(
+          providerTx([tokenIx([ownAccount, wallet.publicKey], [45, 0])]),
+          solSwap,
+        ),
+      ).resolves.toBeDefined();
+    });
+
+    // SOL taken out of a token account, a batch of instructions, a new one.
+    it.each([
+      ['UnwrapLamports', 45],
+      ['Batch', 255],
+      ['an unknown one', 200],
+    ])('refuses a token instruction it cannot read: %s', async (_, op) => {
+      await expect(
+        estimate(
+          providerTx([tokenIx([ownAccount, destination], [op])]),
+          solSwap,
+        ),
+      ).rejects.toThrow(
+        /stopped: It has a token instruction for your wallet that the wallet cannot read/i,
+      );
+    });
+
     it('checks every transaction of the swap before signing the first', async () => {
       const leg = providerTx(sendSol(600000000));
       await expect(
@@ -496,6 +521,170 @@ describe('SolanaChain swap checks', () => {
         }),
       ).rejects.toThrow(/stopped: it sends more SOL than the amount shown/);
       expect(simulate).not.toHaveBeenCalled();
+    });
+  });
+
+  // What the swap screen shows must also arrive, at the address it names.
+  describe('what the swap pays out', () => {
+    const SYSTEM = SystemProgram.programId;
+    const MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+    const me = wallet.publicKey.toBase58();
+    const units = amount => {
+      const data = Buffer.alloc(165);
+      data.writeBigUInt64LE(BigInt(amount), 64);
+      return data;
+    };
+    // The address itself, its usual account and its Token-2022 account.
+    const accounts = ({sol = 0, token}) => [
+      {lamports: sol, owner: SYSTEM, data: Buffer.alloc(0)},
+      token === undefined
+        ? null
+        : {lamports: 2039280, owner: TOKEN_PROGRAM, data: units(token)},
+      null,
+    ];
+    const answered = list =>
+      list.map(
+        account =>
+          account && {
+            ...account,
+            data: [account.data.toString('base64'), 'base64'],
+          },
+      );
+    const leg = providerTx(
+      SystemProgram.transfer({
+        fromPubkey: wallet.publicKey,
+        toPubkey: recipient,
+        lamports: 1000,
+      }),
+    );
+    let sendRaw;
+    let readAccounts;
+    beforeEach(() => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      sendRaw = jest
+        .spyOn(Connection.prototype, 'sendRawTransaction')
+        .mockResolvedValue('signature');
+      jest
+        .spyOn(Connection.prototype, 'getSignatureStatuses')
+        .mockResolvedValue({value: [{confirmationStatus: 'finalized'}]});
+      readAccounts = jest.spyOn(
+        Connection.prototype,
+        'getMultipleAccountsInfo',
+      );
+    });
+    // `runs`: what the test run of each transaction leaves behind.
+    const swap = async ({before, runs, payout, legs = 1}) => {
+      readAccounts.mockResolvedValue(accounts(before));
+      runs.forEach(after =>
+        simulate.mockResolvedValueOnce({
+          value: {err: null, accounts: answered(accounts(after))},
+        }),
+      );
+      const error = await SolanaChain()
+        .swap({
+          swapData: legs > 1 ? {svmTransactions: Array(legs).fill(leg)} : leg,
+          from: me,
+          privateKey,
+          amount: '1',
+          payout: {
+            address: me,
+            symbol: 'USDC',
+            amount: '100',
+            slippage: 1,
+            contractAddress: MINT,
+            decimal: 6,
+            ...payout,
+          },
+        })
+        .catch(e => e);
+      return String(error?.message ?? 'sent');
+    };
+
+    it('is sent when the tokens arrive, also in a new account', async () => {
+      await expect(
+        swap({before: {token: 5000000}, runs: [{token: 104500000}]}),
+      ).resolves.toBe('sent');
+      await expect(swap({before: {}, runs: [{token: 99500000}]})).resolves.toBe(
+        'sent',
+      );
+      expect(sendRaw).toHaveBeenCalled();
+    });
+
+    it.each([
+      ['nothing arrives', {token: 5000000}, /the USDC would not arrive at/],
+      ['far less arrives', {token: 6000000}, /only 1 of the 100 USDC shown/],
+    ])('is refused when %s', async (_, after, reason) => {
+      await expect(
+        swap({before: {token: 5000000}, runs: [after]}),
+      ).resolves.toMatch(reason);
+      expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    it('asks for the accounts of the address the user chose', async () => {
+      const chosen = coSigner.publicKey.toBase58();
+      await swap({
+        before: {},
+        runs: [{token: 100000000}],
+        payout: {address: chosen},
+      });
+      const asked = readAccounts.mock.calls[0][0].map(key => key.toBase58());
+      expect(asked[0]).toBe(chosen);
+      expect(simulate.mock.calls[0][1].accounts.addresses).toEqual(asked);
+    });
+
+    it('counts SOL and wrapped SOL, less what the wallet pays itself', async () => {
+      const payout = {
+        symbol: 'SOL',
+        amount: '1',
+        contractAddress: null,
+        decimal: 9,
+      };
+      const before = {sol: 50000000, token: 0};
+      await expect(
+        swap({before, runs: [{sol: 1045000000, token: 0}], payout}),
+      ).resolves.toBe('sent');
+      await expect(
+        swap({before, runs: [{sol: 49000000, token: 1000000000}], payout}),
+      ).resolves.toBe('sent');
+      await expect(
+        swap({before, runs: [{sol: 49000000, token: 0}], payout}),
+      ).resolves.toMatch(/SOL shown would arrive/);
+    });
+
+    it('is refused when a small amount of SOL does not arrive', async () => {
+      const payout = {
+        symbol: 'SOL',
+        amount: '0.011',
+        contractAddress: null,
+        decimal: 9,
+      };
+      const before = {sol: 50000000};
+      await expect(
+        swap({before, runs: [{sol: 49995000}], payout}),
+      ).resolves.toMatch(/SOL shown would arrive/);
+      // Less a new account of 0.00204 SOL.
+      await expect(
+        swap({before, runs: [{sol: 58955000}], payout}),
+      ).resolves.toBe('sent');
+    });
+
+    // The second transaction only tidies up: stopping there would leave the
+    // swap half done although everything arrived.
+    it('counts what already came with an earlier transaction', async () => {
+      await expect(
+        swap({
+          before: {token: 5000000},
+          runs: [{token: 105000000}, {token: 105000000}],
+          legs: 2,
+        }),
+      ).resolves.toBe('sent');
+      expect(readAccounts).toHaveBeenCalledTimes(1);
+    });
+
+    it('is not judged by a test run without the accounts', async () => {
+      readAccounts.mockResolvedValue(accounts({}));
+      simulate.mockResolvedValue({value: {err: null}});
+      await expect(swap({before: {}, runs: []})).resolves.toBe('sent');
     });
   });
 

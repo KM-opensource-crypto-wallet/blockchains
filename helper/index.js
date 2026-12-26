@@ -427,6 +427,10 @@ const PRIVATE_KEY_NOT_SUPPORTED_CHAINS = chainsWith(
 );
 
 export const isBitcoinChain = chain_name => BITCOIN_CHAINS.includes(chain_name);
+// Networks where a payment spends whole coins and pays by its size.
+export const isBitcoinTypeChain = chain_name =>
+  isBitcoinChain(chain_name) ||
+  ['litecoin', 'dogecoin', 'bitcoin_cash'].includes(chain_name);
 
 export const isLitecoinChain = chain_name =>
   LITECOIN_CHAINS.includes(chain_name);

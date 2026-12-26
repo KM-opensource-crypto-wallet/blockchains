@@ -120,6 +120,32 @@ describe('parseEvmSimulation', () => {
     });
   });
 
+  // Arc writes a real log for every coin transfer (EIP-7708).
+  describe('coin transfers a network logs itself', () => {
+    const coinLog = address => ({
+      address,
+      topics: [TRANSFER_TOPIC, word(BSC_SENDER), word(BSC_RECEIVER)],
+      data: word('0x64'),
+    });
+    const REAL = coinLog('0xfffffffffffffffffffffffffffffffffffffffe');
+    const TRACED = coinLog('0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee');
+    it.each([
+      ['only the real log', [REAL]],
+      ['only the traced one', [TRACED]],
+      ['both, which are one transfer', [REAL, TRACED]],
+    ])('are read as the coin, with %s', (_, logs) => {
+      expect(
+        parseEvmSimulation([{calls: [{status: '0x1', logs}]}], {
+          account: BSC_SENDER,
+        }),
+      ).toEqual({
+        status: 'success',
+        error: null,
+        changes: [{asset: {type: 'native', contract: null}, delta: '-100'}],
+      });
+    });
+  });
+
   it('nets several movements of one token and drops a zero net', () => {
     const log = (from, to, value) => ({
       address: BSC_USDT,

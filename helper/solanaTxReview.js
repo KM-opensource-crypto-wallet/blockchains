@@ -107,6 +107,8 @@ const TOKEN_TRANSFER_CHECKED = 12;
 const TOKEN_APPROVE_CHECKED = 13;
 const TOKEN_MINT_TO_CHECKED = 14;
 const TOKEN_BURN_CHECKED = 15;
+// SOL out of a wrapped SOL account: source, destination, owner.
+const TOKEN_UNWRAP_LAMPORTS = 45;
 // Token-2022 TransferFeeExtension, sub-instruction TransferCheckedWithFee.
 const TOKEN_TRANSFER_FEE_EXTENSION = 26;
 const TRANSFER_CHECKED_WITH_FEE = 1;
@@ -519,13 +521,24 @@ const swapInstructionRefusal = (ix, wallet) => {
   ) {
     return 'It has a System instruction for your wallet that the wallet cannot read.';
   }
-  if (
-    !TOKEN_PROGRAMS.includes(ix.program) ||
-    tokenRoleOf(ix, wallet) === null
-  ) {
+  if (!TOKEN_PROGRAMS.includes(ix.program)) {
     return null;
   }
   const op = ix.data[0];
+  // A batch of token instructions, SOL taken out of a token account to another
+  // address, or a newer one.
+  if (
+    !(op === TOKEN_UNWRAP_LAMPORTS && ix.accounts[1] === wallet) &&
+    !TOKEN_READ.includes(op) &&
+    !TOKEN_HARMLESS.includes(op) &&
+    !isFeeTransfer(ix) &&
+    ix.accounts.includes(wallet)
+  ) {
+    return 'It has a token instruction for your wallet that the wallet cannot read. Choose another provider.';
+  }
+  if (tokenRoleOf(ix, wallet) === null) {
+    return null;
+  }
   if (op === TOKEN_APPROVE || op === TOKEN_APPROVE_CHECKED) {
     return 'This request lets another address spend tokens from one of your token accounts.';
   }

@@ -352,6 +352,20 @@ describe('the fee shown', () => {
     ).rejects.toMatchObject({userTitle: 'Transaction not sent'});
   });
 
+  // MAX of a swap keeps twice the fee back: the memo of the order and a rate
+  // that goes up must still fit.
+  it('leaves MAX enough for a memo or a higher rate', async () => {
+    arrange([[A, 5000000]]);
+    const {fee} = await estimate({amount: '0.05', sendsAll: true});
+    const amount = (0.05 - 2 * Number(fee)).toFixed(8);
+    const fits = async extra =>
+      Number((await estimate({amount, ...extra})).fee) <= 0.05 - amount + 1e-9;
+    expect(await fits({memo: 'ab'.repeat(80)})).toBe(true);
+    const rate = await fetchBitcoinFeeRate();
+    fetchBitcoinFeeRate.mockResolvedValue(rate * 1.4);
+    expect(await fits()).toBe(true);
+  });
+
   it('counts a memo', async () => {
     arrange([[A, 100000]]);
     const memo = 'ab'.repeat(60);

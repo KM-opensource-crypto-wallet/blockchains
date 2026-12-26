@@ -4,7 +4,10 @@
  *   npx jest dok-wallet-blockchain-networks/redux/exchange/exchangeSlice.late.test.js
  */
 import {configureStore} from '@reduxjs/toolkit';
-import {createExchange} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {
+  createExchange,
+  getExchangeQuote,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {
@@ -12,6 +15,7 @@ import {
   exchangeSlice,
   fetchExchangeAllowance,
   fetchExchangeApproveEstimationFee,
+  fetchExchangeQuotes,
   setExchangeFields,
   updateExchangeApproveFees,
 } from 'dok-wallet-blockchain-networks/redux/exchange/exchangeSlice';
@@ -144,6 +148,27 @@ describe('the coins of an order', () => {
       selectedFromAsset: {...usdt, totalAmount: '77'},
     });
     expect(exchange.selectedFromAsset.totalAmount).toBe('77');
+  });
+});
+
+// A slippage changed at the last moment asks for new offers.
+it('offers that come after the order change nothing in it', async () => {
+  const offer = (providerName, toAmount) => ({providerName, toAmount});
+  createExchange.mockResolvedValue({
+    status: 200,
+    data: {swapData, amount: '1', amountTo: '0.5'},
+  });
+  const {fn, answers} = byHand();
+  getExchangeQuote.mockImplementation(fn);
+  const store = makeStore({selectedExchangeChain: offer('mine', '0.5')});
+  const asked = store.dispatch(fetchExchangeQuotes({amount: '1'}));
+  await store.dispatch(calculateExchange());
+  answers[0]({data: [offer('mine', '0.4'), offer('other', '0.9')]});
+  await asked;
+  expect(store.getState().exchange).toMatchObject({
+    selectedExchangeChain: {providerName: 'mine'},
+    amountTo: '0.5',
+    isQuoteFetching: false,
   });
 });
 

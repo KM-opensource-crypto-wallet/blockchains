@@ -20,7 +20,9 @@ import {
   BATCH_ACCOUNT_MISSING_MESSAGE,
   PAYING_WALLET_MISSING_MESSAGE,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
-import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {getChain, getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {reportExchangeTransactionHash} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {MainNavigation} from 'utils/navigation';
 import {showToast} from 'utils/toast';
 import {
   MAYBE_SENT_MESSAGE,
@@ -586,6 +588,178 @@ describe('sendFunds onSent', () => {
 
 // A swap can pay from another wallet than the active one. ADA and RUNE sign
 // with the phrase they are given, so it must be the paying wallet's.
+// Who a payment went to is kept for the look-alike warning, and the message
+// says what happened and opens it in the wallet that paid.
+describe('sendFunds: receivers, swaps and the link', () => {
+  const CUSTOM = '0x7777777777777777777777777777777777777777';
+  const second = {
+    clientId: 'client2',
+    phrase: 'second words',
+    coins: [{...ethCoin, address: CUSTOM}],
+  };
+  const batchKey = `0x${'11'.repeat(32)}`;
+  const batchCoin = {
+    ...ethCoin,
+    address: new ethers.Wallet(batchKey).address,
+    privateKey: batchKey,
+  };
+  const batchWallet = {clientId: 'client3', coins: [batchCoin]};
+  const pay = async ({
+    txData,
+    transferData = {},
+    status = {status: 'success'},
+    send = jest.fn(async () => HASH),
+  }) => {
+    const store = configureMockStore([thunk])({
+      ...makeStore().getState(),
+      wallets: {
+        allWallets: [wallet, second, batchWallet],
+        currentWalletClientId: 'client1',
+      },
+      currentTransfer: {transferData},
+    });
+    getCoin.mockResolvedValue({
+      send,
+      swap: send,
+      sendBatchTransaction: send,
+      waitForConfirmation: jest.fn(async () => status),
+    });
+    await store.dispatch(
+      sendFunds({
+        currentCoin: ethCoin,
+        currentWallet: wallet,
+        to: TO,
+        amount: '1',
+        from: FROM,
+        ...txData,
+      }),
+    );
+    return {
+      send,
+      receivers: store
+        .getActions()
+        .filter(({type}) => /recordSentAddress/.test(type))
+        .map(({payload}) => payload.address),
+    };
+  };
+  const message = () => showToast.mock.calls.map(([arg]) => arg).at(-1);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    reportExchangeTransactionHash.mockResolvedValue({});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('keeps the receiver of a payment, also while it is pending', async () => {
+    expect((await pay({})).receivers).toEqual([TO]);
+    expect((await pay({status: 'pending'})).receivers).toEqual([TO]);
+  });
+
+  it('keeps every receiver of a batch', async () => {
+    getChain.mockReturnValue({getBalance: async () => '5000000000000000000'});
+    const item = toAddress => ({
+      wallet_id: 'client3',
+      coinInfo: {...ethCoin, address: batchCoin.address, decimal: 18},
+      transferData: {toAddress, amount: '1'},
+    });
+    const {receivers} = await pay({
+      txData: {
+        to: undefined,
+        currentCoin: {...ethCoin, address: batchCoin.address},
+        calls: [{to: TO, value: '1', data: '0x'}],
+        isBatchTransaction: true,
+        transactionsData: [item(TO), item(CUSTOM)],
+      },
+    });
+    expect(receivers).toEqual([TO, CUSTOM]);
+  });
+
+  const swapPayout = {address: CUSTOM, symbol: 'USDT', amount: '20'};
+  it('keeps the address the user chose for the coins of a swap', async () => {
+    const payoutReceiver = {chain_name: 'ethereum', address: CUSTOM};
+    const {receivers, send} = await pay({
+      txData: {isExchange: true},
+      transferData: {swapData: {to: TO}, swapPayout, payoutReceiver},
+    });
+    expect(receivers).toEqual([TO, CUSTOM]);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({payout: swapPayout}),
+    );
+    // Left from an earlier swap: not of this payment.
+    const plain = await pay({transferData: {payoutReceiver}});
+    expect(plain.receivers).toEqual([TO]);
+  });
+
+  it('calls a swap done only when its coins came with it', async () => {
+    await pay({
+      txData: {isExchange: true},
+      transferData: {swapData: {to: TO}, swapPayout},
+    });
+    expect(message()).toMatchObject({title: 'Exchange Successful'});
+    await pay({txData: {isExchange: true}});
+    expect(message()).toMatchObject({
+      type: 'successToast',
+      title: 'Deposit sent',
+      message: expect.stringMatching(
+        /You sent [\d.]+ ETH to the swap provider\. The swap is done when the provider has paid out\.$/,
+      ),
+    });
+  });
+
+  // Without the report the swap page says that no payment was seen.
+  it('reports the hash of a swap whose answer was lost', async () => {
+    const hash = `0x${'ab'.repeat(32)}`;
+    await pay({
+      txData: {isExchange: true},
+      transferData: {swapData: {to: TO}, exchangeHistoryId: 'h1'},
+      send: async () => {
+        throw markMaybeSent(new Error('timeout'), hash);
+      },
+    });
+    expect(message()).toMatchObject({title: 'Payment not confirmed'});
+    expect(reportExchangeTransactionHash).toHaveBeenCalledTimes(1);
+    expect(reportExchangeTransactionHash).toHaveBeenCalledWith(
+      'h1',
+      expect.objectContaining({from_tx_hash: hash}),
+    );
+  });
+
+  it('reports and opens a swap for the wallet that paid', async () => {
+    const navigate = jest
+      .spyOn(MainNavigation, 'navigate')
+      .mockImplementation(() => {});
+    const paidBySecond = {
+      currentCoin: second.coins[0],
+      currentWallet: second,
+      from: CUSTOM,
+    };
+    await pay({
+      txData: {...paidBySecond, isExchange: true},
+      transferData: {exchangeHistoryId: 'x1'},
+    });
+    expect(reportExchangeTransactionHash).toHaveBeenCalledWith(
+      'x1',
+      expect.objectContaining({walletClientId: 'client2'}),
+    );
+    message().props.onViewTransaction();
+    expect(navigate).toHaveBeenLastCalledWith({
+      name: 'ExchangeTransactionDetails',
+      params: {transactionId: 'x1', walletClientId: 'client2'},
+    });
+    await pay({txData: paidBySecond});
+    message().props.onViewTransaction();
+    expect(navigate).toHaveBeenLastCalledWith({
+      name: 'TransactionDetails',
+      params: {
+        transaction: expect.objectContaining({status: 'SUCCESS'}),
+        walletClientId: 'client2',
+      },
+    });
+  });
+});
+
 describe('sendFunds phrase', () => {
   const adaCoin = {
     _id: 'ada',

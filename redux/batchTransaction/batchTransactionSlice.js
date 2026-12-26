@@ -18,6 +18,7 @@ import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {getLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSelectors';
 import structuredClone from '@ungap/structured-clone';
 import {BATCH_MAX_CALLS} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
+import {getSwapCoinKey} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
 
 const initialState = {
   transactions: {},
@@ -34,6 +35,9 @@ const initialState = {
     uniqueAddresses: [],
     loading: false,
     error: null,
+    // The wallet the list belongs to, and its newest request.
+    walletId: null,
+    requestId: null,
   },
   balances: {},
   isValid: true,
@@ -48,6 +52,19 @@ const initialState = {
 const getBatchKey = (wallet_id, coin) =>
   `${wallet_id}_${coin?.chain_name}_${coin?.address}`;
 
+const BALANCES_UNKNOWN_MESSAGE =
+  'The balances could not be read. Check your connection and open the batch again.';
+
+// The list, its filter and what is ticked belong to one wallet.
+const clearList = state => {
+  state.filteredData.filteredTransactions = [];
+  state.filteredData.uniqueChains = [];
+  state.filteredData.uniqueAddresses = [];
+  state.ui = {...initialState.ui};
+  state.isValid = false;
+  state.invalid_reason = '';
+};
+
 export const initializeFilters = createAsyncThunk(
   'batchTransaction/initializeFilters',
   async (payload, thunkAPI) => {
@@ -56,11 +73,11 @@ export const initializeFilters = createAsyncThunk(
       let invalid_reason = '';
       let priceObj = {};
       const currentState = thunkAPI.getState();
-      const {transactions, selectedChain, selectedAddress} = payload || {};
+      const {transactions} = payload || {};
       let balances = getBatchTransactionsBalances(currentState);
       let allWalletTransactions = transactions;
+      const currentWallet = selectCurrentWallet(currentState);
       if (!allWalletTransactions || !allWalletTransactions?.length) {
-        const currentWallet = selectCurrentWallet(currentState);
         const allTransactions = getBatchTransactions(currentState);
         const walletId = currentWallet?.clientId;
         allWalletTransactions = allTransactions[walletId] || [];
@@ -79,11 +96,23 @@ export const initializeFilters = createAsyncThunk(
       });
       const uniqueChains = Object.values(chainObj);
 
-      // Determine selected chain and address
+      // The filter counts only when a payment of this wallet matches it:
+      // another wallet's one, or one whose last payment was removed, would
+      // show an empty list.
+      const matching = (chain, address) =>
+        allWalletTransactions?.find(
+          ({coinInfo} = {}) =>
+            (!chain || coinInfo?.chain_name === chain) &&
+            (!address || coinInfo?.address === address),
+        );
+      const {selectedChain, selectedAddress} = payload || {};
+      const first =
+        matching(selectedChain, selectedAddress) ??
+        matching(selectedChain) ??
+        allWalletTransactions?.[0];
       const finalSelectedChain =
-        selectedChain || allWalletTransactions?.[0]?.chain_name || '';
-      const finalSelectedAddress =
-        selectedAddress || allWalletTransactions?.[0]?.coinInfo?.address || '';
+        first?.coinInfo?.chain_name || first?.chain_name || '';
+      const finalSelectedAddress = first?.coinInfo?.address || '';
 
       // Get unique addresses for selected chain
       const addressObj = {};
@@ -116,10 +145,17 @@ export const initializeFilters = createAsyncThunk(
           return chainMatch && addressMatch;
         }) || [];
       if (payload?.isFetchDetails) {
-        const fetchedBalances = await fetchBatchTransactionBalances(
-          filteredTransactions,
-          currentState,
-        );
+        let fetchedBalances = {};
+        try {
+          fetchedBalances = await fetchBatchTransactionBalances(
+            filteredTransactions,
+            currentState,
+          );
+        } catch (e) {
+          console.error('Error in the balances of the batch', e);
+          isValid = false;
+          invalid_reason = BALANCES_UNKNOWN_MESSAGE;
+        }
         const allSymbols = [
           ...new Set(
             filteredTransactions
@@ -129,7 +165,9 @@ export const initializeFilters = createAsyncThunk(
         ]?.join(',');
         const localCurrency = getLocalCurrency(currentState) || 'USD';
         if (allSymbols) {
-          priceObj = await getPrice(allSymbols, localCurrency);
+          // Without prices only the fiat values are missing.
+          priceObj =
+            (await getPrice(allSymbols, localCurrency).catch(() => null)) ?? {};
         }
 
         balances = {...balances, ...fetchedBalances};
@@ -143,7 +181,10 @@ export const initializeFilters = createAsyncThunk(
         );
         const amount = new BigNumber(tempItem?.transferData.amount || 0);
         const extra = {};
-        if (amount.gt(availableBalance)) {
+        if (
+          invalid_reason !== BALANCES_UNKNOWN_MESSAGE &&
+          amount.gt(availableBalance)
+        ) {
           extra.is_exceed_balance = true;
           extra.require_amount = amount.minus(availableBalance).toString();
           isValid = false;
@@ -153,8 +194,18 @@ export const initializeFilters = createAsyncThunk(
         const leftBalance = availableBalance.minus(amount);
         tempBalances[key] = leftBalance.toString();
         const coinSymbol = tempItem.coinInfo?.symbol || '';
-        // No fiat value from the ticker for a token marked as unverified.
-        if (priceObj[coinSymbol] && !tempItem.coinInfo?.isUnverifiedTicker) {
+        // No fiat value from the ticker for a token marked as unverified. A
+        // payment added by an older version does not have the mark itself.
+        const isUnverifiedTicker =
+          tempItem.coinInfo?.isUnverifiedTicker ||
+          currentWallet?.coins?.some(
+            coin =>
+              coin?.isUnverifiedTicker &&
+              getSwapCoinKey(coin) === getSwapCoinKey(tempItem.coinInfo),
+          );
+        if (isUnverifiedTicker) {
+          tempItem.transferData = {...tempItem.transferData, fiatAmount: '0'};
+        } else if (priceObj[coinSymbol]) {
           const priceBN = new BigNumber(priceObj[coinSymbol] || '0');
           const amountBN = new BigNumber(tempItem?.transferData.amount || 0);
           const fiatAmount = priceBN.multipliedBy(amountBN).toFixed(2);
@@ -177,6 +228,12 @@ export const initializeFilters = createAsyncThunk(
       console.error('Error in initializeFilters', error);
       return thunkAPI.rejectWithValue(error.message);
     }
+  },
+  {
+    // Read by the pending reducer, which drops the list of another wallet.
+    getPendingMeta: (_, {getState}) => ({
+      walletId: selectCurrentWallet(getState())?.clientId,
+    }),
   },
 );
 
@@ -280,6 +337,8 @@ export const addBatchTransaction = createAsyncThunk(
           totalAmount: selectedCoin?.totalAmount,
           totalBalanceCourse: selectedCoin?.totalBalanceCourse,
           totalBalance: selectedCoin?.totalBalance,
+          // No price of the coin whose ticker it copies.
+          isUnverifiedTicker: selectedCoin?.isUnverifiedTicker,
         },
         chain_name,
         wallet_id,
@@ -443,11 +502,19 @@ export const batchTransactionSlice = createSlice({
   },
   extraReducers: builder => {
     builder
-      .addCase(initializeFilters.pending, state => {
+      .addCase(initializeFilters.pending, (state, {meta}) => {
+        if (state.filteredData.walletId !== meta.walletId) {
+          clearList(state);
+        }
+        state.filteredData.walletId = meta.walletId;
+        state.filteredData.requestId = meta.requestId;
         state.filteredData.loading = true;
         state.filteredData.error = null;
       })
-      .addCase(initializeFilters.fulfilled, (state, {payload}) => {
+      .addCase(initializeFilters.fulfilled, (state, {payload, meta}) => {
+        if (state.filteredData.requestId !== meta.requestId) {
+          return;
+        }
         state.filteredData.loading = false;
         state.filteredData.filteredTransactions = payload.filteredTransactions;
         state.filteredData.uniqueChains = payload.uniqueChains;
@@ -459,9 +526,16 @@ export const batchTransactionSlice = createSlice({
         state.isValid = payload?.isValid;
         state.invalid_reason = payload?.invalid_reason;
       })
-      .addCase(initializeFilters.rejected, (state, {payload}) => {
+      .addCase(initializeFilters.rejected, (state, {payload, meta}) => {
+        if (state.filteredData.requestId !== meta.requestId) {
+          return;
+        }
+        // Not the payments of an earlier list: Next would send them.
+        clearList(state);
         state.filteredData.loading = false;
         state.filteredData.error = payload || 'Failed to initialize filters';
+        state.invalid_reason =
+          'The transactions of this batch could not be loaded. Close this window and open it again.';
       })
       .addCase(addBatchTransaction.pending, (state, {meta}) => {
         state.addsInFlight ??= {};

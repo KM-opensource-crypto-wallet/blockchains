@@ -12,7 +12,9 @@ import {validateBigNumberStr} from 'dok-wallet-blockchain-networks/helper';
 import BigNumber from 'bignumber.js';
 
 const initialState = {
+  // The offers of the newest request (offersRequestId).
   providers: [],
+  offersRequestId: null,
   loading: false,
   error: null,
   transferDetails: {
@@ -37,10 +39,19 @@ const initialState = {
 
 const internalSellCryptoQuote = async (payload, thunkAPI) => {
   const dispatch = thunkAPI.dispatch;
+  // The form can have changed meanwhile (also while the debounce waited).
+  const isLatest = () =>
+    thunkAPI.getState().sellCrypto?.offersRequestId === thunkAPI.requestId;
+  if (!isLatest()) {
+    return;
+  }
   try {
-    dispatch(setSellCryptoLoading(true));
+    endDetailsLookup();
     dispatch(clearTransferAndRequestDetails());
     const resp = await getSellCryptoQuote(payload);
+    if (!isLatest()) {
+      return;
+    }
     const data = resp?.data;
     const providers = Array.isArray(data?.cryptoProviders)
       ? data?.cryptoProviders
@@ -48,9 +59,9 @@ const internalSellCryptoQuote = async (payload, thunkAPI) => {
     dispatch(setSellCryptoData(providers));
   } catch (e) {
     console.error('Error in internalSellCryptoQuote', e);
-    dispatch(setSellCryptoError(e?.message));
-  } finally {
-    dispatch(setSellCryptoLoading(false));
+    if (isLatest()) {
+      dispatch(setSellCryptoError(e?.message));
+    }
   }
 };
 
@@ -118,6 +129,7 @@ const initiateTransfer = async (payload, thunkAPI) => {
         memo: transferDetails?.memo,
         currentCoin: selectedCoin,
         isSendFunds: false,
+        isOrder: true,
       }),
     );
     dispatch(
@@ -170,6 +182,20 @@ const isLookupMissingOnBackend = (error, providerName) =>
 const textOrNull = value =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 
+// A refusal from the backend (another wallet's order, an order for another
+// coin, one that no longer takes a deposit) is shown as it is.
+const toLookupError = (error, providerName) => {
+  const refusal =
+    !isLookupMissingOnBackend(error, providerName) &&
+    error?.response?.status === 400 &&
+    textOrNull(error?.response?.data?.message);
+  return new Error(
+    refusal
+      ? `${refusal.replace(/\.?$/, '.')} Nothing was sent.`
+      : SELL_DETAILS_FAILED_MESSAGE,
+  );
+};
+
 // Hex (EVM) addresses compare without case; every other address exactly.
 const sameDepositAddress = (a, b) => {
   const x = textOrNull(a);
@@ -212,7 +238,7 @@ const orderIsForCoin = (requestDetails, order) => {
  * details used are the backend's (from MoonPay's signed webhook); a link that
  * says otherwise, or an order for another coin, is refused.
  */
-const getMoonPayReturnDetails = async (link, requestDetails) => {
+const getMoonPayReturnDetails = async (link, requestDetails, isActive) => {
   if (requestDetails?.providerName !== MOONPAY) {
     throw new Error(SELL_DETAILS_FAILED_MESSAGE);
   }
@@ -226,23 +252,16 @@ const getMoonPayReturnDetails = async (link, requestDetails) => {
       });
       order = resp?.data;
     } catch (e) {
-      // A refusal from the backend (another wallet's order, one that no
-      // longer takes a deposit) is shown as it is.
-      const refusal =
-        !isLookupMissingOnBackend(e, MOONPAY) &&
-        e?.response?.status === 400 &&
-        textOrNull(e?.response?.data?.message);
-      throw new Error(
-        refusal
-          ? `${refusal.replace(/\.?$/, '.')} Nothing was sent.`
-          : SELL_DETAILS_FAILED_MESSAGE,
-      );
+      throw toLookupError(e, MOONPAY);
     }
     if (order?.ready === false) {
       if (attempt >= SELL_DETAILS_ATTEMPTS) {
         throw new Error(SELL_DETAILS_NOT_READY_MESSAGE);
       }
       await wait(SELL_DETAILS_RETRY_MS);
+      if (!isActive()) {
+        return null;
+      }
       continue;
     }
     if (!textOrNull(order?.depositAddress) || !order?.amount) {
@@ -263,10 +282,24 @@ const getMoonPayReturnDetails = async (link, requestDetails) => {
 };
 
 const getBackendDetails = async requestDetails => {
-  const resp = await getSellCryptoPaymentDetails({
-    requestId: requestDetails?.requestId,
-    providerName: requestDetails?.providerName,
-  });
+  const {requestId, providerName, selectedFromAsset} = requestDetails || {};
+  let resp;
+  try {
+    resp = await getSellCryptoPaymentDetails({
+      requestId,
+      providerName,
+      // The backend refuses an order the provider made for another coin.
+      selectedCoin: {
+        symbol: selectedFromAsset?.symbol,
+        chain_name: selectedFromAsset?.chain_name,
+      },
+    });
+  } catch (e) {
+    throw toLookupError(e, providerName);
+  }
+  if (!textOrNull(resp?.data?.depositAddress) || !resp?.data?.amount) {
+    throw new Error(SELL_DETAILS_FAILED_MESSAGE);
+  }
   return {
     depositAddress: resp?.data?.depositAddress,
     depositAmount: resp?.data?.amount,
@@ -275,8 +308,13 @@ const getBackendDetails = async requestDetails => {
 };
 
 // The newest payment details lookup. An older one that ends later changes
-// nothing: it neither replaces nor clears what the newest one stored.
+// nothing: it neither replaces nor clears what the newest one stored. A new
+// sale ends it too: its details are of the sale before. So does leaving the
+// sell page: the answer would open the sale over the page the user went to.
 let activeDetailsLookup = null;
+export const endDetailsLookup = () => {
+  activeDetailsLookup = null;
+};
 
 /**
  * Fills transferDetails for the sale the user just finished on the provider's
@@ -296,7 +334,7 @@ const getPaymentDetails = async (link, thunkAPI) => {
     dispatch(setSellCryptoError(null));
     dispatch(setSellCryptoLoading(true));
     const details = link?.transactionId
-      ? await getMoonPayReturnDetails(link, requestDetails)
+      ? await getMoonPayReturnDetails(link, requestDetails, isActive)
       : await getBackendDetails(requestDetails);
     if (!isActive()) {
       return {ok: false, superseded: true};
@@ -329,6 +367,7 @@ const sellLinkParam = (url, name) => {
 const getUrl = async (payload, thunkAPI) => {
   const dispatch = thunkAPI.dispatch;
   try {
+    endDetailsLookup();
     dispatch(clearTransferAndRequestDetails());
     const resp = await getSellCryptoUrl(payload);
     dispatch(
@@ -393,6 +432,13 @@ export const sellCryptoSlice = createSlice({
       state.error = payload;
       state.loading = false;
     },
+    // The form is empty, incomplete or new: no offer belongs to it.
+    clearSellCryptoOffers(state) {
+      state.providers = [];
+      state.offersRequestId = null;
+      state.loading = false;
+      state.error = null;
+    },
     clearTransferAndRequestDetails(state) {
       state.transferDetails = {...initialState.transferDetails};
       state.requestDetails = {...initialState.requestDetails};
@@ -407,12 +453,26 @@ export const sellCryptoSlice = createSlice({
       };
     },
   },
+  extraReducers: builder => {
+    // Nothing of the coin, currency or amount before stays while an answer is
+    // on its way, or when it fails.
+    const startOffers = (state, {meta}) => {
+      state.providers = [];
+      state.offersRequestId = meta.requestId;
+      state.loading = true;
+      state.error = null;
+    };
+    builder
+      .addCase(fetchSellCryptoQuote.pending, startOffers)
+      .addCase(debounceFetchSellCryptoQuote.pending, startOffers);
+  },
 });
 
 export const {
   setSellCryptoLoading,
   setSellCryptoData,
   setSellCryptoError,
+  clearSellCryptoOffers,
   clearTransferAndRequestDetails,
   setTransferDetails,
   setRequestDetails,

@@ -44,7 +44,7 @@ export const fetchStakingAllowance = createAsyncThunk(
       currentWallet?.clientId,
     )(currentState);
     const chain = getChain(chain_name, currentWallet?.phrase, customRPC);
-    const decimals = currentCoin?.decimal || 18;
+    const decimals = currentCoin?.decimal ?? 18;
     const amountInWei = BigInt(
       convertToSmallAmount(payload.amount.toString(), decimals),
     );
@@ -86,7 +86,7 @@ export const fetchStakingApproveEstimationFee = createAsyncThunk(
       currentWallet?.clientId,
     )(currentState);
     const chain = getChain(chain_name, currentWallet?.phrase, customRPC);
-    const decimals = currentCoin?.decimal || 18;
+    const decimals = currentCoin?.decimal ?? 18;
     const amountInWei =
       payload.allowanceType === 'unlimited'
         ? ethers.MaxUint256
