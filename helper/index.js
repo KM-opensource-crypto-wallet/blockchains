@@ -619,7 +619,7 @@ const BITCOIN_ADDRESS_PREFIXES = {
   bitcoin_legacy: [['1'], ['m', 'n']],
 };
 
-const hasBitcoinAddressPrefix = (chain_name, address) => {
+export const hasBitcoinAddressPrefix = (chain_name, address) => {
   const prefixes = BITCOIN_ADDRESS_PREFIXES[chain_name]?.[IS_SANDBOX ? 1 : 0];
   return !!prefixes?.some(prefix => address?.startsWith(prefix));
 };

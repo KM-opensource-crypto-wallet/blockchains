@@ -1,6 +1,7 @@
 import {
   isAddressOrPrivateKeyExists,
   isBitcoinChain,
+  hasBitcoinAddressPrefix,
   mergeUniqueAccounts,
   validateSupportedChain,
 } from 'dok-wallet-blockchain-networks/helper';
@@ -87,6 +88,22 @@ export const getChain = (chain, phrase, customRpcUrl) => {
   return loadChain ? loadChain()(chain, phrase, customRpcUrl) : undefined;
 };
 
+// A Bitcoin wallet is made again after every app update. The address the user
+// has chosen stays, when we have its key.
+const getChosenBitcoinAccount = (coin, wallet) => {
+  if (
+    !isBitcoinChain(coin?.chain_name) ||
+    !hasBitcoinAddressPrefix(coin.chain_name, coin.address)
+  ) {
+    return {};
+  }
+  const chosen = [
+    ...(wallet.deriveAddresses || []),
+    ...(coin.deriveAddresses || []),
+  ].find(item => item?.address === coin.address && item?.privateKey);
+  return chosen ? {address: chosen.address, privateKey: chosen.privateKey} : {};
+};
+
 const resolveWallet = async ({phrase, walletData, coin, customRpcUrl}) => {
   const chainName = coin?.chain_name;
 
@@ -138,6 +155,7 @@ const resolveWallet = async ({phrase, walletData, coin, customRpcUrl}) => {
   } else if (phrase) {
     wallet = await createWallet(chainNameForNative, phrase, IS_SANDBOX);
     wallet.isNew = true;
+    Object.assign(wallet, getChosenBitcoinAccount(coin, wallet));
   } else if (walletData?.privateKey && !walletData?.address) {
     wallet = await chain.createWalletByPrivateKey({
       chain_name: chainName,

@@ -54,6 +54,7 @@ import {
 import {
   canDeriveAddresses,
   getMasterClientId,
+  isLastPublicWallet,
   isWalletHiddenAndLocked,
   selectAllCoinSymbol,
   selectAllWallets,
@@ -70,8 +71,10 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
+import {getSwapCoinKey} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
 import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 import {
+  hiddenRestoreOptions,
   rememberDeletedWalletId,
   restoreItemOfVaultEntry,
 } from 'dok-wallet-blockchain-networks/security/vaultOnlyWallets';
@@ -184,6 +187,20 @@ import {clearTransactionsForSelectedChain} from 'dok-wallet-blockchain-networks/
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 
 const ETH_WALLET_SEND_CALLS = 'wallet_sendCalls';
+
+// An account made for one EVM chain is one of all of them.
+const isCoinOfAccountChain = (coin, chain_name) =>
+  chain_name === coin?.chain_name ||
+  (isEVMChain(chain_name) && isEVMChain(coin?.chain_name));
+
+const hasAccount = (coin, account) =>
+  coin?.address === account?.address ||
+  !!coin?.deriveAddresses?.some(
+    item =>
+      item?.address === account?.address ||
+      item?.derivePath === account?.derivePath,
+  );
+
 const getUniqueAccounts = (oldAccounts, newAccounts) => {
   if (!Array.isArray(oldAccounts) && Array.isArray(newAccounts)) {
     return newAccounts;
@@ -201,26 +218,6 @@ const getUniqueAccounts = (oldAccounts, newAccounts) => {
       }
     }
     return [...oldAccounts, ...newUniqueAccount];
-  }
-};
-
-const getUniqueCoins = coins => {
-  if (!Array.isArray(coins)) {
-    return coins;
-  } else if (Array.isArray(coins)) {
-    let uniqueCoins = [];
-    for (let i = 0; i < coins.length; i++) {
-      const tempCoin = coins[i];
-      const key = generateUniqueKeyForChain(tempCoin);
-      const foundAccount = uniqueCoins.find(item => {
-        const newKey = generateUniqueKeyForChain(item);
-        return key === newKey;
-      });
-      if (!foundAccount) {
-        uniqueCoins.push(tempCoin);
-      }
-    }
-    return uniqueCoins;
   }
 };
 
@@ -293,13 +290,14 @@ const CHANGED_MEANWHILE_FIELDS = [
   'listOfUnClaimedDeposits',
   'isDelegationAvailable',
 ];
-const pickChangedMeanwhile = (started, stored) => {
+// `asked`: the lists a refresh of one coin did ask for; its answer counts.
+const pickChangedMeanwhile = (started, stored, asked = []) => {
   const fields = {};
   if (!started) {
     return fields;
   }
   CHANGED_MEANWHILE_FIELDS.forEach(field => {
-    if (started[field] !== stored[field]) {
+    if (started[field] !== stored[field] && !asked.includes(field)) {
       fields[field] = stored[field];
     }
   });
@@ -308,6 +306,22 @@ const pickChangedMeanwhile = (started, stored) => {
     fields.isLegacyScanDone = stored.isLegacyScanDone;
   }
   return fields;
+};
+
+// For a coin that moved to another address: what it shows belongs to the old
+// one, until the next refresh.
+const NOTHING_LOADED = {
+  totalAmount: '0',
+  totalCourse: '0',
+  totalBalance: '0',
+  totalBalanceCourse: '0',
+  stakingBalance: '0',
+  stakingCourse: '0',
+  energyBalance: '0',
+  bandwidthBalance: '0',
+  transactions: [],
+  staking: [],
+  stakingInfo: [],
 };
 
 const refreshCoinsFromCatalog = (coins, catalog) => {
@@ -340,6 +354,42 @@ const getWalletByClientId = (state, clientId) =>
 
 const getCurrentWallet = state =>
   getWalletByClientId(state, state.currentWalletClientId);
+
+// The wallet an answer belongs to: the one it was asked for, also when another
+// one is open by now. Null when it is gone, or hidden since: the answer still
+// carries its keys, which must not come back into memory.
+const findAnsweredWallet = (state, clientId) => {
+  const wallet = findWalletByClientId(
+    state,
+    clientId ?? state.currentWalletClientId,
+  );
+  return wallet && !wallet.hideSettings?.isHidden ? wallet : null;
+};
+
+// Anyone can make a token with the ticker of another one, so a token is the
+// same only with the same contract.
+const isSameCoin = (first, second) =>
+  (!!first?._id && first._id === second?._id) ||
+  (!!first?.chain_name && getSwapCoinKey(first) === getSwapCoinKey(second));
+
+// Adds coins to a wallet. A coin that is there already (added twice at once, or
+// switched off) is only switched on.
+const addCoinsTo = (wallet, newCoins) => {
+  const coins = Array.isArray(wallet.coins) ? [...wallet.coins] : [];
+  newCoins.forEach(newCoin => {
+    const index = coins.findIndex(coin => isSameCoin(coin, newCoin));
+    if (index === -1) {
+      coins.push(newCoin);
+    } else if (!coins[index].isInWallet) {
+      coins[index] = {...coins[index], isInWallet: true};
+    }
+  });
+  wallet.coins = coins;
+  wallet.chain_existing_coin = extractChainExistingCoins(
+    wallet.chain_existing_coin,
+    coins,
+  );
+};
 
 const reassignCurrentWalletIfHiddenState = state => {
   const currentWallet = getCurrentWallet(state);
@@ -521,12 +571,14 @@ export const createWallet = createAsyncThunk(
     if (walletData?.phrase) {
       newStoreWallet.phrase = walletData.phrase;
     }
-    // A hidden wallet rebuilt from its vault entry (revealHiddenWallet)
-    // keeps its code; it is on screen now, so revealed.
+    // A hidden wallet rebuilt from its vault entry keeps its code. Revealed
+    // with that code (revealHiddenWallet) it is on screen now; found again at
+    // sign-in or by a restore it stays hidden.
     if (walletData?.hideSettings) {
       newStoreWallet.hideSettings = {
+        relockOption: RELOCK_OPTIONS.RELAUNCH,
         ...walletData.hideSettings,
-        isHidden: false,
+        isHidden: Boolean(walletData.staysHidden),
       };
     }
     if (!walletData.replace) {
@@ -605,6 +657,7 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
           .dispatch(
             createWallet({
               ...item,
+              ...hiddenRestoreOptions(clientId, entry),
               walletName: 'Recovered wallet',
               restoreClientId: clientId,
               keepCurrentWallet: true,
@@ -951,7 +1004,9 @@ export const addToken = createAsyncThunk(
         is_imported: currentWallet?.isBackedup,
       });
     }
-    return coinObj;
+    return thunkAPI.fulfillWithValue(coinObj, {
+      walletClientId: currentWallet.clientId,
+    });
   },
 );
 
@@ -1105,6 +1160,17 @@ export const refreshCurrentCoin = createAsyncThunk(
       walletClientId: currentWallet?.clientId,
       refreshedAddress: currentCoin?.address,
       refreshedNativeAddress: parentCoin?.address,
+      // To see what changed while this ran, except the lists it asked for.
+      startedWith: {currentCoin, nativeCoin: parentCoin},
+      askedFields: [
+        isFetchTransactions && 'transactions',
+        isFetchUTXOs && 'UTXOs',
+        isFetchStaking && 'staking',
+        isFetchStaking && 'stakingInfo',
+        isFetchUnclaimDeposit && 'listOfUnClaimedDeposits',
+        isFetchDelegation && 'isDelegationAvailable',
+        txHash && 'recentTransaction',
+      ].filter(Boolean),
     };
   },
 );
@@ -1311,7 +1377,11 @@ export const fetchTransactionByHash = createAsyncThunk(
       txHash,
     );
 
-    return {recentTransaction, coinId: localCurrentCoin._id};
+    return {
+      recentTransaction,
+      coinId: localCurrentCoin._id,
+      walletClientId: localCurrentWallet?.clientId,
+    };
   },
 );
 
@@ -1330,12 +1400,16 @@ export const syncCoinsWithServer = createAsyncThunk(
       const resp = await fetchCurrenciesAPI({limit: 200, status: true});
       const newCoins = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
       const allWallets = selectAllWallets(currentState) || [];
-      const finalAllCoins = [];
+      const newCoinsOfWallets = [];
       for (let i = 0; i < allWallets?.length; i++) {
         const currentWallet = allWallets[i];
         let allNewCoins = [];
-        if (currentWallet.isImportWalletWithPrivateKey) {
-          finalAllCoins.push(allNewCoins);
+        // No coin can be made without the phrase: the keys of a hidden wallet
+        // are not in memory, and a wallet can have lost its keys.
+        if (
+          !canDeriveAddresses(currentWallet) ||
+          currentWallet.hideSettings?.isHidden
+        ) {
           continue;
         }
         const allCoins = Array.isArray(currentWallet?.coins)
@@ -1345,8 +1419,10 @@ export const syncCoinsWithServer = createAsyncThunk(
           item =>
             allCoins.findIndex(
               subItem =>
-                item.chain_name === subItem.chain_name &&
-                item.symbol === subItem.symbol,
+                // The server can have renamed it.
+                (!!item._id && item._id === subItem._id) ||
+                (item.chain_name === subItem.chain_name &&
+                  item.symbol === subItem.symbol),
             ) === -1,
         );
 
@@ -1361,7 +1437,10 @@ export const syncCoinsWithServer = createAsyncThunk(
             allNewCoins.push(createdCoins);
           }
         }
-        finalAllCoins.push(allNewCoins);
+        newCoinsOfWallets.push({
+          clientId: currentWallet.clientId,
+          coins: allNewCoins,
+        });
       }
       showToast({
         type: 'successToast',
@@ -1369,7 +1448,7 @@ export const syncCoinsWithServer = createAsyncThunk(
         message: 'New coins are added to the wallets.',
         toastId,
       });
-      return {allNewCoins: finalAllCoins, catalog: newCoins};
+      return {newCoinsOfWallets, catalog: newCoins};
     } catch (e) {
       console.error('Error in sync', e);
       showToast({
@@ -1427,12 +1506,7 @@ export const addCoinGroup = createAsyncThunk(
       const existingCoins = [];
       for (let i = 0; i < allCoinsForAdd.length; i++) {
         const item = allCoinsForAdd[i];
-        const currentKey = generateUniqueKeyForChain(item);
-        const foundCoin = allCoins.find(subItem => {
-          const tempKey = generateUniqueKeyForChain(subItem);
-          return currentKey === tempKey;
-        });
-        if (foundCoin) {
+        if (allCoins.some(coin => isSameCoin(coin, item))) {
           existingCoins.push(item);
         } else {
           newCoins.push(item);
@@ -1492,8 +1566,9 @@ export const addOrToggleCoinInWallet = createAsyncThunk(
         break;
       }
     }
+    const walletClientId = currentWallet?.clientId;
     if (!isNew) {
-      return {newCoin: null, existingCoinId: payload?._id};
+      return {newCoin: null, existingCoinId: payload?._id, walletClientId};
     } else {
       let newCoin = await createCoin(
         currentWallet,
@@ -1515,7 +1590,7 @@ export const addOrToggleCoinInWallet = createAsyncThunk(
           is_imported: currentWallet?.isBackedup,
         });
       }
-      return {newCoin, existingCoinId: null};
+      return {newCoin, existingCoinId: null, walletClientId};
     }
   },
 );
@@ -3221,10 +3296,16 @@ export const addEVMAndTronDeriveAddresses = createAsyncThunk(
       const evmAddresses = await addDeriveAddresses('ethereum', wallet.phrase);
       const tronAddresses = await addDeriveAddresses('tron', wallet.phrase);
       const solanaAddresses = await addDeriveAddresses('solana', wallet.phrase);
+      const isStillOn = findWalletByClientId(
+        thunkAPI.getState().wallets,
+        currentWalletClientId,
+      )?.isEVMAddressesAdded;
       showToast({
-        type: 'successToast',
-        title: 'Success',
-        message: 'EVM, SOL and TRX addresses have been added',
+        type: isStillOn ? 'successToast' : 'warningToast',
+        title: isStillOn ? 'Success' : 'Addresses not added',
+        message: isStillOn
+          ? 'EVM, SOL and TRX addresses have been added'
+          : 'You switched the extra addresses off again.',
         autoHide: true,
         toastId,
       });
@@ -3260,6 +3341,22 @@ export const addEVMAndTronDeriveAddresses = createAsyncThunk(
     }
   },
 );
+
+// The coins of the wallet go back to its first address. Balances and history
+// of the other addresses are not shown any more, so the user is told that
+// nothing is lost.
+export const switchOffExtraAddresses =
+  ({clientId}) =>
+  dispatch => {
+    dispatch(removeEVMDeriveAddresses({clientId}));
+    showToast({
+      type: 'successToast',
+      title: 'Extra addresses are off',
+      message:
+        'Coins on them are not lost. Switch them on again to see and use them.',
+    });
+    dispatch(refreshCoins({walletClientId: clientId}));
+  };
 
 export const add50AddressesOnCurrentCoin = createAsyncThunk(
   'wallets/add50AddressesOnCurrentCoin',
@@ -3367,10 +3464,21 @@ export const addCustomDeriveAddress = createAsyncThunk(
         derivePath,
       );
       if (accountData?.account) {
+        const coins = (
+          findWalletByClientId(
+            thunkAPI.getState().wallets,
+            currentWalletClientId,
+          )?.coins || []
+        ).filter(coin => isCoinOfAccountChain(coin, chain_name));
+        const isInList =
+          coins.length > 0 &&
+          coins.every(coin => hasAccount(coin, accountData.account));
         showToast({
-          type: 'successToast',
-          title: 'Success',
-          message: 'New account successfully added',
+          type: isInList ? 'warningToast' : 'successToast',
+          title: isInList ? 'Already in your list' : 'Success',
+          message: isInList
+            ? 'This address was added before.'
+            : 'New account successfully added',
           autoHide: true,
           toastId,
         });
@@ -3528,13 +3636,17 @@ export const walletsSlice = createSlice({
         state.allWallets = updateArr;
       }
     },
+    // Takes only the order: the wallets themselves stay as they are stored.
     rearrangeWallet: (state, {payload}) => {
-      const newWallets = payload?.allWallets;
-      const previousAllWallets = state.allWallets;
+      const ids = Array.isArray(payload?.allWallets)
+        ? payload.allWallets.map(wallet => wallet?.clientId)
+        : [];
+      const newWallets = [...new Set(ids)]
+        .map(clientId => findWalletByClientId(state, clientId))
+        .filter(Boolean);
       if (
-        !Array.isArray(newWallets) ||
-        previousAllWallets.length !== newWallets.length ||
-        newWallets.some(wallet => !wallet || !wallet.walletName)
+        ids.length !== state.allWallets.length ||
+        newWallets.length !== ids.length
       ) {
         console.warn('rearrangeWallet: rejected malformed wallet order');
         return;
@@ -3651,6 +3763,11 @@ export const walletsSlice = createSlice({
       // A hidden wallet must be revealed with its secret code first.
       if (wallet.hideSettings?.isHidden) {
         throw new Error('cannot delete a hidden wallet');
+      }
+      if (isLastPublicWallet(allWallets, clientId)) {
+        throw new Error(
+          'cannot delete the only wallet with keys that is not hidden',
+        );
       }
       state.allWallets = allWallets.filter(item => item?.clientId !== clientId);
       state.deletedWalletIds = rememberDeletedWalletId(
@@ -4219,6 +4336,7 @@ export const walletsSlice = createSlice({
               ...item,
               address: first.address,
               privateKey: first.privateKey,
+              ...(first.address !== item.address && NOTHING_LOADED),
             };
           });
           currentWallet.chain_existing_coin = extractChainExistingCoins(
@@ -4255,7 +4373,11 @@ export const walletsSlice = createSlice({
           // the address when its key is present, so the pair stays consistent.
           const defaultAddress =
             first?.address && first?.privateKey
-              ? {address: first.address, privateKey: first.privateKey}
+              ? {
+                  address: first.address,
+                  privateKey: first.privateKey,
+                  ...(first.address !== item.address && NOTHING_LOADED),
+                }
               : {};
           return {
             ...item,
@@ -4360,16 +4482,15 @@ export const walletsSlice = createSlice({
         console.warn('coins is incorrect', clientId);
         return;
       }
-      const wallet = getWalletByClientId(state, clientId);
+      const wallet = findAnsweredWallet(state, clientId);
       if (!wallet) {
         console.warn('wallet not found', clientId);
         return;
       }
-      const existingCoins = Array.isArray(wallet.coins) ? wallet.coins : [];
-      wallet.coins = getUniqueCoins([
-        ...existingCoins,
-        ...coins.map(item => ({...item, isInWallet: true})),
-      ]);
+      addCoinsTo(
+        wallet,
+        coins.map(item => ({...item, isInWallet: true})),
+      );
     },
     addLastCoinScanData: (state, action) => {
       const {clientId} = action?.payload;
@@ -4496,45 +4617,30 @@ export const walletsSlice = createSlice({
       }
     });
     builder.addCase(syncCoinsWithServer.fulfilled, (state, {payload}) => {
-      const allNewCoins = payload?.allNewCoins;
-      const tempAllWallets = state.allWallets || [];
-      const allWallets = Array.isArray(tempAllWallets)
-        ? [...tempAllWallets]
-        : [];
-      if (
-        Array.isArray(allNewCoins) &&
-        allWallets.length === allNewCoins.length
-      ) {
-        for (let i = 0; i < allWallets.length; i++) {
-          const tempWallet = allWallets[i];
-          const newCoins = allNewCoins[i];
-          tempWallet.coins = refreshCoinsFromCatalog(
-            [...tempWallet.coins, ...newCoins],
-            payload?.catalog,
-          );
-          tempWallet.chain_existing_coin = extractChainExistingCoins(
-            tempWallet.chain_existing_coin,
-            tempWallet.coins,
-          );
-          allWallets[i] = tempWallet;
+      (payload?.newCoinsOfWallets || []).forEach(({clientId, coins}) => {
+        const wallet = findAnsweredWallet(state, clientId);
+        if (wallet) {
+          addCoinsTo(wallet, coins);
         }
-        state.allWallets = allWallets;
-      }
+      });
+      (state.allWallets || []).forEach(wallet => {
+        wallet.coins = refreshCoinsFromCatalog(
+          wallet.coins || [],
+          payload?.catalog,
+        );
+      });
     });
     builder.addCase(refreshCurrentCoin.fulfilled, (state, {payload}) => {
       if (payload?.updatedCurrentCoin) {
         // Same wallet the thunk refreshed — may differ from the current one
         // when a caller passed a wallet override (Exchange from-asset).
-        const currentWallet = payload?.walletClientId
-          ? getWalletByClientId(state, payload.walletClientId)
-          : getCurrentWallet(state);
-        // Hidden since the refresh started: see refreshCoins.fulfilled.
-        if (!currentWallet || currentWallet.hideSettings?.isHidden) {
+        // Null when it was deleted or hidden since: see refreshCoins.fulfilled.
+        const currentWallet = findAnsweredWallet(state, payload.walletClientId);
+        if (!currentWallet) {
           return;
         }
-        const allCoins = Array.isArray(currentWallet.coins)
-          ? [...currentWallet.coins]
-          : [];
+        // `original`: the stored objects themselves, to see which changed.
+        const allCoins = [...(original(currentWallet)?.coins || [])];
         const updatedCurrentCoin = payload?.updatedCurrentCoin;
         const updatedNativeCoin = payload?.updatedNativeCoin;
         const foundIndex = allCoins.findIndex(
@@ -4552,10 +4658,14 @@ export const walletsSlice = createSlice({
         // Same guard as refreshCoins.fulfilled: a snapshot taken before the
         // coin's contract was repaired must not overwrite the repaired coin.
         if (!isStaleBeforeRepair(updatedCurrentCoin, allCoins[foundIndex])) {
-          allCoins[foundIndex] = keepCatalogFields(
-            updatedCurrentCoin,
-            allCoins[foundIndex],
-          );
+          allCoins[foundIndex] = {
+            ...keepCatalogFields(updatedCurrentCoin, allCoins[foundIndex]),
+            ...pickChangedMeanwhile(
+              payload.startedWith?.currentCoin,
+              allCoins[foundIndex],
+              payload.askedFields,
+            ),
+          };
         }
         const foundNativeCoinIndex = updatedNativeCoin
           ? allCoins.findIndex(item => item?._id === updatedNativeCoin?._id)
@@ -4565,10 +4675,16 @@ export const walletsSlice = createSlice({
           allCoins[foundNativeCoinIndex]?.address ===
             payload.refreshedNativeAddress
         ) {
-          allCoins[foundNativeCoinIndex] = keepCatalogFields(
-            updatedNativeCoin,
-            allCoins[foundNativeCoinIndex],
-          );
+          allCoins[foundNativeCoinIndex] = {
+            ...keepCatalogFields(
+              updatedNativeCoin,
+              allCoins[foundNativeCoinIndex],
+            ),
+            ...pickChangedMeanwhile(
+              payload.startedWith?.nativeCoin,
+              allCoins[foundNativeCoinIndex],
+            ),
+          };
         }
         currentWallet.coins = allCoins;
         currentWallet.chain_existing_coin = extractChainExistingCoins(
@@ -4581,8 +4697,11 @@ export const walletsSlice = createSlice({
       if (!payload?.recentTransaction) {
         return;
       }
-      const {recentTransaction, coinId} = payload;
-      const currentWallet = getCurrentWallet(state);
+      const {recentTransaction, coinId, walletClientId} = payload;
+      const currentWallet = findAnsweredWallet(state, walletClientId);
+      if (!currentWallet) {
+        return;
+      }
       const allCoins = Array.isArray(currentWallet.coins)
         ? [...currentWallet.coins]
         : [];
@@ -4593,77 +4712,46 @@ export const walletsSlice = createSlice({
       }
     });
     builder.addCase(addOrToggleCoinInWallet.fulfilled, (state, {payload}) => {
-      const newCoin = payload.newCoin;
-      const existingCoinId = payload.existingCoinId;
-      const currentWallet = getCurrentWallet(state);
-      const previousCoins = Array.isArray(currentWallet.coins)
-        ? currentWallet.coins
-        : [];
-      if (newCoin) {
-        currentWallet.coins = [...previousCoins, newCoin];
-      } else if (existingCoinId) {
-        currentWallet.coins = previousCoins.map(item => {
-          if (item._id === existingCoinId) {
-            return {...item, isInWallet: !item?.isInWallet};
-          }
-          return item;
-        });
+      const {newCoin, existingCoinId} = payload || {};
+      const wallet = findAnsweredWallet(state, payload?.walletClientId);
+      if (!wallet) {
+        return;
       }
-      currentWallet.chain_existing_coin = extractChainExistingCoins(
-        currentWallet.chain_existing_coin,
-        currentWallet.coins,
-      );
+      if (existingCoinId) {
+        wallet.coins = (wallet.coins || []).map(item =>
+          item._id === existingCoinId
+            ? {...item, isInWallet: !item?.isInWallet}
+            : item,
+        );
+      }
+      addCoinsTo(wallet, newCoin ? [newCoin] : []);
     });
     builder.addCase(addCoinGroup.fulfilled, (state, {payload}) => {
-      const newCoins = Array.isArray(payload.newCoins) ? payload.newCoins : [];
-      const existingCoins = Array.isArray(payload.existingCoins)
-        ? payload.existingCoins
-        : [];
-      const currentWallet = getWalletByClientId(
-        state,
-        payload.currentWalletClientId,
-      );
-      const previousCoins = Array.isArray(currentWallet.coins)
-        ? currentWallet.coins
-        : [];
-      if (!existingCoins.length) {
-        currentWallet.coins = getUniqueCoins([...previousCoins, ...newCoins]);
-      } else {
-        currentWallet.coins = getUniqueCoins([
-          ...previousCoins.map(item => {
-            const currentKey = generateUniqueKeyForChain(item);
-            const foundCoin = previousCoins.find(subItem => {
-              const tempKey = generateUniqueKeyForChain(subItem);
-              return currentKey === tempKey;
-            });
-            if (foundCoin) {
-              return {...item, ...foundCoin, isInWallet: true};
-            }
-            return item;
-          }),
-          ...newCoins,
-        ]);
-        currentWallet.chain_existing_coin = extractChainExistingCoins(
-          currentWallet.chain_existing_coin,
-          currentWallet.coins,
-        );
+      const wallet = findAnsweredWallet(state, payload.currentWalletClientId);
+      if (!wallet) {
+        return;
       }
+      wallet.coins = (wallet.coins || []).map(item =>
+        payload.existingCoins?.some(coin => isSameCoin(coin, item))
+          ? {...item, isInWallet: true}
+          : item,
+      );
+      addCoinsTo(wallet, payload.newCoins || []);
     });
-    builder.addCase(addToken.fulfilled, (state, {payload}) => {
-      if (payload) {
-        const currentWallet = getCurrentWallet(state);
-        currentWallet.coins = Array.isArray(currentWallet.coins)
-          ? [...currentWallet.coins, payload]
-          : [payload];
-        currentWallet.chain_existing_coin = extractChainExistingCoins(
-          currentWallet.chain_existing_coin,
-          currentWallet.coins,
-        );
+    builder.addCase(addToken.fulfilled, (state, {payload, meta}) => {
+      const wallet = findAnsweredWallet(state, meta?.walletClientId);
+      if (payload && wallet) {
+        addCoinsTo(wallet, [payload]);
       }
     });
     builder.addCase(createWalletsBatch.fulfilled, (state, {payload}) => {
       const newWallets = payload?.newWallets || [];
       if (newWallets.length > 0) {
+        // One that was deleted before and is restored now is no longer deleted.
+        const restoredIds = newWallets.map(wallet => wallet?.clientId);
+        state.deletedWalletIds = (state.deletedWalletIds || []).filter(
+          id => !restoredIds.includes(id),
+        );
         state.allWallets = [
           ...state.allWallets,
           ...newWallets.map(w => ({
@@ -4738,7 +4826,7 @@ export const walletsSlice = createSlice({
     builder.addCase(
       addEVMAndTronDeriveAddresses.fulfilled,
       (state, {payload}) => {
-        const currentWallet = getWalletByClientId(
+        const currentWallet = findAnsweredWallet(
           state,
           payload?.currentWalletClientId,
         );
@@ -4746,7 +4834,8 @@ export const walletsSlice = createSlice({
         const evmDeriveAddresses = payload?.evmDeriveAddresses;
         const solanaDeriveAddresses = payload?.solanaDeriveAddresses;
         if (
-          currentWallet &&
+          // Switched off again while the addresses were made.
+          currentWallet?.isEVMAddressesAdded &&
           Array.isArray(evmDeriveAddresses) &&
           evmDeriveAddresses.length
         ) {
@@ -4792,7 +4881,7 @@ export const walletsSlice = createSlice({
     builder.addCase(
       add50AddressesOnCurrentCoin.fulfilled,
       (state, {payload}) => {
-        const currentWallet = getWalletByClientId(
+        const currentWallet = findAnsweredWallet(
           state,
           payload?.currentWalletClientId,
         );
@@ -4828,7 +4917,7 @@ export const walletsSlice = createSlice({
       },
     );
     builder.addCase(addCustomDeriveAddress.fulfilled, (state, {payload}) => {
-      const currentWallet = getWalletByClientId(
+      const currentWallet = findAnsweredWallet(
         state,
         payload?.currentWalletClientId,
       );
@@ -4844,12 +4933,8 @@ export const walletsSlice = createSlice({
         const allCoins = Array.isArray(currentWallet.coins)
           ? [...currentWallet.coins]
           : [];
-        const isEVM = isEVMChain(chain_name);
         currentWallet.coins = allCoins.map(item => {
-          if (
-            (isEVM && isEVMChain(item?.chain_name)) ||
-            chain_name === item?.chain_name
-          ) {
+          if (isCoinOfAccountChain(item, chain_name)) {
             const deriveAddresses = Array.isArray(item?.deriveAddresses)
               ? [...item?.deriveAddresses]
               : [];
@@ -4859,12 +4944,7 @@ export const walletsSlice = createSlice({
                 privateKey: item?.privateKey,
               });
             }
-            const foundAccount = deriveAddresses?.find(
-              subItem =>
-                subItem?.address === account?.address ||
-                subItem?.derivePath === account?.derivePath,
-            );
-            if (!foundAccount) {
+            if (!hasAccount({deriveAddresses}, account)) {
               deriveAddresses.push({...account, isCustom: true});
             }
             return {

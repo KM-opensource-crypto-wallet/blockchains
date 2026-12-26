@@ -5,6 +5,7 @@
  */
 import {
   DELETED_WALLET_IDS_LIMIT,
+  buildRestorePlan,
   findVaultOnlyWallets,
   rememberDeletedWalletId,
   restoreItemOfVaultEntry,
@@ -18,18 +19,42 @@ const payload = {
     lost: {phrase: 'b'},
     hiddenLost: {phrase: 'c', hideSettings: {secretCodeHash: 'h'}},
     deleted: {phrase: 'd'},
+    listedHidden: {hideSettings: {secretCodeHash: 'l'}},
+    sealedLost: {hideSettings: {secretCodeHash: 's'}},
+    sealedDeleted: {hideSettings: {secretCodeHash: 'x'}},
   },
+  sealed: {listedHidden: {}, sealedLost: {}, sealedDeleted: {}},
+  openKeys: {sealedDeleted: 'key'},
 };
-const list = [{clientId: 'listed'}];
+const list = [{clientId: 'listed'}, {clientId: 'listedHidden'}];
 
 describe('findVaultOnlyWallets', () => {
   it('finds wallets missing from the list, and which to rebuild', () => {
-    const {carry, rebuild, deleted} = findVaultOnlyWallets(payload, list, [
-      'deleted',
+    const {carry, rebuild, deleted, hidden} = findVaultOnlyWallets(
+      payload,
+      list,
+      ['deleted', 'sealedDeleted'],
+    );
+    expect(Object.keys(carry)).toEqual(['lost', 'hiddenLost', 'sealedLost']);
+    expect(rebuild).toEqual(['lost', 'hiddenLost']);
+    expect(deleted).toEqual(['deleted', 'sealedDeleted']);
+    // Only its code opens it: it comes back hidden, with that code.
+    expect(hidden).toEqual([
+      {clientId: 'sealedLost', hideSettings: {secretCodeHash: 's'}},
     ]);
-    expect(Object.keys(carry)).toEqual(['lost', 'hiddenLost']);
-    expect(rebuild).toEqual(['lost']);
-    expect(deleted).toEqual(['deleted']);
+  });
+
+  it('a wallet left revealed is not rebuilt from its plain copy', () => {
+    const {rebuild, hidden} = findVaultOnlyWallets(
+      {
+        wallets: {shown: {phrase: 'a', hideSettings: {secretCodeHash: 's'}}},
+        sealed: {shown: {}},
+      },
+      list,
+      [],
+    );
+    expect(rebuild).toEqual([]);
+    expect(hidden).toHaveLength(1);
   });
 
   it('drops an entry whose phrase or key the list already has', () => {
@@ -48,21 +73,68 @@ describe('findVaultOnlyWallets', () => {
   it('finds nothing when the list has every wallet', () => {
     expect(
       findVaultOnlyWallets({wallets: {listed: {phrase: 'a'}}}, list, []),
-    ).toEqual({carry: {}, rebuild: [], deleted: []});
+    ).toEqual({carry: {}, rebuild: [], deleted: [], hidden: []});
     expect(findVaultOnlyWallets(undefined, undefined, undefined)).toEqual({
       carry: {},
       rebuild: [],
       deleted: [],
+      hidden: [],
     });
   });
 });
 
 describe('withoutVaultWallets', () => {
-  it('removes the given wallets only', () => {
-    expect(
-      Object.keys(withoutVaultWallets(payload, ['deleted']).wallets),
-    ).toEqual(['listed', 'lost', 'hiddenLost']);
+  it('removes the given wallets only, sealed copies included', () => {
+    const rest = withoutVaultWallets(payload, ['deleted', 'sealedDeleted']);
+    expect(Object.keys(rest.wallets)).toEqual([
+      'listed',
+      'lost',
+      'hiddenLost',
+      'listedHidden',
+      'sealedLost',
+    ]);
+    expect(Object.keys(rest.sealed)).toEqual(['listedHidden', 'sealedLost']);
+    expect(rest.openKeys).toEqual({});
+    expect(payload.sealed.sealedDeleted).toBeDefined();
     expect(withoutVaultWallets(payload, [])).toBe(payload);
+  });
+});
+
+// The list is gone altogether ("Restore wallets from this device").
+describe('buildRestorePlan', () => {
+  it('rebuilds every wallet that has its secret, hidden ones as hidden', () => {
+    expect(
+      buildRestorePlan({
+        wallets: {
+          a: {phrase: 'p'},
+          b: {privateKey: 'k', coins: {ethereum_ETH: {privateKey: 'k'}}},
+          old: {phrase: 'h', hideSettings: {secretCodeHash: 'c'}},
+          empty: {},
+          s: {phrase: 'x', hideSettings: {secretCodeHash: 's'}},
+        },
+        sealed: {s: {}},
+      }),
+    ).toEqual({
+      plan: [
+        {phrase: 'p'},
+        {privateKey: 'k', chain_name: 'ethereum'},
+        {
+          phrase: 'h',
+          restoreClientId: 'old',
+          hideSettings: {secretCodeHash: 'c'},
+          staysHidden: true,
+          keepCurrentWallet: true,
+        },
+      ],
+      hidden: [{clientId: 's', hideSettings: {secretCodeHash: 's'}}],
+      skipped: 1,
+    });
+  });
+
+  it('finds nothing in an empty vault', () => {
+    const nothing = {plan: [], hidden: [], skipped: 0};
+    expect(buildRestorePlan({wallets: {}})).toEqual(nothing);
+    expect(buildRestorePlan(null)).toEqual(nothing);
   });
 });
 

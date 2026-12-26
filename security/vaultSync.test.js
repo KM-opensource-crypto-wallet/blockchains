@@ -8,12 +8,16 @@ import {extractVaultPayload} from 'dok-wallet-blockchain-networks/redux/wallets/
 import {
   applyHiddenWalletsToPayload,
   closeWallet,
+  forgetWallet,
   loadSealedWallets,
   openWallet,
   resetHiddenWalletVault,
   sealWallet,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import * as secureStore from 'security/secureStore';
+import {showToast} from 'utils/toast';
+
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 jest.mock('services/logger', () => ({
   addBreadcrumb: jest.fn(),
@@ -149,6 +153,7 @@ describe('vaultSync', () => {
     vault.__resetForTests();
     resetHiddenWalletVault();
     onError = jest.fn();
+    showToast.mockClear();
     sync = createVaultSync({debounceMs: 500, onError});
     store = configureStore({
       reducer: rootReducer,
@@ -227,6 +232,20 @@ describe('vaultSync', () => {
       }),
     );
     expect(secureStore.__items.has('vault.blob')).toBe(false);
+  });
+
+  it('tells the user when saving keeps failing, not after one failed try', async () => {
+    await vault.createVault('pw');
+    failNextBlobWrites(2);
+    store.dispatch(createWalletFulfilled([walletA]));
+    await waitForSaveErrors(1);
+    expect(showToast).not.toHaveBeenCalled();
+    await sync.flush();
+    expect(saveErrors()).toHaveLength(2);
+    expect(showToast).toHaveBeenCalledTimes(1);
+    await sync.flush();
+    expect(await vault.readSecrets()).toEqual(extractVaultPayload([walletA]));
+    expect(showToast).toHaveBeenCalledTimes(1);
   });
 
   it('stays silent while locked for secret-stripped wallets (pre-login housekeeping)', async () => {
@@ -406,6 +425,90 @@ describe('vaultSync', () => {
       expect(onError).not.toHaveBeenCalled();
     });
 
+    // The deletion was wanted, whichever save brings it to the vault.
+    describe('when the save of a deletion fails', () => {
+      const walletC = {clientId: 'c', phrase: 'c '.repeat(11) + 'c', coins: []};
+      const idsInVault = async () =>
+        Object.keys((await vault.readSecrets()).wallets).sort();
+      const refusals = () =>
+        onError.mock.calls.filter(
+          ([, context]) => context?.tags?.op === 'write_refused_key_drop',
+        );
+
+      beforeEach(async () => {
+        await vault.createVault('pw');
+        store.dispatch(createWalletFulfilled([walletA, walletB]));
+        await sync.flush();
+        failNextBlobWrites(1);
+        store.dispatch(walletsStub.actions.deleteWallet('b'));
+      });
+
+      it('a wallet added before the next try is saved, and the deleted one goes', async () => {
+        await waitForSaveErrors(1);
+        store.dispatch(createWalletFulfilled([walletA, walletC]));
+        expect(await sync.flush()).toBe(true);
+        expect(await idsInVault()).toEqual(['a', 'c']);
+        expect(refusals()).toEqual([]);
+        expect(showToast).not.toHaveBeenCalled();
+      });
+
+      it('a change that was already waiting takes it along', async () => {
+        store.dispatch(walletsStub.actions.touchBalance());
+        await waitForSaveErrors(1);
+        jest.advanceTimersByTime(60000);
+        await sync.flush();
+        store.dispatch(createWalletFulfilled([walletA, walletC]));
+        await sync.flush();
+        expect(await idsInVault()).toEqual(['a', 'c']);
+        expect(refusals()).toEqual([]);
+      });
+
+      it('another wallet is still never dropped', async () => {
+        await waitForSaveErrors(1);
+        store.dispatch(walletsStub.actions.setWallets([walletC]));
+        await sync.flush();
+        expect(await idsInVault()).toEqual(['a', 'b']);
+        expect(refusals()).toHaveLength(1);
+      });
+    });
+
+    it('a wallet that is back in the list after its deletion is protected again', async () => {
+      await vault.createVault('pw');
+      store.dispatch(createWalletFulfilled([walletA, walletB]));
+      store.dispatch(walletsStub.actions.deleteWallet('b'));
+      store.dispatch(createWalletFulfilled([walletA, walletB]));
+      await sync.flush();
+      store.dispatch(walletsStub.actions.setWallets([walletA]));
+      await sync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets)).toEqual([
+        'a',
+        'b',
+      ]);
+    });
+
+    it('tells the user once that the keys are not saved, until a save works', async () => {
+      await vault.createVault('pw');
+      store.dispatch(createWalletFulfilled([walletA, walletB]));
+      await sync.flush();
+      store.dispatch(walletsStub.actions.setWallets([walletA]));
+      await sync.flush();
+      store.dispatch(walletsStub.actions.setWallets([]));
+      await sync.flush();
+      expect(showToast).toHaveBeenCalledTimes(1);
+      expect(showToast.mock.calls[0][0]).toMatchObject({
+        type: 'errorToast',
+        title: 'Wallet keys not saved',
+      });
+
+      store.dispatch(
+        createWalletFulfilled([walletA, walletB, {...walletA, clientId: 'd'}]),
+      );
+      await sync.flush();
+      store.dispatch(walletsStub.actions.setWallets([walletA]));
+      await sync.flush();
+      expect(showToast).toHaveBeenCalledTimes(2);
+    });
+
     // The wallet list lost wallet b (its save failed) while the vault kept
     // it. The unlock carries b forward instead of letting the guard refuse
     // every later write.
@@ -580,6 +683,126 @@ describe('vaultSync', () => {
       tab.dispatch(walletsStub.actions.deleteWallet('c'));
       await tabSync.flush();
       expect(Object.keys((await vault.readSecrets()).wallets)).toEqual(['a']);
+    });
+
+    it('keeps a deleted wallet that another tab has restored', async () => {
+      await vault.createVault('pw');
+      tab.dispatch(createWalletFulfilled([walletA, walletC]));
+      await tabSync.flush();
+      tab.dispatch(walletsStub.actions.deleteWallet('c'));
+      await tabSync.flush();
+      await vault.saveSecrets(extractVaultPayload([walletA, walletC]));
+      tab.dispatch(createWalletFulfilled([walletA, walletB]));
+      await tabSync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets).sort()).toEqual([
+        'a',
+        'b',
+        'c',
+      ]);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('a wallet without keys here never replaces the keys another tab saved', async () => {
+      await vault.createVault('pw');
+      await vault.saveSecrets(extractVaultPayload([walletA]));
+      // Signed in before the other tab had saved the keys of its new wallet.
+      const keyless = {clientId: 'c', coins: []};
+      tab.dispatch(walletsStub.actions.setWallets([walletA, keyless]));
+      await tabSync.flush();
+      await vault.saveSecrets(extractVaultPayload([walletA, walletC]));
+      tab.dispatch(createWalletFulfilled([walletA, keyless, walletB]));
+      await tabSync.flush();
+      expect(await vault.readSecrets()).toEqual(
+        extractVaultPayload([walletA, walletC, walletB]),
+      );
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('does not take back a deleted wallet while the deletion is not saved', async () => {
+      await vault.createVault('pw');
+      tab.dispatch(createWalletFulfilled([walletA, walletC]));
+      await tabSync.flush();
+      failNextBlobWrites(1);
+      tab.dispatch(walletsStub.actions.deleteWallet('c'));
+      await waitForSaveErrors(1);
+      tab.dispatch(createWalletFulfilled([walletA, walletB]));
+      await tabSync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets).sort()).toEqual([
+        'a',
+        'b',
+      ]);
+    });
+
+    it('leaves no sealed copy of a wallet sign-in found deleted', async () => {
+      const walletX = {clientId: 'x', privateKey: HEX(9), coins: []};
+      await vault.createVault('pw');
+      await sealWallet('x', extractVaultPayload([walletX]).wallets.x, 'abcde');
+      await vault.saveSecrets(
+        await applyHiddenWalletsToPayload(extractVaultPayload([walletA])),
+      );
+      expect((await vault.readSecrets()).sealed).toHaveProperty('x');
+      // As sign-in does it.
+      forgetWallet('x');
+      tabSync.markSynced(extractVaultPayload([walletA]), {deleted: ['x']});
+      tab.dispatch(walletsStub.actions.touchBalance());
+      await tabSync.flush();
+      expect(await vault.readSecrets()).toEqual(extractVaultPayload([walletA]));
+    });
+
+    it('drops the wallets sign-in found deleted at the next change', async () => {
+      await vault.createVault('pw');
+      const full = extractVaultPayload([walletA, walletC]);
+      await vault.saveSecrets(full);
+      tabSync.markSynced(extractVaultPayload([walletA]), {deleted: ['c']});
+      tab.dispatch(walletsStub.actions.touchBalance());
+      await tabSync.flush();
+      expect(Object.keys((await vault.readSecrets()).wallets)).toEqual(['a']);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    // "Reset Wallet": every key goes, also of wallets this tab does not know
+    // and of hidden ones.
+    describe('after a reset', () => {
+      const walletX = {clientId: 'x', privateKey: HEX(9), coins: []};
+      beforeEach(async () => {
+        await vault.createVault('pw');
+        await sealWallet(
+          'x',
+          extractVaultPayload([walletX]).wallets.x,
+          'abcde',
+        );
+        const hidden = await applyHiddenWalletsToPayload(
+          extractVaultPayload([walletA, walletC]),
+        );
+        expect(Object.keys(hidden.sealed)).toEqual(['x']);
+        await vault.saveSecrets(hidden);
+      });
+
+      it('nothing of the old wallets is left, sealed copies included', async () => {
+        tabSync.markSynced(extractVaultPayload([walletA]));
+        tab.dispatch(walletsStub.actions.resetWallet());
+        await flushMicrotasks();
+        await tabSync.flush();
+        expect(await vault.readSecrets()).toEqual({v: 1, wallets: {}});
+
+        tab.dispatch(createWalletFulfilled([walletB]));
+        await tabSync.flush();
+        expect(await vault.readSecrets()).toEqual(
+          extractVaultPayload([walletB]),
+        );
+      });
+
+      it('nor when the first save fails and a new wallet comes first', async () => {
+        failNextBlobWrites(1);
+        tab.dispatch(walletsStub.actions.resetWallet());
+        await waitForSaveErrors(1);
+        tab.dispatch(createWalletFulfilled([walletB]));
+        await tabSync.flush();
+        expect(await vault.readSecrets()).toEqual(
+          extractVaultPayload([walletB]),
+        );
+        expect(onError).toHaveBeenCalledTimes(1);
+      });
     });
 
     it('keeps the hiding another tab set on a wallet this tab still shows', async () => {

@@ -22,6 +22,22 @@ export const selectAllWallets = state => {
 export const isWalletHiddenAndLocked = wallet =>
   !wallet?.walletName || !!wallet?.hideSettings?.isHidden;
 
+// At least one wallet must stay that is not hidden with a code (a revealed one
+// hides itself again), as the "Hide wallet" screens demand it, and that has its
+// keys: with none, the next sign-in is refused.
+const isPublicWallet = wallet =>
+  !!wallet?.walletName &&
+  !wallet?.hideSettings &&
+  Boolean(
+    wallet?.phrase ||
+      wallet?.privateKey ||
+      wallet?.coins?.some(coin => coin?.privateKey || coin?.extendedPrivateKey),
+  );
+export const isLastPublicWallet = (allWallets, clientId) => {
+  const publicWallets = (allWallets || []).filter(isPublicWallet);
+  return publicWallets.length === 1 && publicWallets[0].clientId === clientId;
+};
+
 // Memoized: these build new arrays, so without createSelector every call
 // returns a fresh reference and useSelector re-renders on unrelated updates.
 export const selectVisibleWallets = createSelector(
@@ -29,6 +45,15 @@ export const selectVisibleWallets = createSelector(
   allWallets =>
     (allWallets || []).filter(wallet => !isWalletHiddenAndLocked(wallet)),
 );
+
+/**
+ * False: the user has to create or import a wallet first. Asks for the hidden
+ * mark only: a wallet saved without a name (possible in old versions) opens.
+ */
+export const hasVisibleWallet = state =>
+  (selectAllWallets(state) || []).some(
+    wallet => wallet && !wallet.hideSettings?.isHidden,
+  );
 
 // Names of the wallets the user can see. Name checks and default names use
 // these only, so a hidden wallet's name never shows up in a message and a

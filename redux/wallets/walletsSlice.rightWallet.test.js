@@ -1,0 +1,528 @@
+/**
+ * A coin that is being added belongs to the wallet it was started in, also
+ * when another wallet is opened, sorted, hidden or changed meanwhile.
+ *
+ *   npx jest dok-wallet-blockchain-networks/redux/wallets/walletsSlice.rightWallet.test.js
+ */
+jest.mock('utils/toast', () => ({showToast: jest.fn(() => 'toast')}));
+jest.mock('utils/navigation', () => ({
+  MainNavigation: {getCurrentRouteName: jest.fn(), navigate: jest.fn()},
+}));
+jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
+  getChain: jest.fn(),
+  getCoin: jest.fn(),
+  getHashString: jest.fn(hash => hash),
+}));
+jest.mock('myWallet/wallet.service', () => ({
+  addCustomDeriveAddressToWallet: jest.fn(),
+  addDeriveAddresses: jest.fn(),
+  generateMnemonics: jest.fn(),
+}));
+jest.mock('dok-wallet-blockchain-networks/service/dokApi', () => ({
+  fetchCoinByChainAPI: jest.fn(),
+  fetchCurrenciesAPI: jest.fn(),
+  registerUserAPI: jest.fn(() => Promise.resolve()),
+  reportExchangeTransactionHash: jest.fn(() => Promise.resolve()),
+}));
+jest.mock('dok-wallet-blockchain-networks/service/coinMarketCap', () => ({
+  getPrice: jest.fn(() => Promise.resolve({})),
+}));
+jest.mock('utils/scheduledPaymentNotifications', () => ({
+  requestLocalNotificationPermission: jest.fn(),
+  createScheduledPaymentNotification: jest.fn(),
+  getPaymentIdsWithDisplayedReminders: jest.fn(async () => []),
+  reconcileScheduledPaymentNotifications: jest.fn(),
+}));
+
+import {configureStore} from '@reduxjs/toolkit';
+import {
+  addCoinGroup,
+  addCoinsToWallet,
+  addCustomDeriveAddress,
+  addEVMAndTronDeriveAddresses,
+  addOrToggleCoinInWallet,
+  addToken,
+  deleteWallet,
+  fetchTransactionByHash,
+  rearrangeWallet,
+  refreshCurrentCoin,
+  removeEVMDeriveAddresses,
+  resetCoinsToDefaultAddressForPrivacyMode,
+  resetWallet,
+  setCurrentWalletClientId,
+  syncCoinsWithServer,
+  walletsSlice,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {settingsSlice} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
+import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {fetchCurrenciesAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {
+  addCustomDeriveAddressToWallet,
+  addDeriveAddresses,
+} from 'myWallet/wallet.service';
+import {showToast} from 'utils/toast';
+
+const ETH = {
+  _id: 'eth',
+  chain_name: 'ethereum',
+  chain_symbol: 'ETH',
+  symbol: 'ETH',
+  type: 'coin',
+  decimal: 18,
+  name: 'Ethereum',
+};
+const USDT = {
+  _id: 'usdt',
+  chain_name: 'ethereum',
+  chain_symbol: 'ETH',
+  symbol: 'USDT',
+  type: 'token',
+  decimal: 6,
+  contractAddress: '0xdac1',
+  name: 'Tether',
+};
+const DAI = {...USDT, _id: 'dai', symbol: 'DAI', contractAddress: '0xda1'};
+
+const own = (owner, coin, extra) => ({
+  ...coin,
+  isInWallet: true,
+  address: `0x${owner}`,
+  privateKey: `key of ${owner}`,
+  ...extra,
+});
+const walletOf = (owner, coins = [], extra) => ({
+  clientId: owner,
+  walletName: owner,
+  phrase: `phrase of ${owner}`,
+  coins: [own(owner, ETH), ...coins],
+  selectedCoin: 'eth',
+  ...extra,
+});
+
+const makeStore = (wallets = [walletOf('A'), walletOf('B')]) =>
+  configureStore({
+    reducer: {
+      wallets: walletsSlice.reducer,
+      settings: settingsSlice.reducer,
+      currency: (state = {allCoins: [], currencies: []}) => state,
+      customRpc: (state = {customRpcList: {}}) => state,
+    },
+    middleware: gdm => gdm({serializableCheck: false, immutableCheck: false}),
+    preloadedState: {
+      wallets: {
+        ...walletsSlice.reducer(undefined, {type: '@@init'}),
+        allWallets: wallets,
+        currentWalletClientId: 'A',
+      },
+    },
+  });
+
+const walletIn = (store, id) =>
+  store.getState().wallets.allWallets.find(wallet => wallet.clientId === id);
+const list = (store, id) =>
+  walletIn(store, id).coins.map(
+    coin =>
+      `${coin.symbol}${coin.isInWallet ? '' : ' off'} ${coin.address} ${
+        coin.privateKey
+      }`,
+  );
+
+// The chain layer answers only once `go()` is called.
+let go;
+beforeEach(() => {
+  jest.clearAllMocks();
+  ['error', 'warn', 'log'].forEach(name =>
+    jest.spyOn(console, name).mockImplementation(() => {}),
+  );
+  const answered = new Promise(resolve => {
+    go = resolve;
+  });
+  getCoin.mockImplementation(async (phrase, coin, fee, wallet) => {
+    await answered;
+    return {
+      address: `0x${wallet.walletName}`,
+      privateKey: `key of ${wallet.walletName}`,
+      deriveAddresses: coin?.deriveAddresses,
+      getBalance: async () => '0',
+      getTransactions: async () => [{txid: 'fetched', amount: '1'}],
+      getTransaction: async () => ({hash: 'h', amount: '1'}),
+    };
+  });
+});
+afterEach(() => jest.restoreAllMocks());
+
+describe('a coin that is still being added when another wallet is opened', () => {
+  it.each([
+    ['a token', () => addToken(USDT)],
+    ['a coin switched on', () => addOrToggleCoinInWallet(USDT)],
+    ['a group', () => addCoinGroup({_id: 'group', coins: [USDT]})],
+  ])('%s stays in the wallet it was added to', async (_name, add) => {
+    const store = makeStore();
+    const adding = store.dispatch(add());
+    store.dispatch(setCurrentWalletClientId('B'));
+    go();
+    await adding;
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A', 'USDT 0xA key of A']);
+    expect(list(store, 'B')).toEqual(['ETH 0xB key of B']);
+  });
+
+  it.each([
+    ['a token', () => addToken(USDT)],
+    ['a coin switched on', () => addOrToggleCoinInWallet(USDT)],
+    ['a group', () => addCoinGroup({_id: 'group', coins: [USDT]})],
+  ])('%s is dropped when the wallet is gone or hidden', async (_name, add) => {
+    const gone = makeStore();
+    const adding = gone.dispatch(add());
+    gone.dispatch(setCurrentWalletClientId('B'));
+    gone.dispatch(deleteWallet('A'));
+
+    const hidden = makeStore();
+    const addingToHidden = hidden.dispatch(add());
+    hidden.dispatch({
+      type: 'wallets/setWalletHideSettings',
+      payload: {clientId: 'A', secretCodeHash: 'h', secretCodeSalt: 's'},
+    });
+    go();
+    await Promise.all([adding, addingToHidden]);
+    expect(list(gone, 'B')).toEqual(['ETH 0xB key of B']);
+    expect(list(hidden, 'A')).toEqual(['ETH 0xA key of A']);
+    expect(list(hidden, 'B')).toEqual(['ETH 0xB key of B']);
+  });
+
+  it.each([
+    ['a token', () => addToken({...USDT, _id: 'custom'})],
+    ['a coin switched on', () => addOrToggleCoinInWallet(USDT)],
+  ])('%s added twice at once is listed once', async (_name, add) => {
+    const store = makeStore();
+    const adding = [store.dispatch(add()), store.dispatch(add())];
+    go();
+    await Promise.all(adding);
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A', 'USDT 0xA key of A']);
+  });
+
+  it('switches a coin that is there already off and on', async () => {
+    const store = makeStore([walletOf('A', [own('A', USDT)]), walletOf('B')]);
+    await store.dispatch(addOrToggleCoinInWallet(USDT));
+    expect(list(store, 'A')[1]).toBe('USDT off 0xA key of A');
+    await store.dispatch(addOrToggleCoinInWallet(USDT));
+    expect(list(store, 'A')[1]).toBe('USDT 0xA key of A');
+  });
+
+  it('shows a fetched transaction in the wallet it is of', async () => {
+    const store = makeStore();
+    const fetching = store.dispatch(fetchTransactionByHash({txHash: 'h'}));
+    store.dispatch(setCurrentWalletClientId('B'));
+    go();
+    await fetching;
+    expect(walletIn(store, 'A').coins[0].recentTransaction).toBeDefined();
+    expect(walletIn(store, 'B').coins[0].recentTransaction).toBeUndefined();
+  });
+});
+
+describe('new coins of the catalogue', () => {
+  const syncWith = coins =>
+    fetchCurrenciesAPI.mockResolvedValue({data: {data: coins}});
+  const started = () => new Promise(resolve => setTimeout(resolve, 5));
+
+  it('go to the right wallets when these change places meanwhile', async () => {
+    const store = makeStore();
+    syncWith([ETH, USDT]);
+    const syncing = store.dispatch(syncCoinsWithServer());
+    await started();
+    const [a, b] = store.getState().wallets.allWallets;
+    store.dispatch(rearrangeWallet({allWallets: [b, a]}));
+    go();
+    await syncing;
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A', 'USDT 0xA key of A']);
+    expect(list(store, 'B')).toEqual(['ETH 0xB key of B', 'USDT 0xB key of B']);
+  });
+
+  it('still arrive when a wallet was deleted, and once when added by hand', async () => {
+    const store = makeStore([walletOf('A'), walletOf('B'), walletOf('C')]);
+    syncWith([ETH, USDT]);
+    const syncing = store.dispatch(syncCoinsWithServer());
+    await started();
+    store.dispatch(deleteWallet('B'));
+    store.dispatch({
+      type: 'wallets/addCoinsToWallet',
+      payload: {clientId: 'A', coins: [own('A', USDT)]},
+    });
+    go();
+    await syncing;
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A', 'USDT 0xA key of A']);
+    expect(list(store, 'C')).toEqual(['ETH 0xC key of C', 'USDT 0xC key of C']);
+  });
+
+  it('are not made for a hidden wallet, whose keys are not in memory', async () => {
+    const store = makeStore([
+      walletOf('A'),
+      walletOf('B', [], {hideSettings: {isHidden: true}, phrase: undefined}),
+    ]);
+    syncWith([ETH, USDT]);
+    go();
+    await store.dispatch(syncCoinsWithServer());
+    expect(list(store, 'A')).toHaveLength(2);
+    expect(list(store, 'B')).toHaveLength(1);
+    expect(getCoin.mock.calls.map(call => call[3].clientId)).toEqual(['A']);
+  });
+
+  it('arrive when another wallet has lost its keys', async () => {
+    const store = makeStore([
+      walletOf('A'),
+      walletOf('B', [], {phrase: undefined}),
+    ]);
+    syncWith([ETH, USDT]);
+    go();
+    await store.dispatch(syncCoinsWithServer()).unwrap();
+    expect(list(store, 'A')).toHaveLength(2);
+    expect(getCoin.mock.calls.map(call => call[3].clientId)).toEqual(['A']);
+  });
+
+  it('do not switch on a coin the server has renamed', async () => {
+    const MATIC = {...ETH, _id: 'pol', chain_name: 'polygon', symbol: 'MATIC'};
+    const store = makeStore([
+      walletOf('A', [own('A', MATIC, {isInWallet: false})]),
+    ]);
+    syncWith([ETH, {...MATIC, symbol: 'POL'}]);
+    go();
+    await store.dispatch(syncCoinsWithServer());
+    const [, coin, ...others] = walletIn(store, 'A').coins;
+    expect(coin).toMatchObject({_id: 'pol', isInWallet: false});
+    expect(others).toEqual([]);
+  });
+});
+
+it('a group switches on its own coins only', async () => {
+  const store = makeStore([
+    walletOf('A', [
+      own('A', DAI, {isInWallet: false}),
+      own('A', USDT, {isInWallet: false}),
+    ]),
+    walletOf('B'),
+  ]);
+  go();
+  await store.dispatch(addCoinGroup({_id: 'group', coins: [ETH, USDT]}));
+  expect(list(store, 'A')).toEqual([
+    'ETH 0xA key of A',
+    'DAI off 0xA key of A',
+    'USDT 0xA key of A',
+  ]);
+});
+
+it('a coin found by the scan is switched on again', () => {
+  const store = makeStore([
+    walletOf('A', [own('A', USDT, {isInWallet: false, totalAmount: '0'})]),
+    walletOf('B'),
+  ]);
+  store.dispatch(
+    addCoinsToWallet({
+      clientId: 'A',
+      coins: [own('A', USDT, {totalAmount: '7'}), own('A', DAI)],
+    }),
+  );
+  expect(list(store, 'A')).toEqual([
+    'ETH 0xA key of A',
+    'USDT 0xA key of A',
+    'DAI 0xA key of A',
+  ]);
+});
+
+describe('while the coin on screen is refreshed', () => {
+  const FIRST = {address: '0xA', privateKey: 'key of A', derivePath: 'm/0'};
+  const NEW = {address: '0xNew', privateKey: 'key of new', derivePath: 'm/7'};
+
+  it('an address that was added stays', async () => {
+    const store = makeStore([
+      walletOf('A', [], {coins: [own('A', ETH, {deriveAddresses: [FIRST]})]}),
+      walletOf('B'),
+    ]);
+    addCustomDeriveAddressToWallet.mockResolvedValue({account: NEW});
+    const refreshing = store.dispatch(refreshCurrentCoin({}));
+    await store.dispatch(
+      addCustomDeriveAddress({derivePath: 'm/7', chain_name: 'ethereum'}),
+    );
+    go();
+    await refreshing;
+    expect(
+      walletIn(store, 'A').coins[0].deriveAddresses.map(item => item.address),
+    ).toEqual(['0xA', '0xNew']);
+  });
+
+  it('a coin that was switched off stays off, and what was asked for is taken', async () => {
+    const store = makeStore([
+      walletOf('A', [], {
+        coins: [own('A', ETH, {transactions: [{txid: 'old'}]})],
+      }),
+      walletOf('B'),
+    ]);
+    const refreshing = store.dispatch(
+      refreshCurrentCoin({fetchTransaction: true}),
+    );
+    await store.dispatch(addOrToggleCoinInWallet(ETH));
+    go();
+    await refreshing;
+    const [coin] = walletIn(store, 'A').coins;
+    expect(coin.isInWallet).toBe(false);
+    expect(coin.transactions.map(item => item.txid)).toEqual(['fetched']);
+  });
+
+  it('its wallet can be deleted, or all of them reset', async () => {
+    for (const remove of [
+      store => {
+        store.dispatch(setCurrentWalletClientId('B'));
+        store.dispatch(deleteWallet('A'));
+      },
+      store => store.dispatch(resetWallet()),
+    ]) {
+      const store = makeStore();
+      const refreshing = store.dispatch(refreshCurrentCoin({}));
+      remove(store);
+      const left = store.getState().wallets.allWallets;
+      go();
+      expect((await refreshing).type).toBe(refreshCurrentCoin.fulfilled.type);
+      expect(store.getState().wallets.allWallets).toEqual(left);
+    }
+  });
+});
+
+describe('extra addresses', () => {
+  const FIRST = {address: '0xA', privateKey: 'key of A', derivePath: 'm/0'};
+  const SECOND = {address: '0xA2', privateKey: 'key 2', derivePath: 'm/1'};
+
+  it('are not added when the switch is off again', async () => {
+    const store = makeStore();
+    let finish;
+    addDeriveAddresses.mockReturnValue(
+      new Promise(resolve => {
+        finish = () => resolve({deriveAddresses: [FIRST, SECOND]});
+      }),
+    );
+    const adding = store.dispatch(addEVMAndTronDeriveAddresses());
+    store.dispatch(removeEVMDeriveAddresses({clientId: 'A'}));
+    finish();
+    await adding;
+    expect(walletIn(store, 'A').isEVMAddressesAdded).toBe(false);
+    expect(walletIn(store, 'A').coins[0].deriveAddresses).toBeFalsy();
+    expect(showToast.mock.calls.map(([toast]) => toast.title)).not.toContain(
+      'Success',
+    );
+  });
+
+  it('leave no old balance when they are switched off', () => {
+    const store = makeStore([
+      walletOf('A', [], {
+        isEVMAddressesAdded: true,
+        coins: [
+          own('A', ETH, {
+            address: '0xA2',
+            privateKey: 'key 2',
+            deriveAddresses: [FIRST, SECOND],
+            totalAmount: '5',
+            totalCourse: '9000',
+            totalBalance: '5',
+            totalBalanceCourse: '9000',
+            transactions: [{txid: 'of the other address'}],
+          }),
+          own('A', USDT, {deriveAddresses: [FIRST, SECOND], totalAmount: '3'}),
+        ],
+      }),
+      walletOf('B'),
+    ]);
+    store.dispatch(removeEVMDeriveAddresses({clientId: 'A'}));
+    const [eth, usdt] = walletIn(store, 'A').coins;
+    expect(eth).toMatchObject({
+      address: '0xA',
+      privateKey: 'key of A',
+      totalAmount: '0',
+      totalCourse: '0',
+      totalBalance: '0',
+      totalBalanceCourse: '0',
+      transactions: [],
+    });
+    // It was on the first address already: its balance is right.
+    expect(usdt.totalAmount).toBe('3');
+  });
+
+  it('says so when the address is in the list already', async () => {
+    const store = makeStore([
+      walletOf('A', [], {coins: [own('A', ETH, {deriveAddresses: [FIRST]})]}),
+      walletOf('B'),
+    ]);
+    addCustomDeriveAddressToWallet.mockResolvedValue({
+      account: {...FIRST, derivePath: 'm/0'},
+    });
+    await store.dispatch(
+      addCustomDeriveAddress({derivePath: 'm/0', chain_name: 'ethereum'}),
+    );
+    const titles = showToast.mock.calls.map(([toast]) => toast.title);
+    expect(titles).toContain('Already in your list');
+    expect(titles).not.toContain('Success');
+    expect(walletIn(store, 'A').coins[0].deriveAddresses).toHaveLength(1);
+  });
+});
+
+it('privacy mode shows no balance of the address it leaves', () => {
+  const FIRST = {address: '0xA', privateKey: 'key of A', derivePath: 'm/0'};
+  const SECOND = {address: '0xA2', privateKey: 'key 2', derivePath: 'm/1'};
+  const store = makeStore([
+    walletOf('A', [], {
+      privacyMode: true,
+      coins: [
+        own('A', ETH, {
+          ...SECOND,
+          totalAmount: '7',
+          deriveAddresses: [FIRST, SECOND],
+        }),
+        own('A', USDT, {totalAmount: '5', deriveAddresses: [FIRST, SECOND]}),
+      ],
+    }),
+  ]);
+  store.dispatch(resetCoinsToDefaultAddressForPrivacyMode());
+  const [eth, usdt] = walletIn(store, 'A').coins;
+  expect(eth).toMatchObject({
+    address: '0xA',
+    privateKey: 'key of A',
+    totalAmount: '0',
+  });
+  // It was on that address already.
+  expect(usdt).toMatchObject({address: '0xA', totalAmount: '5'});
+});
+
+describe('deleting a wallet', () => {
+  const hiding = isHidden => ({
+    hideSettings: {isHidden, secretCodeHash: 'h', secretCodeSalt: 's'},
+  });
+
+  it('refuses the last wallet that is not hidden with a code', () => {
+    const store = makeStore([walletOf('A', [], hiding(false)), walletOf('B')]);
+    expect(() => store.dispatch(deleteWallet('B'))).toThrow(
+      'only wallet with keys that is not hidden',
+    );
+    expect(walletIn(store, 'B')).toBeDefined();
+  });
+
+  it('refuses the last wallet that has its keys', () => {
+    const store = makeStore([
+      walletOf('A', [], {phrase: undefined, coins: []}),
+      walletOf('B'),
+      walletOf('C', [], {phrase: undefined, coins: []}),
+    ]);
+    expect(() => store.dispatch(deleteWallet('B'))).toThrow('with keys');
+    store.dispatch(deleteWallet('C'));
+    expect(walletIn(store, 'B')).toBeDefined();
+    expect(walletIn(store, 'C')).toBeUndefined();
+  });
+
+  it('deletes one of several, and a revealed one', () => {
+    const store = makeStore([
+      walletOf('A'),
+      walletOf('B'),
+      walletOf('C', [], hiding(false)),
+    ]);
+    store.dispatch(deleteWallet('B'));
+    store.dispatch(deleteWallet('C'));
+    expect(
+      store.getState().wallets.allWallets.map(wallet => wallet.clientId),
+    ).toEqual(['A']);
+  });
+});
