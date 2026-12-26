@@ -353,6 +353,17 @@ const buildApproveFeeFields = result => ({
   transactionFee: result.fee,
 });
 
+// Providers round to fewer digits than a coin has (0.01 %). Any other
+// difference is an amount the user did not type.
+const refuseOtherAmount = (amount, typed, symbol) => {
+  const difference = new BigNumber(amount).minus(typed).abs();
+  if (difference.gt(new BigNumber(typed).multipliedBy(0.0001))) {
+    throw new Error(
+      `The swap was stopped: the provider asks for ${amount} ${symbol} instead of ${typed} ${symbol}. Choose another provider or enter that amount.`,
+    );
+  }
+};
+
 export const calculateExchange = createAsyncThunk(
   'exchange/calculateExchange',
   async (_, thunkAPI) => {
@@ -451,6 +462,7 @@ export const calculateExchange = createAsyncThunk(
           const finalAmount = isUsableAmount(data?.amount)
             ? new BigNumber(data.amount).toFixed()
             : amountFrom;
+          refuseOtherAmount(finalAmount, amountFrom, selectedFromAsset?.symbol);
           const finalAmountTo = isUsableAmount(data?.amountTo)
             ? new BigNumber(data.amountTo).toFixed()
             : '';
