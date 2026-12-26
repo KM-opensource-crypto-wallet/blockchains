@@ -14,9 +14,7 @@ jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
   IS_SANDBOX: false,
   config: {},
 }));
-jest.mock('utils/wlData', () => ({WL_APP_NAME: 'KIML Wallet'}), {
-  virtual: true,
-});
+jest.mock('utils/wlData', () => ({WL_APP_NAME: 'KIML Wallet'}));
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   getExplorerTxUrl: jest.fn(),
   isSwapBlockingError: jest.fn(() => false),

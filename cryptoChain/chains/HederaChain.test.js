@@ -351,6 +351,78 @@ describe('HederaChain', () => {
     it.each(['', 'hello', '0x1234', 'abc.def.ghi'])('rejects %s', address => {
       expect(chain.isValidAddress({address})).toBe(false);
     });
+
+    const {ledger, wrongLedger} =
+      require('dok-wallet-blockchain-networks/config/config').IS_SANDBOX
+        ? {ledger: 'testnet', wrongLedger: 'mainnet'}
+        : {ledger: 'mainnet', wrongLedger: 'testnet'};
+    // The letters the library itself writes.
+    const lettersOf = (id, name) =>
+      sdk.AccountId.fromString(id)
+        .toStringWithChecksum({
+          _network: {_ledgerId: sdk.LedgerId.fromString(name)},
+        })
+        .split('-')[1];
+
+    it.each(['0.0.1', '0.0.123', ACCOUNT_ID, '0.0.9223372036854775807'])(
+      'knows the check letters of %s',
+      id => {
+        const letters = lettersOf(id, ledger);
+        expect(chain.isValidAddress({address: `${id}-${letters}`})).toBe(true);
+        const wrong = `${letters.slice(0, 4)}${letters[4] === 'a' ? 'b' : 'a'}`;
+        expect(chain.isValidAddress({address: `${id}-${wrong}`})).toBe(false);
+        expect(
+          chain.isValidAddress({
+            address: `${id}-${lettersOf(id, wrongLedger)}`,
+          }),
+        ).toBe(false);
+      },
+    );
+
+    it('accepts an id that names a public key', () => {
+      const key = sdk.PrivateKey.fromStringECDSA(PRIVATE_KEY).publicKey;
+      const address = `0.0.${key.toStringDer()}`;
+      expect(chain.isValidAddress({address})).toBe(true);
+    });
+
+    it('accepts an EVM address the way the library writes it', () => {
+      const address = sdk.AccountId.fromString(EVM).toString();
+      expect(address).toMatch(/^0\.0\.[0-9a-f]{40}$/);
+      expect(chain.isValidAddress({address})).toBe(true);
+    });
+
+    it.each([
+      ['nobody', '0.0.0'],
+      ['nobody as an EVM address', `0.0.${'0'.repeat(40)}`],
+      ['an EVM address in another shard', `1.0.${'ab'.repeat(20)}`],
+      ['the zero address', `0x${'0'.repeat(40)}`],
+      ['one number', '123'],
+      ['another shard', '1.0.5'],
+      ['too large a number', '0.0.9223372036854775808'],
+      ['letters in the number', '0.0.12ab'],
+      ['a leading zero', '0.0.0123'],
+      ['spaces', ' 0.0.123'],
+      ['no text', 123],
+      ['nothing', undefined],
+      [
+        'a mistyped mixed-case address',
+        EVM_CHECKSUMMED.replace('Ab5801', 'aB5801'),
+      ],
+    ])('rejects %s', (_name, address) => {
+      expect(chain.isValidAddress({address})).toBe(false);
+    });
+
+    it('signs nothing for such an address', async () => {
+      await expect(
+        chain.send({
+          to: '0.0.0',
+          from: ACCOUNT_ID,
+          amount: '1',
+          privateKey: PRIVATE_KEY,
+        }),
+      ).rejects.toMatchObject({userTitle: 'Transaction not sent'});
+      expect(sdk.__execute).not.toHaveBeenCalled();
+    });
   });
 
   describe('getBalance', () => {

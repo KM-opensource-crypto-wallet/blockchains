@@ -13,6 +13,7 @@ import {
   getPendingTransactions,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
+import {MIN_FEE_RATES} from 'dok-wallet-blockchain-networks/helper/feesOptions';
 import {getPickedUtxos} from 'dok-wallet-blockchain-networks/helper/pickedUtxos';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import BigNumber from 'bignumber.js';
@@ -347,6 +348,11 @@ export const calculateEstimateFee = createAsyncThunk(
       const nonce = respData?.nonce;
       const feesOptions = respData?.feesOptions;
       const l1Fees = respData?.l1Fees || 0;
+      // What the payment can spend. A refresh that reuses the size of the
+      // payment (Bitcoin) does not read the coins again.
+      const spendableBalance =
+        respData?.spendableBalance ??
+        (payload?.estimateGas ? transfer?.spendableBalance : null);
       const foundCoin = payingWallet?.coins?.find(
         item =>
           item?.isInWallet &&
@@ -384,6 +390,7 @@ export const calculateEstimateFee = createAsyncThunk(
           currencyRate,
           nonce,
           feeBalance,
+          spendableBalance,
         }),
       );
       if (isSwap) {
@@ -410,7 +417,7 @@ export const calculateEstimateFee = createAsyncThunk(
         // (DOKWALLET-WALLET-WEB-1J).
         const balanceBN = new BigNumber(
           selectedUTXOsValue ||
-            respData?.spendableBalance ||
+            spendableBalance ||
             latest?.currentCoin?.totalAmount,
         );
         const fitted =
@@ -798,6 +805,7 @@ export const currentTransferSlice = createSlice({
       state.transferData.maxPriorityFeePerGas = payload?.maxPriorityFeePerGas;
       state.transferData.l1Fees = payload?.l1Fees;
       state.transferData.feeBalance = payload?.feeBalance ?? null;
+      state.transferData.spendableBalance = payload?.spendableBalance ?? null;
       if (payload?.nonce != null) {
         state.transferData.nonce = payload?.nonce;
       }
@@ -820,10 +828,11 @@ export const currentTransferSlice = createSlice({
       }
       dropRunningEstimate(state.transferData);
       const isEVM = payload?.convertedChainName === 'ethereum';
-      const gasPriceBN = new BigNumber(
+      const gasPriceBN = BigNumber.max(
         isEVM
           ? convertToSmallAmount(gasPrice?.toString(), 9)?.toString()
           : gasPrice?.toString(),
+        MIN_FEE_RATES[payload?.convertedChainName] ?? 0,
       );
       const estimateGasBN = new BigNumber(state.transferData.estimateGas);
       const l1FeesBn = new BigNumber(l1Fees || 0);
@@ -887,7 +896,10 @@ export const currentTransferSlice = createSlice({
       const currentCoin = state.transferData.currentCoin;
       const selectedUTXOsValue = state.transferData?.selectedUTXOsValue;
       const balanceBN = new BigNumber(
-        selectedUTXOsValue || currentCoin.totalAmount || 0,
+        selectedUTXOsValue ||
+          state.transferData?.spendableBalance ||
+          currentCoin.totalAmount ||
+          0,
       );
       const fitted =
         currentCoin?.type !== 'token'

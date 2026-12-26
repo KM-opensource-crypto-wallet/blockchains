@@ -309,6 +309,36 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
     });
   });
 
+  // 141 bytes at 10 sat/vB × 1.65, rounded.
+  describe('with the fee the screen showed', () => {
+    const params = {recipientAddress: recipient, amount: '20000'};
+    const feeOf = tx =>
+      100000 - tx.outs.reduce((sum, out) => sum + out.value, 0);
+
+    beforeEach(() => setCoins({[walletAddress]: [100000]}));
+
+    it('sends when the fee is still about the same', async () => {
+      await sendTransfer(params, {shownFeeSats: '2100'});
+      expect(feeOf(sentTx())).toBeGreaterThan(2100);
+    });
+
+    it('signs nothing when it is now clearly higher', async () => {
+      fetchBitcoinFeeRate.mockResolvedValue(40);
+      await expect(
+        sendTransfer(params, {shownFeeSats: '2400'}),
+      ).rejects.toMatchObject({
+        userTitle: 'Network fee changed',
+        message: expect.stringMatching(/Nothing was sent/),
+      });
+      expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
+    });
+
+    it('sends when the screen could not show a fee', async () => {
+      await sendTransfer(params);
+      expect(broadcastBitcoinTransaction).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('says that it may have been sent when the answer was lost', async () => {
     setCoins({[walletAddress]: [100000]});
     broadcastBitcoinTransaction.mockRejectedValueOnce(

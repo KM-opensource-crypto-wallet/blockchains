@@ -64,7 +64,12 @@ export const rebuildWalletFromSecret = async (walletData, deriveCoin) => {
       const derived = await deriveCoin(
         hasPhrase ? walletData.phrase : null,
         definition,
-        {...base, coins: []},
+        {
+          ...base,
+          coins: [],
+          // Only decides between the addresses the key itself gives.
+          ...(!hasPhrase && {knownAddress: walletData.address}),
+        },
       );
       if (!isSecret(derived?.address)) {
         skippedCoins += 1;

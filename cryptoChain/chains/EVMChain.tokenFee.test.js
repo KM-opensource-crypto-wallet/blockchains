@@ -8,7 +8,7 @@
 import {JsonRpcProvider, toBeHex, zeroPadValue} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
 
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
   EvmServices: {},
 }));

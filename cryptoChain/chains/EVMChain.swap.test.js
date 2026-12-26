@@ -11,7 +11,7 @@ import {
   getPremiumRPCUrl,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
   EvmServices: {},
 }));

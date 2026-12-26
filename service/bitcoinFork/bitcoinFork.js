@@ -54,6 +54,20 @@ export const BitcoinFork = {
       '0',
       providerName[chain],
     ),
+  // Throws when no server answered, where getBalance says 0.
+  getBalanceOrThrow: ({chain, address}) =>
+    commonRetryFunc(
+      providers[chain],
+      async provider => {
+        const balance = await provider.getBalance({chain, address});
+        if (balance == null || !Number.isFinite(Number(balance))) {
+          throw new Error('The server did not answer with a balance');
+        }
+        return balance;
+      },
+      undefined,
+      providerName[chain],
+    ),
   getTransactions: ({chain, address, derive_addresses}) =>
     commonRetryFunc(
       providers[chain],

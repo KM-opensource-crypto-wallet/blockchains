@@ -23,10 +23,8 @@ jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
   getNativeCoin: jest.fn(),
 }));
-jest.mock('services/logger', () => ({captureError: jest.fn()}), {
-  virtual: true,
-});
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('services/logger', () => ({captureError: jest.fn()}));
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {

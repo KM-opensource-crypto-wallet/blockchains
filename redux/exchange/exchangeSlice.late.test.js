@@ -36,7 +36,7 @@ jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
   getNativeCoin: jest.fn(),
 }));
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 const A = n => `0x${String(n).repeat(40)}`;
 const usdt = {

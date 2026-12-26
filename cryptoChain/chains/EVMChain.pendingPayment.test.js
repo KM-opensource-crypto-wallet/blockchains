@@ -91,17 +91,13 @@ jest.mock('ethers', () => {
 });
 // The saved list of waiting payments, changed as the slice changes it.
 let mockSavedPayments = [];
-jest.mock(
-  'redux/store',
-  () => ({
-    store: {
-      dispatch: change => {
-        mockSavedPayments = change(mockSavedPayments);
-      },
+jest.mock('redux/store', () => ({
+  store: {
+    dispatch: change => {
+      mockSavedPayments = change(mockSavedPayments);
     },
-  }),
-  {virtual: true},
-);
+  },
+}));
 jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
   setPendingTransactions:
     ({value}) =>

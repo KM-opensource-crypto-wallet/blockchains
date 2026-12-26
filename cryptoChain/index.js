@@ -160,6 +160,7 @@ const resolveWallet = async ({phrase, walletData, coin, customRpcUrl}) => {
     wallet = await chain.createWalletByPrivateKey({
       chain_name: chainName,
       privateKey: walletData?.privateKey,
+      knownAddress: walletData?.knownAddress,
     });
   } else if (walletData?.privateKey && walletData?.address) {
     wallet = {

@@ -876,7 +876,7 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
     sendRawTransaction: jest.fn(async () => ({txid: 'tx1'})),
     signPsbt: jest.fn(async () => ({psbt: 'signed'})),
   };
-  const approve = async (method, params, pending = {}) => {
+  const approve = async (method, params, pending = {}, payload = {}) => {
     const store = configureMockStore([thunk])({
       ...makeState(
         pendingRequest({
@@ -899,6 +899,7 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
           walletAddress: 'own0',
           privateKey: 'wif-own0',
           reviewedRequestId: REQUEST_ID,
+          ...payload,
         }),
       ),
     );
@@ -931,6 +932,15 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
       topic: TOPIC,
       response: {id: REQUEST_ID, result: {txid: 'tx1'}, jsonrpc: '2.0'},
     });
+  });
+
+  it('gives the signer the fee that was on the screen', async () => {
+    const params = {recipientAddress: 'bc1q', amount: '1500'};
+    await approve('sendTransfer', params, {}, {shownFeeSats: '2327'});
+    await approve('sendTransfer', params);
+    const [[withFee], [withoutFee]] = btcExecutor.sendRawTransaction.mock.calls;
+    expect(withFee.shownFeeSats).toBe('2327');
+    expect(withoutFee).not.toHaveProperty('shownFeeSats');
   });
 
   it('leaves the signer with the connected address when the request is no longer the pending one', async () => {

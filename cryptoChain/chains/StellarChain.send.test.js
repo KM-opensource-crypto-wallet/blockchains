@@ -41,6 +41,7 @@ const payment = (extra = {}) => ({
   from: wallet.publicKey(),
   amount: String(nextAmount++),
   privateKey: wallet.secret(),
+  transactionFee: '0.00001',
   ...extra,
 });
 const notFound = () =>
@@ -83,6 +84,28 @@ describe('StellarChain.send', () => {
     expect(axios.post).toHaveBeenCalledTimes(1);
     expect(axios.get).not.toHaveBeenCalled();
   });
+
+  const signedFee = () =>
+    StellarSdk.TransactionBuilder.fromXDR(
+      new URLSearchParams(submitted()[0]).get('tx'),
+      StellarSdk.Networks.TESTNET,
+    ).fee;
+
+  it('signs the fee that was shown, not one that is asked again', async () => {
+    StellarSdk.Horizon.Server.prototype.fetchBaseFee.mockResolvedValue(50000);
+    await StellarChain().send(payment({transactionFee: '0.0000123'}));
+    expect(signedFee()).toBe('123');
+  });
+
+  it.each([undefined, null, '', '0', 'abc', '-0.00001', '0.00000001'])(
+    'signs nothing when no usable fee was shown (%p)',
+    async transactionFee => {
+      await expect(
+        StellarChain().send(payment({transactionFee})),
+      ).rejects.toMatchObject({userTitle: 'Network fee changed'});
+      expect(axios.post).not.toHaveBeenCalled();
+    },
+  );
 
   it('submits the same signed transaction again after an attempt with no answer', async () => {
     const args = payment();
@@ -241,7 +264,7 @@ describe('StellarChain.send', () => {
   });
 
   it('does not say maybe sent when nothing was signed', async () => {
-    StellarSdk.Horizon.Server.prototype.fetchBaseFee.mockRejectedValueOnce(
+    StellarSdk.Horizon.Server.prototype.loadAccount.mockRejectedValueOnce(
       new Error('network error'),
     );
     await expect(StellarChain().send(payment())).resolves.toBeUndefined();

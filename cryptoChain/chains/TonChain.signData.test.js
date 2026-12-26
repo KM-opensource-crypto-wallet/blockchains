@@ -22,9 +22,7 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/tonScan', () => ({
   TonScan: {},
 }));
-jest.mock('utils/wlData', () => ({WL_APP_NAME: 'DOK Wallet'}), {
-  virtual: true,
-});
+jest.mock('utils/wlData', () => ({WL_APP_NAME: 'DOK Wallet'}));
 
 // eslint-disable-next-line no-undef
 const B = Buffer;

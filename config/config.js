@@ -1288,7 +1288,8 @@ export const CHAIN_CONFIG = {
     },
     network_string: {
       messagePrefix: '\x19Dogecoin Signed Message:\n',
-      bech32: 'doge',
+      // Dogecoin has no segwit: money sent to a doge1… address would be lost.
+      bech32: '',
       bip32: {
         public: 0x02facafd,
         private: 0x02fac398,
@@ -1315,13 +1316,14 @@ export const CHAIN_CONFIG = {
     },
     network_string: {
       messagePrefix: '\x18BitcoinCash Signed Message:\n',
-      bech32: 'bitcoincash',
+      // No segwit here either: bitcoincash1… would be lost money.
+      bech32: '',
       bip32: {
         private: 0x0488ade4,
         public: 0x0488b21e,
       },
       pubKeyHash: 0x00,
-      scriptHash: 0x32,
+      scriptHash: 0x05,
       wif: 0x80,
     },
   },

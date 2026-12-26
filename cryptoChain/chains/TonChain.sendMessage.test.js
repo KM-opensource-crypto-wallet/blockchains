@@ -44,9 +44,7 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/tonScan', () => ({
   TonScan: {getTokenDecimals: jest.fn(async () => null)},
 }));
-jest.mock('utils/wlData', () => ({WL_APP_NAME: 'DOK Wallet'}), {
-  virtual: true,
-});
+jest.mock('utils/wlData', () => ({WL_APP_NAME: 'DOK Wallet'}));
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
   IS_SANDBOX: false,
 }));

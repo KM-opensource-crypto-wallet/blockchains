@@ -20,7 +20,7 @@ jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/stakingProvider', () => ({
   EvmStakingProvider: {},
 }));
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 const run = (...actions) =>
   actions.reduce(

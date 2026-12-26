@@ -31,7 +31,7 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   getExplorerTxUrl: jest.fn(),
   parseBalance: jest.fn(),
 }));
-jest.mock('utils/wlData', () => ({WL_APP_NAME: 'Wallet'}), {virtual: true});
+jest.mock('utils/wlData', () => ({WL_APP_NAME: 'Wallet'}));
 
 const send = () =>
   ThorChain().send({

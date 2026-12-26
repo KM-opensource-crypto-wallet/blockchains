@@ -17,7 +17,7 @@ jest.mock('axios', () => ({get: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/dokApi', () => ({
   fetchRpcUrls: jest.fn(),
 }));
-jest.mock('utils/wlData', () => ({WL_APP_NAME: 'Test'}), {virtual: true});
+jest.mock('utils/wlData', () => ({WL_APP_NAME: 'Test'}));
 jest.mock('@xchainjs/xchain-thorchain', () => ({
   AssetRuneNative: {chain: 'THOR', symbol: 'RUNE'},
   Client: class {

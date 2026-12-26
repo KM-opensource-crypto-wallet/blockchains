@@ -216,6 +216,54 @@ describe('calculateEstimateFee: the typed amount is a ceiling', () => {
     expect(transfer.isMax).toBe(true);
   });
 
+  // Bitcoin reads the coins once; a refresh prices the same payment again.
+  it('keeps what the coins hold until they are read again', async () => {
+    const store = makeSendStore('0.99');
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest
+        .fn()
+        .mockResolvedValueOnce({
+          fee: '0.01',
+          estimateGas: 110,
+          spendableBalance: '0.9',
+        })
+        .mockResolvedValueOnce({fee: '0.02', estimateGas: 110})
+        .mockResolvedValueOnce({fee: '0.02', estimateGas: 110}),
+    });
+    const transfer = () => store.getState().currentTransfer.transferData;
+
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.99')));
+    expect(transfer().amount).toBe('0.89');
+    await store.dispatch(
+      calculateEstimateFee({...estimatePayload('0.89'), estimateGas: 110}),
+    );
+    expect(transfer().amount).toBe('0.88');
+    // A custom fee: 0.03 for the 110.
+    store.dispatch(
+      updateFees({
+        gasPrice: String(0.03e8 / 110),
+        convertedChainName: 'bitcoin',
+      }),
+    );
+    expect(Number(transfer().amount)).toBeCloseTo(0.87);
+    // Read anew, nothing said: the balance of the coin counts again.
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.87')));
+    expect(transfer().amount).toBe('0.98');
+  });
+
+  // Zcash takes no payment below 5,000 per action; the signer pays that.
+  it('shows the lowest fee the network takes', () => {
+    const store = makeSendStore('0.5');
+    store.dispatch(updateFees({gasPrice: '1000', convertedChainName: 'zcash'}));
+    const {transactionFee, gasFee, estimateGas} =
+      store.getState().currentTransfer.transferData;
+    expect(gasFee).toBe(5000n);
+    expect(Number(transactionFee)).toBeCloseTo(
+      (5000 * Number(estimateGas)) / 1e8,
+      8,
+    );
+  });
+
   it('applies the same ceiling to a custom fee', () => {
     const store = makeSendStore('0.99');
 

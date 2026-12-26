@@ -488,7 +488,9 @@ export const createWallet = createAsyncThunk(
         });
         if (!newCoin) {
           console.error('coin not found');
-          return thunkAPI.rejectWithValue('coin not found');
+          return thunkAPI.rejectWithValue(
+            'The data of this network could not be loaded. Check your connection and try again.',
+          );
         }
         const createdCoin = await createCoin(
           walletData,
@@ -502,7 +504,9 @@ export const createWallet = createAsyncThunk(
           coins = [createdCoin];
         } else {
           console.error('coin not created');
-          return thunkAPI.rejectWithValue('coin not created');
+          return thunkAPI.rejectWithValue(
+            'This key gives no address on this network. Check the key and the network and try again.',
+          );
         }
       } else {
         // Check if selectedCoins is provided (from SelectCoins screen)
@@ -1655,6 +1659,7 @@ export const walletConnect = createAsyncThunk(
       reviewedRequestId,
       feeOverrides,
       approvalAmount,
+      shownFeeSats,
     } = payload;
     const {
       getWalletConnect,
@@ -2133,6 +2138,7 @@ export const walletConnect = createAsyncThunk(
           signTypeData: editedTronTx ?? editedSignTypeData ?? signTypeData,
           privateKey: privateKey,
           ...(bitcoinAccount ? {bitcoinAccount} : {}),
+          ...(shownFeeSats != null ? {shownFeeSats} : {}),
         });
       }
 

@@ -22,6 +22,7 @@ import {
 } from '@hiero-ledger/sdk';
 import {proto} from '@hiero-ledger/proto';
 import {markMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {isHederaAccountIdText} from 'dok-wallet-blockchain-networks/helper/hederaAddress';
 import {
   getExplorerTxUrl,
   HEDERA_KEY_MISMATCH_MESSAGE,
@@ -92,6 +93,30 @@ export const isHederaAccountId = value =>
 
 export const isHederaEvmAddress = value =>
   typeof value === 'string' && EVM_ADDRESS_REGEX.test(value);
+
+// A receiver: an account id, an EVM address (ethers checks mixed case; the
+// zero address is nobody), or an id that names a public key (`0.0.302a…`) or
+// an EVM address (`0.0.<40 hex digits>`, as the library writes it).
+const isHederaReceiver = address => {
+  try {
+    if (isHederaEvmAddress(address)) {
+      return ethers.getAddress(address) !== ethers.ZeroAddress;
+    }
+    if (isHederaAccountIdText(address, IS_SANDBOX ? 'testnet' : 'mainnet')) {
+      return true;
+    }
+    const {aliasKey, evmAddress} = AccountId.fromString(address);
+    return (
+      address.startsWith('0.0.') &&
+      (!!aliasKey || isHederaReceiver(evmAddress?.toString()))
+    );
+  } catch (e) {
+    return false;
+  }
+};
+
+export const HEDERA_INVALID_RECEIVER_MESSAGE =
+  'The receiving address is not a valid Hedera address. Nothing was sent. Check the address and try again.';
 
 const normalizeEvmAddress = value => {
   const hex = value.startsWith('0x') ? value : `0x${value}`;
@@ -458,13 +483,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
       }
       return evmChain;
     },
-    isValidAddress: ({address}) => {
-      try {
-        return !!AccountId.fromString(address).toString();
-      } catch {
-        return false;
-      }
-    },
+    isValidAddress: ({address}) => isHederaReceiver(address),
     isValidPrivateKey: async ({privateKey}) => {
       try {
         const wallet = new ethers.Wallet(privateKey);
@@ -810,6 +829,11 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
     send: async ({to, from, amount, privateKey, memo, transactionFee}) => {
       let client;
       try {
+        if (!isHederaReceiver(to)) {
+          throw Object.assign(new Error(HEDERA_INVALID_RECEIVER_MESSAGE), {
+            userTitle: 'Transaction not sent',
+          });
+        }
         const fromAccountId = await resolveHederaAccountId(from);
         if (!fromAccountId) {
           throw new Error(HEDERA_UNACTIVATED_MESSAGE);

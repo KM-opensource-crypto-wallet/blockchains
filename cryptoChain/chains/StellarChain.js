@@ -14,6 +14,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
 import {getAmountAfterFee} from 'dok-wallet-blockchain-networks/helper/availableAmount';
+import {feeAboveShownError} from 'dok-wallet-blockchain-networks/helper/shownFee';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
@@ -111,6 +112,16 @@ const getAccountMinimum = (account, baseReserve) =>
     .minus(account?.num_sponsored || 0)
     .multipliedBy(baseReserve)
     .plus(getNativeBalance(account)?.selling_liabilities || 0);
+
+// The fee of a payment is a bid: the network takes at most this. So the one
+// the user confirmed is signed, never one that is asked again. In stroops.
+const readShownFee = transactionFee => {
+  const fee = new BigNumber(transactionFee).multipliedBy(10000000);
+  if (!fee.isInteger() || !fee.gt(0)) {
+    throw feeAboveShownError();
+  }
+  return fee.toFixed();
+};
 
 // WalletConnect: a transaction that changes who can sign for the account is
 // never signed.
@@ -434,7 +445,7 @@ export const StellarChain = () => {
         return {data: null};
       }
     },
-    send: async ({to, from, amount, privateKey, memo}) => {
+    send: async ({to, from, amount, privateKey, memo, transactionFee}) => {
       const key = pendingPayments.keyOf([from, to, amount, memo]);
       // An earlier attempt at this payment that ended without an answer:
       // it may have landed, may still land, or can no longer land.
@@ -459,7 +470,7 @@ export const StellarChain = () => {
           // looked up first, because it may have landed.
           const receiver = await loadAccountOrNull(stellarProvider, to);
           refuseMissingMemo(receiver, memo);
-          const fee = await stellarProvider.fetchBaseFee();
+          const fee = readShownFee(transactionFee);
           const sourceKeypair = StellarSdk.Keypair.fromSecret(privateKey);
           const sourceAccount = await stellarProvider.loadAccount(from);
           const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {

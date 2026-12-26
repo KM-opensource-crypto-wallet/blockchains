@@ -1,5 +1,20 @@
 import {BlockCypherAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/blockCypher';
 import BigNumber from 'bignumber.js';
+import {collectCoinDetails, isOutputOfCoin} from './coinDetails';
+import {readWalletTransfer} from './walletTransfer';
+
+const toParties = (list, valueField) =>
+  (Array.isArray(list) ? list : []).map(item => ({
+    address: item?.addresses?.[0],
+    value: item?.[valueField],
+  }));
+
+const readTransfer = (item, walletAddresses) =>
+  readWalletTransfer({
+    inputs: toParties(item?.inputs, 'output_value'),
+    outputs: toParties(item?.outputs, 'value'),
+    walletAddresses,
+  });
 
 export const BlockCypher = {
   getBalance: async ({chain, address}) => {
@@ -14,40 +29,12 @@ export const BlockCypher = {
       `/v1/${chain}/main/addrs/${address}/full?limit=20`,
     );
     const txs = Array?.isArray(resp?.data?.txs) ? resp?.data?.txs : [];
-    return txs?.map(item => {
-      const fromAddress = item?.inputs?.[0]?.addresses?.[0];
-      const isSender = fromAddress === address;
-      let totalAmount = new BigNumber(0);
-      const txHash = item?.hash;
-      const vOut = Array.isArray(item?.outputs) ? item?.outputs : [];
-      vOut.forEach(tr => {
-        if (
-          (isSender &&
-            tr?.addresses?.[0]?.toLowerCase() !== address?.toLowerCase()) ||
-          (!isSender &&
-            tr?.addresses?.[0]?.toLowerCase() === address?.toLowerCase())
-        ) {
-          const amount = new BigNumber(tr?.value || 0);
-          totalAmount = totalAmount.plus(amount);
-        }
-      });
-      if (isSender) {
-        const fees = new BigNumber(item?.fees || 0);
-        totalAmount = totalAmount.plus(fees);
-      }
-      return {
-        amount: totalAmount.toString(),
-        hash: txHash,
-        status: !!item?.confirmed,
-        timestamp: new Date(item?.received), //new Date(transaction.raw_data.timestamp),
-        from: fromAddress,
-        to: item?.outputs?.find(tx =>
-          tx?.addresses?.[0]?.toLowerCase() === fromAddress?.toLowerCase()
-            ? tx?.addresses?.[0]?.toLowerCase() !== fromAddress?.toLowerCase()
-            : tx?.addresses?.[0]?.toLowerCase() === address?.toLowerCase(),
-        )?.addresses?.[0],
-      };
-    });
+    return txs.map(item => ({
+      hash: item?.hash,
+      status: !!item?.confirmed,
+      timestamp: new Date(item?.received), //new Date(transaction.raw_data.timestamp),
+      ...readTransfer(item, [address]),
+    }));
   },
 
   getUTXO: async ({chain, address}) => {
@@ -71,63 +58,36 @@ export const BlockCypher = {
         ),
       );
 
-      // const data = Array.isArray(resp?.data) ? resp?.data : [];
-      let finalData = [];
-      let needToFetchTransactionHash = [];
-      resp.forEach((item, index) => {
-        const previousData = transactionData[index];
-        const data = item.data;
-        const txid = data.hash;
-        const value = previousData.value;
-        const vout = data.outputs;
-        const foundVout = vout.filter(
-          subItem =>
-            subItem.value === value &&
-            subItem.addresses?.[0]?.toLowerCase() ===
-              previousData.fromAddress?.toLowerCase(),
-        );
-        foundVout.forEach(subItem => {
-          if (
-            subItem?.script_type === 'pay-to-witness-pubkey-hash' ||
-            subItem?.script_type === 'pay-to-witness-script-hash'
-          ) {
-            finalData.push({
-              txid,
-              value,
-              scriptpubkey: subItem.script,
-              vout: previousData.vout,
-            });
-          } else {
-            needToFetchTransactionHash.push(previousData);
-          }
-        });
+      const finalData = await collectCoinDetails({
+        coins: transactionData,
+        // Asked per coin, from its own output on.
+        findOutput: coin => {
+          const output = resp[
+            transactionData.indexOf(coin)
+          ]?.data?.outputs?.find(item =>
+            isOutputOfCoin(coin, {
+              value: item?.value,
+              address: item?.addresses?.[0],
+            }),
+          );
+          return (
+            output && {
+              scriptpubkey: [
+                'pay-to-witness-pubkey-hash',
+                'pay-to-witness-script-hash',
+              ].includes(output.script_type)
+                ? output.script
+                : undefined,
+            }
+          );
+        },
+        fetchHex: async txid =>
+          (
+            await BlockCypherAPI.get(
+              `/v1/${chain}/main/txs/${txid}?includeHex=true`,
+            )
+          )?.data?.hex,
       });
-      if (needToFetchTransactionHash.length) {
-        const transacionHashResp = await Promise.all(
-          needToFetchTransactionHash.map(item =>
-            BlockCypherAPI.get(
-              `/v1/${chain}/main/txs/${item.txid}?includeHex=true&outstart=${
-                item?.vout || 0
-              }`,
-            ),
-          ),
-        );
-        transacionHashResp.forEach((item, index) => {
-          const previousData = transactionData[index];
-          const data = item.data?.hex;
-          const txid = previousData.txid;
-          const value = previousData.value;
-          const vout = previousData.vout;
-          if (data && typeof data === 'string') {
-            finalData.push({
-              txid,
-              value,
-              txhash: data,
-              vout: vout,
-            });
-          }
-        });
-      }
       if (!finalData?.length) {
         throw new Error('Something went wrong get transactions in blockcypher');
       }
@@ -169,37 +129,12 @@ export const BlockCypher = {
           ? derive_addresses
           : [address]
         : [];
-      const addrSet = new Set(finalAddresses.map(a => a?.toLowerCase()));
-      const fromAddress = item?.inputs?.[0]?.addresses?.[0];
-      const isSender =
-        addrSet.size > 0 && addrSet.has(fromAddress?.toLowerCase());
-      let totalAmount = new BigNumber(0);
-      const vOut = Array.isArray(item?.outputs) ? item?.outputs : [];
-      vOut.forEach(tr => {
-        const trAddr = tr?.addresses?.[0]?.toLowerCase();
-        if (
-          (isSender && trAddr !== fromAddress?.toLowerCase()) ||
-          (!isSender && addrSet.has(trAddr))
-        ) {
-          totalAmount = totalAmount.plus(new BigNumber(tr?.value || 0));
-        }
-      });
-      if (isSender) {
-        totalAmount = totalAmount.plus(new BigNumber(item?.fees || 0));
-      }
       return {
         hash: item?.hash,
         timestamp: new Date(item?.received),
         status: !!item?.confirmed,
-        amount: totalAmount.toString(),
         fee: new BigNumber(item?.fees || 0).toString(),
-        from: fromAddress,
-        to: vOut.find(tr => {
-          const trAddr = tr?.addresses?.[0]?.toLowerCase();
-          return isSender
-            ? trAddr !== fromAddress?.toLowerCase()
-            : addrSet.has(trAddr);
-        })?.addresses?.[0],
+        ...readTransfer(item, finalAddresses),
         blockNumber: item?.block_height > 0 ? item.block_height : null,
         confirmations: item?.confirmations ?? null,
       };

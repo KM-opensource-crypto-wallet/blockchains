@@ -49,6 +49,9 @@ export class ElectrumClient {
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = '';
+    // How many pieces of data have arrived, from any server: tells a server
+    // that is slow with one answer from one that says nothing at all.
+    this.receivedCount = 0;
     // Per-client, not module-global: two clients in one process (mobile's
     // socket, the web server's) must not serve each other stale or poisoned
     // entries, and a long-lived server process must not grow one unbounded.
@@ -165,6 +168,7 @@ export class ElectrumClient {
   }
 
   _onData(chunk) {
+    this.receivedCount += 1;
     this.buffer += chunk.toString();
     let newlineIndex;
     while ((newlineIndex = this.buffer.indexOf('\n')) !== -1) {
@@ -205,10 +209,21 @@ export class ElectrumClient {
   }
 
   _registerRequest(id) {
+    const {socket, receivedCount} = this;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        const error = new Error('Electrum request timeout');
+        // Nothing has come from this server since the request: the connection
+        // is dead or the server hangs, and every next request would wait the
+        // same 20 seconds. Closing it rejects all that wait here, and the next
+        // request goes to the next server. A server that still answers others
+        // is kept.
+        if (this.socket === socket && this.receivedCount === receivedCount) {
+          this._teardown(error);
+          return;
+        }
         this.pending.delete(id);
-        reject(new Error('Electrum request timeout'));
+        reject(error);
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, {resolve, reject, timer});
     });

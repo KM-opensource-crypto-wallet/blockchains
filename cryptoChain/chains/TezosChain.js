@@ -13,6 +13,7 @@ import {
   broadcastStep,
   isMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {refuseFeeAboveShown} from 'dok-wallet-blockchain-networks/helper/shownFee';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
@@ -45,25 +46,18 @@ const getRevealFeeMutez = async (toolkit, signer) => {
 // the same way (getEstimateFee).
 const TEZOS_FEE_MARGIN = 0.1;
 const TEZOS_MIN_FEE_MARGIN_MUTEZ = 100;
-const refuseFeeAboveShown = (estimate, transactionFee, revealFee) => {
+const refuseTezosFeeAboveShown = (estimate, transactionFee, revealFee) => {
   const shown = new BigNumber(transactionFee).shiftedBy(6);
-  const cost = new BigNumber(estimate?.suggestedFeeMutez)
-    .plus(estimate?.burnFeeMutez ?? 0)
-    .plus(revealFee);
-  const limit = shown.plus(
-    BigNumber.max(
+  refuseFeeAboveShown({
+    fee: new BigNumber(estimate?.suggestedFeeMutez)
+      .plus(estimate?.burnFeeMutez ?? 0)
+      .plus(revealFee),
+    shown,
+    margin: BigNumber.max(
       shown.multipliedBy(TEZOS_FEE_MARGIN),
       TEZOS_MIN_FEE_MARGIN_MUTEZ,
     ),
-  );
-  if (!shown.gt(0) || !cost.isFinite() || cost.gt(limit)) {
-    throw Object.assign(
-      new Error(
-        'The network fee is now higher than the fee you confirmed. Check the new fee and try again.',
-      ),
-      {userTitle: 'Network fee changed'},
-    );
-  }
+  });
 };
 
 // The injection is the broadcast. A node that answers with an error turned
@@ -216,7 +210,7 @@ export const TezosChain = () => {
           to,
           amount,
         });
-        refuseFeeAboveShown(
+        refuseTezosFeeAboveShown(
           estimate,
           transactionFee,
           await getRevealFeeMutez(tezosProvider(), signer),
