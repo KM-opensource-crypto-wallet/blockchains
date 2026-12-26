@@ -172,6 +172,57 @@ describe('TezosChain.send', () => {
     expect(walletTransfer).not.toHaveBeenCalled();
   });
 
+  describe('estimateWalletConnectFee', () => {
+    const ACCOUNT = 'tz1VSUr8wwNhLAzempoch5d6hLRiTh8Cjcjb';
+    const operation1 = {kind: 'transaction', destination: TO, amount: '2'};
+    const feeOf = operations =>
+      TezosChain().estimateWalletConnectFee({
+        signTypeData: {account: ACCOUNT, operations},
+        account: ACCOUNT,
+      });
+    let setProvider;
+    beforeEach(() => {
+      setProvider = jest
+        .spyOn(TezosToolkit.prototype, 'setProvider')
+        .mockImplementation(() => {});
+    });
+
+    it('gives the fee with the storage it burns, for the account that asks', async () => {
+      estimateNow({fee: 400, burn: 64250});
+      await expect(feeOf([operation1])).resolves.toEqual({feeUnits: '64650'});
+      expect(estimateTransfer.mock.calls[0][0]).toMatchObject({to: TO});
+      expect(getManagerKey).toHaveBeenCalledWith(ACCOUNT);
+      const [{signer}] = setProvider.mock.calls.at(-1);
+      await expect(signer.publicKeyHash()).resolves.toBe(ACCOUNT);
+      await expect(signer.sign('03')).rejects.toThrow('only estimates');
+    });
+
+    it('adds up the operations of one request', async () => {
+      const batch = jest.fn(async operations =>
+        operations.map(() => ({suggestedFeeMutez: 300, burnFeeMutez: 50})),
+      );
+      jest
+        .spyOn(TezosToolkit.prototype, 'estimate', 'get')
+        .mockReturnValue({batch});
+      await expect(feeOf([operation1, operation1])).resolves.toEqual({
+        feeUnits: '700',
+      });
+      expect(batch.mock.calls[0][0]).toHaveLength(2);
+    });
+
+    it('gives none for an account that never paid, or what the wallet refuses', async () => {
+      estimateNow({fee: 400});
+      getManagerKey.mockResolvedValue(null);
+      await expect(feeOf([operation1])).resolves.toBeNull();
+      getManagerKey.mockResolvedValue('edpkKey');
+      await expect(feeOf([])).resolves.toBeNull();
+      await expect(
+        feeOf([operation1, {kind: 'delegation', delegate: TO}]),
+      ).resolves.toBeNull();
+      expect(estimateTransfer).not.toHaveBeenCalled();
+    });
+  });
+
   // Taquito adds a reveal (334 mutez for tz1) in front of the first send of
   // an account whose key is not on chain; estimate.transfer leaves it out.
   describe('an account whose key is not on chain yet', () => {

@@ -198,6 +198,54 @@ describe('buildEvmWalletConnectTx', () => {
   });
 });
 
+describe('call data given as "input"', () => {
+  const approve = erc20.encodeFunctionData('approve', [SPENDER, 5n]);
+  const other = erc20.encodeFunctionData('transfer', [SPENDER, 5n]);
+  const dataOf = params =>
+    buildEvmWalletConnectTx(baseParams(params), {chainId: CHAIN}).data;
+
+  it('is read like "data"', () => {
+    expect(dataOf({input: approve})).toBe(approve);
+    expect(
+      dataOf({data: approve, input: approve.toUpperCase().replace('0X', '0x')}),
+    ).toBe(approve);
+    for (const empty of [undefined, null, '']) {
+      expect(dataOf({data: empty, input: approve})).toBe(approve);
+      expect(dataOf({data: approve, input: empty})).toBe(approve);
+      expect(dataOf({data: empty, input: empty})).toBe('0x');
+    }
+  });
+
+  it('is refused when it says something else than "data"', () => {
+    for (const params of [
+      {data: approve, input: other},
+      {data: '0x', input: other},
+      {data: approve, input: '0x'},
+    ]) {
+      expect(() => dataOf(params)).toThrow(EvmWalletConnectTxError);
+      const review = reviewEvmWalletConnectTx(baseParams(params), {
+        chainId: CHAIN,
+      });
+      expect(review.tx).toBeNull();
+      expect(review.risk.reasons.join(' ')).toMatch(/different/);
+    }
+  });
+
+  it('is read in every call of a batch', () => {
+    const batch = buildWalletSendCallsBatch(
+      {
+        from: FROM,
+        chainId: '0x89',
+        version: '2.0.0',
+        atomicRequired: true,
+        calls: [{to: TO, input: approve}],
+      },
+      {chainId: CHAIN},
+    );
+    expect(batch.calls[0].data).toBe(approve);
+  });
+});
+
 describe('getEvmWalletConnectTxDigest', () => {
   it('is stable across key order and quantity spelling', () => {
     const a = buildEvmWalletConnectTx(

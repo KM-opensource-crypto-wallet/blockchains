@@ -283,6 +283,26 @@ const getNormalizedExtMessageHash = (walletAddress, transferBody) => {
     .toString('hex');
 };
 
+// The messages of a ton_sendMessage request, as the wallet sends them.
+const buildSiteMessages = (request, bounces = []) =>
+  request.messages.map((msg, index) =>
+    internal({
+      to: msg.address,
+      value: BigInt(msg.amount),
+      body: msg.payload ? Cell.fromBase64(msg.payload) : undefined,
+      init: msg.stateInit
+        ? loadStateInit(Cell.fromBase64(msg.stateInit).beginParse())
+        : undefined,
+      bounce: bounces[index] ?? false,
+    }),
+  );
+
+// The network's figure in nanotons for a payment, with a little room.
+const sumTonFees = fees => {
+  const {fwd_fee, in_fwd_fee, gas_fee, storage_fee} = fees.source_fees;
+  return fwd_fee + in_fwd_fee + gas_fee + storage_fee + 15000;
+};
+
 // TON Connect sendTransaction `valid_until` is a unix timestamp in seconds
 // ("reject if older"). It becomes the wallet contract's 32-bit valid_until,
 // so a value that cannot fit that field is treated as milliseconds, which
@@ -374,6 +394,37 @@ export const TonChain = () => {
       const ton_getStateInit = stateInitCell.toBoc().toString('base64');
       return {ton_getPublicKey, ton_getStateInit};
     },
+    // The network fee of a ton_sendMessage request in nanotons, as {feeUnits}.
+    // Null for a request without messages and for a wallet that never paid:
+    // its first payment sets its contract up, which can be estimated only with
+    // its key. No keys here.
+    estimateWalletConnectFee: async ({signTypeData, account}) => {
+      const request = Array.isArray(signTypeData)
+        ? signTypeData[0]
+        : signTypeData;
+      const address = Address.parse(account);
+      if (
+        !request?.messages?.length ||
+        !(await tonClient().isContractDeployed(address))
+      ) {
+        return null;
+      }
+      const {stack} = await tonClient().runMethod(address, 'seqno');
+      const transfer = WalletContractV4.create({
+        publicKey: ESTIMATE_SECRET_KEY.subarray(32),
+        workchain: 0,
+      }).createTransfer({
+        sendMode: SendMode.PAY_GAS_SEPARATELY,
+        secretKey: ESTIMATE_SECRET_KEY,
+        seqno: stack.readNumber(),
+        messages: buildSiteMessages(request),
+      });
+      const fees = await tonClient().estimateExternalMessageFee(address, {
+        body: transfer,
+        ignoreSignature: true,
+      });
+      return {feeUnits: String(sumTonFees(fees))};
+    },
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         // ton_sendMessage params follow TON Connect sendTransaction and
@@ -423,19 +474,7 @@ export const TonChain = () => {
         );
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
-        const messages = request.messages.map((msg, index) => {
-          const body = msg.payload ? Cell.fromBase64(msg.payload) : undefined;
-          const init = msg.stateInit
-            ? loadStateInit(Cell.fromBase64(msg.stateInit).beginParse())
-            : undefined;
-          return internal({
-            to: msg.address,
-            value: BigInt(msg.amount),
-            body,
-            init,
-            bounce: bounces[index],
-          });
-        });
+        const messages = buildSiteMessages(request, bounces);
         const transfer = walletContract.createTransfer({
           sendMode: SendMode.PAY_GAS_SEPARATELY,
           secretKey: keyPair.secretKey,
@@ -587,13 +626,7 @@ export const TonChain = () => {
           wallet.address,
           {body: transfer, ignoreSignature: true},
         );
-        const sourceFees = fees?.source_fees;
-        const total =
-          sourceFees.fwd_fee +
-          sourceFees.in_fwd_fee +
-          sourceFees.gas_fee +
-          sourceFees.storage_fee +
-          15000;
+        const total = sumTonFees(fees);
         return {
           fee: parseBalance(total?.toString(), 9),
           transactionFee: parseBalance(total?.toString(), 9),
@@ -656,14 +689,7 @@ export const TonChain = () => {
           wallet.address,
           {body: transfer, ignoreSignature: true},
         );
-        const sourceFees = fees?.source_fees;
-        const total =
-          sourceFees.fwd_fee +
-          sourceFees.in_fwd_fee +
-          sourceFees.gas_fee +
-          sourceFees.storage_fee +
-          200000000 +
-          15000;
+        const total = sumTonFees(fees) + 200000000;
         return {
           fee: parseBalance(total?.toString(), 9),
           transactionFee: parseBalance(total?.toString(), 9),

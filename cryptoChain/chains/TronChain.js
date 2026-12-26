@@ -888,6 +888,7 @@ export const TronChain = () => {
           stakedBandwidth:
             (resources?.NetLimit || 0) - (resources?.NetUsed || 0),
           bandwidthPriceSun: params.transactionFee,
+          memoFeeSun: transaction.raw_data.data ? params.memoFee : 0,
           balanceSun: account?.balance || 0,
         };
         if (isCall) {

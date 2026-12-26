@@ -8,9 +8,9 @@
  */
 import bs58 from 'bs58';
 import {getBytes, sha256} from 'ethers';
+import {isUnlimitedAmount} from 'dok-wallet-blockchain-networks/helper/unlimitedAmount';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
-const UNLIMITED = 2n ** 128n;
 const TAKEOVER_TYPES = ['AccountPermissionUpdateContract'];
 // The most a contract call may burn in fees. The wallet's own token sends use
 // up to 1,000 TRX; a higher limit is unusual.
@@ -368,10 +368,10 @@ export const reviewTronTransaction = (tx, walletAddress) => {
           {label: 'Spender', value: spender},
           {
             label: 'Amount',
-            value: amount >= UNLIMITED ? 'Unlimited' : amount.toString(),
+            value: isUnlimitedAmount(amount) ? 'Unlimited' : amount.toString(),
           },
         );
-        if (amount >= UNLIMITED) {
+        if (isUnlimitedAmount(amount)) {
           raise(
             'danger',
             `Gives ${spender} unlimited access to this token. It can move your entire balance at any time.`,

@@ -23,6 +23,7 @@ import {
   readTronCallData,
   toTronAddress,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {isUnlimitedAmount} from 'dok-wallet-blockchain-networks/helper/unlimitedAmount';
 
 export const UINT256_MAX = 2n ** 256n - 1n;
 export const UINT160_MAX = 2n ** 160n - 1n;
@@ -344,13 +345,9 @@ export const parseApprovalAmount = (text, decimals, max) => {
   return amount;
 };
 
-// The same line as the review screens: from 2^128 an allowance reads as
-// unlimited.
-const UNLIMITED_FROM = 2n ** 128n;
-
 /** The site's amount as the edit screen shows it: "Unlimited" or "2.5 USDT". */
 export const describeApprovalAmount = (amount, {decimals, symbol}) =>
-  amount >= UNLIMITED_FROM
+  isUnlimitedAmount(amount)
     ? 'Unlimited'
     : `${formatApprovalAmount(amount, decimals)}${symbol ? ` ${symbol}` : ''}`;
 

@@ -1695,6 +1695,23 @@ describe('isNftContract', () => {
       );
     });
 
+    it('adds what the chain takes for a memo, outside the fee limit', async () => {
+      const {chain} = useChain({balance: 20000000});
+      const withMemo = {
+        ...approve,
+        raw_data: {...approve.raw_data, data: '68656c6c6f'},
+      };
+      const plain = await chain.estimateWalletConnectFee({
+        transaction: approve,
+      });
+      const fee = await chain.estimateWalletConnectFee({transaction: withMemo});
+      expect(plain.memoSun).toBe(0);
+      expect(fee.memoSun).toBe(1000000);
+      expect(fee.feeSun).toBe(plain.feeSun + 1000000);
+      expect(fee.totalSun).toBe(plain.totalSun + 1000000);
+      expect(fee.problem).toBeNull();
+    });
+
     it('lets the contract creator pay its share from its energy', async () => {
       const {chain} = useChain({balance: 20000000, creatorEnergy: 1000000});
       const fee = await chain.estimateWalletConnectFee({transaction: approve});

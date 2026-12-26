@@ -387,6 +387,20 @@ const reviewReserve = (result, raise, claimantCount, entryReserves) => {
   );
 };
 
+// A transaction without an end time can be sent whenever the site likes.
+const describeEnd = transaction => {
+  const {maxTime} =
+    (transaction?.innerTransaction ?? transaction)?.timeBounds ?? {};
+  const seconds = Number(maxTime ?? 0);
+  if (!seconds) {
+    return 'No end time';
+  }
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime())
+    ? 'No end time'
+    : `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+};
+
 export const reviewStellarTransaction = (
   xdr,
   walletAddress,
@@ -436,6 +450,11 @@ export const reviewStellarTransaction = (
       )}. That is higher than usual.`,
     );
   }
+  result.rows.push({
+    label: 'Valid until',
+    value: describeEnd(transaction),
+    isDetail: true,
+  });
   const memo = memoOf(transaction);
   if (memo) {
     result.rows.push({label: 'Memo', value: memo});

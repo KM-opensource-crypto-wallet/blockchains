@@ -104,6 +104,17 @@ describe('Polkadot WalletConnect payload', () => {
       registry,
       genesisHash: registry.createType('Hash', GENESIS),
       disconnect: async () => {},
+      tx: call => ({
+        // The node prices this call, for this account.
+        paymentInfo: async address => ({
+          partialFee: registry.createType(
+            'Balance',
+            call.toHex() === METHOD && address === signer.address
+              ? 159154905
+              : 1,
+          ),
+        }),
+      }),
     });
   });
   afterAll(() => console.error.mockRestore());
@@ -183,6 +194,48 @@ describe('Polkadot WalletConnect payload', () => {
       signatureVerify(signedBytes({tip: tip ?? 0}), signature, signer.address)
         .isValid,
     ).toBe(true);
+  });
+
+  it.each([
+    ['one that never ends', '0x00', 'No end: the site can send it at any time'],
+    // Period 64, phase 5.
+    ['one with an end', '0x5500', '64 blocks after it was made'],
+  ])('shows how long the payload can be sent: %s', async (_, era, shown) => {
+    const review = await reviewOf({era, nonce: '0x0000002a'});
+    expect(review.rows).toContainEqual({
+      label: 'Nonce',
+      value: '42',
+      isDetail: true,
+    });
+    expect(review.rows).toContainEqual({
+      label: 'Valid until',
+      value: shown,
+      isDetail: true,
+    });
+  });
+
+  describe('estimateWalletConnectFee', () => {
+    const feeOf = overrides =>
+      PolkadotChain().estimateWalletConnectFee({
+        signTypeData: {transactionPayload: payloadOf(overrides)},
+        account: signer.address,
+      });
+
+    it("gives the network's fee and the tip", async () => {
+      await expect(feeOf({})).resolves.toEqual({feeUnits: '159154905'});
+      await expect(feeOf({tip: '10000000000'})).resolves.toEqual({
+        feeUnits: '10159154905',
+      });
+    });
+
+    it('gives none for a payload it does not sign, or a fee in another token', async () => {
+      await expect(feeOf({method: '0xffff00'})).resolves.toBeNull();
+      await expect(feeOf({tip: '99.5'})).resolves.toBeNull();
+      await expect(
+        feeOf({genesisHash: `0x${'ab'.repeat(32)}`}),
+      ).resolves.toBeNull();
+      await expect(feeOf({assetId: '0x01'})).resolves.toBeNull();
+    });
   });
 
   it("signs with the chain's extensions, whatever list the site sends", async () => {

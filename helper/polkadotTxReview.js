@@ -124,6 +124,18 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
         );
       }
     }
+    if (decoded?.nonce !== undefined) {
+      result.rows.push(
+        {label: 'Nonce', value: String(decoded.nonce), isDetail: true},
+        {
+          label: 'Valid until',
+          value: decoded.validBlocks
+            ? `${decoded.validBlocks} blocks after it was made`
+            : 'No end: the site can send it at any time',
+          isDetail: true,
+        },
+      );
+    }
     if (decoded?.otherNetwork) {
       result.rows.push({label: 'Call data', value: clip(payload.method)});
       raise(

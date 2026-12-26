@@ -161,6 +161,8 @@ export const AptosChain = () => {
     });
     return response;
   };
+  // {transaction, testRun}: what the wallet signs for a site's payload, and
+  // the node's test run of it (null without one).
   const buildTransactionFromPayload = async ({account, payload}) => {
     const build = options =>
       aptosProvider().transaction.build.simple({
@@ -179,14 +181,18 @@ export const AptosChain = () => {
     );
     // Without a good test run the library's limit stays.
     if (!testRun?.success) {
-      return transaction;
+      return {transaction, testRun};
     }
     const {gas_unit_price, max_gas_amount} = transaction.rawTransaction;
     // Twice what the test run used, but never more than the library's limit.
     const maxGasAmount = Number(testRun.gas_used) * 2;
-    return maxGasAmount > 0 && maxGasAmount < Number(max_gas_amount)
-      ? build({maxGasAmount, gasUnitPrice: Number(gas_unit_price)})
-      : transaction;
+    return {
+      transaction:
+        maxGasAmount > 0 && maxGasAmount < Number(max_gas_amount)
+          ? await build({maxGasAmount, gasUnitPrice: Number(gas_unit_price)})
+          : transaction,
+      testRun,
+    };
   };
   const calculateFee = async ({transaction, privateKey}) => {
     const userTransactionResponse = await simulateTransaction(
@@ -288,6 +294,25 @@ export const AptosChain = () => {
         throw e;
       }
     },
+    // The fee of a site's transaction in octas, as {feeUnits}: what its test
+    // run used (the signer makes a new one). Null for a payload the wallet
+    // refuses to sign and without a good test run.
+    // No keys: the node skips the check of the sender's key.
+    estimateWalletConnectFee: async ({method, signTypeData, account}) => {
+      const payload = getAptosTxPayload(method, signTypeData);
+      if (getAptosRefusalReason(payload)) {
+        return null;
+      }
+      const {transaction, testRun} = await buildTransactionFromPayload({
+        account: {accountAddress: account},
+        payload,
+      });
+      if (!testRun?.success) {
+        return null;
+      }
+      const price = BigInt(transaction.rawTransaction.gas_unit_price);
+      return {feeUnits: (BigInt(testRun.gas_used) * price).toString()};
+    },
     signRawTransaction: async ({payload, privateKey}) => {
       try {
         const txPayload = getAptosTxPayload(
@@ -296,7 +321,7 @@ export const AptosChain = () => {
         );
         assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
-        const transaction = await buildTransactionFromPayload({
+        const {transaction} = await buildTransactionFromPayload({
           account,
           payload: txPayload,
         });
@@ -324,7 +349,7 @@ export const AptosChain = () => {
         );
         assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
-        const transaction = await buildTransactionFromPayload({
+        const {transaction} = await buildTransactionFromPayload({
           account,
           payload: txPayload,
         });

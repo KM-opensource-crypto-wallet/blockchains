@@ -36,8 +36,29 @@ describe('fetchEvmWalletConnectFeeEstimate', () => {
     await expect(
       fetchEvmWalletConnectFeeEstimate({chain_name: 'ethereum', tx: TX}),
     ).resolves.toEqual(ESTIMATE);
-    expect(EVMChain).toHaveBeenCalledWith('ethereum');
+    expect(EVMChain).toHaveBeenCalledWith('ethereum', undefined, undefined);
     expect(mockEstimate).toHaveBeenCalledWith({tx: TX});
+  });
+
+  it("asks the wallet's own node when it has one", async () => {
+    mockEstimate.mockResolvedValue(ESTIMATE);
+    const request = {
+      chain_name: 'ethereum',
+      tx: TX,
+      customRpcUrl: 'https://my-node.test',
+    };
+    for (const ask of [
+      fetchEvmWalletConnectFeeEstimate,
+      fetchEvmWalletConnectFeeDefaults,
+    ]) {
+      EVMChain.mockClear();
+      await ask(request);
+      expect(EVMChain).toHaveBeenCalledWith(
+        'ethereum',
+        undefined,
+        'https://my-node.test',
+      );
+    }
   });
 
   it('asks nothing when the wallet sets the fee, or the chain is not known', async () => {

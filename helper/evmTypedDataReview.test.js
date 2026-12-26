@@ -717,8 +717,104 @@ describe('reviewEvmTypedData', () => {
     );
     expect(review.level).toBe('danger');
     expect(review.kind).toBe('order');
-    expect(row(review, 'You give')).toBe('1 item(s)');
-    expect(row(review, 'Paid to you')).toBe('1 (native coin, smallest unit)');
+    expect(row(review, 'You give')).toBe(`NFT ${TOKEN} #7`);
+    expect(row(review, 'Paid to you')).toBe(
+      "0.000000000000000001 of the network's coin",
+    );
+    expect(row(review, 'Paid to others')).toBe(
+      `0.000000000000000009 of the network's coin to ${SPENDER}`,
+    );
+  });
+
+  describe('a Seaport bulk listing', () => {
+    const COIN = '0x0000000000000000000000000000000000000000';
+    const orderOf = (number, recipient = OWNER) => ({
+      offerer: OWNER,
+      offer: [
+        {
+          itemType: 2,
+          token: TOKEN,
+          identifierOrCriteria: String(number),
+          startAmount: '1',
+          endAmount: '1',
+        },
+      ],
+      consideration: [
+        {
+          itemType: 0,
+          token: COIN,
+          identifierOrCriteria: '0',
+          startAmount: '1000000000000000000',
+          endAmount: '1000000000000000000',
+          recipient,
+        },
+      ],
+      endTime: '1893456000',
+    });
+    const EMPTY = {offerer: COIN, offer: [], consideration: [], endTime: '0'};
+    const ITEM = [
+      {name: 'itemType', type: 'uint8'},
+      {name: 'token', type: 'address'},
+      {name: 'identifierOrCriteria', type: 'uint256'},
+      {name: 'startAmount', type: 'uint256'},
+      {name: 'endAmount', type: 'uint256'},
+    ];
+    const bulk = (tree, type = 'OrderComponents[2][2]') =>
+      reviewEvmTypedData(
+        {
+          domain: {name: 'Seaport', chainId: 1},
+          primaryType: 'BulkOrder',
+          types: {
+            BulkOrder: [{name: 'tree', type}],
+            OrderComponents: [
+              {name: 'offerer', type: 'address'},
+              {name: 'offer', type: 'OfferItem[]'},
+              {name: 'consideration', type: 'ConsiderationItem[]'},
+              {name: 'endTime', type: 'uint256'},
+            ],
+            OfferItem: ITEM,
+            ConsiderationItem: [...ITEM, {name: 'recipient', type: 'address'}],
+          },
+          message: {tree},
+        },
+        {chainId: 'eip155:1'},
+      );
+
+    it('shows every order of the tree, without its empty places', () => {
+      const review = bulk([
+        [orderOf(7), orderOf(8, SPENDER)],
+        [EMPTY, EMPTY],
+      ]);
+      expect(review.level).toBe('danger');
+      expect(review.kind).toBe('order');
+      expect(row(review, 'Order 1: You give')).toBe(`NFT ${TOKEN} #7`);
+      expect(row(review, 'Order 1: Paid to you')).toBe(
+        "1 of the network's coin",
+      );
+      expect(row(review, 'Order 2: You give')).toBe(`NFT ${TOKEN} #8`);
+      expect(row(review, 'Order 2: Paid to you')).toBe('Nothing');
+      expect(row(review, 'Order 2: Paid to others')).toBe(
+        `1 of the network's coin to ${SPENDER}`,
+      );
+      expect(row(review, 'Order 3: You give')).toBeUndefined();
+      expect(review.reasons).toHaveLength(2);
+      expect(review.reasons[1]).toMatch(/Nothing is paid to this wallet/);
+    });
+
+    it('says how many orders are left out', () => {
+      const review = bulk(
+        Array.from({length: 13}, (_, number) => orderOf(number)),
+        'OrderComponents[]',
+      );
+      expect(row(review, 'Order 10: You give')).toBe(`NFT ${TOKEN} #9`);
+      expect(row(review, 'More orders')).toBe('3 more, see the raw data');
+    });
+
+    it('shows the plain fields when the tree holds something else', () => {
+      const review = bulk([[orderOf(7)]], 'OfferItem[1][1]');
+      expect(row(review, 'Type')).toBe('BulkOrder');
+      expect(review.level).toBe('danger');
+    });
   });
 
   it('shows both amounts and the order period when a Seaport price changes over time', () => {
@@ -747,11 +843,211 @@ describe('reviewEvmTypedData', () => {
       {chainId: 'eip155:1'},
     );
     expect(row(review, 'Paid to you')).toBe(
-      '1000 → 1 (native coin, smallest unit)',
+      "0.000000000000001 of the network's coin → 0.000000000000000001 of the network's coin",
     );
     expect(row(review, 'Order period')).toBe(
       '2027-01-01 00:00 UTC to 2027-01-02 00:00 UTC',
     );
+  });
+
+  describe('marketplace orders', () => {
+    const ZERO = `0x${'0'.repeat(40)}`;
+    const rows = (review, label) =>
+      review.rows.filter(r => r.label === label).map(r => r.value);
+    const item = (itemType, fields) => ({
+      itemType,
+      token: TOKEN,
+      identifierOrCriteria: '0',
+      startAmount: '1',
+      endAmount: '1',
+      ...fields,
+    });
+    const seaport = (message, walletAddress = OWNER) =>
+      reviewEvmTypedData(
+        typed(
+          'OrderComponents',
+          {
+            offerer: OWNER,
+            startTime: DEADLINE - 86400,
+            endTime: DEADLINE,
+            ...message,
+          },
+          {name: 'Seaport'},
+        ),
+        {chainId: 'eip155:1', walletAddress},
+      );
+
+    it('lists every item the wallet gives', () => {
+      const review = seaport({
+        offer: [
+          item(2, {identifierOrCriteria: '7'}),
+          item(3, {
+            identifierOrCriteria: '9',
+            startAmount: '4',
+            endAmount: '4',
+          }),
+          item(1, {startAmount: '5000000', endAmount: '5000000'}),
+          item(4),
+          item(5, {
+            identifierOrCriteria: '12345',
+            startAmount: '2',
+            endAmount: '2',
+          }),
+        ],
+        consideration: [item(0, {token: ZERO, recipient: OWNER})],
+      });
+      expect(rows(review, 'You give')).toEqual([
+        `NFT ${TOKEN} #7`,
+        `4 × NFT ${TOKEN} #9`,
+        `5000000 of ${TOKEN}`,
+        `Any NFT of ${TOKEN}`,
+        `2 × One of a list of NFTs of ${TOKEN}`,
+      ]);
+      // The screen turns this into the token's name and decimals.
+      expect(review.rows.find(r => r.asset)?.asset).toEqual({
+        contract: TOKEN,
+        amount: '5000000',
+      });
+      expect(row(review, 'Valid until')).toBe('2027-01-01 00:00 UTC');
+    });
+
+    it('says when nothing is paid for what the wallet gives', () => {
+      const review = seaport({
+        offer: [item(2)],
+        consideration: [item(0, {token: ZERO, recipient: SPENDER})],
+      });
+      expect(row(review, 'Paid to you')).toBe('Nothing');
+      expect(review.reasons).toContain(
+        'Nothing is paid to this wallet for what it gives.',
+      );
+    });
+
+    it('goes by the signing wallet, not by the offerer the site names', () => {
+      const review = seaport({
+        offerer: SPENDER,
+        offer: [item(2)],
+        consideration: [item(0, {token: ZERO, recipient: SPENDER})],
+      });
+      expect(row(review, 'Order of')).toBe(SPENDER);
+      expect(row(review, 'Paid to you')).toBe('Nothing');
+    });
+
+    it('says how many items it leaves out', () => {
+      const review = seaport({
+        offer: Array(60)
+          .fill()
+          .map((_, i) => item(2, {identifierOrCriteria: String(i)})),
+        consideration: [],
+      });
+      const shown = rows(review, 'You give').length;
+      expect(shown).toBeLessThan(60);
+      expect(row(review, 'More fields')).toBe(
+        `${60 - shown} more, see the raw data`,
+      );
+    });
+
+    const blur = (message, walletAddress = OWNER) =>
+      reviewEvmTypedData(
+        typed(
+          'Order',
+          {
+            trader: OWNER,
+            side: 1,
+            collection: TOKEN,
+            tokenId: '7',
+            amount: '1',
+            paymentToken: ZERO,
+            price: '1500000000000000000',
+            expirationTime: DEADLINE,
+            fees: [],
+            salt: '99',
+            extraParams: '0x01',
+            ...message,
+          },
+          {name: 'Blur Exchange'},
+        ),
+        {chainId: 'eip155:1', walletAddress},
+      );
+
+    it('shows price, item and every other field of a Blur order', () => {
+      const review = blur({});
+      expect(review.level).toBe('danger');
+      expect(row(review, 'Order')).toBe('Sell');
+      expect(row(review, 'Item')).toBe(`NFT ${TOKEN} #7`);
+      expect(row(review, 'Price')).toBe("1.5 of the network's coin");
+      expect(row(review, 'Valid until')).toBe('2027-01-01 00:00 UTC');
+      expect(review.rows.map(({value}) => value)).toEqual(
+        expect.arrayContaining(['99', '0x01']),
+      );
+      expect(review.reasons.join(' ')).not.toMatch(/goes to somebody else/);
+    });
+
+    it('says who gets a large part of the price', () => {
+      const review = blur({fees: [{rate: 9500, recipient: SPENDER}]});
+      expect(row(review, 'Fee')).toBe(`95 % to ${SPENDER}`);
+      expect(review.reasons.join(' ')).toMatch(
+        /95 % of the price goes to somebody else/,
+      );
+      // A usual market fee needs no line of its own.
+      expect(
+        blur({fees: [{rate: 50, recipient: SPENDER}]}).reasons.join(' '),
+      ).not.toMatch(/somebody else/);
+      expect(
+        blur({fees: [{rate: 'all', recipient: SPENDER}]}).reasons.join(' '),
+      ).toMatch(/somebody else/);
+    });
+
+    it('says when the order names only a code for its items', () => {
+      const review = reviewEvmTypedData(
+        typed(
+          'Order',
+          {
+            trader: OWNER,
+            collection: TOKEN,
+            listingsRoot: `0x${'ab'.repeat(32)}`,
+            numberOfListings: '3',
+            expirationTime: DEADLINE,
+          },
+          {name: 'Blur Exchange'},
+        ),
+        {chainId: 'eip155:1', walletAddress: OWNER},
+      );
+      expect(row(review, 'Price')).toBe('Not in this request');
+      expect(review.rows.map(({value}) => value)).toContain(
+        `0x${'ab'.repeat(32)}`,
+      );
+      expect(review.reasons.join(' ')).toMatch(/only a code/);
+    });
+  });
+
+  it('reads the permit of an NFT collection as an NFT, not an amount', () => {
+    const review = reviewEvmTypedData(
+      typed(
+        'Permit',
+        {spender: SPENDER, tokenId: '4242', nonce: '0', deadline: DEADLINE},
+        {verifyingContract: TOKEN},
+      ),
+      {chainId: 'eip155:1', walletAddress: OWNER},
+    );
+    expect(review.level).toBe('danger');
+    expect(row(review, 'NFT number')).toBe('4242');
+    expect(row(review, 'NFT collection')).toContain(TOKEN);
+    expect(row(review, 'Amount')).toBeUndefined();
+    expect(review.reasons.join(' ')).toMatch(/take NFT number 4242/);
+  });
+
+  it('shows every field of a permit that names neither amount nor NFT', () => {
+    const review = reviewEvmTypedData(
+      typed(
+        'Permit',
+        {spender: SPENDER, everything: 'yes', deadline: DEADLINE},
+        {verifyingContract: TOKEN},
+      ),
+      {chainId: 'eip155:1', walletAddress: OWNER},
+    );
+    expect(review.level).toBe('danger');
+    expect(row(review, 'Amount')).toMatch(/could not be read/);
+    expect(row(review, 'everything')).toBe('yes');
   });
 
   it('blocks input it cannot read, without throwing', () => {

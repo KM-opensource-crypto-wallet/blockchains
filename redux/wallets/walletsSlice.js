@@ -58,6 +58,7 @@ import {
   getMasterClientId,
   isLastPublicWallet,
   isWalletHiddenAndLocked,
+  findWalletConnectOwner,
   selectAllCoinSymbol,
   selectAllWallets,
   selectCoinsForCurrentWallet,
@@ -155,6 +156,7 @@ import {
   loadStaking,
   loadStakingBalance,
 } from 'dok-wallet-blockchain-networks/service/coinStaking';
+import {selectWalletConnectCustomRpcUrl} from 'dok-wallet-blockchain-networks/helper/walletConnectSessionOwner';
 import {checkWalletConnectApprovalToken} from 'dok-wallet-blockchain-networks/service/walletConnectApprovalToken';
 import {
   EVM_MESSAGE_SIGN_METHODS,
@@ -362,6 +364,10 @@ const getWalletByClientId = (state, clientId) =>
 
 const getCurrentWallet = state =>
   getWalletByClientId(state, state.currentWalletClientId);
+
+// The wallet a site was approved with; null when it is gone by now.
+const findApprovingWallet = (state, clientId) =>
+  clientId ? findWalletByClientId(state, clientId) : getCurrentWallet(state);
 
 // The wallet an answer belongs to: the one it was asked for, also when another
 // one is open by now. Null when it is gone, or hidden since: the answer still
@@ -1833,6 +1839,10 @@ export const walletConnect = createAsyncThunk(
             editable,
             chainName: chain_name,
             coins: selectWalletConnectSignerCoins(pending?.sessionId)(state),
+            customRpcUrl: selectWalletConnectCustomRpcUrl(
+              pending?.sessionId,
+              chain_name,
+            )(state),
           });
           if (!token?.fungible) {
             refusedReason = 'token';
@@ -1961,23 +1971,27 @@ export const walletConnect = createAsyncThunk(
 
     try {
       const currentState = thunkAPI.getState();
-      const currentWallet = selectCurrentWallet(currentState);
+      // The wallet the session belongs to, whichever one is open on screen:
+      // its coin, its own node, its batch and its refreshed balance.
+      const pendingData = currentState?.walletConnect?.transactionRequestData;
+      const signerWallet =
+        (pendingData?.id === id && pendingData.topic === topic
+          ? findWalletConnectOwner(currentState, pendingData.sessionId)
+          : null) || selectCurrentWallet(currentState);
       // The session chain decides the coin. Never fall back to whatever coin
       // is selected on screen: that would sign for the wrong chain.
-      const currentCoin = chain_name
-        ? resolveWalletConnectCoin({
-            walletCoins: currentWallet?.coins,
-            chain_name,
-            walletAddress,
-          })
-        : selectCurrentCoin(currentState);
-      if (!currentCoin) {
+      const signerCoin = resolveWalletConnectCoin({
+        walletCoins: signerWallet?.coins,
+        chain_name,
+        walletAddress,
+      });
+      if (!signerCoin) {
         throw new Error(`No ${chain_name} coin in this wallet`);
       }
       const nativeCoin = await getNativeCoin(
         currentState,
-        currentCoin,
-        currentWallet,
+        signerCoin,
+        signerWallet,
       );
       if (!nativeCoin) {
         // Thrown, not returned: the catch answers the dApp and the finally
@@ -2140,7 +2154,7 @@ export const walletConnect = createAsyncThunk(
             topic,
             chainId,
             id: tx,
-            walletClientId: currentWallet?.clientId,
+            walletClientId: signerWallet?.clientId,
           });
         }
         let resultDelivered = true;
@@ -2196,12 +2210,7 @@ export const walletConnect = createAsyncThunk(
           // own history lookup; other chains return protocol-specific objects.
           const txHash =
             typeof tx === 'string' && isEVMChain(chain_name) ? tx : null;
-          refreshCoinData(
-            thunkAPI,
-            currentCoin,
-            txHash,
-            currentWallet?.clientId,
-          );
+          refreshCoinData(thunkAPI, signerCoin, txHash, signerWallet?.clientId);
         }
       } else {
         // Otherwise the dApp's request is left unanswered forever — no
@@ -3868,15 +3877,26 @@ export const walletsSlice = createSlice({
         : [];
       currentWallet.coins = allCoins.filter(item => item?._id !== coinId);
     },
-    setWalletConnect(state, {payload}) {
-      const currentWallet = getCurrentWallet(state);
-      const previousSession = currentWallet?.session;
-      currentWallet.session = {...previousSession, ...payload};
+    // (sessions, walletClientId): the wallet the user approved the site with.
+    // Another one can be open by the time the site has answered. When it is
+    // gone, nothing is saved, and the session is disconnected as unknown.
+    setWalletConnect: {
+      prepare: (payload, walletClientId) => ({payload, meta: {walletClientId}}),
+      reducer(state, {payload, meta}) {
+        const wallet = findApprovingWallet(state, meta?.walletClientId);
+        if (wallet) {
+          wallet.session = {...wallet.session, ...payload};
+        }
+      },
     },
-    setWalletConnectWalletData(state, {payload}) {
-      const currentWallet = getCurrentWallet(state);
-      const previousSession = currentWallet?.walletData;
-      currentWallet.walletData = {...previousSession, ...payload};
+    setWalletConnectWalletData: {
+      prepare: (payload, walletClientId) => ({payload, meta: {walletClientId}}),
+      reducer(state, {payload, meta}) {
+        const wallet = findApprovingWallet(state, meta?.walletClientId);
+        if (wallet) {
+          wallet.walletData = {...wallet.walletData, ...payload};
+        }
+      },
     },
     // Clears what versions with the NFT screens saved.
     resetNfts(state) {

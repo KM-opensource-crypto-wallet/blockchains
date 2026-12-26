@@ -46,7 +46,10 @@ describe('operations with a row of their own', () => {
   const asset = new Asset('USD', wallet.publicKey());
   const own = r =>
     r.rows.filter(
-      item => !['Operations', 'Network fee (max)'].includes(item.label),
+      item =>
+        !['Operations', 'Network fee (max)', 'Valid until'].includes(
+          item.label,
+        ),
     );
   it.each([
     [
@@ -297,6 +300,47 @@ describe('reviewStellarTransaction', () => {
 
   it('flags unreadable XDR as danger', () => {
     expect(reviewStellarTransaction('not-xdr').level).toBe('danger');
+  });
+});
+
+describe('how long a transaction can be sent', () => {
+  const op = Operation.bumpSequence({bumpTo: '5'});
+  const until = r => r.rows.find(x => x.label === 'Valid until');
+  const timed = maxTime => {
+    const builder = new TransactionBuilder(
+      new Account(wallet.publicKey(), '1'),
+      {
+        fee: '100',
+        networkPassphrase: Networks.TESTNET,
+        timebounds: {minTime: 0, maxTime},
+      },
+    );
+    return builder.addOperation(op).build();
+  };
+
+  it('is shown under Show more', () => {
+    expect(until(reviewStellarTransaction(xdrOf(op)))).toEqual({
+      label: 'Valid until',
+      value: 'No end time',
+      isDetail: true,
+    });
+    expect(
+      until(reviewStellarTransaction(timed(1798761600).toXDR())).value,
+    ).toBe('2027-01-01 00:00 UTC');
+  });
+
+  it('is read from the transaction inside a fee bump', () => {
+    const inner = timed(1798761600);
+    inner.sign(wallet);
+    const bump = TransactionBuilder.buildFeeBumpTransaction(
+      wallet,
+      '200',
+      inner,
+      Networks.TESTNET,
+    );
+    expect(until(reviewStellarTransaction(bump.toXDR()))?.value).toBe(
+      '2027-01-01 00:00 UTC',
+    );
   });
 });
 

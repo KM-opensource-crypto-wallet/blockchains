@@ -14,6 +14,7 @@ import {
   isMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {refuseFeeAboveShown} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {getTezosSendOperations} from 'dok-wallet-blockchain-networks/helper/tezosTxReview';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
@@ -101,6 +102,17 @@ const createBroadcastInjector = toolkit => {
 // An operation in a block that did nothing.
 const TEZOS_FAILED_STATUSES = new Set(['failed', 'backtracked', 'skipped']);
 
+// Lets the library estimate for an account whose key is on chain. It signs
+// nothing.
+const createReadOnlySigner = (address, publicKey) => ({
+  publicKeyHash: async () => address,
+  publicKey: async () => publicKey,
+  secretKey: async () => undefined,
+  sign: async () => {
+    throw new Error('This signer only estimates');
+  },
+});
+
 const buildTransferParams = op => ({
   to: op.destination,
   amount: Number(op.amount),
@@ -151,6 +163,39 @@ export const TezosChain = () => {
         console.error('Error in tezos signMessage', e);
         throw e;
       }
+    },
+    // What a tezos_send request costs in mutez, as {feeUnits}: the fees of its
+    // operations and the storage they burn. Null when the wallet refuses the
+    // request, and for an account whose key is not on chain yet: its first
+    // operation can be estimated only with the key. No keys here.
+    estimateWalletConnectFee: async ({signTypeData, account}) => {
+      const operations = getTezosSendOperations(signTypeData);
+      if (
+        !operations.length ||
+        !operations.every(op => op?.kind === 'transaction')
+      ) {
+        return null;
+      }
+      const manager = await tezosProvider().rpc.getManagerKey(account);
+      const publicKey = manager?.key ?? manager;
+      if (typeof publicKey !== 'string' || !publicKey) {
+        return null;
+      }
+      tezosProvider().setProvider({
+        signer: createReadOnlySigner(account, publicKey),
+      });
+      const transfers = operations.map(buildTransferParams);
+      const estimates =
+        transfers.length === 1
+          ? [await tezosProvider().estimate.transfer(transfers[0])]
+          : await tezosProvider().estimate.batch(
+              transfers.map(transfer => ({kind: 'transaction', ...transfer})),
+            );
+      return {
+        feeUnits: BigNumber.sum(
+          ...estimates.map(estimate => getTezosCost(estimate, 0)),
+        ).toFixed(0),
+      };
     },
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {

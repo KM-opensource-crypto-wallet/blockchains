@@ -26,7 +26,7 @@ const readableText = bytes => {
 
 const isReadableBytes = bytes => readableText(bytes) !== null;
 
-const unwrapPolkadotBytes = text =>
+export const unwrapPolkadotBytes = text =>
   text.startsWith('<Bytes>') && text.endsWith('</Bytes>')
     ? text.slice('<Bytes>'.length, -'</Bytes>'.length)
     : text;

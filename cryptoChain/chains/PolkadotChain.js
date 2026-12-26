@@ -88,6 +88,23 @@ const readExactCall = (api, method) => {
   }
 };
 
+// What a payload signs besides its call: the account's number for it (nonce)
+// and how many blocks it stays valid, null when it never ends. Read with the
+// codec the signature covers, whatever form the site wrote them in.
+const readSignedLimits = (api, payload) => {
+  try {
+    const {nonce, era} = api.registry.createType('ExtrinsicPayload', payload, {
+      version: payload?.version ?? 4,
+    });
+    return {
+      nonce: nonce.toString(),
+      validBlocks: era.isMortalEra ? era.asMortalEra.period.toNumber() : null,
+    };
+  } catch (e) {
+    return {};
+  }
+};
+
 // The least an account can hold on the connected network, in DOT.
 const getMinimumBalance = api =>
   parseBalance(api.consts.balances.existentialDeposit.toString(), 10);
@@ -346,12 +363,33 @@ export const PolkadotChain = () => {
             argNames: call.meta.args.map(meta => meta.name.toString()),
             decimals: api.registry.chainDecimals?.[0],
             symbol: api.registry.chainTokens?.[0],
+            ...readSignedLimits(api, transactionPayload),
           };
         }, null);
       } catch (e) {
         return null;
       }
     },
+    // The fee of a polkadot_signTransaction payload with its tip, in Planck, as
+    // {feeUnits}. Null for a payload the wallet refuses to sign; throws when
+    // no node answered. No keys.
+    estimateWalletConnectFee: async ({signTypeData, account}) =>
+      retryFunc(async api => {
+        const payload = getPolkadotTxPayload(signTypeData);
+        const tip = readPolkadotTip(payload);
+        const call = isConnectedGenesis(api, payload?.genesisHash)
+          ? readExactCall(api, payload?.method)
+          : null;
+        // `assetId`: the fee is paid in another token.
+        if (!call || tip === null || payload.assetId) {
+          return null;
+        }
+        // The network's figure does not count the tip.
+        const {partialFee} = await api.tx(call).paymentInfo(account);
+        return {
+          feeUnits: (BigInt(partialFee.toString()) + BigInt(tip)).toString(),
+        };
+      }),
     // WalletConnect polkadot_signTransaction: signs only, the dApp broadcasts.
     // Refuses (business error: no eviction, no other endpoint) a payload whose
     // genesis is not this chain's, whose `method` is not exactly one call, or

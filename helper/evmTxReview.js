@@ -11,6 +11,7 @@
  *    throwing so the modal can always render something and refuse approval.
  */
 import {ethers} from 'ethers';
+import {isUnlimitedAmount} from './unlimitedAmount';
 import {
   decodeBatchExecuteCalls,
   decodeEvmCalldata,
@@ -37,6 +38,9 @@ const BATCH_TOO_LARGE = 5740;
 // The batch contract's MAX_CALLS (BatchExecutor): a larger batch only reverts
 // on-chain. Also caps the in-app batch (batchTransactionSlice).
 export const BATCH_MAX_CALLS = 32;
+// Every batch also signs an EIP-7702 permission for the batch contract.
+export const BATCH_PERMISSION_NOTE =
+  'Sending a batch switches on batch sending for this account. It stays on until you tap "Remove Delegation" on the coin\'s page.';
 // Nested call keys too: a replacer array filters keys at every level.
 const WALLET_SEND_CALLS_DIGEST_KEYS = [
   'calls',
@@ -117,6 +121,18 @@ const toData = raw => {
   return raw.toLowerCase();
 };
 
+// Nodes take the call data as `data` and as `input`. A request with both must
+// say the same in them: the wallet cannot tell which one the site means.
+const readCallData = params => {
+  const [data, input] = [params?.data, params?.input].map(raw =>
+    raw == null || raw === '' ? null : toData(raw),
+  );
+  if (data !== null && input !== null && data !== input) {
+    fail('Invalid data: "data" and "input" are different', 'data');
+  }
+  return data ?? input ?? '0x';
+};
+
 const SUPPORTED_TYPES = new Set([0, 1, 2]);
 
 /**
@@ -166,7 +182,7 @@ export const buildEvmWalletConnectTx = (params0, {chainId} = {}) => {
   const tx = {
     from: toAddress(p.from, 'from'),
     to: p.to == null || p.to === '' ? null : toAddress(p.to, 'to'),
-    data: toData(p.data),
+    data: readCallData(p),
     value: toQuantity(p.value, 'value') ?? '0x0',
   };
   const nonce = toQuantity(p.nonce, 'nonce');
@@ -238,7 +254,6 @@ export const getEvmTxMaxFeeWei = tx => {
 };
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
-const VERY_LARGE_ALLOWANCE = 2n ** 128n;
 const APPROVAL_TRANSFER_METHODS = new Set([
   'transferFrom',
   'safeTransferFrom',
@@ -258,7 +273,7 @@ const describeAllowance = value => {
   if (value === ethers.MaxUint256) {
     return 'Unlimited';
   }
-  if (value >= VERY_LARGE_ALLOWANCE) {
+  if (isUnlimitedAmount(value)) {
     return `${value} (very large)`;
   }
   return value.toString();
@@ -338,7 +353,7 @@ export const classifyEvmTxRisk = ({tx, decoded, knownTokens}) => {
         label: isKnownToken ? 'Amount' : AMOUNT_OR_TOKEN_ID,
         value: describeAllowance(amount),
       });
-      if (amount >= VERY_LARGE_ALLOWANCE) {
+      if (isUnlimitedAmount(amount)) {
         raise(
           'danger',
           `Gives ${spender} unlimited access to this token. It can move your entire balance at any time.`,
@@ -494,11 +509,13 @@ const formatGwei = wei => {
   return `${wei / GWEI}${fraction ? `.${fraction}` : ''} gwei`;
 };
 
-// Single transactions only (batch calls carry no gas fields): the gas limit,
-// the gas price when the site sets one, that the signer fills the fee in when
-// the site sets no gas price (most sites leave it to the wallet, so that
-// alone is no warning), and a warning for an unusually high gas limit.
-const withFeeReview = (risk, tx) => {
+/**
+ * The rows for gas limit, nonce and gas price of a single transaction.
+ * `saved` holds the fields the user set under Advanced, already in `tx`.
+ */
+export const evmFeeRows = (tx, saved) => {
+  const setBy = field =>
+    saved?.[field] != null ? '(set by you)' : '(set by the site)';
   const gasLimit = toBigIntOrNull(tx.gasLimit);
   const rows = [
     {
@@ -506,6 +523,12 @@ const withFeeReview = (risk, tx) => {
       value: gasLimit === null ? FEE_SET_WHEN_SIGNING : gasLimit.toString(),
     },
   ];
+  // A number the site chose can replace a payment that still waits, or keep
+  // this one back until the account gets there.
+  const nonce = toBigIntOrNull(tx.nonce);
+  if (nonce !== null) {
+    rows.push({label: `Nonce ${setBy('nonce')}`, value: nonce.toString()});
+  }
   const sitePrice = toBigIntOrNull(tx.gasPrice ?? tx.maxFeePerGas);
   if (tx.gasPrice == null && tx.maxFeePerGas == null) {
     rows.push({label: 'Network fee', value: FEE_SET_WHEN_SIGNING});
@@ -513,19 +536,28 @@ const withFeeReview = (risk, tx) => {
     rows.push({
       label:
         tx.gasPrice == null
-          ? 'Max gas price (set by the site)'
-          : 'Gas price (set by the site)',
+          ? `Max gas price ${setBy('maxFeePerGas')}`
+          : `Gas price ${setBy('gasPrice')}`,
       value: formatGwei(sitePrice),
     });
     const tip = toBigIntOrNull(tx.maxPriorityFeePerGas);
     if (tx.gasPrice == null && tip !== null) {
       rows.push({
-        label: 'Priority fee (set by the site)',
+        label: `Priority fee ${setBy('maxPriorityFeePerGas')}`,
         value: formatGwei(tip),
       });
     }
   }
-  const reviewed = {...risk, rows: [...risk.rows, ...rows]};
+  return rows;
+};
+
+// Single transactions only (batch calls carry no gas fields): the gas limit,
+// the gas price when the site sets one, that the signer fills the fee in when
+// the site sets no gas price (most sites leave it to the wallet, so that
+// alone is no warning), and a warning for an unusually high gas limit.
+const withFeeReview = (risk, tx) => {
+  const gasLimit = toBigIntOrNull(tx.gasLimit);
+  const reviewed = {...risk, rows: [...risk.rows, ...evmFeeRows(tx)]};
   if (gasLimit === null || gasLimit <= HIGH_GAS_LIMIT) {
     return reviewed;
   }
@@ -748,7 +780,7 @@ export const buildWalletSendCallsBatch = (params0, {chainId, account} = {}) => {
     calls: calls.map(call => ({
       to: toAddress(call?.to, 'to'),
       value: toQuantity(call?.value, 'value') ?? '0x0',
-      data: toData(call?.data),
+      data: readCallData(call),
     })),
   };
   // The batch contract reverts a call to the account itself or to address 0.

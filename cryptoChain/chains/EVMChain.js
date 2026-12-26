@@ -508,14 +508,17 @@ const isSimulateUnsupported = e => {
   );
 };
 
+// When the user was last told that their own node does not answer, per
+// network and node: every question makes a new EVMChain().
+const rpcErrorToastAt = new Map();
+const RPC_TOAST_COOLDOWN_MS = 15000;
+
 export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   const premiumRpcUrl = customRpcUrl ? '' : getPremiumRPCUrl(chain_name);
   const freeRpcUrls = customRpcUrl ? [] : getFreeRPCUrl(chain_name);
   let allRpcUrls = customRpcUrl
     ? [customRpcUrl]
     : [premiumRpcUrl, ...freeRpcUrls].filter(Boolean);
-  let lastRpcErrorToastAt = 0;
-  const RPC_TOAST_COOLDOWN_MS = 15000;
   const chainId = CHAIN_ID[chain_name];
   const localErc20ABI =
     chain_name === 'binance_smart_chain' ? bep20Abi : erc20Abi;
@@ -539,6 +542,45 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     });
   }
 
+  const encodeBatchCalls = calls => {
+    batchExecuteInterface ??= new ethers.Interface(contractABI);
+    return batchExecuteInterface.encodeFunctionData('execute', [calls]);
+  };
+
+  // What a rollup's L1 fee of a batch is worked out from: its call data and
+  // the authorization that goes with it (address, r and s; the rest is a few
+  // bytes).
+  const getBatchL1Data = calls =>
+    ethers.concat([
+      encodeBatchCalls(calls),
+      BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name],
+      L1_FEE_PLACEHOLDER_SIGNATURE_R,
+      L1_FEE_PLACEHOLDER_SIGNATURE_S,
+    ]);
+
+  // The L1 fee of a site's transaction, in wei as text; 0 off the rollups. The
+  // number of the transaction and its fee fields take a few bytes only.
+  const getSiteL1Fee = async (
+    evmProvider,
+    {to, amount, data, gasLimit, nonce, feeData},
+  ) => {
+    if (!isLayer2Chain(chain_name)) {
+      return '0';
+    }
+    const gasFee = feeData?.maxFeePerGas ?? feeData?.gasPrice ?? 1n;
+    const fee = await getL1Fee({
+      to,
+      amount: amount ?? 0n,
+      data,
+      estimateGas: gasLimit,
+      gasFee,
+      maxPriorityFeePerGas: feeData?.maxPriorityFeePerGas ?? gasFee,
+      evmProvider,
+      nonce: nonce ?? 1000,
+    });
+    return fee.toString();
+  };
+
   // Gas for execute(calls) sent by `from`, estimated without the user signing
   // anything. A signed authorization sent to the RPC here could be submitted
   // by anyone once the account's nonce reaches it, delegating the account
@@ -559,11 +601,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       nonce: 0,
       chainId,
     });
-    batchExecuteInterface ??= new ethers.Interface(contractABI);
     const request = {
       from,
       to: from,
-      data: batchExecuteInterface.encodeFunctionData('execute', [calls]),
+      data: encodeBatchCalls(calls),
     };
     const overrides = {
       [from]: {code: EIP7702_DELEGATION_PREFIX + batchContract.slice(2)},
@@ -1143,11 +1184,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         }
         if (i === allRpcUrls.length - 1) {
           const now = Date.now();
+          const node = `${chain_name} ${customRpcUrl}`;
           if (
             customRpcUrl &&
-            now - lastRpcErrorToastAt > RPC_TOAST_COOLDOWN_MS
+            now - (rpcErrorToastAt.get(node) ?? 0) > RPC_TOAST_COOLDOWN_MS
           ) {
-            lastRpcErrorToastAt = now;
+            rpcErrorToastAt.set(node, now);
             showToast({
               type: 'rpcError',
               props: {
@@ -1436,7 +1478,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     erc20TokenContract,
     twiceFee,
     additionalL1FeePercentage,
-    ignoreLayer2,
     isFetchNonce,
     existingNonce,
     ignoreFetchingNonce,
@@ -1463,7 +1504,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     } else if (existingNonce != null) {
       currentNonce = existingNonce;
     }
-    if (isLayer2Chain(chain_name) && !ignoreLayer2) {
+    if (isLayer2Chain(chain_name)) {
       level1Fees = await getL1Fee({
         to: toAddress,
         estimateGas,
@@ -1863,6 +1904,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       calls,
       privateKey,
       feesType,
+      additionalL1FeePercentage,
       isFetchNonce,
       existingNonce,
     }) => {
@@ -1896,7 +1938,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             evmProvider,
             feesType,
             estimateGas,
-            ignoreLayer2: true,
+            toAddress: wallet.address,
+            data: isLayer2Chain(chain_name) ? getBatchL1Data(calls) : undefined,
+            additionalL1FeePercentage,
             isFetchNonce,
             existingNonce: currentNonce,
             ignoreFetchingNonce: true,
@@ -2048,6 +2092,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             fromAddress,
             toAddress: finalToAddress,
             value,
+            data: swapData.data,
             feesType,
             additionalL1FeePercentage,
             isFetchNonce,
@@ -2633,8 +2678,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       }, null),
     // Read-only figures behind the request screen's network fee
     // (helper/evmNetworkFee): the node's gas estimate (always, so a site
-    // limit below it shows), its fee data and the sender's balance. Each a
-    // decimal string or null; null when no node gave fee data.
+    // limit below it shows), its fee data, the sender's balance and what a
+    // rollup charges on top for the bytes. Each a decimal string or null; null
+    // when no node gave fee data.
     estimateWalletConnectFee: async ({tx}) =>
       retryFunc(async evmProvider => {
         const request = toEthersTransactionRequest(tx);
@@ -2650,8 +2696,17 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const balance = request.from
           ? await evmProvider.getBalance(request.from).catch(() => null)
           : null;
+        const l1FeeWei = await getSiteL1Fee(evmProvider, {
+          to: request.to,
+          amount: request.value,
+          data: request.data,
+          gasLimit: request.gasLimit ?? gasNeeded ?? 21000n,
+          nonce: request.nonce,
+          feeData,
+        });
         const text = value => (value == null ? null : value.toString());
         return {
+          l1FeeWei,
           gasNeeded: text(gasNeeded),
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),
@@ -2679,9 +2734,16 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const balance = await evmProvider
           .getBalance(batch.from)
           .catch(() => null);
+        const l1FeeWei = await getSiteL1Fee(evmProvider, {
+          to: batch.from,
+          data: isLayer2Chain(chain_name) ? getBatchL1Data(calls) : undefined,
+          gasLimit: gas,
+          feeData,
+        });
         const text = value => (value == null ? null : value.toString());
         const gasLimit = text(gas + extraEstimate);
         return {
+          l1FeeWei,
           gasNeeded: text(gas),
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),

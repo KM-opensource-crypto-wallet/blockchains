@@ -81,9 +81,23 @@ describe('checkWalletConnectApprovalToken', () => {
       symbol: 'MYS',
       balance: null,
     });
-    expect(EVMChain).toHaveBeenCalledWith('bsc');
+    expect(EVMChain).toHaveBeenCalledWith('bsc', undefined, undefined);
     expect(chain.getContract).toHaveBeenCalledWith({contractAddress: TOKEN});
     expect(chain.isNftContract).toHaveBeenCalledWith({contractAddress: TOKEN});
+  });
+
+  it("asks the wallet's own node when it has one", async () => {
+    await checkWalletConnectApprovalToken({
+      editable: evmApprove,
+      chainName: 'bsc',
+      coins: [],
+      customRpcUrl: 'https://my-node.test',
+    });
+    expect(EVMChain).toHaveBeenCalledWith(
+      'bsc',
+      undefined,
+      'https://my-node.test',
+    );
   });
 
   it('reads Tron contracts on Tron', async () => {

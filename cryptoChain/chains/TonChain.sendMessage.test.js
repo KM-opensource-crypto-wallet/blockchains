@@ -18,6 +18,7 @@ import {
   beginCell,
   Cell,
   JettonMaster,
+  loadMessageRelaxed,
   SendMode,
   TonClient,
   TupleReader,
@@ -336,6 +337,66 @@ describe('TonChain.send and the fee estimates', () => {
       isMax,
     });
   const sentMessage = () => opened.createTransfer.mock.calls[0][0].messages[0];
+
+  describe('estimateWalletConnectFee', () => {
+    const feeOf = overrides =>
+      TonChain().estimateWalletConnectFee({
+        signTypeData: [request(overrides)],
+        account: wallet.address.toString(),
+      });
+    let runMethod;
+    beforeEach(() => {
+      runMethod = jest
+        .spyOn(TonClient.prototype, 'runMethod')
+        .mockResolvedValue({
+          stack: new TupleReader([{type: 'int', value: 41n}]),
+        });
+    });
+
+    it("prices the site's own messages from this account, without a key", async () => {
+      estimate.mockResolvedValue({
+        source_fees: {
+          fwd_fee: 400000,
+          in_fwd_fee: 300000,
+          gas_fee: 2000000,
+          storage_fee: 100,
+        },
+      });
+      const payload = beginCell()
+        .storeUint(0, 32)
+        .storeStringTail('hello')
+        .endCell();
+      await expect(
+        feeOf({
+          messages: [
+            {
+              address: RECIPIENT,
+              amount: '1000000',
+              payload: payload.toBoc().toString('base64'),
+            },
+            {address: NON_BOUNCEABLE, amount: '2000000'},
+          ],
+        }),
+      ).resolves.toEqual({feeUnits: '2715100'});
+      expect(runMethod.mock.calls[0][1]).toBe('seqno');
+      const [address, {body, ignoreSignature}] = estimate.mock.calls[0];
+      expect(address.equals(wallet.address)).toBe(true);
+      expect(ignoreSignature).toBe(true);
+      const slice = body.beginParse();
+      slice.skip(512 + 32 + 32);
+      expect(slice.loadUint(32)).toBe(41);
+      expect(body.refs).toHaveLength(2);
+      const first = loadMessageRelaxed(body.refs[0].beginParse());
+      expect(first.body.equals(payload)).toBe(true);
+    });
+
+    it('gives none for a wallet that never paid, or a request without messages', async () => {
+      await expect(feeOf({messages: []})).resolves.toBeNull();
+      contractState.mockResolvedValue({state: 'uninitialized', balance: 5n});
+      await expect(feeOf({})).resolves.toBeNull();
+      expect(estimate).not.toHaveBeenCalled();
+    });
+  });
 
   it('sends only the amount when the user did not choose Max', async () => {
     await send(false);

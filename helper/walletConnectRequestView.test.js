@@ -573,7 +573,16 @@ describe('details', () => {
     expect(view.calls).toHaveLength(2);
     expect(view.calls[1].title).toBe('Call 2');
     expect(find(view.calls[1].details.first, 'Amount').value).toBe('1 USDT');
-    expect(labels(view.details.first)).toEqual(['Site', 'From', 'Network']);
+    expect(labels(view.details.first)).toEqual([
+      'Site',
+      'From',
+      'Network',
+      'Also changes',
+    ]);
+    // The permission every batch signs stays after it.
+    expect(find(view.details.first, 'Also changes').value).toMatch(
+      /stays on until you tap "Remove Delegation"/,
+    );
   });
 });
 
@@ -1536,6 +1545,15 @@ describe('Tron network fee', () => {
     });
   });
 
+  it('names what the chain takes for a memo', () => {
+    const view = tronView({
+      requestId: 7,
+      state: 'ready',
+      fee: approveFee({memoSun: 1000000, problem: null, feeLimitSun: null}),
+    });
+    expect(view.networkFee.note).toBe('Includes 1 TRX for the memo');
+  });
+
   it('names the account activation in a TRX send', () => {
     const view = tronView({
       requestId: 7,
@@ -1731,6 +1749,32 @@ describe('EVM network fee', () => {
       {customFee: {...customFee, high: true}},
     );
     expect(high.networkFee.note).toBe('Custom · well above the network fee');
+  });
+
+  it('shows the gas settings and the nonce that are signed', () => {
+    const feeRows = extra =>
+      evmView(
+        answer(legacy),
+        {nonce: '0x9', gasPrice: '0x3b9aca00'},
+        extra,
+      ).details.more.filter(({label}) => /Gas|Nonce/.test(label));
+    expect(feeRows()).toEqual([
+      expect.objectContaining({label: 'Gas limit', value: '21000'}),
+      expect.objectContaining({label: 'Nonce (set by the site)', value: '9'}),
+      expect.objectContaining({
+        label: 'Gas price (set by the site)',
+        value: '1 gwei',
+      }),
+    ]);
+    const customFee = {overrides: {nonce: '5', gasPrice: String(10n * GWEI)}};
+    expect(feeRows({customFee})).toEqual([
+      expect.objectContaining({label: 'Gas limit', value: '21000'}),
+      expect.objectContaining({label: 'Nonce (set by you)', value: '5'}),
+      expect.objectContaining({
+        label: 'Gas price (set by you)',
+        value: '10 gwei',
+      }),
+    ]);
   });
 
   it("falls back to the site's own limit and price when the nodes fail", () => {
@@ -2169,19 +2213,20 @@ describe('a preview that fails', () => {
     });
   });
 
+  const solCoin = {
+    chain_name: 'solana',
+    chain_symbol: 'SOL',
+    symbol: 'SOL',
+    type: 'coin',
+    decimal: 9,
+    currencyRate: '100',
+  };
   const solanaView = result =>
     buildWalletConnectRequestView({
       ...base,
       chainId: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
-      nativeCoin: {
-        chain_name: 'solana',
-        chain_symbol: 'SOL',
-        symbol: 'SOL',
-        type: 'coin',
-        decimal: 9,
-        currencyRate: '100',
-      },
-      coins: [],
+      nativeCoin: solCoin,
+      coins: [solCoin],
       method: 'solana_signAllTransactions',
       requestReview: {level: 'none', reasons: [], rows: []},
       simulation: {...failed, result},
@@ -2241,6 +2286,133 @@ describe('a preview that fails', () => {
       fiat: '$700.00',
       verified: true,
     });
+  });
+});
+
+// These networks refuse a transaction that cannot pay, so the fee is only
+// shown.
+describe('network fee of Aptos, Polkadot, Tezos and TON', () => {
+  const NETWORKS = {
+    aptos: {symbol: 'APT', decimal: 8},
+    polkadot: {symbol: 'DOT', decimal: 10},
+    tezos: {symbol: 'XTZ', decimal: 6},
+    ton: {symbol: 'TON', decimal: 9},
+  };
+  const viewOf = (method, networkFee) => {
+    const chain = method.split('_')[0];
+    const {symbol, decimal} = NETWORKS[chain];
+    const coin = {
+      chain_name: chain,
+      chain_symbol: symbol,
+      symbol,
+      type: 'coin',
+      decimal,
+      currencyRate: '4',
+    };
+    return buildWalletConnectRequestView({
+      ...base,
+      chainId: `${chain}:1`,
+      nativeCoin: coin,
+      coins: [coin],
+      method,
+      signTypeData: {},
+      requestReview: {level: 'none', reasons: [], rows: [], blocked: false},
+      networkFee,
+    });
+  };
+  const ready = fee => ({requestId: 7, state: 'ready', fee});
+
+  it.each([
+    ['aptos_signAndSubmitTransaction', '1200', '0.000012'],
+    ['polkadot_signTransaction', '159154905', '0.0159155'],
+    ['tezos_send', '64650', '0.06465'],
+    ['ton_sendMessage', '2715100', '0.0027151'],
+  ])('shows the fee of %s', (method, feeUnits, native) => {
+    const view = viewOf(method, ready({feeUnits}));
+    expect(view.networkFee).toMatchObject({state: 'ready', native});
+    expect(view.networkFee.note).toMatch(/^Estimate/);
+    expect(view.warning.level).toBe('none');
+    expect(view.nativeRate).toBe('4');
+  });
+
+  it('says so when the wallet only signs', () => {
+    for (const method of [
+      'aptos_signTransaction',
+      'polkadot_signTransaction',
+    ]) {
+      expect(viewOf(method, ready({feeUnits: '1200'})).networkFee.note).toMatch(
+        /Charged only if the site sends it/,
+      );
+    }
+    expect(
+      viewOf('ton_sendMessage', ready({feeUnits: '1200'})).networkFee.note,
+    ).not.toMatch(/only if the site/);
+  });
+
+  it('never holds Confirm for a fee that could not be read', () => {
+    const failed = {requestId: 7, state: 'failed', fee: null};
+    for (const method of ['tezos_send', 'ton_sendMessage']) {
+      const view = viewOf(method, failed);
+      expect(view.networkFee.native).toBeNull();
+      expect(view.warning.level).toBe('none');
+      expect(
+        getWalletConnectNetworkFeeGate({
+          requestId: 7,
+          method,
+          networkFee: failed,
+        }),
+      ).toEqual({pending: false, blocked: false});
+    }
+  });
+});
+
+describe("the rate of the network's coin", () => {
+  const tx = {from: FROM, to: TO, value: '0x1', gas: '0x5208'};
+  const rateOf = extra =>
+    buildWalletConnectRequestView({
+      ...base,
+      method: 'eth_sendTransaction',
+      signTypeData: tx,
+      evmReview: reviewEvmWalletConnectTx(tx, {chainId: CHAIN}),
+      ...extra,
+    }).nativeRate;
+
+  it('is the one of the coin in the wallet, never the one of the session', () => {
+    const old = {...nativeCoin, currencyRate: '1'};
+    expect(rateOf({nativeCoin: old})).toBe('600');
+    expect(rateOf({nativeCoin: old, coins: []})).toBeNull();
+    // A token of the network is not its coin.
+    expect(
+      rateOf({
+        nativeCoin: old,
+        coins: coins.filter(coin => coin.type === 'token'),
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('rows a review keeps for Show more', () => {
+  it('are not in the first part', () => {
+    const view = buildWalletConnectRequestView({
+      ...base,
+      chainId: 'stellar:pubnet',
+      nativeCoin: {chain_name: 'stellar', chain_symbol: 'XLM', decimal: 7},
+      coins: [],
+      method: 'stellar_signXDR',
+      signTypeData: {},
+      requestReview: {
+        level: 'none',
+        reasons: [],
+        blocked: false,
+        rows: [
+          {label: 'Pays', value: '1 XLM'},
+          {label: 'Valid until', value: 'No end time', isDetail: true},
+        ],
+      },
+    });
+    expect(labels(view.details.first)).toContain('Pays');
+    expect(labels(view.details.first)).not.toContain('Valid until');
+    expect(find(view.details.more, 'Valid until').value).toBe('No end time');
   });
 });
 

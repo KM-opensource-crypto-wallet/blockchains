@@ -323,7 +323,10 @@ export const calculateEstimateFee = createAsyncThunk(
         respData = await nativeCoin?.getEstimateFeeForStakingRewards(payload);
       } else if (payload?.isBatchTransaction) {
         [respData, feeBalance] = await Promise.all([
-          nativeCoin.getEstimateFeeForBatchTransaction(payload),
+          nativeCoin.getEstimateFeeForBatchTransaction({
+            ...payload,
+            additionalL1FeePercentage,
+          }),
           readBatchFeeBalance(nativeCoin, currentCoin),
         ]);
       } else if (isSwap) {
