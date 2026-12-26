@@ -688,8 +688,11 @@ export const multiplyBNWithFixed = (value, value2, fixed) => {
   if (!isNaN(Number(value)) && !isNaN(Number(value2))) {
     const product = new BigNumber(value).multipliedBy(new BigNumber(value2));
     // A value far beyond any balance (a link amount of 1e5000000) is
-    // refused by the form; it gets no fiat value.
-    return product.e > MAX_AMOUNT_EXPONENT ? '0' : product.toFixed(fixed);
+    // refused by the form; it gets no fiat value. Neither does an empty field
+    // or a missing rate, which Number() reads as 0 and BigNumber as NaN.
+    return product.isNaN() || product.e > MAX_AMOUNT_EXPONENT
+      ? '0'
+      : product.toFixed(fixed);
   }
   return '0';
 };

@@ -66,6 +66,10 @@ import {
   toEthersTransactionRequest,
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {
+  isCallReverted,
+  isFailedCall,
+} from 'dok-wallet-blockchain-networks/helper/evmCallError';
+import {
   decodeBatchExecuteCalls,
   describeBatchExecuteError,
 } from 'dok-wallet-blockchain-networks/helper/evmCalldata';
@@ -124,18 +128,6 @@ const ERC20_SELECTORS = new Set([
   '0x23b872dd', // transferFrom(address,address,uint256) — ambiguous, treat as non-NFT
 ]);
 
-function isApproveRevertError(err) {
-  if (err?.code === 'CALL_EXCEPTION') return true;
-  // L2 RPCs that omit `data` land here as UNKNOWN_ERROR
-  const msg =
-    err?.info?.error?.message ??
-    err?.error?.message ??
-    err?.shortMessage ??
-    err?.message ??
-    '';
-  return /execution reverted|always failing transaction/i.test(msg);
-}
-
 const APPROVAL_WOULD_FAIL_MESSAGE =
   'This approval would fail on the network, so it was not prepared. Check the token and try again.';
 // Fixed gas used when the node cannot estimate an approval.
@@ -149,7 +141,7 @@ async function estimateApprovalGas(estimate, {needsReset} = {}) {
   try {
     return await estimate();
   } catch (error) {
-    if (needsReset || !isApproveRevertError(error)) {
+    if (needsReset || !isCallReverted(error)) {
       return APPROVAL_FALLBACK_GAS;
     }
     console.warn('Approval estimate reverted', error?.shortMessage);
@@ -194,7 +186,7 @@ async function needsAllowanceReset({
   try {
     ret = await simulate(amountInWei);
   } catch (err) {
-    if (!isApproveRevertError(err)) throw err;
+    if (!isCallReverted(err)) throw err;
     await simulate(0n); // throws if approve(0) also reverts — surfaced to caller
     return true;
   }
@@ -403,20 +395,6 @@ const broadcastRaw = async (evmProvider, signedRaw) => {
 
 const SWAP_TEST_RUN_UNANSWERED_MESSAGE =
   'The network did not answer the test run of this swap. Please try again.';
-// ethers reports every error of eth_estimateGas as a call that failed
-// ("missing revert data"), a rate limit or a broken node included. Only the
-// node's own words, or data the call returned, say that the swap itself
-// fails.
-const TEST_RUN_FAILED_RE =
-  /revert|insufficient (funds|balance|allowance)|gas required exceeds|exceeds (allowance|balance|block gas limit)|out of gas|invalid opcode|execution (fail|error)|always failing|stack (under|over)flow|bad (instruction|jump)/i;
-const isFailedTestRun = error =>
-  error?.code === 'INSUFFICIENT_FUNDS' ||
-  !!error?.data ||
-  !!error?.reason ||
-  TEST_RUN_FAILED_RE.test(
-    error?.info?.error?.message ??
-      (error?.code === 'CALL_EXCEPTION' ? '' : error?.message ?? ''),
-  );
 
 const INVALID_RECEIVER_MESSAGE =
   'The receiving address is missing or not valid. Nothing was sent.';
@@ -1156,7 +1134,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return await cb(allRpcUrls[i]);
       } catch (e) {
         console.error('Error for EVM rpc', allRpcUrls[i], 'Errors:', e);
-        if (isSwapBlockingError(e?.message)) {
+        if (isSwapBlockingError(e?.message) || e?.isPoolRefusal) {
           // A swap simulation revert is deterministic — retrying it on the
           // next RPC only repeats the estimateGas call, and a later RPC's
           // transport error would replace this message, breaking the
@@ -1864,7 +1842,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           });
           return /^0x0{63}1$/.test(String(answer));
         } catch (e) {
-          if (e?.code === 'CALL_EXCEPTION') {
+          if (isFailedCall(e)) {
             return false;
           }
           throw e;
@@ -2058,7 +2036,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             // it says nothing about the quote: the next one is asked.
             console.error('Swap fee simulation failed', estimateError);
             throw new Error(
-              isFailedTestRun(estimateError)
+              isFailedCall(estimateError)
                 ? SWAP_QUOTE_EXPIRED_ERROR
                 : SWAP_TEST_RUN_UNANSWERED_MESSAGE,
             );
@@ -3723,12 +3701,21 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           tokenDecimals,
           evmProvider,
         });
+        if (
+          providerList.length &&
+          providerList.every(provider => provider?.isUnread)
+        ) {
+          // The node, not one of the providers: ask the next one.
+          throw new Error('No staking provider could be read');
+        }
         return providerList
           .filter(
             provider =>
-              provider?.stakedAmountRaw && provider?.stakedAmountRaw !== '0',
+              provider?.isUnread ||
+              (provider?.stakedAmountRaw && provider?.stakedAmountRaw !== '0'),
           )
           .map(provider => ({
+            isUnread: provider.isUnread,
             staking_address: provider.poolContractAddress,
             amount: provider?.stakedAmountRaw,
             validator_address: contractAddress,
@@ -3742,7 +3729,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             totalStaked: provider.totalStaked ?? null,
             reward: provider.reward ?? null,
           }));
-      }, []),
+      }),
     getStakingInfo: async ({staking, symbol}) => {
       try {
         const tempStaking = Array.isArray(staking) ? staking : [];
@@ -4075,7 +4062,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               // burn the fee. Most common cause: the quote expired while the
               // approval was confirming. A node that did not run it says
               // nothing about the quote: the next one is asked.
-              throw isFailedTestRun(estimateError)
+              throw isFailedCall(estimateError)
                 ? new Error(SWAP_QUOTE_EXPIRED_ERROR)
                 : notSentError(SWAP_TEST_RUN_UNANSWERED_MESSAGE);
             }

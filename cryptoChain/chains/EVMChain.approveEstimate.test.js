@@ -31,6 +31,13 @@ const REVERT = () =>
   Object.assign(new Error('execution reverted'), {code: 'CALL_EXCEPTION'});
 const TIMEOUT = () => Object.assign(new Error('timeout'), {code: 'TIMEOUT'});
 
+// As ethers reports a node that is busy: "missing revert data".
+const BUSY = () =>
+  new JsonRpcProvider('http://127.0.0.1:9').getRpcError(
+    {method: 'eth_estimateGas', params: [{to: TOKEN, data: '0x095ea7b3'}]},
+    {id: 1, error: {code: -32005, message: 'rate limit exceeded'}},
+  );
+
 const node = estimateError => {
   const proto = JsonRpcProvider.prototype;
   jest.spyOn(proto, 'estimateGas').mockRejectedValue(estimateError);
@@ -91,10 +98,12 @@ describe('EVMChain approval estimates', () => {
   ])(
     'keeps the fixed gas for %s when the answer was lost',
     async (_, estimate) => {
-      node(TIMEOUT());
-      await expect(estimate()).resolves.toMatchObject({
-        estimateGas: FALLBACK_LIMIT,
-      });
+      for (const lost of [TIMEOUT(), BUSY()]) {
+        node(lost);
+        await expect(estimate()).resolves.toMatchObject({
+          estimateGas: FALLBACK_LIMIT,
+        });
+      }
     },
   );
 

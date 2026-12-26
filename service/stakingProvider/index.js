@@ -226,7 +226,7 @@ export const EvmStakingProvider = {
             provider,
           );
           if (data) {
-            const updates = {apy: `${data.apy}% APY`};
+            const updates = {apy: `${data.apy ?? 0}% APY`};
             if (data.stakedAmount !== null) {
               updates.stakedAmount = data.stakedAmount;
               updates.stakedAmountRaw = data.stakedAmountRaw;
@@ -241,6 +241,8 @@ export const EvmStakingProvider = {
             `[EvmStakingProvider] Failed to fetch data for ${provider.name}:`,
             e,
           );
+          // Not the same as "nothing staked": the staking list says so.
+          result = {...provider, isUnread: true};
         }
         if (typeof provider.getRewards === 'function' && walletAddress) {
           try {

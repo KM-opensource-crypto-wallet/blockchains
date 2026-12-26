@@ -18,6 +18,15 @@ export const addOTC = async payload => {
     return {status: resp?.status, data: resp?.data};
   } catch (e) {
     console.error('Error in add OTP', describeApiError(e));
+    const {status, data} = e?.response ?? {};
+    return {
+      status,
+      // The server says which field it does not take (400).
+      error:
+        status === 400 && typeof data?.message === 'string' && data.message
+          ? data.message
+          : 'Your request could not be sent. Check your connection and try again.',
+    };
   }
 };
 

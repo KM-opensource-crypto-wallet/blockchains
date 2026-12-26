@@ -1111,7 +1111,10 @@ export const SolanaChain = () => {
           if (!allStakeAccounts?.length) {
             return [];
           }
-          const validatorsResp = await StakeWiz.getListOfValidator();
+          // Only for the names and pictures.
+          const validatorsResp = await StakeWiz.getListOfValidator().catch(
+            () => null,
+          );
           const allValidators = Array.isArray(validatorsResp?.data)
             ? validatorsResp?.data
             : [];
@@ -1129,7 +1132,7 @@ export const SolanaChain = () => {
                 validator_address: validatorAddress,
                 owner_address: address,
                 validatorInfo: {
-                  name: foundValidators?.name,
+                  name: foundValidators?.name || validatorAddress,
                   website: foundValidators?.website,
                   image: foundValidators?.image,
                 },
@@ -1164,7 +1167,7 @@ export const SolanaChain = () => {
           console.error('Error in get staking in solana', e);
           throw e;
         }
-      }, []),
+      }),
     getStakingInfo: async ({staking}) => {
       try {
         const tempStaking = Array.isArray(staking) ? staking : [];

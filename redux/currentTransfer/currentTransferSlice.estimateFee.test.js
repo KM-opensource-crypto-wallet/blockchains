@@ -489,6 +489,34 @@ describe('calculateEstimateFee: the payment of an order', () => {
   });
 });
 
+// 12 TRX of rewards with 2 TRX free: they come in, so nothing limits them.
+it('calculateEstimateFee: rewards are not lowered to the free balance', async () => {
+  getNativeCoin.mockResolvedValue({
+    getEstimateFeeForStakingRewards: jest.fn(async () => ({fee: '0.3'})),
+  });
+  const store = makeSendStore('1');
+  const coin = {...trx, totalAmount: '2'};
+  store.dispatch(
+    updateCurrentTransferData({
+      currentCoin: coin,
+      amount: '12',
+      isSendFunds: false,
+    }),
+  );
+  await store.dispatch(
+    calculateEstimateFee({
+      ...estimatePayload('12'),
+      currentCoin: coin,
+      isStakingRewards: true,
+    }),
+  );
+  expect(store.getState().currentTransfer.transferData).toMatchObject({
+    amount: '12',
+    transactionFee: '0.3',
+    success: true,
+  });
+});
+
 describe('calculateEstimateFee: answers that arrive late', () => {
   beforeEach(() => {
     jest.clearAllMocks();

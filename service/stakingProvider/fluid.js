@@ -1,5 +1,6 @@
 import {ethers, formatUnits} from 'ethers';
 import fluidFTokenAbi from '../../abis/spark_abi.json';
+import {estimateDepositGas} from './depositGas';
 
 // Fluid fToken vaults on Ethereum mainnet (ERC4626-compliant)
 const FLUID_FTOKEN_BY_TOKEN = {
@@ -107,14 +108,16 @@ export const fluidProvider = {
       walletSigner,
     );
 
-    let estimateGas;
-    try {
-      estimateGas = await fToken.deposit.estimateGas(amountInWei, from);
-      estimateGas = (estimateGas * 110n) / 100n; // add 10% buffer
-    } catch (e) {
-      console.error('Error in estimateGas:', e?.message);
-      estimateGas = 275_000n; // fallback when allowance not yet set
-    }
+    const estimateGas = await estimateDepositGas({
+      estimate: () => fToken.deposit.estimateGas(amountInWei, from),
+      fallback: 275_000n,
+      providerName: 'Fluid',
+      contractAddress,
+      owner: from,
+      spender: fTokenAddress,
+      amountInWei,
+      walletSigner,
+    });
     return {
       estimateGas,
       toAddress: fTokenAddress,
@@ -265,7 +268,7 @@ export const fluidProvider = {
       return {apy, stakedAmount, stakedAmountRaw, totalStaked};
     } catch (error) {
       console.warn('[fluidProvider] fetchData error:', error);
-      return null;
+      throw error;
     }
   },
 };

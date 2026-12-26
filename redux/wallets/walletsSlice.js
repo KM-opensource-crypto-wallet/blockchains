@@ -151,6 +151,10 @@ import {
   validateWalletConnectApprovalAmount,
   withApprovalAmount,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectApprovalEdit';
+import {
+  loadStaking,
+  loadStakingBalance,
+} from 'dok-wallet-blockchain-networks/service/coinStaking';
 import {checkWalletConnectApprovalToken} from 'dok-wallet-blockchain-networks/service/walletConnectApprovalToken';
 import {
   EVM_MESSAGE_SIGN_METHODS,
@@ -899,33 +903,19 @@ export const addToken = createAsyncThunk(
     let deriveAddresses = [];
     let stakingBalance = 0;
     let stakingInfo = [];
-    let staking = [];
-    let finalStaking = [];
-    let parseStakingBalance = 0;
 
     // It takes long time
     if (tokenData?.chain_name === 'tron' && tokenData?.type === 'coin') {
-      const stakingBalanceInfo = (await nativeCoin.getStakingBalance?.()) || {};
-      stakingBalance = stakingBalanceInfo?.stakingBalance || 0;
-      energyBalance = stakingBalanceInfo?.energyBalance || 0;
-      bandwidthBalance = stakingBalanceInfo?.bandwidthBalance || 0;
+      ({stakingBalance, energyBalance, bandwidthBalance} =
+        await loadStakingBalance({nativeCoin, coin: tokenData}));
     }
     if (isStaking && tokenData?.type === 'coin') {
-      staking = (await nativeCoin.getStaking?.()) || [];
-      finalStaking = staking.map(item => {
-        const amount = item?.amount;
-        return {
-          ...item,
-          fiatAmount: calculatePrice(amount, tokenData?.decimal, currentPrice),
-          amount: parseBalance(amount, tokenData?.decimal),
-        };
-      });
-      parseStakingBalance = parseBalance(stakingBalance, tokenData?.decimal);
-      stakingInfo =
-        (await nativeCoin.getStakingInfo({
-          staking: finalStaking,
-          stakingBalance: parseStakingBalance,
-        })) || [];
+      ({stakingInfo} = await loadStaking({
+        nativeCoin,
+        coin: tokenData,
+        price: currentPrice,
+        stakingBalance: parseBalance(stakingBalance, tokenData?.decimal),
+      }));
     }
 
     let legacyScanDone = false;
@@ -2330,15 +2320,32 @@ const reportSent = (txData, tx_hash) => {
   }
 };
 
+// Payments after which the coin has other stakes.
+const STAKING_CHANGES = [
+  'isCreateStaking',
+  'isWithdrawStaking',
+  'isDeactivateStaking',
+  'isStakingRewards',
+  'isCreateVote',
+];
+
 // The payment as the details page shows it until the network has it.
-const buildPendingTransaction = ({txData, currentCoin, tx_hash, amount}) => ({
+const buildPendingTransaction = ({
+  txData,
+  currentCoin,
+  tx_hash,
+  amount,
+  rewardSymbol,
+}) => ({
   amount,
   to: txData?.to,
   from: txData?.from || currentCoin?.address,
   status: 'PENDING',
   date: new Date().toISOString(),
   link: tx_hash,
-  totalCourse: txData?.totalCourse,
+  // A reward can be in another coin than the staked one (COMP for USDC); we
+  // have no rate for it.
+  ...(rewardSymbol ? {rewardSymbol} : {totalCourse: txData?.totalCourse}),
   url: getExplorerTxUrl(currentCoin?.chain_name, tx_hash),
   currentCoin: currentCoin,
   isBatchTransaction: txData?.isBatchTransaction || false,
@@ -2690,6 +2697,7 @@ export const sendFunds = createAsyncThunk(
           currentCoin,
           tx_hash,
           amount: sentAmount,
+          rewardSymbol: transferData?.rewardSymbol,
         });
         toastId = showToast({
           type: 'progressToast',
@@ -2792,6 +2800,12 @@ export const sendFunds = createAsyncThunk(
                 ? `Your staking : ${txData?.amount} ${txData?.currentCoin?.symbol} will be reflects in couple of minutes.`
                 : txData?.isCreateVote
                 ? 'Your Votes is submitted successfully'
+                : txData?.isStakingRewards
+                ? `You claimed: ${sentAmount} ${
+                    transferData?.rewardSymbol || txData?.currentCoin?.symbol
+                  }`
+                : txData?.isWithdrawStaking || txData?.isDeactivateStaking
+                ? `Your unstaking of ${sentAmount} ${txData?.currentCoin?.symbol} went through.`
                 : `You just sent: ${sentAmount} ${txData?.currentCoin?.symbol}`
             }`,
             toastId,
@@ -2817,6 +2831,16 @@ export const sendFunds = createAsyncThunk(
         );
         if (liveCoin) {
           refreshCoinData(thunkAPI, liveCoin, tx_hash, liveWallet.clientId);
+          // The list of stakes is only loaded when it is asked for.
+          if (STAKING_CHANGES.some(field => txData?.[field])) {
+            thunkAPI.dispatch(
+              refreshCurrentCoin({
+                currentCoin: liveCoin,
+                walletClientId: liveWallet.clientId,
+                isFetchStaking: true,
+              }),
+            );
+          }
         } else {
           thunkAPI.dispatch(
             refreshCoins({walletClientId: liveWallet?.clientId}),
@@ -2915,6 +2939,7 @@ export const sendFunds = createAsyncThunk(
                     currentCoin,
                     tx_hash,
                     amount: txData?.amount,
+                    rewardSymbol: transferData?.rewardSymbol,
                   }),
                   walletClientId: payingWalletClientId,
                 }),

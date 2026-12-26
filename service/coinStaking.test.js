@@ -1,0 +1,151 @@
+/**
+ * What a coin has staked, as a refresh stores it. "Could not be read" is not
+ * "nothing staked": an empty list looks as if the money were gone.
+ *
+ *   npx jest dok-wallet-blockchain-networks/service/coinStaking.test.js
+ */
+import {
+  getRewardCoin,
+  getStakingNotice,
+  loadStaking,
+  loadStakingBalance,
+} from 'dok-wallet-blockchain-networks/service/coinStaking';
+
+const coin = {
+  symbol: 'USDC',
+  decimal: 6,
+  currencyRate: 1,
+  staking: [{amount: '5.0', validatorInfo: {name: 'Aave'}}],
+  stakingInfo: [{label: 'Stake', value: '5 USDC'}],
+};
+const row = (name, amount) => ({amount, validatorInfo: {name}});
+const load = (nativeCoin, coinNow = coin) =>
+  loadStaking({nativeCoin, coin: coinNow, price: 2, stakingBalance: '0'});
+
+describe('loadStaking', () => {
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => console.error.mockRestore());
+
+  it('gives the rows in coins and in money, and no notice', async () => {
+    const getStakingInfo = jest.fn(async () => [{label: 'Stake'}]);
+    const answer = await load({
+      getStaking: async () => [row('Aave', '1500000')],
+      getStakingInfo,
+    });
+    expect(answer.staking).toEqual([
+      expect.objectContaining({amount: '1.5', fiatAmount: '3.00'}),
+    ]);
+    expect(getStakingInfo).toHaveBeenCalledWith({
+      staking: answer.staking,
+      stakingBalance: '0',
+    });
+    expect(getStakingNotice(answer.stakingInfo)).toBe('');
+  });
+
+  it('is empty without a notice when nothing is staked', async () => {
+    const answer = await load({
+      getStaking: async () => [],
+      getStakingInfo: async () => [],
+    });
+    expect(answer).toEqual({staking: [], stakingInfo: []});
+  });
+
+  it('keeps the last known list and says so when the network gives no answer', async () => {
+    const failing = {
+      getStaking: async () => {
+        throw new Error('504');
+      },
+    };
+    const first = await load(failing);
+    expect(first.staking).toEqual(coin.staking);
+    expect(first.stakingInfo[0]).toEqual(coin.stakingInfo[0]);
+    expect(getStakingNotice(first.stakingInfo)).toMatch(/could not be loaded/);
+    // Not one more notice with every try.
+    const second = await load(failing, {...coin, ...first});
+    expect(second).toEqual(first);
+  });
+
+  it('shows the new list also when only the rows above it are missing', async () => {
+    const answer = await load({
+      getStaking: async () => [row('Aave', '7000000')],
+      getStakingInfo: async () => {
+        throw new Error('504');
+      },
+    });
+    expect(answer.staking.map(item => item.amount)).toEqual(['7.0']);
+    expect(answer.stakingInfo[0]).toEqual(coin.stakingInfo[0]);
+    expect(getStakingNotice(answer.stakingInfo)).toMatch(/could not be loaded/);
+  });
+
+  it('names a provider that could not be read, and shows the others', async () => {
+    const answer = await load({
+      getStaking: async () => [
+        {...row('Morpho'), isUnread: true},
+        row('Aave', '1000000'),
+      ],
+      getStakingInfo: async () => [{label: 'Stake'}],
+    });
+    expect(answer.staking.map(item => item.validatorInfo.name)).toEqual([
+      'Aave',
+    ]);
+    expect(getStakingNotice(answer.stakingInfo)).toMatch(/with Morpho could/);
+  });
+});
+
+describe('loadStakingBalance', () => {
+  const trx = {
+    symbol: 'TRX',
+    decimal: 6,
+    stakingBalance: '100.0',
+    energyBalance: '60.5',
+    bandwidthBalance: '39.5',
+  };
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => console.error.mockRestore());
+
+  it('gives what the network says', async () => {
+    const answer = {
+      stakingBalance: '5',
+      energyBalance: '3',
+      bandwidthBalance: '2',
+    };
+    expect(
+      await loadStakingBalance({
+        nativeCoin: {getStakingBalance: async () => answer},
+        coin: trx,
+      }),
+    ).toEqual(answer);
+  });
+
+  it.each([
+    ['keeps the last known amounts', trx, '100000000', '60500000', '39500000'],
+    ['is 0 for a coin that was never read', {decimal: 6}, '0', '0', '0'],
+  ])('%s without an answer', async (_, coinNow, staked, energy, bandwidth) => {
+    expect(
+      await loadStakingBalance({
+        nativeCoin: {
+          getStakingBalance: async () => {
+            throw new Error('504');
+          },
+        },
+        coin: coinNow,
+      }),
+    ).toEqual({
+      stakingBalance: staked,
+      energyBalance: energy,
+      bandwidthBalance: bandwidth,
+    });
+  });
+});
+
+describe('getRewardCoin', () => {
+  it.each([
+    ['another coin has no value in money', 'COMP', {rewardSymbol: 'COMP'}],
+    ['the same coin has', 'usdc', {fiatAmount: '4.00'}],
+    ['a reward without a name counts as the coin', null, {fiatAmount: '4.00'}],
+  ])('%s', (_, symbol, expected) => {
+    expect(
+      getRewardCoin({symbol, amount: '2'}, {symbol: 'USDC', currencyRate: 2}),
+    ).toEqual(expected);
+  });
+});

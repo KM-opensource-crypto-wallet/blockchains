@@ -7,9 +7,12 @@
 import {
   fetchStakingAllowance,
   fetchStakingApproveEstimationFee,
+  fetchValidatorByChain,
   stakingSlice,
   updateApproveFees,
 } from 'dok-wallet-blockchain-networks/redux/staking/stakingSlice';
+import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {showToast} from 'utils/toast';
 
 jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
   getChain: jest.fn(),
@@ -104,3 +107,33 @@ describe('approval for staking', () => {
     });
   });
 });
+
+// An empty page would say that this network has no validators.
+it.each([
+  ['nothing', undefined, 1, false],
+  ['an empty list', [], 1, false],
+  ['only the own votes', [{validatorAddress: 'a'}], 1, true],
+  ['validators', [{validatorAddress: 'a'}], 0, false],
+])(
+  'says when the node gives %s',
+  async (_, validators, toasts, isIncomplete) => {
+    showToast.mockClear();
+    getChain.mockReturnValue({
+      getStakingValidators: async () => ({
+        validators,
+        selectedVotes: {},
+        isIncomplete,
+      }),
+    });
+    await fetchValidatorByChain({chain_name: 'tron'})(
+      () => {},
+      () => ({
+        staking: stakingSlice.getInitialState(),
+        wallets: {allWallets: [], currentWalletClientId: 'w1'},
+        customRpc: {},
+      }),
+      undefined,
+    );
+    expect(showToast).toHaveBeenCalledTimes(toasts);
+  },
+);

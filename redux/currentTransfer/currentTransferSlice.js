@@ -436,6 +436,8 @@ export const calculateEstimateFee = createAsyncThunk(
       } else if (
         !payload.isWithdrawStaking &&
         !payload.isDeactivateStaking &&
+        // Rewards come in: the free balance is no limit for them.
+        !payload.isStakingRewards &&
         !payload.isCreateVote
       ) {
         // The transfer as it is now, not as it was when this estimate

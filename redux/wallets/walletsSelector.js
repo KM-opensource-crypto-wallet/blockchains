@@ -154,10 +154,11 @@ export const countTotalAssets = state => {
   let totalAsset = 0;
   coins.forEach(coin => {
     if (coin?.isInWallet) {
-      const totalCourseNumber = isNaN(Number(coin.totalCourse))
-        ? 0
-        : Number(coin.totalCourse);
-      totalAsset += totalCourseNumber;
+      // With what is staked, as in the row of the coin.
+      const totalCourseNumber = Number(
+        coin.totalBalanceCourse ?? coin.totalCourse,
+      );
+      totalAsset += isNaN(totalCourseNumber) ? 0 : totalCourseNumber;
     }
   });
   return totalAsset.toFixed(2);

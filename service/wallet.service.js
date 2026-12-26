@@ -3,6 +3,10 @@ import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalo
 import {getTransferDataEstimateFee} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {
+  loadStaking,
+  loadStakingBalance,
+} from 'dok-wallet-blockchain-networks/service/coinStaking';
+import {
   getPendingTransactions,
   getPendingTransactionsWithKey,
   selectCurrentCoin,
@@ -72,13 +76,11 @@ export const getCoinSnapshot = async (
     const isBitcoin = isBitcoinChain(coinDef?.chain_name);
     const stakingKey = getStakignKey(coinDef?.chain_name, coinDef?.symbol);
     const isStaking = isStakingChain(stakingKey);
-    let staking = [];
-    let finalStaking = [];
+    // Not asked for: the lists of the last time stay.
+    let {staking = [], stakingInfo = []} = coinDef;
     let stakingBalance = 0;
     let energyBalance = 0;
     let bandwidthBalance = 0;
-    let parseStakingBalance = 0;
-    let stakingInfo = [];
     // A token that reuses the ticker of a listed coin of its network is not
     // that coin: it gets no price from the ticker and is marked unverified.
     const isUnverifiedTicker = isTickerTakenByListedCoin(
@@ -87,27 +89,17 @@ export const getCoinSnapshot = async (
     );
     const currentPrice = isUnverifiedTicker ? 0 : priceObj[coinDef.symbol] || 0;
     if (coinDef?.chain_name === 'tron' && coinDef?.type === 'coin') {
-      const stakingBalanceInfo = (await nativeCoin.getStakingBalance?.()) || {};
-      stakingBalance = stakingBalanceInfo?.stakingBalance || 0;
-      energyBalance = stakingBalanceInfo?.energyBalance || 0;
-      bandwidthBalance = stakingBalanceInfo?.bandwidthBalance || 0;
+      ({stakingBalance, energyBalance, bandwidthBalance} =
+        await loadStakingBalance({nativeCoin, coin: coinDef}));
     }
+    const parseStakingBalance = parseBalance(stakingBalance, coinDef?.decimal);
     if (isStaking && isFetchStaking) {
-      staking = (await nativeCoin.getStaking?.()) || [];
-      finalStaking = staking.map(item => {
-        const amount = item?.amount;
-        return {
-          ...item,
-          fiatAmount: calculatePrice(amount, coinDef?.decimal, currentPrice),
-          amount: parseBalance(amount, coinDef?.decimal),
-        };
-      });
-      parseStakingBalance = parseBalance(stakingBalance, coinDef?.decimal);
-      stakingInfo =
-        (await nativeCoin.getStakingInfo({
-          staking: finalStaking,
-          stakingBalance: parseStakingBalance,
-        })) || [];
+      ({staking, stakingInfo} = await loadStaking({
+        nativeCoin,
+        coin: coinDef,
+        price: currentPrice,
+        stakingBalance: parseStakingBalance,
+      }));
     }
     if (!skipData) {
       if (fetchTransactions) {
@@ -207,7 +199,7 @@ export const getCoinSnapshot = async (
       currencyRate: currentPrice,
       isUnverifiedTicker,
       transactions: finalTransactions,
-      staking: finalStaking,
+      staking,
       stakingInfo,
       energyBalance: parseBalance(energyBalance, coinDef?.decimal),
       bandwidthBalance: parseBalance(bandwidthBalance, coinDef?.decimal),

@@ -1030,89 +1030,80 @@ export const TronChain = () => {
         }
       }, '0'),
     getStakingBalance: async ({address}) =>
-      retryFunc(
-        async tronWeb => {
-          try {
-            const json = await getAccount({tronWeb, address});
-            const stakeAmounts = Array.isArray(json?.frozenV2)
-              ? json?.frozenV2
-              : [];
-            const totals = stakeAmounts.reduce(
-              (acc, {amount, type}) => {
-                const amountBN = new BigNumber(amount || 0);
-                acc.totalStakeBalance = acc.totalStakeBalance.plus(amountBN);
-                if (type === 'ENERGY') {
-                  acc.totalEnergyBalance =
-                    acc.totalEnergyBalance.plus(amountBN);
-                } else {
-                  acc.totalBandwidthBalance =
-                    acc.totalBandwidthBalance.plus(amountBN);
-                }
-                return acc;
-              },
-              {
-                totalStakeBalance: new BigNumber(0),
-                totalBandwidthBalance: new BigNumber(0),
-                totalEnergyBalance: new BigNumber(0),
-              },
-            );
-            return {
-              stakingBalance: totals?.totalStakeBalance?.toString() || '0',
-              energyBalance: totals?.totalEnergyBalance?.toString() || '0',
-              bandwidthBalance:
-                totals?.totalBandwidthBalance?.toString() || '0',
-            };
-          } catch (e) {
-            console.error('error in get balance from tron', e);
-            throw e;
-          }
-        },
-        {
-          stakingBalance: '0',
-          energyBalance: '0',
-          bandwidthBalance: '0',
-        },
-      ),
+      retryFunc(async tronWeb => {
+        try {
+          const json = await getAccount({tronWeb, address});
+          const stakeAmounts = Array.isArray(json?.frozenV2)
+            ? json?.frozenV2
+            : [];
+          const totals = stakeAmounts.reduce(
+            (acc, {amount, type}) => {
+              const amountBN = new BigNumber(amount || 0);
+              acc.totalStakeBalance = acc.totalStakeBalance.plus(amountBN);
+              if (type === 'ENERGY') {
+                acc.totalEnergyBalance = acc.totalEnergyBalance.plus(amountBN);
+              } else {
+                acc.totalBandwidthBalance =
+                  acc.totalBandwidthBalance.plus(amountBN);
+              }
+              return acc;
+            },
+            {
+              totalStakeBalance: new BigNumber(0),
+              totalBandwidthBalance: new BigNumber(0),
+              totalEnergyBalance: new BigNumber(0),
+            },
+          );
+          return {
+            stakingBalance: totals?.totalStakeBalance?.toString() || '0',
+            energyBalance: totals?.totalEnergyBalance?.toString() || '0',
+            bandwidthBalance: totals?.totalBandwidthBalance?.toString() || '0',
+          };
+        } catch (e) {
+          console.error('error in get balance from tron', e);
+          throw e;
+        }
+      }),
     getStaking: async ({address}) =>
       retryFunc(async tronWeb => {
         try {
-          const resp = await TronScan.getAllValidators();
-          const data = resp?.data;
-          if (Array.isArray(data)) {
-            const json = await getAccount({tronWeb, address});
-            const availableValidators = Array.isArray(json?.votes)
-              ? json?.votes.map(item => {
-                  return {
-                    ...item,
-                    vote_address: TronWeb.address.fromHex(item?.vote_address),
-                  };
-                })
-              : [];
-            return availableValidators.map(validator => {
-              const foundValidator = data.find(
-                item => item.address === validator.vote_address,
-              );
-              return {
-                staking_address: address,
-                amount:
-                  convertToSmallAmount(validator?.vote_count?.toString(), 6) ||
-                  '0',
-                validator_address: validator?.vote_address,
-                owner_address: address,
-                validatorInfo: {
-                  name: foundValidator?.name,
-                  website: foundValidator?.url,
-                  image: null,
-                },
-              };
-            });
-          }
-          return [];
+          // Only for the names: the votes are on the account itself.
+          const [resp, json] = await Promise.all([
+            TronScan.getAllValidators(),
+            getAccount({tronWeb, address}),
+          ]);
+          const data = Array.isArray(resp?.data) ? resp.data : [];
+          const availableValidators = Array.isArray(json?.votes)
+            ? json?.votes.map(item => {
+                return {
+                  ...item,
+                  vote_address: TronWeb.address.fromHex(item?.vote_address),
+                };
+              })
+            : [];
+          return availableValidators.map(validator => {
+            const foundValidator = data.find(
+              item => item.address === validator.vote_address,
+            );
+            return {
+              staking_address: address,
+              amount:
+                convertToSmallAmount(validator?.vote_count?.toString(), 6) ||
+                '0',
+              validator_address: validator?.vote_address,
+              owner_address: address,
+              validatorInfo: {
+                name: foundValidator?.name || validator?.vote_address,
+                website: foundValidator?.url,
+                image: null,
+              },
+            };
+          });
         } catch (e) {
           console.error('Error in get staking in tron', e);
           throw e;
         }
-      }, []),
+      }),
     getEstimateFeeForToken: async ({
       fromAddress,
       toAddress,
@@ -1787,7 +1778,7 @@ export const TronChain = () => {
           console.error('Error in get tron getStakingInfo', e);
           throw e;
         }
-      }, []),
+      }),
     getStakingValidators: async ({address}) =>
       retryFunc(async tronWeb => {
         try {
@@ -1803,7 +1794,19 @@ export const TronChain = () => {
                 };
               })
             : [];
-          const votedValidators = [];
+          // A new vote replaces all old ones, so a vote for somebody who is
+          // not (or no longer) in the list is listed too: else it would be
+          // left out without a word.
+          const votedValidators = availableValidators
+            .filter(
+              item =>
+                !validators.some(({address: it}) => it === item.vote_address),
+            )
+            .map(item => ({
+              address: item.vote_address,
+              validatorAddress: item.vote_address,
+              name: item.vote_address,
+            }));
           const otherValidators = [];
           validators.forEach(validator => {
             const foundValidator = availableValidators.find(
@@ -1831,6 +1834,9 @@ export const TronChain = () => {
           return {
             validators: [...votedValidators, ...otherValidators],
             selectedVotes,
+            // The user's own votes come from the network, the others from the
+            // explorer: without its answer the list is not complete.
+            isIncomplete: !validators.length,
           };
         } catch (e) {
           console.error('Error in get tron getStakingValidators', e);

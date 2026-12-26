@@ -149,9 +149,16 @@ export const fetchValidatorByChain = createAsyncThunk(
       address: currentCoin?.address,
       contractAddress: currentCoin?.contractAddress,
     };
-    const {selectedVotes, validators} = await chain.getStakingValidators(
-      finalPayload,
-    );
+    const {selectedVotes, validators, isIncomplete} =
+      await chain.getStakingValidators(finalPayload);
+    if (!validators?.length || isIncomplete) {
+      showToast({
+        type: 'errorToast',
+        title: 'Validators not loaded',
+        message:
+          'The list of validators could not be loaded. Please try again later.',
+      });
+    }
     return {
       validators: {[chain_name]: validators},
       selectedVotes,

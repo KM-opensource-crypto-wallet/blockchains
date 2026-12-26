@@ -1,6 +1,7 @@
 import {ethers} from 'ethers';
 import cometContractABI from '../../abis/comet_compound_abi.json';
 import {getTokenLogoUrl} from 'dok-wallet-blockchain-networks/helper';
+import {estimateDepositGas} from './depositGas';
 
 // token contract address → Compound V3 Comet contract address
 export const TOKEN_TO_COMET_ADDRESS = {
@@ -135,6 +136,7 @@ export const compoundProvider = {
     }
   },
   getEstimateFeeForStaking: async ({
+    from,
     amountInWei,
     contractAddress,
     walletSigner,
@@ -146,18 +148,16 @@ export const compoundProvider = {
         cometContractABI,
         walletSigner,
       );
-      let estimateGas;
-      try {
-        // Works when allowance is already set
-        estimateGas = await comet.supply.estimateGas(
-          contractAddress,
-          amountInWei,
-        );
-        estimateGas = (estimateGas * 110n) / 100n; // add 10% buffer
-      } catch (e) {
-        console.error('Error in estimateGas:', e?.message);
-        estimateGas = 220_000n; // fallback when allowance not yet set
-      }
+      const estimateGas = await estimateDepositGas({
+        estimate: () => comet.supply.estimateGas(contractAddress, amountInWei),
+        fallback: 220_000n,
+        providerName: 'Compound',
+        contractAddress,
+        owner: from,
+        spender: cometAddress,
+        amountInWei,
+        walletSigner,
+      });
       return {
         estimateGas,
         toAddress: cometAddress,
@@ -210,6 +210,9 @@ export const compoundProvider = {
   }) => {
     try {
       const cometAddress = getCometAddress(contractAddress);
+      if (!cometAddress) {
+        return null;
+      }
       const comet = new ethers.Contract(
         cometAddress,
         cometContractABI,
@@ -241,7 +244,7 @@ export const compoundProvider = {
       return {apy, stakedAmount, stakedAmountRaw, totalStaked};
     } catch (e) {
       console.warn('[compoundProvider] fetchData error:', e);
-      return null;
+      throw e;
     }
   },
   getEstimateFeeForClaimRewards: async ({

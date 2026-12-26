@@ -622,6 +622,9 @@ describe('sendFunds: receivers, swaps and the link', () => {
       send,
       swap: send,
       sendBatchTransaction: send,
+      stakingRewards: send,
+      deactivateStaking: send,
+      withdrawStaking: send,
       waitForConfirmation: jest.fn(async () => status),
     });
     await store.dispatch(
@@ -636,6 +639,10 @@ describe('sendFunds: receivers, swaps and the link', () => {
     );
     return {
       send,
+      started: store
+        .getActions()
+        .filter(({type}) => /refresh.*pending$/.test(type))
+        .map(({type, meta}) => [type, !!meta.arg?.isFetchStaking]),
       receivers: store
         .getActions()
         .filter(({type}) => /recordSentAddress/.test(type))
@@ -706,6 +713,48 @@ describe('sendFunds: receivers, swaps and the link', () => {
         /You sent [\d.]+ ETH to the swap provider\. The swap is done when the provider has paid out\.$/,
       ),
     });
+  });
+
+  it('says what was claimed, not that it was sent', async () => {
+    const {started} = await pay({
+      txData: {isStakingRewards: true, amount: '1.5'},
+      transferData: {rewardSymbol: 'COMP'},
+      send: jest.fn(async () => `0x${'12'.repeat(32)}`),
+    });
+    expect(message().message).toBe(
+      'Your transaction completed successfully. You claimed: 1.5 COMP',
+    );
+    // The details page has no other place to read the coin of the reward from.
+    const navigate = jest
+      .spyOn(MainNavigation, 'navigate')
+      .mockImplementation(() => {});
+    message().props.onViewTransaction();
+    expect(navigate.mock.lastCall[0].params.transaction).toMatchObject({
+      amount: '1.5',
+      rewardSymbol: 'COMP',
+    });
+    // The list of stakes is loaded only when it is asked for.
+    expect(started).toContainEqual([
+      'wallets/refreshCurrentCoin/pending',
+      true,
+    ]);
+  });
+
+  it('does not call an unstaking a payment', async () => {
+    await pay({
+      txData: {isDeactivateStaking: true, amount: '3'},
+      send: jest.fn(async () => `0x${'13'.repeat(32)}`),
+    });
+    expect(message().message).toBe(
+      'Your transaction completed successfully. Your unstaking of 3 ETH went through.',
+    );
+  });
+
+  it('does not load stakes after a plain payment', async () => {
+    const {started} = await pay({
+      send: jest.fn(async () => `0x${'14'.repeat(32)}`),
+    });
+    expect(started.some(([, isFetchStaking]) => isFetchStaking)).toBe(false);
   });
 
   // Without the report the swap page says that no payment was seen.

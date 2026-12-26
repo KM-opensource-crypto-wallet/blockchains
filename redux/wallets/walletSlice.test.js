@@ -113,6 +113,30 @@ describe('walletsSlice tesets', () => {
       expect(result).toEqual('20.00');
     });
 
+    it('countTotalAssets counts what is staked, as the row of the coin does', () => {
+      const [wallet] = mockState.wallets.allWallets;
+      const withCoins = coins => ({
+        ...mockState,
+        wallets: {...mockState.wallets, allWallets: [{...wallet, coins}]},
+      });
+      const trx = {
+        isInWallet: true,
+        isSupported: true,
+        totalCourse: '5',
+        totalBalanceCourse: '105',
+      };
+      expect(countTotalAssets(withCoins([trx]))).toBe('105.00');
+      // Nothing free, and a coin whose price is not known.
+      expect(
+        countTotalAssets(
+          withCoins([
+            {...trx, totalCourse: '0', totalBalanceCourse: '0'},
+            {...trx, totalCourse: undefined, totalBalanceCourse: undefined},
+          ]),
+        ),
+      ).toBe('0.00');
+    });
+
     it('selectAllWalletName returns the alls wallet names in array', () => {
       const result = selectAllWalletName(mockState);
       expect(result).toEqual(['Main Wallet', 'testWallet']);
