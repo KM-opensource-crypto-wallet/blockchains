@@ -28,6 +28,7 @@ import {showToast} from 'utils/toast';
 import {
   MAYBE_SENT_MESSAGE,
   MAYBE_SENT_TITLE,
+  alreadySentError,
   markMaybeSent,
   notSentError,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
@@ -618,6 +619,112 @@ describe('sendFunds onSent', () => {
     });
     expect(result).toEqual({tx_hash: HASH, status: 3});
     expect(titles()).not.toContain('caller failed');
+  });
+});
+
+describe('sendFunds: a second press that finds the first payment', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    reportExchangeTransactionHash.mockResolvedValue({});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+    console.log.mockRestore();
+  });
+
+  const SENT = `0x${'5e'.repeat(32)}`;
+  const press = async (
+    transferData,
+    txData,
+    error = alreadySentError(SENT),
+  ) => {
+    const store = configureMockStore([thunk])({
+      wallets: {allWallets: [wallet], currentWalletClientId: 'client1'},
+      settings: {localCurrency: 'USD'},
+      currentTransfer: {transferData},
+      customRpc: {},
+    });
+    getCoin.mockResolvedValue({
+      send: jest.fn(async () => {
+        throw error;
+      }),
+      waitForConfirmation: jest.fn(async () => true),
+    });
+    const {payload} = await store.dispatch(
+      sendFunds({
+        currentCoin: atomCoin,
+        currentWallet: wallet,
+        to: TO,
+        amount: '1',
+        from: atomCoin.address,
+        ...txData,
+      }),
+    );
+    return payload;
+  };
+
+  it.each([
+    ['a swap', {isOrder: true, exchangeHistoryId: 'h1'}, {isExchange: true}],
+    ['a sale', {isOrder: true}, {}],
+    ['the link of a site', {}, {isForSite: true}],
+  ])('pays for %s once', async (_, transferData, txData) => {
+    const payload = await press({...transferData, isAnswerLost: true}, txData);
+    expect(payload).toEqual({tx_hash: SENT, status: 3});
+    expect(titles()).not.toContain('Already sent');
+    expect(reportExchangeTransactionHash.mock.calls).toEqual(
+      txData.isExchange
+        ? [['h1', expect.objectContaining({from_tx_hash: SENT})]]
+        : [],
+    );
+  });
+
+  // The earlier payment was for something else: this one is not paid yet.
+  it.each([
+    ['a new order', {isOrder: true}, {}],
+    ['a plain payment', {isAnswerLost: true}, {}],
+  ])('says "Already sent" for %s', async (_, transferData, txData) => {
+    expect(await press(transferData, txData)).toBeUndefined();
+    expect(titles()).toEqual(['Already sent']);
+  });
+
+  // Both have the same deposit address, amount and memo.
+  it('does not count the payment of one swap for another one', async () => {
+    const hash = `0x${'ef'.repeat(32)}`;
+    const lost = () => markMaybeSent(new Error('request timeout'), hash);
+    const swap = id => ({
+      isOrder: true,
+      isAnswerLost: true,
+      exchangeHistoryId: id,
+    });
+    await press(swap('first'), {isExchange: true}, lost());
+    // The second swap finds the payment that is still on its way, too.
+    await press(swap('second'), {isExchange: true}, lost());
+    showToast.mockClear();
+    await press(swap('second'), {isExchange: true}, alreadySentError(hash));
+    expect(titles()).toEqual(['Already sent']);
+    const payload = await press(
+      swap('first'),
+      {isExchange: true},
+      alreadySentError(hash),
+    );
+    expect(payload).toEqual({tx_hash: hash, status: 3});
+  });
+
+  it('remembers on the page that an answer was lost', async () => {
+    const store = makeStore();
+    await send(store, atomCoin, {
+      send: jest.fn(async () => {
+        throw markMaybeSent(new Error('request timeout'));
+      }),
+    });
+    expect(store.getActions()).toContainEqual(
+      expect.objectContaining({
+        type: 'currentTransfer/setCurrentTransferData',
+        payload: {isAnswerLost: true},
+      }),
+    );
   });
 });
 

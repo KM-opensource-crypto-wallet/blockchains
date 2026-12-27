@@ -113,13 +113,20 @@ const PHRASE_WINDOW = 12;
 const MIN_PHRASE_WORDS = 11;
 // Between two words: a space, a number and a dot, quotes, a comma, …
 const MAX_GAP = 12;
+// The same for the values of a list like [{"word":"…","id":1}, …], also in JSON
+// inside JSON: there the other fields lie between, and a field name is no word.
+const MAX_GAP_IN_LIST = 60;
+const FIELD_NAME_END = /^\w{0,8}\\{0,15}["']\s{0,3}:/;
+// Many lists say "success" or "token" in every entry. A phrase hardly ever has
+// fewer different words than this.
+const MIN_DIFFERENT_WORDS = 8;
 
-/**
- * Puts `replacement` in the place of a recovery phrase, however its words are
- * written: with capitals, numbers, quotes, commas or line breaks. 11 of 12
- * words in a row are enough, so a mistyped word does not hide it.
- */
-export const hidePhrases = (text, replacement) => {
+const hideRuns = (text, replacement, isInList) => {
+  const maxGap = isInList ? MAX_GAP_IN_LIST : MAX_GAP;
+  const isFound = hits =>
+    hits.length >= MIN_PHRASE_WORDS &&
+    (!isInList ||
+      new Set(hits.map(({value}) => value)).size >= MIN_DIFFERENT_WORDS);
   const pattern = /[a-zA-Z]{3,}/g;
   let recent = [];
   let found = null;
@@ -133,13 +140,19 @@ export const hidePhrases = (text, replacement) => {
     }
   };
   for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+    const end = match.index + match[0].length;
+    if (isInList && FIELD_NAME_END.test(text.slice(end, end + 30))) {
+      continue;
+    }
+    const value = match[0].toLowerCase();
     const word = {
       start: match.index,
-      end: match.index + match[0].length,
-      isHit: PHRASE_WORDS.has(match[0].toLowerCase()),
+      end,
+      value,
+      isHit: PHRASE_WORDS.has(value),
     };
     const previous = recent[recent.length - 1];
-    if (previous && word.start - previous.end > MAX_GAP) {
+    if (previous && word.start - previous.end > maxGap) {
       recent = [];
     }
     recent.push(word);
@@ -147,7 +160,7 @@ export const hidePhrases = (text, replacement) => {
       recent.shift();
     }
     const hits = recent.filter(({isHit}) => isHit);
-    if (hits.length >= MIN_PHRASE_WORDS) {
+    if (isFound(hits)) {
       const [{start}] = hits;
       if (found && start > found.end) {
         close();
@@ -160,4 +173,19 @@ export const hidePhrases = (text, replacement) => {
   }
   close();
   return out + text.slice(done);
+};
+
+/**
+ * Puts `replacement` in the place of a recovery phrase, however its words are
+ * written: with capitals, numbers, quotes, commas, line breaks or as the values
+ * of a list in JSON. 11 of 12 words in a row are enough, so a mistyped word does
+ * not hide it.
+ */
+export const hidePhrases = (text, replacement) =>
+  hideRuns(hideRuns(text, replacement, true), replacement, false);
+
+/** Whether the words of a list are a phrase. */
+export const isPhrase = words => {
+  const text = words.join(' ');
+  return hideRuns(text, '', true) !== text;
 };

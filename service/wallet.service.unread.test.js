@@ -139,6 +139,27 @@ describe('the history', () => {
     ]);
   });
 
+  it('keeps the row of a waiting payment only while no node gives an answer', async () => {
+    const links = async unreadHashes => {
+      const coin = await refresh({
+        getTransactions: async () => {
+          throw Object.assign(new Error('The history could not be read'), {
+            savedPayments: [],
+            unreadHashes,
+          });
+        },
+      });
+      return coin.transactions.map(({link, status}) => `${link} ${status}`);
+    };
+    expect(await links(['waiting'])).toEqual([
+      'old SUCCESS',
+      'waiting PENDING',
+    ]);
+    // A node says that it does not know it: replaced or dropped.
+    expect(await links([])).toEqual(['old SUCCESS']);
+    expect(await links(undefined)).toEqual(['old SUCCESS']);
+  });
+
   it('is empty when the network says so', async () => {
     const coin = await refresh({}, {coin: {...eth, isHistoryUnread: true}});
     expect(coin).toMatchObject({transactions: [], isHistoryUnread: false});

@@ -92,6 +92,8 @@ const initialState = {
     // The payment of an order (a swap by deposit address, a sale): it is sent
     // with exactly this amount or not at all.
     isOrder: false,
+    // A press on this confirm page ended without an answer of the network.
+    isAnswerLost: false,
     // {balance, kept, symbol} an order of a coin is paid from (helper/orderFunds)
     orderFunds: null,
     // Provider-quoted swap calldata. Only DEX aggregators return it; providers

@@ -86,6 +86,22 @@ describe('phrases', () => {
     expect(out).toMatch(/^<< .{0,8}\[P\].{0,4} >>$/);
   });
 
+  it.each([
+    ['a list', w => w.map(word => ({word}))],
+    ['a list with numbers', w => w.map((word, id) => ({word, id}))],
+    ['named fields', w => Object.fromEntries(w.map((v, i) => [`word${i}`, v]))],
+    ['another field name', w => w.map((v, i) => ({position: i + 1, value: v}))],
+    ['the field names', w => Object.fromEntries(w.map((v, i) => [v, i]))],
+  ])('hides one in JSON: %s', (_, shape) => {
+    const words = phrases[0].text.split(' ');
+    const json = JSON.stringify(shape(words));
+    [json, JSON.stringify(json), JSON.stringify({a: json})].forEach(text => {
+      const out = hidePhrases(text, '[P]');
+      expect(words.filter(word => out.includes(`"${word}`))).toEqual([]);
+      expect(out).toContain('[P]');
+    });
+  });
+
   it('hides two of them', () => {
     const {text} = phrases[0];
     expect(
@@ -97,6 +113,7 @@ describe('phrases', () => {
     'Please check the network and try again: the server did not answer in time',
     '{"type":"coin","name":"Bitcoin","status":"error","reason":"timeout"}',
     'abandon ability able about above absent absorb abstract absurd abuse',
+    JSON.stringify(Array(12).fill({status: 'success', type: 'coin', ok: true})),
   ])('leaves "%s" alone', text => {
     expect(hidePhrases(text, '[P]')).toBe(text);
   });

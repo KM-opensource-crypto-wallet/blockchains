@@ -5,6 +5,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain.unread.test.js
  */
+import {makeError} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
 import {EvmServices} from 'dok-wallet-blockchain-networks/service/evmServices';
 
@@ -31,6 +32,12 @@ jest.mock('ethers', () => {
     }
     async call() {
       return answer(this.url, 'call');
+    }
+    async getTransaction() {
+      return answer(this.url, 'getTransaction');
+    }
+    async getTransactionReceipt() {
+      return answer(this.url, 'getTransactionReceipt');
     }
     async resolveName(name) {
       return name;
@@ -92,6 +99,15 @@ describe('the balance of a token', () => {
     expect(String(await tokenBalance())).toBe('0');
   });
 
+  // What ethers throws for `{"id": null, "error": …}` with HTTP 200.
+  it('is an error when the answers belong to no request', async () => {
+    const strange = makeError('missing response for request', 'BAD_DATA', {
+      value: [{id: null, error: {code: -32005, message: 'rate limit'}}],
+    });
+    mockNodes = {[A]: {call: strange}, [B]: {call: strange}};
+    await expect(tokenBalance()).rejects.toThrow();
+  });
+
   it('is an error when one node says so and the other does not answer', async () => {
     mockNodes[A] = {call: '0x'};
     await expect(tokenBalance()).rejects.toThrow();
@@ -115,6 +131,38 @@ describe('the history', () => {
         pendingTransactions: [],
       }),
     ).rejects.toMatchObject({savedPayments: []});
+  });
+
+  it('names the waiting payments no node gave an answer for', async () => {
+    const pendingTransactions = [{hash: '0x11', date: '2026-12-27'}];
+    const unread = () =>
+      Promise.all(
+        [
+          chain().getTransactions({address: ME, pendingTransactions}),
+          chain().getTokenTransactions({
+            address: ME,
+            contractAddress: TOKEN,
+            decimal: 6,
+            pendingTransactions,
+          }),
+        ].map(asked =>
+          asked.then(
+            rows => rows,
+            e => e.unreadHashes,
+          ),
+        ),
+      );
+    EvmServices.ethereum = {getTransactions: async () => ({status: 200})};
+    mockNodes = {};
+    expect(await unread()).toEqual([['0x11'], ['0x11']]);
+    // One node says that it does not know it: that is an answer.
+    mockNodes = {[B]: {getTransaction: null, getTransactionReceipt: null}};
+    expect(await unread()).toEqual([[], []]);
+    // The same on a network without an explorer.
+    delete EvmServices.ethereum;
+    expect(await unread()).toEqual([[], []]);
+    mockNodes = {};
+    expect(await unread()).toEqual([['0x11'], ['0x11']]);
   });
 
   it('is empty when the explorer says so, or when there is none', async () => {

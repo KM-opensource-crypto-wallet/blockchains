@@ -19,6 +19,15 @@ export const clearsKeysOfSomeWallets = action =>
   action?.type === 'wallets/clearWalletKeys' ||
   action?.type === 'wallets/deleteWallet';
 
+/**
+ * The wallet whose scan found coins that nobody added yet, or null. These coins
+ * hold keys and go with them, so that scan must not count as today's.
+ */
+export const getUnaddedScanWalletId = ({coinSync}) =>
+  coinSync?.coinsWithBalance?.length && !coinSync.isCancelled
+    ? coinSync.syncingWalletClientId || null
+    : null;
+
 /** The ids of these wallets. */
 export const getClearedWalletIds = action =>
   action?.type === 'wallets/deleteWallet'

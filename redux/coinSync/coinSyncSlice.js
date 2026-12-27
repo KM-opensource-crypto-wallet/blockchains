@@ -32,6 +32,7 @@ import {
   clearsKeysOfAllWallets,
   clearsKeysOfSomeWallets,
   getClearedWalletIds,
+  getUnaddedScanWalletId,
 } from 'dok-wallet-blockchain-networks/redux/wallets/keyCopies';
 import BigNumber from 'bignumber.js';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
@@ -382,12 +383,11 @@ export const cancelSyncWithCooldown = () => (dispatch, getState) => {
  * do not count as today's scan. Returns whether there were any.
  */
 export const forgetUnaddedScan = () => (dispatch, getState) => {
-  const {coinsWithBalance, syncingWalletClientId, isCancelled} =
-    getState().coinSync;
-  if (!coinsWithBalance.length || !syncingWalletClientId || isCancelled) {
+  const clientId = getUnaddedScanWalletId(getState());
+  if (!clientId) {
     return false;
   }
-  dispatch(clearLastCoinScanData({clientId: syncingWalletClientId}));
+  dispatch(clearLastCoinScanData({clientId}));
   return true;
 };
 

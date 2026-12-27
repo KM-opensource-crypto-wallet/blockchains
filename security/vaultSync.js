@@ -37,6 +37,7 @@ import {
   extractVaultPayload,
   vaultPayloadHasSecrets,
 } from '../redux/wallets/walletSecrets';
+import {getUnaddedScanWalletId} from '../redux/wallets/keyCopies';
 
 export const VAULT_SYNC_DEBOUNCE_MS = 500;
 // A failed vault write keeps its snapshot dirty and retries with doubling
@@ -78,6 +79,7 @@ const FORGET_ACTIONS = Object.freeze([
 // walletsSlice.clearWalletKeys (by type: this module does not import the
 // slice).
 const CLEAR_KEYS_ACTION = 'wallets/clearWalletKeys';
+const FORGET_SCAN_ACTION = 'wallets/clearLastCoinScanData';
 const LOGOUT_ACTION = 'auth/logOutSuccess';
 
 // All addresses of each coin: the copy can be of one chosen earlier.
@@ -490,6 +492,7 @@ export const createVaultSync = ({
           );
         }
         await settle();
+        const scanned = getUnaddedScanWalletId(api.getState());
         api.dispatch({
           type: CLEAR_KEYS_ACTION,
           payload: {
@@ -497,6 +500,13 @@ export const createVaultSync = ({
             addresses: addressesOnlyIn(closing, api.getState()),
           },
         });
+        // After the keys, so that no write of this change holds them.
+        if (ids.includes(scanned)) {
+          api.dispatch({
+            type: FORGET_SCAN_ACTION,
+            payload: {clientId: scanned},
+          });
+        }
       } finally {
         ids.forEach(closeWallet);
       }

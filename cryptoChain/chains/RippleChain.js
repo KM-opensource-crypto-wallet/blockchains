@@ -533,7 +533,7 @@ export const RippleChain = () => {
           const landed = await findValidatedTransaction(pending.hash);
           if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
             pendingPayments.delete(key, pending);
-            throw alreadySentError();
+            throw alreadySentError(pending.hash);
           }
           // It failed on the ledger, or it is past its last ledger by the
           // node and by the clock: it can never be included any more.

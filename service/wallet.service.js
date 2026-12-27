@@ -47,8 +47,10 @@ import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {isSettledStatus} from 'dok-wallet-blockchain-networks/helper/transactionDetails';
 
 // The history that stays when the new one could not be read. `saved`: the EVM
-// payments of this wallet as they are now, when the chain could still tell.
-const withSavedPayments = (known, saved) => {
+// payments of this wallet as they are now, when the chain could still tell. A
+// waiting one that no node gave an answer for (`unreadHashes`) keeps its row:
+// without it, it would look as if nothing was sent.
+const withSavedPayments = (known, saved, unreadHashes = []) => {
   if (!Array.isArray(saved)) {
     return known;
   }
@@ -56,7 +58,9 @@ const withSavedPayments = (known, saved) => {
   return [
     ...saved,
     ...known.filter(
-      item => isSettledStatus(item?.status) && !savedHashes.has(item?.link),
+      item =>
+        !savedHashes.has(item?.link) &&
+        (isSettledStatus(item?.status) || unreadHashes.includes(item?.link)),
     ),
   ].sort((a, b) => new Date(b?.date) - new Date(a?.date));
 };
@@ -100,6 +104,7 @@ export const getCoinSnapshot = async (
     let trxs = null;
     let isHistoryUnread = !!coinDef?.isHistoryUnread;
     let savedPayments;
+    let unreadHashes;
     let isBalanceUnread = false;
     let utxos = [];
     let isUTXOsUnread = false;
@@ -177,7 +182,7 @@ export const getCoinSnapshot = async (
           isHistoryUnread = false;
         } catch (e) {
           isHistoryUnread = true;
-          savedPayments = e?.savedPayments;
+          ({savedPayments, unreadHashes} = e ?? {});
         }
       }
       if (fetchUTXOs) {
@@ -239,6 +244,7 @@ export const getCoinSnapshot = async (
             ),
           })),
           savedPayments && toShown(savedPayments),
+          unreadHashes,
         );
 
     let isDelegationAvailable = !!coinDef?.isDelegationAvailable;

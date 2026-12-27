@@ -324,7 +324,7 @@ export const CosmosChain = () => {
         }
         if (outcome === 'landed') {
           pendingPayments.delete(key, pending);
-          throw alreadySentError();
+          throw alreadySentError(pending.hash);
         }
         if (outcome === 'over') {
           pendingPayments.delete(key, pending);

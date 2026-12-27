@@ -19,6 +19,7 @@ import {
 import {captureError, logger} from 'services/logger';
 import {
   clearSelectedUTXOs,
+  setCurrentTransferData,
   setCurrentTransferSubmitting,
   setPendingTransferSubmitting,
   setUpdateTransactionSubmitting,
@@ -2471,6 +2472,33 @@ const reportSent = (txData, tx_hash) => {
   }
 };
 
+// A swap, a sale or the payment link of a site waits for one payment. When the
+// first press on its page got no answer and the next one finds that payment on
+// the ledger (`sentHash`), it is this payment: it goes on as sent, because
+// "Press Send again" would pay for the same order twice. Two swaps can have the
+// same deposit address, amount and memo: a payment counts only for the swap it
+// was made for (`swapOfLostPayment`).
+const swapOfLostPayment = new Map();
+const sendOnce = async (txData, transferData, send) => {
+  try {
+    return await send();
+  } catch (e) {
+    const isAwaited = transferData?.isOrder || txData?.isForSite;
+    const isOfOtherSwap =
+      swapOfLostPayment.has(e?.sentHash) &&
+      swapOfLostPayment.get(e.sentHash) !== transferData?.exchangeHistoryId;
+    if (
+      e?.sentHash &&
+      transferData?.isAnswerLost &&
+      isAwaited &&
+      !isOfOtherSwap
+    ) {
+      return e.sentHash;
+    }
+    throw e;
+  }
+};
+
 // Payments after which the coin has other stakes.
 const STAKING_CHANGES = [
   'isCreateStaking',
@@ -2784,20 +2812,22 @@ export const sendFunds = createAsyncThunk(
             maxNetworkFee: transferData?.maxNetworkFee,
             payout: transferData?.swapPayout,
           })
-        : await nativeCoin.send({
-            to: txData.to,
-            amount: txData.amount,
-            gasFee: transferData?.gasFee,
-            maxPriorityFeePerGas: transferData?.maxPriorityFeePerGas,
-            isMax: transferData?.isMax,
-            estimateGas: transferData?.estimateGas,
-            nonce: txData?.nonce ?? transferData?.nonce,
-            transactionFee: transferData?.transactionFee,
-            maxNetworkFee: transferData?.maxNetworkFee,
-            phrase,
-            memo: txData?.memo,
-            selectedUTXOs: transferData?.selectedUTXOs,
-          });
+        : await sendOnce(txData, transferData, () =>
+            nativeCoin.send({
+              to: txData.to,
+              amount: txData.amount,
+              gasFee: transferData?.gasFee,
+              maxPriorityFeePerGas: transferData?.maxPriorityFeePerGas,
+              isMax: transferData?.isMax,
+              estimateGas: transferData?.estimateGas,
+              nonce: txData?.nonce ?? transferData?.nonce,
+              transactionFee: transferData?.transactionFee,
+              maxNetworkFee: transferData?.maxNetworkFee,
+              phrase,
+              memo: txData?.memo,
+              selectedUTXOs: transferData?.selectedUTXOs,
+            }),
+          );
       let confirmTransaction;
 
       if (res) {
@@ -3101,11 +3131,15 @@ export const sendFunds = createAsyncThunk(
             : {}),
         });
         if (tx_hash) {
+          if (!swapOfLostPayment.has(tx_hash)) {
+            swapOfLostPayment.set(tx_hash, transferData?.exchangeHistoryId);
+          }
           // The history then shows it as soon as a node knows it.
           savePendingPayment(thunkAPI, currentCoin, tx_hash);
           reportExchangeHistory({from_tx_hash: tx_hash});
         }
         reportSent(txData, '');
+        thunkAPI.dispatch(setCurrentTransferData({isAnswerLost: true}));
       }
       if (isEVMChain(txData?.currentCoin?.chain_name)) {
         if (e?.userTitle && !maybeSent) {

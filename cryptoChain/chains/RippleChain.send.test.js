@@ -185,6 +185,7 @@ describe('RippleChain.send', () => {
         message:
           'This payment is already in your history. Press Send again to make another one.',
       });
+      expect(error.sentHash).toMatch(/^HASH-/);
       expect(error.maybeSent).toBeUndefined();
       expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);

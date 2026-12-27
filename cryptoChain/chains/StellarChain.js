@@ -588,7 +588,7 @@ export const StellarChain = () => {
           const landed = await findSubmittedTransaction(pending.hash);
           if (landed?.successful) {
             pendingPayments.delete(key, pending);
-            throw alreadySentError();
+            throw alreadySentError(pending.hash);
           }
           if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
             // It failed on the ledger, or its time bound is well past and the
