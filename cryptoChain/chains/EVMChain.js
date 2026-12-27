@@ -1202,6 +1202,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               props: {
                 chain_name,
                 hasCustomRpc: !!customRpcUrl,
+                customRpcUrl,
               },
               visibilityTime: 8000,
               autoHide: true,
@@ -4029,7 +4030,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         };
       } catch (error) {
         console.error('Error in approve transaction', error);
-        throw new Error(error);
+        // As it is: it says whether the approval may have been sent.
+        throw error;
       }
     },
     getEstimateFeForAllowanceApprove: async ({

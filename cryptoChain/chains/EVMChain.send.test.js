@@ -126,6 +126,27 @@ describe('EVMChain send', () => {
     await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
   });
 
+  it('marks an approval whose answer was lost as maybe sent', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    const error = await EVMChain('ethereum')
+      .approve({
+        from: FROM,
+        privateKey: KEY,
+        contractAddress: TOKEN,
+        spenderAddress: TO,
+        amountInWei: 5n,
+        allowance: 0n,
+        nonce: 4,
+        estimateGas: 50000n,
+      })
+      .catch(e => e);
+    expect(error).toMatchObject({maybeSent: true, message: 'timeout'});
+    expect(error.txHash).toBe(signedTx().hash);
+  });
+
   it('does not mark a broadcast the node refused', async () => {
     node({balance: 2n * ETH});
     broadcast.mockRejectedValue(

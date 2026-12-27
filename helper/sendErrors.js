@@ -70,6 +70,21 @@ export const markMaybeSent = (error, txHash) => {
 
 export const isMaybeSent = error => error?.maybeSent === true;
 
+/** What to show for an approval that did not complete. */
+export const approvalErrorToast = (error, failedTitle = 'Approval failed') =>
+  isMaybeSent(error)
+    ? {
+        type: 'warningToast',
+        title: 'Approval not confirmed',
+        message:
+          'We could not confirm this approval. It may have been sent: check your history before you try again.',
+      }
+    : {
+        type: 'errorToast',
+        title: error?.userTitle || failedTitle,
+        message: error?.message || 'Something went wrong',
+      };
+
 /**
  * Runs a chain's broadcast step. Anything it throws may have reached the
  * network, so it is marked as maybe sent, except an answer `isRefusal` reads

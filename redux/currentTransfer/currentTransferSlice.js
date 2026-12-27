@@ -614,6 +614,9 @@ export const fetchTokenTransferFee = createAsyncThunk(
   },
 );
 
+const NETWORK_NOT_AVAILABLE_MESSAGE =
+  'This network could not be loaded. Please try again.';
+
 export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
   'currentTransfer/calculateEstimateFeeForPendingTransaction',
   async (payload, thunkAPI) => {
@@ -642,7 +645,8 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
         selectedWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading.
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
 
       const respData = await nativeCoin?.getEstimateFeeForPendingTransaction({
@@ -712,7 +716,8 @@ export const fetchTransactionData = createAsyncThunk(
         selectedWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading.
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
       // The app's own record of this payment, when it sent it and saved
       // one: it is what gets shown and re-signed, not the node's copy.

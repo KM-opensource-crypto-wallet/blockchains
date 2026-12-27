@@ -2,6 +2,7 @@ import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
 import {captureError} from 'services/logger';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {countSelectedVotes, getSelectedVotes} from './stakingSelectors';
+import {approvalErrorToast} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   convertToSmallAmount,
   parseBalance,
@@ -340,6 +341,7 @@ export const executeApprove = createAsyncThunk(
           provider: payload?.stakingProviderName,
         },
       });
+      showToast(approvalErrorToast(error));
       return thunkAPI.rejectWithValue(error?.message || 'Something went wrong');
     }
   },

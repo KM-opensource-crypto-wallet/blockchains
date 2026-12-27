@@ -698,6 +698,10 @@ export const createWallet = createAsyncThunk(
       keepCurrentWallet: Boolean(walletData.keepCurrentWallet),
       isFromImportWallet,
       isImportWalletWithPrivateKey,
+      // Its phrase came from the vault: nobody typed it in.
+      isRebuilt: Boolean(
+        walletData.restoreClientId || walletData.isVaultRestore,
+      ),
       address,
       privateKey,
       chain_name,
@@ -1315,11 +1319,14 @@ export const revokeDelegation = createAsyncThunk(
     if (!txResponse) {
       throw new Error('The network did not accept the transaction.');
     }
-    const result = await nativeCoin.waitForConfirmation({
-      transaction: txResponse,
-      retries: 10,
-      interval: 3000,
-    });
+    // The transaction is out: an answer that got lost is no failure.
+    const result = await waitForSent(() =>
+      nativeCoin.waitForConfirmation({
+        transaction: txResponse,
+        retries: 10,
+        interval: 3000,
+      }),
+    );
     if (result?.status === 'failed') {
       throw new Error('The transaction failed on the network.');
     }
@@ -4285,7 +4292,15 @@ export const walletsSlice = createSlice({
       const currentWallet = getCurrentWallet(state);
       const rearrangeCoins = payload?.rearrangeCoins;
       if (Array.isArray(rearrangeCoins)) {
-        currentWallet.coins = rearrangeCoins;
+        // Only the order is taken over: the list of a screen can lack coins (a
+        // search) or hold older amounts.
+        const places = new Map(
+          rearrangeCoins.map((coin, index) => [coin?._id, index]),
+        );
+        const placeOf = coin => places.get(coin?._id) ?? places.size;
+        currentWallet.coins = [...(currentWallet.coins ?? [])].sort(
+          (first, second) => placeOf(first) - placeOf(second),
+        );
       } else {
         console.log('rearrangeCoins is not valid array');
       }
@@ -5041,7 +5056,10 @@ export const walletsSlice = createSlice({
       const isImportWalletWithPrivateKey =
         payload?.isImportWalletWithPrivateKey;
       newStoreWallet.updateTimestamp = Date.now();
-      newStoreWallet.isBackedup = isFromImportWallet;
+      // A private key has no phrase to confirm.
+      newStoreWallet.isBackedup =
+        isFromImportWallet &&
+        (!payload?.isRebuilt || !!isImportWalletWithPrivateKey);
       newStoreWallet.isImported = isFromImportWallet;
       newStoreWallet.isImportWalletWithPrivateKey =
         isImportWalletWithPrivateKey;

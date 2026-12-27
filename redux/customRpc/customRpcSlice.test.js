@@ -2,6 +2,7 @@ import {
   customRpcSlice,
   updateCustomRpc,
 } from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSlice';
+import {getWalletsOfCustomRpc} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 
 const entry = (wallet, chain_name, customRpcUrl) => ({
   [`${chain_name}_${wallet}`]: {
@@ -65,5 +66,37 @@ describe('updateCustomRpc', () => {
       wallets: ['w3'],
     });
     expect(Object.keys(urls(state))).toHaveLength(4);
+  });
+});
+
+describe('getWalletsOfCustomRpc', () => {
+  const list = {
+    ...entry('w1', 'ethereum', 'https://one.example'),
+    ...entry('w2', 'ethereum', 'https://two.example'),
+    ...entry('w3', 'ethereum', 'https://one.example'),
+    ...entry('w2', 'polygon', 'https://one.example'),
+    ...entry('hidden', 'ethereum', 'https://one.example'),
+  };
+  const wallets = [
+    {clientId: 'w1'},
+    {clientId: 'w2'},
+    {clientId: 'w3'},
+    {clientId: 'none'},
+  ];
+  const find = customRpcUrl =>
+    getWalletsOfCustomRpc(list, wallets, {
+      chain_name: 'ethereum',
+      customRpcUrl,
+    });
+
+  it('names only the listed wallets that use this server on this network', () => {
+    expect(find('https://one.example')).toEqual(['w1', 'w3']);
+    expect(find('https://two.example')).toEqual(['w2']);
+  });
+
+  it('names none without a server', () => {
+    expect(find(undefined)).toEqual([]);
+    expect(find('https://other.example')).toEqual([]);
+    expect(getWalletsOfCustomRpc(undefined, undefined, {})).toEqual([]);
   });
 });
