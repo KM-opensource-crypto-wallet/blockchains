@@ -2999,7 +2999,8 @@ export const sendFunds = createAsyncThunk(
             : confirmTransaction?.status === 'failed' || isDropped
             ? 1
             : 3;
-        // Public chain data only: no addresses or amounts next to user.id.
+        // No addresses or amounts next to user.id, and no hash of a payment
+        // that worked: support needs only the failed ones.
         if (isDropped) {
           logger.warn('send.dropped', {
             ...describeSendForLogs(txData),
@@ -3009,7 +3010,7 @@ export const sendFunds = createAsyncThunk(
           logger.info('send.submitted', {
             ...describeSendForLogs(txData),
             status,
-            tx_hash,
+            ...(status === 1 ? {tx_hash} : {}),
           });
         }
         return {tx_hash, status};

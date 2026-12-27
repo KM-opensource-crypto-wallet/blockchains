@@ -6,6 +6,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/redux/wallets/walletsSlice.sendFunds.test.js
  */
+import {logger} from 'services/logger';
 import {ethers} from 'ethers';
 import {thunk} from 'redux-thunk';
 import configureMockStore from 'redux-mock-store';
@@ -563,6 +564,28 @@ describe('sendFunds onSent', () => {
     expect(onSent).toHaveBeenCalledWith({tx_hash: HASH});
     expect(result).toEqual({tx_hash: HASH, status: 1});
   });
+
+  // Next to the support id the hash would name the wallet behind a payment.
+  it.each([
+    ['success', 'info', 'send.submitted', undefined],
+    ['pending', 'info', 'send.submitted', undefined],
+    ['failed', 'info', 'send.submitted', HASH],
+    ['dropped', 'warn', 'send.dropped', HASH],
+  ])(
+    'puts into the log of a %s payment only what support needs',
+    async (status, level, name, tx_hash) => {
+      const log = jest.spyOn(logger, level).mockImplementation(() => {});
+      await sendWith(jest.fn(), {
+        send: jest.fn(async () => HASH),
+        waitForConfirmation: jest.fn(async () =>
+          status === 'pending' ? 'pending' : {status, hash: HASH},
+        ),
+      });
+      const [, details] = log.mock.calls.find(([event]) => event === name);
+      expect(details.tx_hash).toBe(tx_hash);
+      log.mockRestore();
+    },
+  );
 
   it('reports a payment that may have been sent', async () => {
     const onSent = jest.fn();
