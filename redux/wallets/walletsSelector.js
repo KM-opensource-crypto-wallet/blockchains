@@ -340,6 +340,7 @@ export const getUserCoinsOptions = createSelector(
           symbol: currentCoin.symbol,
           icon: currentCoin?.icon,
           walletAddress: getHederaLedgerAddress(currentCoin),
+          contractAddress: currentCoin?.contractAddress,
           type: currentCoin?.type,
           chain_name: currentCoin?.chain_name,
           chain_display_name:

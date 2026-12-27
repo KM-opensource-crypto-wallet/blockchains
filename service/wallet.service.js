@@ -42,6 +42,7 @@ import {
 import BigNumber from 'bignumber.js';
 import {APP_VERSION} from 'utils/common';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
+import {isPendingPaymentOfCoin} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {isSettledStatus} from 'dok-wallet-blockchain-networks/helper/transactionDetails';
 
@@ -164,7 +165,7 @@ export const getCoinSnapshot = async (
           pendingTransactions = getPendingTransactionsWithKey(
             tempTransactions,
             key,
-          );
+          ).filter(saved => isPendingPaymentOfCoin(saved, coinDef));
         }
         try {
           trxs =

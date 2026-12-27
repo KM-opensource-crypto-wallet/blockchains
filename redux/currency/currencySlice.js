@@ -13,6 +13,7 @@ import {
   debounce,
   generateUniqueKeyForChain,
 } from 'dok-wallet-blockchain-networks/helper';
+import {isCoinOfLink} from 'dok-wallet-blockchain-networks/helper/paymentLinkFields';
 import {showToast} from 'utils/toast';
 
 // For each list its flags, how many of its pages are here, and the number of
@@ -269,8 +270,10 @@ export const searchAndAddCoins = createAsyncThunk(
     const state = thunkAPI.getState();
     const dispatch = thunkAPI.dispatch;
     try {
-      const {currency} = payload;
-      const [chainName, symbol] = currency?.split(':') || [];
+      const {currency, contract} = payload;
+      // Only the first ":" ends the network: a symbol can hold one too.
+      const [chainName, ...symbolParts] = currency?.split(':') || [];
+      const symbol = symbolParts.join(':');
       // A coin-slug link ('ethereum-eth') is lower-cased, so every comparison
       // below has to be case-insensitive - uppercasing the slug would not do,
       // mixed-case symbols exist (stETH, cbETH).
@@ -278,14 +281,24 @@ export const searchAndAddCoins = createAsyncThunk(
       const wantSymbol = symbol?.toLowerCase();
       const isChain = coin => coin?.chain_name?.toLowerCase() === wantChain;
       const isSymbol = coin => coin?.symbol?.toLowerCase() === wantSymbol;
+      const isToken = coin =>
+        coin?.type === 'token' &&
+        isSymbol(coin) &&
+        isCoinOfLink(coin, contract);
 
       const userCoins = selectUserCoins(state).filter(isChain);
 
-      const hasExactCoin = userCoins.find(
-        coin => coin.type === 'coin' && isSymbol(coin),
-      );
+      const hasExactCoin =
+        !contract &&
+        userCoins.find(coin => coin.type === 'coin' && isSymbol(coin));
       if (hasExactCoin) {
         return {coinId: hasExactCoin?._id};
+      }
+      const ownTokens = userCoins.filter(isToken);
+      if (ownTokens.length) {
+        return ownTokens.length === 1
+          ? {coinId: ownTokens[0]._id}
+          : {isUnclear: true};
       }
 
       // Never into the main list: that one is the whole coin list.
@@ -294,7 +307,6 @@ export const searchAndAddCoins = createAsyncThunk(
         return Array.isArray(resp?.data?.data) ? resp.data.data : [];
       };
       const coinsList = [];
-      let isCoinsMissing = false;
 
       const hasChain = userCoins.find(coin => coin.type === 'coin');
 
@@ -303,38 +315,28 @@ export const searchAndAddCoins = createAsyncThunk(
       } else {
         const fetched = await searchCoins(chainName.replace(/_/g, ' '));
         const found = fetched.find(
-          coin => isChain(coin) && (coin.type === 'coin' || isSymbol(coin)),
+          coin => isChain(coin) && coin.type === 'coin',
         );
         if (found) {
           coinsList.push(found);
         }
-        isCoinsMissing = true;
       }
 
-      const hasToken = userCoins.find(
-        coin => coin.type === 'token' && isSymbol(coin),
+      const listed = (await searchCoins(symbol)).filter(
+        coin => isChain(coin) && isToken(coin),
       );
-      if (hasToken) {
-        coinsList.push(hasToken);
-        return {coinId: hasToken?._id};
-      } else {
-        const fetched = await searchCoins(symbol);
-        const found = fetched.find(
-          coin => isChain(coin) && coin.type === 'token' && isSymbol(coin),
-        );
-        if (found) {
-          coinsList.push(found);
-        }
-        isCoinsMissing = true;
+      // Two tokens of one symbol: the link does not say which one it means.
+      if (listed.length === 1) {
+        coinsList.push(listed[0]);
       }
 
-      if (isCoinsMissing) {
-        // Only the coin the link asks for, with the coin that pays its fee.
-        // The network's own coin alone would turn an amount of an unknown
-        // token into the same amount of that coin.
-        dispatch(setMissingCoins(coinsList.some(isSymbol) ? coinsList : []));
-        throw new Error('Currency not found in the selected wallet');
-      }
+      // Only the coin the link asks for, with the coin that pays its fee.
+      // The network's own coin alone would turn an amount of an unknown
+      // token into the same amount of that coin.
+      const isAsked = coin =>
+        isToken(coin) || (!contract && coin?.type === 'coin' && isSymbol(coin));
+      dispatch(setMissingCoins(coinsList.some(isAsked) ? coinsList : []));
+      throw new Error('Currency not found in the selected wallet');
     } catch (err) {
       console.error('Error in searchAndAddCoins:', err);
       throw err;

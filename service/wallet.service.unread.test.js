@@ -259,3 +259,41 @@ describe('one step that fails', () => {
 it('keeps the known delegation when it was not asked for', async () => {
   expect((await refresh({})).isDelegationAvailable).toBe(true);
 });
+
+it('two tokens with one symbol each get their own waiting payments', async () => {
+  const saved = [
+    {hash: '0x1', contractAddress: '0xAAA'},
+    {hash: '0x2', contractAddress: '0xBBB'},
+    {hash: '0x3', contractAddress: null},
+    // Saved by an older version.
+    {hash: '0x4'},
+  ];
+  const asked = async contractAddress => {
+    const getTransactions = jest.fn(async () => []);
+    getCoin.mockResolvedValue({
+      address: '0xMe',
+      getBalance: async () => '0',
+      getTransactions,
+    });
+    await getCoinSnapshot(
+      {
+        ...state,
+        wallets: {
+          ...state.wallets,
+          pendingTransactions: {ethereum_USDX_0xMe: saved},
+        },
+      },
+      {...eth, symbol: 'USDX', contractAddress},
+      {clientId: 'w1'},
+      {},
+      false,
+      true,
+    );
+    return getTransactions.mock.lastCall[0].pendingTransactions.map(
+      item => item.hash,
+    );
+  };
+  expect(await asked('0xaaa')).toEqual(['0x1', '0x4']);
+  expect(await asked('0xbbb')).toEqual(['0x2', '0x4']);
+  expect(await asked(undefined)).toEqual(['0x3', '0x4']);
+});

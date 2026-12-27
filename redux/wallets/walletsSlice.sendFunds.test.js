@@ -330,6 +330,18 @@ describe('sendFunds after the payment is out', () => {
       expect(pendingSaved(await lost(ethCoin))).toEqual([HASH]);
     });
 
+    it('is saved with the contract of its token', async () => {
+      const saved = async coin =>
+        (await lost(coin))
+          .getActions()
+          .find(({type}) => type === 'wallets/addPendingTransactions').payload
+          .value.contractAddress;
+      expect(await saved(ethCoin)).toBeNull();
+      expect(
+        await saved({...ethCoin, type: 'token', contractAddress: '0xAAA'}),
+      ).toBe('0xAAA');
+    });
+
     it.each([
       ['an EVM chain', ethCoin],
       ['another chain', atomCoin],

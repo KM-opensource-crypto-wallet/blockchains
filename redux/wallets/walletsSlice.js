@@ -2579,6 +2579,8 @@ const savePendingPayment = (thunkAPI, currentCoin, tx_hash) => {
       value: {
         hash: tx_hash,
         date: new Date().toISOString(),
+        // Another token of this network can have the same symbol.
+        contractAddress: currentCoin?.contractAddress || null,
         ...(sent ? {sent} : {}),
       },
     }),
