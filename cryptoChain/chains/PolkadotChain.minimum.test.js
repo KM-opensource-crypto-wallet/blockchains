@@ -44,6 +44,9 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
   getFreeRPCUrl: jest.fn(() => ['https://free1.test']),
 }));
 
+const {
+  hideAmounts,
+} = require('dok-wallet-blockchain-networks/helper/hideAmounts');
 const {ApiPromise} = require('@polkadot/api');
 
 const DOT = 10000000000;
@@ -233,6 +236,12 @@ describe('PolkadotChain minimum balance', () => {
           userTitle: 'Transaction not sent',
           message: expect.stringMatching(/^The .* 6 DOT .* 4 DOT is staked/),
         });
+        // An error report keeps the reason, not the amounts.
+        await expect(
+          send('6', options).catch(e => hideAmounts(e.message)),
+        ).resolves.toMatch(
+          /^The payment and its fee \D* is staked or locked \D*$/,
+        );
       }
       expect(submitExtrinsic).not.toHaveBeenCalled();
     });
