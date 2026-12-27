@@ -261,13 +261,16 @@ export const CosmosChain = () => {
         return [];
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
-        const transaction = await CosmosScan.getTransaction({txHash});
+        const transaction = await CosmosScan.getTransaction({txHash, address});
         if (transaction) {
           return {
             data: {
-              amount: transaction?.data?.amount ?? '0',
+              // Nothing of it is a payment of this address: the page keeps
+              // what it was opened with.
+              isStatusOnly: !transaction.data.isOwn,
+              amount: transaction.data.amount,
               link: txHash,
               url: getExplorerTxUrl('cosmos', txHash),
               status: transaction.data.success ? 'SUCCESS' : 'FAILED',

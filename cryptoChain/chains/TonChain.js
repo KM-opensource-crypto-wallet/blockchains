@@ -106,6 +106,12 @@ const isSameTonAddress = (first, second) => {
   }
 };
 
+// toncenter v3 writes a transaction hash in base64; the explorer and our own
+// lookup by hash take hex.
+const toHexHash = hash =>
+  // eslint-disable-next-line no-undef
+  hash ? Buffer.from(hash, 'base64').toString('hex') : undefined;
+
 // The screens compare a row's address with the wallet's as text, and the phone
 // writes the wallet's address in another form (UQ…) than the rows (EQ…).
 const withOwnSpelling = (address, ownAddress) =>
@@ -118,20 +124,25 @@ const isReturned = bounce => bounce?.type === 'ok';
 
 const srcOf = item => item?.inMessage?.info?.src;
 const nanoOf = info => info?.value?.coins ?? 0n;
+// A request of a site can pay several at once: the row shows the first one
+// and all the money that left.
+const sumNano = amounts =>
+  (amounts ?? [])
+    .reduce((sum, amount) => sum + BigInt(amount ?? 0), 0n)
+    .toString();
 
 // The payments of `transactions` (all of one account) that came back. The
 // bounce is written at the receiver; here it is a payment of its own, marked
 // as bounced, from the same address and never of more money. It belongs to the
 // latest message to that address before it that asked to come back. A request
-// of a site can send several messages at once: its row shows the first one, so
-// only that one counts for the row.
+// of a site can send several messages at once: its row shows all the money, so
+// it is returned only when every one of them came back.
 const findReturnedPayments = transactions => {
   const sent = transactions
     .filter(item => !srcOf(item))
     .flatMap(item =>
-      (item?.outMessages?.values?.() ?? []).map((message, index) => ({
+      (item?.outMessages?.values?.() ?? []).map(message => ({
         item,
-        index,
         info: message?.info,
       })),
     )
@@ -165,7 +176,14 @@ const findReturnedPayments = transactions => {
       }
     });
   return new Set(
-    [...cameBack].filter(({index}) => index === 0).map(({item}) => item),
+    transactions.filter(item => {
+      const messages = sent.filter(message => message.item === item);
+      return (
+        messages.length > 0 &&
+        messages.length === item.outMessages.values().length &&
+        messages.every(message => cameBack.has(message))
+      );
+    }),
   );
 };
 
@@ -738,11 +756,12 @@ export const TonChain = () => {
               to = item?.inMessage?.info.dest?.toString();
               amount = item?.inMessage?.info?.value?.coins?.toString() || '0';
             } else {
-              const outMessages = item.outMessages.values();
-              date = new Date(outMessages?.[0]?.info?.createdAt * 1000);
-              to = outMessages?.[0]?.info?.dest?.toString();
-              from = outMessages?.[0]?.info?.src?.toString();
-              amount = outMessages?.[0]?.info?.value?.coins?.toString() || '0';
+              const messages = item.outMessages.values().map(({info}) => info);
+              // A payment that never left the wallet has no message.
+              date = new Date((messages[0]?.createdAt ?? item.now) * 1000);
+              to = messages[0]?.dest?.toString();
+              from = messages[0]?.src?.toString();
+              amount = sumNano(messages.map(nanoOf));
             }
             const status = from && to ? 'SUCCESS' : 'FAILED';
             return {
@@ -821,7 +840,7 @@ export const TonChain = () => {
             : undefined;
           amount = item?.in_msg?.value || '0';
         } else {
-          const outMsg = item?.out_msgs?.[0];
+          const [outMsg] = item?.out_msgs ?? [];
           date = new Date(item?.now * 1000);
           to = outMsg?.destination
             ? Address.parse(outMsg?.destination).toString()
@@ -829,13 +848,9 @@ export const TonChain = () => {
           from = outMsg?.source
             ? Address.parse(outMsg?.source).toString()
             : undefined;
-          amount = outMsg?.value || '0';
+          amount = sumNano(item?.out_msgs?.map(({value}) => value));
         }
-        // toncenter v3 returns the tx hash in base64; tonscan.org expects hex.
-        const txHashHex = item?.hash
-          ? // eslint-disable-next-line no-undef
-            Buffer.from(item.hash, 'base64').toString('hex')
-          : txHash;
+        const txHashHex = toHexHash(item?.hash) ?? txHash;
 
         return {
           data: {
@@ -865,22 +880,24 @@ export const TonChain = () => {
         });
         const data = Array.isArray(res?.data) ? res?.data : [];
         return data.map(transaction => {
-          const txHash = transaction?.transaction_hash;
+          const txHash = toHexHash(transaction?.transaction_hash);
           // `source` is who paid, `source_wallet` only their token account.
           const source = transaction?.source ?? transaction?.source_wallet;
           return {
             amount: transaction?.amount,
             link: txHash,
             url: getExplorerTxUrl('ton', txHash),
-            status: 'Unknown',
+            status: transaction?.transaction_aborted ? 'FAILED' : 'SUCCESS',
             date: new Date(transaction?.transaction_now * 1000), //new Date(transaction.raw_data.timestamp),
             from: source
               ? withOwnSpelling(Address.parse(source).toString(), address)
               : undefined,
-            to: withOwnSpelling(
-              Address.parse(transaction?.destination)?.toString(),
-              address,
-            ),
+            to: transaction?.destination
+              ? withOwnSpelling(
+                  Address.parse(transaction.destination).toString(),
+                  address,
+                )
+              : undefined,
             totalCourse: '0$',
           };
         });

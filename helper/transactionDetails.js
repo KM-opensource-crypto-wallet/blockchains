@@ -7,6 +7,17 @@ export const isSettledStatus = status =>
   SETTLED_STATUSES.has(String(status).toUpperCase());
 
 /**
+ * Whether "Hide transactions under 1 dollar" leaves this row out. Only when
+ * its price is known, and never a payment that still waits: its Speed up and
+ * Cancel are reached through the list only.
+ */
+export const isHiddenAsSmall = (transaction, currencyRate) =>
+  transaction?.transactionType === 'regular' &&
+  isSettledStatus(transaction.status) &&
+  Number(currencyRate) > 0 &&
+  Number(transaction.amount) * Number(currencyRate) < 1;
+
+/**
  * A token's transaction page can be about a call that is not a transfer of that
  * token: a stake, an unstake, a claim. The chain then answers `isStatusOnly`
  * (EVMChain.getTransaction): how the call ended, without an amount or receiver.

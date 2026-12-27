@@ -2,8 +2,12 @@ import {getRevealFee, RpcInjector, TezosToolkit} from '@taquito/taquito';
 import {validateAddress, ValidationResult} from '@taquito/utils';
 import {InMemorySigner} from '@taquito/signer';
 import BigNumber from 'bignumber.js';
-import {Tzkt} from 'dok-wallet-blockchain-networks/service/tzkt';
+import {
+  TEZOS_LIST_ROWS,
+  Tzkt,
+} from 'dok-wallet-blockchain-networks/service/tzkt';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
+import {groupOwnTransfers} from 'dok-wallet-blockchain-networks/helper/ownTransfers';
 import {
   fetchRequest,
   getExplorerTxUrl,
@@ -121,6 +125,28 @@ const buildTransferParams = op => ({
   amount: Number(op.amount),
   mutez: true,
 });
+
+// One row per transaction: one hash can hold many payments, also of other
+// people. The explorer lists only operations that are in a block, so one that
+// was not applied has failed.
+const readOwnOperations = (operations, address, cutAt) =>
+  // Oldest first: of equal amounts the first one counts, on list and page.
+  groupOwnTransfers(
+    [...(operations ?? [])].sort((a, b) => a.id - b.id),
+    {
+      address,
+      cutAt,
+      keyOf: ({hash}) => hash,
+      isDone: ({status}) => status === 'applied',
+      partsOf: ({sender, target, amount}) => [
+        {
+          from: sender?.address,
+          to: target?.address,
+          amount: String(amount ?? 0),
+        },
+      ],
+    },
+  ).sort((a, b) => b.item.id - a.item.id);
 
 export const TezosChain = () => {
   // Created on first SDK use so balance-only sessions never load taquito.
@@ -306,51 +332,58 @@ export const TezosChain = () => {
     getTransactions: async ({address}) => {
       try {
         const resp = await Tzkt.getTezosTransactions(address);
-        return resp?.data.map(item => {
-          const bnValue = BigInt(item?.amount);
-          const txHash = item?.hash;
-          return {
-            amount: bnValue.toString(),
-            link: txHash,
-            url: getExplorerTxUrl('tezos', txHash),
-            status: item?.status === 'applied' ? 'SUCCESS' : 'Pending',
-            date: item?.timestamp, //new Date(transaction.raw_data.timestamp),
-            from: item?.sender?.address,
-            to: item?.target?.address,
+        const cutAt = resp?.data?.[TEZOS_LIST_ROWS - 1];
+        return readOwnOperations(resp?.data, address, cutAt)
+          .slice(0, 20)
+          .map(({item, isDone, from, to, amount}) => ({
+            amount,
+            link: item.hash,
+            url: getExplorerTxUrl('tezos', item.hash),
+            status: isDone ? 'SUCCESS' : 'FAILED',
+            date: item.timestamp,
+            from,
+            to,
             totalCourse: '0$',
             transactionType: 'regular',
             blockNumber: item.level,
-            confirmations: item.counter,
-          };
-        });
+          }));
       } catch (e) {
         console.error('error getting transactions for tezos', e);
         return [];
       }
     },
 
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
-        const transaction = await Tzkt.getTezosTransaction(txHash);
-        const finalTransaction = transaction?.data?.[0];
-        if (finalTransaction) {
-          return {
-            data: {
-              amount: finalTransaction?.amount?.toString() || '0',
-              link: txHash,
-              url: getExplorerTxUrl('tezos', txHash),
-              status:
-                finalTransaction?.status === 'applied' ? 'SUCCESS' : 'Pending',
-              date: finalTransaction?.timestamp, //new Date(transaction.raw_data.timestamp),
-              from: finalTransaction?.sender?.address,
-              to: finalTransaction?.target?.address,
-              totalCourse: '0$',
-              blockNumber: finalTransaction.level,
-              confirmations: finalTransaction.counter,
-            },
-          };
+        const [transaction, newestLevel] = await Promise.all([
+          Tzkt.getTezosTransaction(txHash),
+          Tzkt.getLevel(),
+        ]);
+        const operations = transaction?.data;
+        const first = operations?.[0];
+        if (!first) {
+          return {data: null};
         }
-        return {data: null};
+        const [own] = readOwnOperations(operations, address);
+        const isDone =
+          own?.isDone ?? operations.some(({status}) => status === 'applied');
+        return {
+          data: {
+            ...(own
+              ? {amount: own.amount, from: own.from, to: own.to}
+              : {isStatusOnly: true}),
+            link: txHash,
+            url: getExplorerTxUrl('tezos', txHash),
+            status: isDone ? 'SUCCESS' : 'FAILED',
+            date: first.timestamp,
+            totalCourse: '0$',
+            blockNumber: first.level,
+            confirmations:
+              newestLevel == null
+                ? null
+                : Math.max(newestLevel - first.level, 0),
+          },
+        };
       } catch (e) {
         console.error('error getting transactions for tezos', e);
         return {data: null};

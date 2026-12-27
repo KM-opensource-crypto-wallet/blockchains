@@ -420,6 +420,32 @@ describe('EVMChain pending payment record', () => {
       },
     );
 
+    it.each(LISTS)(
+      '%s lists all payments newest first',
+      async (method, extra) => {
+        const at = date => String(new Date(date) / 1000);
+        const newest = '0x' + '11'.repeat(32);
+        const oldest = '0x' + '22'.repeat(32);
+        mockEvmServices.ethereum = {
+          getTransactions: async () => ({
+            data: [
+              historyRow({hash: newest, timeStamp: at('2026-12-26')}),
+              historyRow({hash: oldest, timeStamp: at('2026-12-20')}),
+            ],
+          }),
+        };
+        const list = await loadChain().chain[method]({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: [
+            {hash: HASH, date: '2026-12-24T00:00:00.000Z', sent: SAVED},
+          ],
+          ...extra,
+        });
+        expect(list.map(({link}) => link)).toEqual([newest, HASH, oldest]);
+      },
+    );
+
     // No node ever got it, so it has no row of its own.
     describe('a saved payment that no node knows', () => {
       const savedAfter = async (method, extra, row) => {

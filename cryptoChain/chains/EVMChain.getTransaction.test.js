@@ -210,6 +210,51 @@ describe('EVMChain.getTransaction', () => {
       ).toBe('4750');
     });
 
+    // A payment through the batch contract of the wallet's own account.
+    it.each([
+      ['one receiver', [RECEIVER], [4750n], '4750'],
+      ['two receivers', [RECEIVER, OTHER_TOKEN], [4750n, 4750n], '9500'],
+      ['no report of the token', [RECEIVER, OTHER_TOKEN], [], '10000'],
+    ])(
+      'shows what a batch paid out (%s)',
+      async (_, receivers, got, expected) => {
+        const token = new Interface(['function transfer(address,uint256)']);
+        const batch = new Interface([
+          'function execute((address,uint256,bytes)[])',
+        ]);
+        const calls = receivers.map(to => [
+          TOKEN,
+          0n,
+          token.encodeFunctionData('transfer', [to, 5000n]),
+        ]);
+        nodeReturns({
+          to: FROM,
+          data: batch.encodeFunctionData('execute', [calls]),
+          blockNumber: 100,
+        });
+        setReceipt({
+          ...receiptOf(1),
+          logs: got.map((amount, index) => moved(receivers[index], amount)),
+        });
+        const {data} = await loadChain().getTransaction({
+          txHash: HASH,
+          contractAddress: TOKEN,
+        });
+        expect(data).toMatchObject({to: RECEIVER, amount: expected});
+        // Somebody else got it: only their own part is theirs.
+        const {data: own} = await loadChain().getTransaction({
+          txHash: HASH,
+          contractAddress: TOKEN,
+          address: OTHER_TOKEN,
+        });
+        const isPaid = receivers.includes(OTHER_TOKEN);
+        expect(own).toMatchObject({
+          to: isPaid ? OTHER_TOKEN : RECEIVER,
+          amount: isPaid ? `${got[1] ?? 5000}` : expected,
+        });
+      },
+    );
+
     it('shows the amount of the call when the token reports no transfer', async () => {
       expect(await amountWith([])).toBe('5000');
       expect(await amountWith(undefined)).toBe('5000');

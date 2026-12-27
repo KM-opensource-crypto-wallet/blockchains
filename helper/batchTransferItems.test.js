@@ -51,6 +51,22 @@ describe('getBatchTransferItems', () => {
     ]);
   });
 
+  // ethers finds the function, but refuses the address when it is read.
+  it('describes a transfer with a filled-up address as a call it cannot read', () => {
+    const transfer = erc20.encodeFunctionData('transfer', [RECIPIENT, 1n]);
+    const data = `${transfer.slice(0, 10)}01${transfer.slice(12)}`;
+    const items = getBatchTransferItems(
+      batch.encodeFunctionData('execute', [[{to: TOKEN, value: 0n, data}]]),
+      {coins: [{contractAddress: TOKEN, decimal: 6}], nativeSymbol: 'ETH'},
+    );
+    expect(items).toEqual([
+      {
+        coinInfo: {name: undefined, symbol: 'ETH'},
+        transferData: {amount: '0.0', to: TOKEN},
+      },
+    ]);
+  });
+
   it('returns no rows when the input is not a batch', () => {
     expect(getBatchTransferItems('0x', {nativeSymbol: 'ETH'})).toEqual([]);
   });

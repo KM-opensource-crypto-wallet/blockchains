@@ -375,40 +375,44 @@ const isSystemAccount = account => {
  */
 const extractTransferParties = (item, accountId, address) => {
   const transfers = Array.isArray(item?.transfers) ? item.transfers : [];
-  const chargedFee = item?.charged_tx_fee || 0;
   let from = null;
   let to = null;
   let amount = null;
-  const self = accountId
-    ? transfers.find(transfer => transfer.account === accountId)
-    : null;
-  if (self) {
-    if (self.amount < 0) {
+  const isOwn = ({account}) => account === accountId;
+  if (accountId && transfers.some(isOwn)) {
+    const sumOwn = list =>
+      (list || []).filter(isOwn).reduce((sum, part) => sum + part.amount, 0);
+    // The ledger counts the network fee and a staking reward into the same
+    // number. The fee is ours only when we paid the transaction: a site or the
+    // other side can do that, too.
+    const isPayer = item.transaction_id?.split('-')[0] === accountId;
+    const moved =
+      sumOwn(transfers) -
+      sumOwn(item.staking_reward_transfers) +
+      (isPayer ? item.charged_tx_fee || 0 : 0);
+    const others = transfers.filter(transfer => !isOwn(transfer));
+    // The largest one on the other side, before the accounts of the network
+    // itself (fees, rewards).
+    const sideOf = sign => {
+      const side = others
+        .filter(transfer => transfer.amount * sign > 0)
+        .sort((x, y) => (y.amount - x.amount) * sign);
+      return [
+        ...side.filter(({account}) => !isSystemAccount(account)),
+        ...side.filter(({account}) => isSystemAccount(account)),
+      ].map(({account}) => account);
+    };
+    amount = Math.abs(moved);
+    if (moved < 0 || (moved === 0 && isPayer)) {
       from = accountId;
-      amount = Math.abs(self.amount) - chargedFee;
       to =
-        transfers.find(
-          transfer =>
-            transfer.account !== accountId && transfer.amount === amount,
-        )?.account ??
-        transfers
-          .filter(
-            transfer =>
-              transfer.account !== accountId &&
-              transfer.amount > 0 &&
-              !isSystemAccount(transfer.account),
-          )
-          .sort((a, b) => b.amount - a.amount)[0]?.account ??
+        others.find(transfer => amount && transfer.amount === amount)
+          ?.account ??
+        sideOf(1).find(account => !isSystemAccount(account)) ??
         null;
     } else {
       to = accountId;
-      amount = self.amount;
-      from =
-        transfers
-          .filter(
-            transfer => transfer.account !== accountId && transfer.amount < 0,
-          )
-          .sort((a, b) => a.amount - b.amount)[0]?.account ?? null;
+      from = sideOf(-1)[0] ?? null;
     }
   } else {
     const debit = transfers

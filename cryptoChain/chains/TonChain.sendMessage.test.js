@@ -1019,7 +1019,8 @@ describe('TonChain history', () => {
       ).resolves.toEqual(['SUCCESS', 'SUCCESS', 'SUCCESS']);
     });
 
-    // A site can send several messages in one payment; the row shows the first.
+    // A site can send several messages in one payment; the row shows all the
+    // money, and the first receiver.
     describe('with several messages', () => {
       const third = Address.parse(`0:${'33'.repeat(32)}`);
       const siteRequest = (lt, receivers) => ({
@@ -1043,14 +1044,25 @@ describe('TonChain history', () => {
         ).resolves.toEqual(['SUCCESS', 'SUCCESS', 'RETURNED', 'SUCCESS']);
       });
 
-      it('is not returned when only the second receiver sent it back', async () => {
-        await expect(
-          statuses([
-            cameBack(50n),
-            siteRequest(40n, [third, OTHER]),
-            sent(10n),
-          ]),
-        ).resolves.toEqual(['SUCCESS', 'SUCCESS', 'SUCCESS']);
+      it.each([
+        ['first', [OTHER, third]],
+        ['second', [third, OTHER]],
+      ])(
+        'is not returned when only the %s receiver sent it back',
+        async (_, receivers) => {
+          await expect(
+            statuses([cameBack(50n), siteRequest(40n, receivers), sent(10n)]),
+          ).resolves.toEqual(['SUCCESS', 'SUCCESS', 'SUCCESS']);
+        },
+      );
+
+      it('shows all the money, in the list and on its page', async () => {
+        const expected = {amount: '2000', to: SENDER, from: ME.toString()};
+        const [row] = await history([siteRequest(40n, [OTHER, third])]);
+        expect(row).toMatchObject(expected);
+        const item = scanned({src: ME, dest: OTHER, isSent: true});
+        item.out_msgs.push({...item.out_msgs[0], destination: null});
+        await expect(details(item)).resolves.toMatchObject(expected);
       });
     });
 
@@ -1212,6 +1224,51 @@ describe('TonChain history', () => {
       ['2', undefined],
       ['3', SENDER],
     ]);
+  });
+
+  it('shows a payment that never left the wallet as failed, with its date', async () => {
+    const [row] = await history([
+      {
+        ...listed({isSent: true}),
+        now: 1798000000,
+        outMessages: {values: () => []},
+      },
+    ]);
+    expect(row).toMatchObject({status: 'FAILED', amount: '0'});
+    expect(row.date).toEqual(new Date(1798000000000));
+  });
+
+  // An answer of toncenter's /api/v3/jetton/transfers, cut down.
+  it('reads how a token payment ended, and its hash the way the page looks it up', async () => {
+    const transfer = (transaction_aborted, extra) => ({
+      amount: '1125000',
+      source: ME.toRawString(),
+      destination: OTHER.toRawString(),
+      source_wallet: RECIPIENT_ADDRESS.toRawString(),
+      transaction_hash: 'tWvitoCK25jKUCn5ruSbC+TMXgMdfTZm2gymdmpA0ro=',
+      transaction_now: 1798331669,
+      transaction_aborted,
+      ...extra,
+    });
+    TonScan.getTokenTransactions = jest.fn(async () => ({
+      data: [
+        transfer(false),
+        transfer(true),
+        transfer(false, {destination: null}),
+      ],
+    }));
+    const rows = await TonChain().getTokenTransactions({
+      address: ME.toString(),
+      contractAddress: RECIPIENT,
+    });
+    expect(rows.map(({status, to}) => [status, to])).toEqual([
+      ['SUCCESS', SENDER],
+      ['FAILED', SENDER],
+      ['SUCCESS', undefined],
+    ]);
+    expect(rows[0].link).toBe(
+      'b56be2b6808adb98ca5029f9aee49b0be4cc5e031d7d3666da0ca6766a40d2ba',
+    );
   });
 
   // The transaction of a token payment moves only the TON for its fee, to the

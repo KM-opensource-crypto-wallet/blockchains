@@ -61,6 +61,10 @@ import {
   isMaybeSent,
   markMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  readSolTransfer,
+  readTokenTransfer,
+} from 'dok-wallet-blockchain-networks/helper/solanaHistory';
 import {computeSolanaNetworkFee} from 'dok-wallet-blockchain-networks/helper/solanaNetworkFee';
 import {nanoid} from 'nanoid';
 import {
@@ -1635,89 +1639,19 @@ export const SolanaChain = () => {
             },
           );
           if (Array.isArray(transactionData)) {
-            let finalData = [];
+            const finalData = [];
             transactionData.forEach(item => {
-              const instructions =
-                item?.transaction?.message?.instructions || [];
-              const txHash = item?.transaction?.signatures[0];
-
-              const stakeInstruction = instructions.find(
-                ix =>
-                  ix?.program === 'stake' ||
-                  ix?.programId?.toString() ===
-                    'Stake11111111111111111111111111111111111111112',
-              );
-
-              if (stakeInstruction) {
-                const stakeType = stakeInstruction?.parsed?.type;
-                const info = stakeInstruction?.parsed?.info || {};
-                let transactionType = 'stake';
-                let amount = '0';
-                let from = address;
-                let to = address;
-
-                if (stakeType === 'delegate' || stakeType === 'initialize') {
-                  transactionType = 'stake';
-                  from = info?.stakeAuthority || address;
-                  to = info?.voteAccount || info?.stakeAccount || address;
-                  const fundIx = instructions.find(
-                    ix =>
-                      ix?.parsed?.info?.lamports != null &&
-                      ix?.program !== 'stake',
-                  );
-                  amount = fundIx?.parsed?.info?.lamports?.toString() || '0';
-                } else if (stakeType === 'deactivate') {
-                  transactionType = 'unstake';
-                  from = info?.stakeAuthority || address;
-                  to = info?.stakeAccount || address;
-                  const accountKeys =
-                    item?.transaction?.message?.accountKeys || [];
-                  const stakeAccountIndex = accountKeys.findIndex(
-                    key => key?.pubkey?.toString() === info?.stakeAccount,
-                  );
-                  if (stakeAccountIndex !== -1) {
-                    amount =
-                      item?.meta?.preBalances?.[
-                        stakeAccountIndex
-                      ]?.toString() || '0';
-                  }
-                } else if (stakeType === 'withdraw') {
-                  transactionType = 'withdraw';
-                  from = info?.stakeAccount || address;
-                  to = info?.destination || address;
-                  amount = info?.lamports?.toString() || '0';
-                }
-
+              const transfer = readSolTransfer(item, address);
+              if (transfer) {
+                const txHash = item?.transaction?.signatures[0];
                 finalData.push({
-                  amount,
+                  ...transfer,
                   link: txHash,
                   url: getExplorerTxUrl('solana', txHash),
                   status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
                   date: item?.blockTime * 1000,
-                  from,
-                  to,
                   totalCourse: '0$',
-                  transactionType,
                   blockNumber: item?.slot,
-                });
-                return;
-              }
-
-              const transactionDetails = instructions.find(
-                ix => ix?.parsed?.info?.lamports != null,
-              )?.parsed?.info;
-              if (transactionDetails?.lamports?.toString()) {
-                const bnValue = transactionDetails?.lamports?.toString() || 0;
-                finalData.push({
-                  amount: bnValue?.toString(),
-                  link: txHash,
-                  url: getExplorerTxUrl('solana', txHash),
-                  status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
-                  date: item?.blockTime * 1000,
-                  from: transactionDetails?.source,
-                  to: transactionDetails?.destination,
-                  totalCourse: '0$',
-                  transactionType: 'regular',
                 });
               }
             });
@@ -1729,7 +1663,7 @@ export const SolanaChain = () => {
           throw e;
         }
       }, []),
-    getTransaction: async ({txHash, contractAddress}) =>
+    getTransaction: async ({txHash, address, contractAddress}) =>
       retryFunc(
         async solanaProvider => {
           try {
@@ -1738,110 +1672,23 @@ export const SolanaChain = () => {
               maxSupportedTransactionVersion: 0,
             });
             if (!item) return {data: null};
-            const instructions = item?.transaction?.message?.instructions || [];
-            const blockNumber = item?.slot ?? null;
-
-            const stakeInstruction = instructions.find(
-              ix =>
-                ix?.program === 'stake' ||
-                ix?.programId?.toString() ===
-                  'Stake11111111111111111111111111111111111111112',
-            );
-
-            // A token's page reads only token transfers (below); staking is
-            // shown on the SOL page.
-            if (stakeInstruction && !contractAddress) {
-              const stakeType = stakeInstruction?.parsed?.type;
-              const info = stakeInstruction?.parsed?.info || {};
-              let amount = '0';
-              let from = null;
-              let to = null;
-
-              if (stakeType === 'delegate' || stakeType === 'initialize') {
-                from = info?.stakeAuthority || null;
-                to = info?.voteAccount || info?.stakeAccount || null;
-                const fundIx = instructions.find(
-                  ix =>
-                    ix?.parsed?.info?.lamports != null &&
-                    ix?.program !== 'stake',
-                );
-                amount = fundIx?.parsed?.info?.lamports?.toString() || '0';
-              } else if (stakeType === 'deactivate') {
-                from = info?.stakeAuthority || null;
-                to = info?.stakeAccount || null;
-                const accountKeys =
-                  item?.transaction?.message?.accountKeys || [];
-                const stakeAccountIndex = accountKeys.findIndex(
-                  key => key?.pubkey?.toString() === info?.stakeAccount,
-                );
-                if (stakeAccountIndex !== -1) {
-                  amount =
-                    item?.meta?.preBalances?.[stakeAccountIndex]?.toString() ||
-                    '0';
-                }
-              } else if (stakeType === 'withdraw') {
-                from = info?.stakeAccount || null;
-                to = info?.destination || null;
-                amount = info?.lamports?.toString() || '0';
-              }
-
-              return {
-                data: {
-                  amount,
-                  link: txHash,
-                  url: getExplorerTxUrl('solana', txHash),
-                  status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
-                  date: item?.blockTime * 1000,
-                  from,
-                  to,
-                  totalCourse: '0',
-                  blockNumber,
-                },
-              };
-            }
-
-            const transactionDetails = instructions.find(
-              ix => ix?.parsed?.info?.lamports != null,
-            )?.parsed?.info;
-            // SPL token transfers carry no lamports. A token's page reads only
-            // a transfer of its own mint; the SOL page never reads token
-            // amounts.
-            const tokenTransfer = contractAddress
-              ? readTokenTransfer(item, contractAddress)
-              : null;
-            if (contractAddress && !tokenTransfer) {
+            // A token's page reads only a transfer of its own mint; the SOL page
+            // never reads token amounts.
+            const transfer = contractAddress
+              ? readTokenTransfer(item, contractAddress, address)
+              : readSolTransfer(item, address);
+            if (!transfer) {
               return {data: null};
             }
-
-            if (tokenTransfer) {
-              return {
-                data: {
-                  amount: tokenTransfer.amount,
-                  link: txHash,
-                  url: getExplorerTxUrl('solana', txHash),
-                  status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
-                  date: item?.blockTime * 1000,
-                  from: tokenTransfer.authority || tokenTransfer.source,
-                  to: tokenTransfer.receiver,
-                  totalCourse: '0',
-                  blockNumber,
-                },
-              };
-            }
-
-            if (!transactionDetails?.lamports?.toString()) return null;
-            const bnValue = transactionDetails?.lamports?.toString() || 0;
             return {
               data: {
-                amount: bnValue?.toString(),
+                ...transfer,
                 link: txHash,
                 url: getExplorerTxUrl('solana', txHash),
                 status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
                 date: item?.blockTime * 1000,
-                from: transactionDetails?.source,
-                to: transactionDetails?.destination,
                 totalCourse: '0',
-                blockNumber,
+                blockNumber: item?.slot ?? null,
               },
             };
           } catch (e) {
@@ -1874,18 +1721,19 @@ export const SolanaChain = () => {
           if (Array.isArray(transactionData)) {
             let finalData = [];
             transactionData.forEach(item => {
-              const transfer = readTokenTransfer(item, contractAddress);
+              const transfer = readTokenTransfer(
+                item,
+                contractAddress,
+                address,
+              );
               if (transfer) {
                 const txHash = item?.transaction?.signatures[0];
                 finalData.push({
-                  amount: transfer.amount,
+                  ...transfer,
                   link: txHash,
                   url: getExplorerTxUrl('solana', txHash),
                   status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
-                  date: item?.blockTime * 1000, //new Date(transaction.raw_data.timestamp),
-                  from:
-                    transfer.authority === address ? address : transfer.source,
-                  to: transfer.receiver,
+                  date: item?.blockTime * 1000,
                   totalCourse: '0$',
                 });
               }
@@ -2321,58 +2169,6 @@ export const SolanaChain = () => {
           throw e;
         }
       }),
-  };
-};
-
-// The payment of `mint` in a parsed transaction, or null: {amount, authority,
-// source, receiver}. One payment can take the tokens from several accounts of
-// the sender, so all transfers with the same sender and receiver count.
-const readTokenTransfer = (item, mint) => {
-  const {accountKeys = [], instructions = []} =
-    item?.transaction?.message || {};
-  const {preTokenBalances, postTokenBalances} = item?.meta || {};
-  const balanceOf = (balances, account) =>
-    account &&
-    balances?.find(
-      balance =>
-        accountKeys[balance?.accountIndex]?.pubkey?.toString() === account,
-    );
-  // A plain transfer does not name its mint; the token balances the node lists
-  // for the transaction do.
-  const mintOf = account =>
-    (
-      balanceOf(preTokenBalances, account) ||
-      balanceOf(postTokenBalances, account)
-    )?.mint;
-  const transfers = instructions
-    .filter(({parsed} = {}) =>
-      ['transfer', 'transferChecked'].includes(parsed?.type),
-    )
-    .map(({parsed: {info}}) => ({
-      amount: info?.amount ?? info?.tokenAmount?.amount,
-      authority: info?.authority || info?.multisigAuthority,
-      source: info?.source,
-      destination: info?.destination,
-      mint: info?.mint || mintOf(info?.source) || mintOf(info?.destination),
-    }))
-    .filter(transfer => transfer.amount != null && transfer.mint === mint);
-  if (!transfers.length) {
-    return null;
-  }
-  const [{authority, source, destination}] = transfers;
-  return {
-    amount: transfers
-      .filter(
-        transfer =>
-          transfer.authority === authority &&
-          transfer.destination === destination,
-      )
-      .reduce((sum, {amount}) => sum + BigInt(amount), 0n)
-      .toString(),
-    authority,
-    source,
-    // The destination is a token account: its owner is the receiver.
-    receiver: balanceOf(postTokenBalances, destination)?.owner || destination,
   };
 };
 

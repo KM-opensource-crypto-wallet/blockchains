@@ -36,6 +36,8 @@ jest.mock('utils/scheduledPaymentNotifications', () => ({
 
 import {configureStore} from '@reduxjs/toolkit';
 import {
+  clearWalletSecrets,
+  createWallet,
   createWalletsBatch,
   deleteWallet,
   recoverVaultOnlyWallets,
@@ -159,6 +161,97 @@ describe('a wallet only the vault still has', () => {
     // Not shown for a moment either.
     expect(seen).not.toContain(true);
     expect(store.getState().wallets.currentWalletClientId).toBe('A');
+  });
+});
+
+// Web takes the keys out of memory when it locks, for example after the time
+// for inactivity. What was under way then must not put new ones there.
+describe('locked in the meantime', () => {
+  // The app locks while the address of a coin is worked out.
+  const lockDuringWork = store =>
+    getCoin.mockImplementation(async phrase => {
+      store.dispatch(clearWalletSecrets());
+      return {
+        address: `address of ${phrase}`,
+        privateKey: `key of ${phrase}`,
+        wallet: {},
+        getBalance: async () => '0',
+      };
+    });
+  const locked = 'The wallet was locked. Sign in and try again.';
+  const expectNothingAdded = store => {
+    expect(ids(store)).toEqual(['A']);
+    expect(JSON.stringify(store.getState().wallets)).not.toContain('secret');
+  };
+
+  it('a new wallet is not added', async () => {
+    const store = makeStore([wallet('A')]);
+    lockDuringWork(store);
+    const result = await store.dispatch(
+      createWallet({walletName: 'New', phrase: 'secret'}),
+    );
+    expect(result.payload).toBe(locked);
+    expectNothingAdded(store);
+  });
+
+  // Web's setup page waits a moment before it makes the wallet.
+  it('a new wallet that starts right after the lock is not added', async () => {
+    const store = makeStore([wallet('A')]);
+    store.dispatch(clearWalletSecrets());
+    const result = await store.dispatch(
+      createWallet({walletName: 'New', phrase: 'secret'}),
+    );
+    expect(result.payload).toBe(locked);
+    expectNothingAdded(store);
+  });
+
+  it('wallets of a backup are not added', async () => {
+    const store = makeStore([wallet('A')]);
+    lockDuringWork(store);
+    await expect(
+      store
+        .dispatch(
+          createWalletsBatch([
+            wallet('B', {
+              phrase: 'secret',
+              fromLegacyBackup: true,
+              coins: [ETH],
+            }),
+          ]),
+        )
+        .unwrap(),
+    ).rejects.toMatchObject({message: locked});
+    expectNothingAdded(store);
+  });
+
+  it('wallets only the vault has wait for the next sign-in', async () => {
+    const store = makeStore([wallet('A')]);
+    lockDuringWork(store);
+    const result = await store
+      .dispatch(
+        recoverVaultOnlyWallets({
+          entries: {L: {phrase: 'secret one'}, M: {phrase: 'secret two'}},
+        }),
+      )
+      .unwrap();
+    expect(result).toEqual({rebuilt: 0, failed: 0});
+    expectNothingAdded(store);
+  });
+
+  // "Restore wallets saved on this device" rebuilds them before it signs in.
+  it('a restore that starts locked still adds its wallets', async () => {
+    const store = makeStore([]);
+    store.dispatch(clearWalletSecrets());
+    await store
+      .dispatch(
+        createWallet({
+          walletName: 'Restored',
+          phrase: 'secret',
+          isVaultRestore: true,
+        }),
+      )
+      .unwrap();
+    expect(store.getState().wallets.allWallets[0].phrase).toBe('secret');
   });
 });
 

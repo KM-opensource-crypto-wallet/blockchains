@@ -1485,11 +1485,24 @@ export const TronChain = () => {
         try {
           const resp = await tronWeb.fullNode.request(
             `v1/accounts/${address}/transactions`,
-            {limit: 20},
+            // More than the history shows: some rows are taken out of it.
+            {limit: 50},
             'get',
           );
+          // Anyone can make a TRC-10 token and send it here: it is no TRX, and
+          // a row of it would look like a payment of this coin.
+          const isShown = ({raw_data}) => {
+            const {type, parameter} = raw_data?.contract?.[0] ?? {};
+            return (
+              type &&
+              (type !== 'TransferAssetContract' ||
+                tronWeb.address.fromHex(parameter.value.owner_address) ===
+                  address)
+            );
+          };
+          const rows = (resp?.data ?? []).filter(isShown).slice(0, 20);
           return await Promise.all(
-            resp?.data?.map(async transaction => {
+            rows.map(async transaction => {
               const contract = transaction.raw_data.contract[0];
               const contractType = contract?.type;
               const raw = contract.parameter.value;
@@ -1547,8 +1560,10 @@ export const TronChain = () => {
                 transactionType = 'smartContract';
                 to = fromAddress;
               } else {
-                amount = raw?.amount?.toString();
-                transactionType = 'regular';
+                // As with a TRC-20: the amount of a TRC-10 is not in TRX.
+                const isToken = contractType === 'TransferAssetContract';
+                amount = isToken ? '' : raw?.amount?.toString();
+                transactionType = isToken ? 'smartContract' : 'regular';
                 to = raw.to_address
                   ? tronWeb.address.fromHex(raw.to_address)
                   : fromAddress;
@@ -1652,14 +1667,12 @@ export const TronChain = () => {
               transactionType = 'smartContract';
             } else {
               // A TRC-10 transfer's amount is in that token's units, not TRX.
-              amount =
-                contractType === 'TransferAssetContract'
-                  ? ''
-                  : raw?.amount?.toString();
+              const isToken = contractType === 'TransferAssetContract';
+              amount = isToken ? '' : raw?.amount?.toString();
               toAddress = raw.to_address
                 ? tronWeb.address.fromHex(raw.to_address)
                 : undefined;
-              transactionType = 'regular';
+              transactionType = isToken ? 'smartContract' : 'regular';
             }
             if (coinContract && !isCoinTokenTransfer) {
               return {data: null};
@@ -1850,11 +1863,16 @@ export const TronChain = () => {
         try {
           const res = await tronWeb.fullNode.request(
             `v1/accounts/${address}/transactions/trc20`,
-            {limit: 20, contract_address: contractAddress},
+            {limit: 50, contract_address: contractAddress},
             'get',
           );
-          const data = res?.data;
-          return data.map(transaction => {
+          // An approval moves nothing, and transfers of 0 can be made in the
+          // name of any address: they only put a look-alike address into the
+          // history, for the user to copy.
+          const data = (res?.data ?? []).filter(
+            ({type, value}) => type !== 'Approval' && !/^0*$/.test(value ?? ''),
+          );
+          return data.slice(0, 20).map(transaction => {
             const raw = transaction.value;
             const fromAddress = transaction?.from;
             return {

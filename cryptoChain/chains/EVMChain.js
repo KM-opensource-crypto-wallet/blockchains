@@ -284,15 +284,15 @@ const erc20TransferInterface = {
 // A batch sub-call transferring tokens carries native `value` 0; the real token
 // amount + recipient live inside the sub-call `data`. Sum the inner transfer
 // amounts whose target is the coin being viewed so token batches don't show 0.
-function decodeBatchTokenTransfer(input, contractAddress) {
+// `receiver`: only the payments to this one, when the batch has any.
+function decodeBatchTokenTransfer(input, contractAddress, receiver) {
   try {
     if (!contractAddress) {
       return null;
     }
     const calls = decodeBatchExecuteCalls(input);
     const target = contractAddress.toLowerCase();
-    let total = 0n;
-    let recipient = null;
+    const payments = [];
     for (const call of calls) {
       const to = call.to.toLowerCase();
       const {data} = call;
@@ -302,13 +302,20 @@ function decodeBatchTokenTransfer(input, contractAddress) {
         data.slice(0, 10).toLowerCase() === TRANSFER_SELECTOR
       ) {
         const inner = erc20TransferInterface.parseTransaction({data});
-        total += BigInt(inner.args[1]);
-        if (!recipient) {
-          recipient = inner.args[0];
-        }
+        payments.push({to: inner.args[0], amount: BigInt(inner.args[1])});
       }
     }
-    return recipient ? {amount: total.toString(), to: recipient} : null;
+    const own = payments.filter(
+      ({to}) => to.toLowerCase() === receiver?.toLowerCase(),
+    );
+    const shown = own.length ? own : payments;
+    return shown.length
+      ? {
+          amount: shown.reduce((sum, {amount}) => sum + amount, 0n).toString(),
+          to: shown[0].to,
+          receivers: [...new Set(shown.map(({to}) => to))],
+        }
+      : null;
   } catch (e) {
     return null;
   }
@@ -914,14 +921,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // What a receiver got of a token in this transaction, by the token's own
   // Transfer events: a token that takes a fee moves less than the call asks
   // for. Null when there is no such event.
-  const getReceivedAmount = (receipt, contractAddress, receiver) => {
+  const getReceivedAmount = (receipt, contractAddress, receivers) => {
+    const ends = receivers.map(receiver => receiver?.slice(-40).toLowerCase());
     const events = (receipt?.logs ?? []).filter(
       log =>
         log?.address?.toLowerCase() === contractAddress.toLowerCase() &&
         log.topics?.length === 3 &&
         log.topics[0] === TRANSFER_EVENT &&
-        log.topics[2]?.slice(-40).toLowerCase() ===
-          receiver?.slice(-40).toLowerCase(),
+        ends.includes(log.topics[2]?.slice(-40).toLowerCase()),
     );
     try {
       return events.length
@@ -2285,7 +2292,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             ...tempPendingTransactions,
             ...transactionsData,
           ];
-          return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
+          return finalTransactions.sort(
+            (a, b) => new Date(b.date) - new Date(a.date),
+          );
         }
         return savedPayments;
       } catch (e) {
@@ -2293,7 +2302,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return savedPayments;
       }
     },
-    getTransaction: async ({txHash, contractAddress}) => {
+    getTransaction: async ({txHash, contractAddress, address}) => {
       try {
         const [tx, receipt] = await Promise.all([
           safeGetTransactionData(txHash),
@@ -2356,7 +2365,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         // sub-calls; the native batch total (decodeBatchTotalAmount) would be 0.
         const batchTokenTransfer =
           isBatchTx && contractAddress
-            ? decodeBatchTokenTransfer(tx.data, contractAddress)
+            ? decodeBatchTokenTransfer(
+                tx.data,
+                contractAddress,
+                // The page of somebody the batch paid.
+                address?.toLowerCase() === fromAddr ? undefined : address,
+              )
             : null;
         if (
           contractAddress &&
@@ -2375,13 +2389,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           };
         }
         const txAmount = batchTokenTransfer
-          ? batchTokenTransfer.amount
-          : erc20Transfer
           ? getReceivedAmount(
               receipt,
               contractAddress,
+              batchTokenTransfer.receivers,
+            ) ?? batchTokenTransfer.amount
+          : erc20Transfer
+          ? getReceivedAmount(receipt, contractAddress, [
               erc20Transfer.toAddress,
-            ) ?? erc20Transfer.value
+            ]) ?? erc20Transfer.value
           : isBatchTx
           ? decodeBatchTotalAmount(tx.data)
           : tx.value.toString();
@@ -2584,7 +2600,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             ...tempPendingTransactions,
             ...transactionsData,
           ];
-          return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
+          return finalTransactions.sort(
+            (a, b) => new Date(b.date) - new Date(a.date),
+          );
         }
         return savedPayments;
       } catch (e) {

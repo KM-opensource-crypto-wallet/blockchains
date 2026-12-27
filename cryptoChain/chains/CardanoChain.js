@@ -121,10 +121,11 @@ export const CardanoChain = () => {
         return [];
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
         const transaction = await CardanoChainService.getCardanoTransaction({
           txHash,
+          address,
         });
         if (transaction) {
           return {

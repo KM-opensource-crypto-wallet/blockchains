@@ -34,7 +34,7 @@ export const FilScan = {
             amount: item?.value,
             status: mapExitCodeToStatus(item?.exit_code),
             timestamp: item?.block_time * 1000,
-            blockNumber: item?.height * 1000,
+            blockNumber: item?.height,
           };
         });
         return list;

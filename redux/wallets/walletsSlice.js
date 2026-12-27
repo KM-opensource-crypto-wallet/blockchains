@@ -477,6 +477,13 @@ const refreshCoinData = (
   }
 };
 
+// Web takes the keys out of memory when it locks. What would put keys there
+// after that is refused; it can be done again. Only a restore from the vault
+// runs while it is locked (`isVaultRestore`).
+const LOCKED_MEANWHILE_MESSAGE =
+  'The wallet was locked. Sign in and try again.';
+const isLocked = getState => getState().wallets.areKeysCleared;
+
 export const createWallet = createAsyncThunk(
   'wallets/createWallet',
   async (walletData, thunkAPI) => {
@@ -625,6 +632,9 @@ export const createWallet = createAsyncThunk(
       }
       newStoreWallet.id = `${allWallets.length + 1}`;
     }
+    if (isLocked(thunkAPI.getState) && !walletData.isVaultRestore) {
+      return thunkAPI.rejectWithValue(LOCKED_MEANWHILE_MESSAGE);
+    }
     walletData.newStoreWallet = newStoreWallet;
     const masterClientId = getMasterClientId(currentState);
     logger.info('wallet.created', {
@@ -670,6 +680,10 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
     let rebuilt = 0;
     let failed = 0;
     for (const [clientId, entry] of Object.entries(entries || {})) {
+      // The rest is found again at the next sign-in.
+      if (isLocked(thunkAPI.getState)) {
+        break;
+      }
       const item = restoreItemOfVaultEntry(entry);
       if (!item) {
         failed += 1;
@@ -689,6 +703,9 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
           .unwrap();
         rebuilt += 1;
       } catch (error) {
+        if (isLocked(thunkAPI.getState)) {
+          break;
+        }
         failed += 1;
         captureError(error, {tags: {area: 'vault', op: 'recover_wallet'}});
       }
@@ -748,12 +765,11 @@ export const revealHiddenWallet = createAsyncThunk(
     const listed = selectAllWallets(getState())?.find(
       item => item?.clientId === clientId,
     );
-    // Web takes the keys out of memory when it locks, and that can happen while
-    // the code is checked: what comes out then must not go back in.
+    // Checking the code takes about a second.
     const refuseIfLocked = () => {
-      if (getState().wallets.areKeysCleared) {
+      if (isLocked(getState)) {
         closeWallet(clientId);
-        throw new Error('The wallet was locked. Sign in and try again.');
+        throw new Error(LOCKED_MEANWHILE_MESSAGE);
       }
     };
     if (isWalletSealed(clientId) && listed?.isHiddenPlaceholder) {
@@ -782,11 +798,6 @@ export const revealHiddenWallet = createAsyncThunk(
         closeWallet(clientId);
         throw error;
       }
-      if (getState().wallets.areKeysCleared) {
-        dispatch(clearWalletKeys({clientIds: [clientId]}));
-        dispatch(setWalletRevealed({clientId, isHidden: true}));
-      }
-      refuseIfLocked();
       return;
     }
     if (isWalletSealed(clientId)) {
@@ -889,6 +900,9 @@ export const createWalletsBatch = createAsyncThunk(
       };
     });
 
+    if (isLocked(thunkAPI.getState)) {
+      throw new Error(LOCKED_MEANWHILE_MESSAGE);
+    }
     return {
       newWallets,
       failedWallets,

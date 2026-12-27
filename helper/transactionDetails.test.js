@@ -1,4 +1,8 @@
-import {isSettledStatus, withOnChainStatus} from './transactionDetails';
+import {
+  isHiddenAsSmall,
+  isSettledStatus,
+  withOnChainStatus,
+} from './transactionDetails';
 
 /**
  *   npx jest dok-wallet-blockchain-networks/helper/transactionDetails.test.js
@@ -37,6 +41,33 @@ describe('isSettledStatus', () => {
       expect(isSettledStatus(status)).toBe(false);
     },
   );
+});
+
+describe('isHiddenAsSmall', () => {
+  const row = extra => ({
+    transactionType: 'regular',
+    status: 'SUCCESS',
+    amount: '0.1',
+    ...extra,
+  });
+
+  it('hides a payment under 1 dollar', () => {
+    expect(isHiddenAsSmall(row(), 2)).toBe(true);
+    expect(isHiddenAsSmall(row(), '2')).toBe(true);
+    expect(isHiddenAsSmall(row({status: 'FAIL'}), 2)).toBe(true);
+  });
+
+  it.each([
+    ['one of a dollar or more', row({amount: '0.5'}), 2],
+    ['one without a known price', row(), 0],
+    ['one whose price is missing', row(), undefined],
+    ['one that still waits', row({status: 'PENDING'}), 2],
+    ['one behind a waiting one', row({status: 'QUEUE'}), 2],
+    ['another kind of transaction', row({transactionType: 'stake'}), 2],
+    ['one whose amount is not known', row({amount: undefined}), 2],
+  ])('shows %s', (_, transaction, rate) => {
+    expect(isHiddenAsSmall(transaction, rate)).toBe(false);
+  });
 });
 
 describe('withOnChainStatus', () => {

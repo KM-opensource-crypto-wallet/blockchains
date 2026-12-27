@@ -57,23 +57,23 @@ const key = pubkey => ({pubkey: {toString: () => pubkey}});
 
 // A parsed SPL token transfer: plain `transfer` (no mint in the instruction)
 // or `transferChecked` (mint named).
-const tokenTransfer = ({mint, checked}) => ({
+const tokenTransfer = ({mint, checked, sender = SENDER}) => ({
   slot: 10,
   blockTime: 1700000000,
   meta: {
     err: null,
     preTokenBalances: [
-      {accountIndex: 1, mint, owner: SENDER},
+      {accountIndex: 1, mint, owner: sender},
       {accountIndex: 2, mint, owner: RECEIVER},
     ],
     postTokenBalances: [
-      {accountIndex: 1, mint, owner: SENDER},
+      {accountIndex: 1, mint, owner: sender},
       {accountIndex: 2, mint, owner: RECEIVER},
     ],
   },
   transaction: {
     message: {
-      accountKeys: [key(SENDER), key(SOURCE_ATA), key(DEST_ATA)],
+      accountKeys: [key(sender), key(SOURCE_ATA), key(DEST_ATA)],
       instructions: [
         {
           program: 'spl-token',
@@ -81,7 +81,7 @@ const tokenTransfer = ({mint, checked}) => ({
             ? {
                 type: 'transferChecked',
                 info: {
-                  authority: SENDER,
+                  authority: sender,
                   source: SOURCE_ATA,
                   destination: DEST_ATA,
                   mint,
@@ -91,7 +91,7 @@ const tokenTransfer = ({mint, checked}) => ({
             : {
                 type: 'transfer',
                 info: {
-                  authority: SENDER,
+                  authority: sender,
                   source: SOURCE_ATA,
                   destination: DEST_ATA,
                   amount: '2500000',
@@ -182,6 +182,7 @@ describe('SolanaChain.getTransaction', () => {
       nodeReturns(tokenTransfer({mint: USDC, checked}));
       const {data} = await SolanaChain().getTransaction({
         txHash: SIG,
+        address: SENDER,
         contractAddress: USDC,
       });
       expect(data).toMatchObject({
@@ -194,8 +195,8 @@ describe('SolanaChain.getTransaction', () => {
   });
 
   // 0.9 and 0.6 from two accounts of the wallet, sent as one payment.
-  const fromTwoAccounts = () => {
-    const payment = tokenTransfer({mint: USDC, checked: true});
+  const fromTwoAccounts = sender => {
+    const payment = tokenTransfer({mint: USDC, checked: true, sender});
     const {instructions} = payment.transaction.message;
     const part = (amount, info) => ({
       ...instructions[0],
@@ -211,9 +212,14 @@ describe('SolanaChain.getTransaction', () => {
     payment.transaction.message.instructions = [
       part('900000'),
       part('600000', {source: 'SecondAta'}),
-      // Other people's payments in the same transaction do not count.
-      part('7', {authority: RECEIVER}),
+      // To somebody else, in the same transaction.
       part('8', {destination: 'OtherAta'}),
+      // Other people's payments and other tokens do not count.
+      part('7', {
+        authority: 'Stranger',
+        source: 'StrangerAta',
+        destination: 'OtherAta',
+      }),
       part('9', {mint: FAKE_MINT}),
     ];
     payment.transaction.signatures = [SIG];
@@ -224,16 +230,17 @@ describe('SolanaChain.getTransaction', () => {
     nodeReturns(fromTwoAccounts());
     const {data} = await SolanaChain().getTransaction({
       txHash: SIG,
+      address: SENDER,
       contractAddress: USDC,
     });
     expect(data).toMatchObject({
-      amount: '1500000',
+      amount: '1500008',
       from: SENDER,
       to: RECEIVER,
     });
     await expect(
-      history({[SOURCE]: [SIG]}, {[SIG]: fromTwoAccounts()}),
-    ).resolves.toMatchObject([{amount: '1500000', to: RECEIVER}]);
+      history({[SOURCE]: [SIG]}, {[SIG]: fromTwoAccounts(OWNER)}),
+    ).resolves.toMatchObject([{amount: '1500008', from: OWNER, to: RECEIVER}]);
   });
 
   describe('the list of a token', () => {
@@ -317,13 +324,159 @@ describe('SolanaChain.getTransaction', () => {
     ).toEqual({data: null});
   });
 
+  // An address can be named in a transaction of other people.
+  describe('the SOL page', () => {
+    const ME = address(9);
+    const STRANGER = address(10);
+    const THIRD = address(11);
+    const STAKE = address(12);
+    const move = (source, destination, lamports, type = 'transfer') => ({
+      program: 'system',
+      parsed: {
+        type,
+        info:
+          type === 'createAccount'
+            ? {source, newAccount: destination, lamports}
+            : {source, destination, lamports},
+      },
+    });
+    const stake = (type, info) => ({program: 'stake', parsed: {type, info}});
+    const transaction = (instructions, meta) => ({
+      slot: 11,
+      blockTime: 1700000000,
+      meta: {err: null, preTokenBalances: [], postTokenBalances: [], ...meta},
+      transaction: {
+        signatures: [SIG],
+        message: {
+          accountKeys: [ME, STAKE, STRANGER].map(key),
+          instructions,
+        },
+      },
+    });
+    const read = async item => {
+      const proto = Connection.prototype;
+      jest
+        .spyOn(proto, 'getSignaturesForAddress')
+        .mockResolvedValue([{signature: SIG}]);
+      jest.spyOn(proto, 'getParsedTransactions').mockResolvedValue([item]);
+      nodeReturns(item);
+      const [row] = await SolanaChain().getTransactions({address: ME});
+      const {data} = await SolanaChain().getTransaction({
+        txHash: SIG,
+        address: ME,
+      });
+      return [row, data];
+    };
+
+    it.each([
+      [
+        'the own part of a payment to many',
+        [move(STRANGER, THIRD, 9000), move(STRANGER, ME, 1)],
+        {from: STRANGER, to: ME, amount: '1', transactionType: 'regular'},
+        {},
+      ],
+      [
+        'all that a site made the wallet send',
+        [move(ME, STRANGER, 10), move(ME, THIRD, 500)],
+        {from: ME, to: THIRD, amount: '510', transactionType: 'regular'},
+        {},
+      ],
+      [
+        'the first payment to a new address',
+        [move(ME, THIRD, 890880, 'createAccount')],
+        {from: ME, to: THIRD, amount: '890880'},
+        {},
+      ],
+      [
+        'a new stake',
+        [
+          move(ME, STAKE, 7000, 'createAccount'),
+          stake('initialize', {
+            stakeAccount: STAKE,
+            authorized: {staker: ME, withdrawer: ME},
+          }),
+          stake('delegate', {
+            stakeAccount: STAKE,
+            stakeAuthority: ME,
+            voteAccount: THIRD,
+          }),
+        ],
+        {from: ME, amount: '7000', transactionType: 'stake'},
+        {},
+      ],
+      [
+        'the end of a stake',
+        [stake('deactivate', {stakeAccount: STAKE, stakeAuthority: ME})],
+        {from: ME, to: STAKE, amount: '7000', transactionType: 'unstake'},
+        {preBalances: [1, 7000, 1], postBalances: [1, 7000, 1]},
+      ],
+      [
+        'money back from a stake',
+        [
+          stake('withdraw', {
+            stakeAccount: STAKE,
+            withdrawAuthority: ME,
+            destination: ME,
+            lamports: 7000,
+          }),
+        ],
+        {from: STAKE, to: ME, amount: '7000', transactionType: 'withdraw'},
+        {},
+      ],
+      [
+        'money back from a vote account',
+        [
+          {
+            program: 'vote',
+            parsed: {
+              type: 'withdraw',
+              info: {voteAccount: STAKE, destination: ME, lamports: 7000},
+            },
+          },
+        ],
+        {from: STAKE, to: ME, amount: '7000', transactionType: 'regular'},
+        {},
+      ],
+    ])('shows %s', async (_, instructions, expected, meta) => {
+      const [row, data] = await read(transaction(instructions, meta));
+      expect(row).toMatchObject({...expected, status: 'SUCCESS'});
+      expect(data).toMatchObject({...expected, status: 'SUCCESS'});
+    });
+
+    it.each([
+      ['a payment between others', [move(STRANGER, THIRD, 9000)]],
+      [
+        "somebody else's stake",
+        [stake('deactivate', {stakeAccount: STAKE, stakeAuthority: STRANGER})],
+      ],
+      ['a call without SOL', [{program: 'spl-memo', parsed: 'hello'}]],
+    ])('leaves out %s', async (_, instructions) => {
+      const [row, data] = await read(transaction(instructions));
+      expect(row).toBeUndefined();
+      expect(data).toBeNull();
+    });
+
+    it("shows a payment beside somebody else's stake", async () => {
+      const [row] = await read(
+        transaction([
+          stake('deactivate', {stakeAccount: STAKE, stakeAuthority: STRANGER}),
+          move(STRANGER, ME, 5),
+        ]),
+      );
+      expect(row).toMatchObject({amount: '5', transactionType: 'regular'});
+    });
+  });
+
   it('never shows a token amount on the SOL page', async () => {
     nodeReturns(tokenTransfer({mint: USDC, checked: true}));
     const result = await SolanaChain().getTransaction({txHash: SIG});
     expect(result?.data ?? null).toBeNull();
 
     nodeReturns(solTransfer);
-    const {data} = await SolanaChain().getTransaction({txHash: SIG});
+    const {data} = await SolanaChain().getTransaction({
+      txHash: SIG,
+      address: SENDER,
+    });
     expect(data).toMatchObject({amount: '5000', from: SENDER, to: RECEIVER});
   });
 });

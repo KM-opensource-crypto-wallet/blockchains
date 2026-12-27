@@ -595,6 +595,7 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
       }),
     getTransaction: async payload =>
       await chain?.getTransaction({
+        address: wallet.address,
         txHash: payload.txHash,
         contractAddress: token?.contractAddress,
       }),

@@ -51,7 +51,7 @@ const answers = {
     int_64_values: {NativeTransactionFee: 2000000},
   },
   [`${THORNODE}/thorchain/lastblock`]: [{thorchain: 110}],
-  [`${MIDGARD}/v2/actions?address=${ADDRESS}&asset=THOR.RUNE&limit=20`]: {
+  [`${MIDGARD}/v2/actions?address=${ADDRESS}&asset=THOR.RUNE&limit=50`]: {
     actions: [
       {
         height: '100',
@@ -127,5 +127,212 @@ describe('THORChain nodes', () => {
       clientUrls: {mainnet: [RPC]},
     });
     expect(Object.keys(mockClients[0].config.clientUrls)).toEqual(['mainnet']);
+  });
+});
+
+// Answers of Midgard's /v2/actions, cut down.
+describe('THORChain history', () => {
+  const part = (address, amount, extra) => ({
+    address,
+    coins: [{asset: 'THOR.RUNE', amount}],
+    ...extra,
+  });
+  const usdt = (address, amount) => ({
+    address,
+    coins: [{asset: 'TRON.USDT-TR7', amount}],
+  });
+  const action = extra => ({
+    height: '100',
+    date: '1798329399109722560',
+    status: 'success',
+    type: 'send',
+    ...extra,
+    in: extra.in.map(side => ({txID: 'ABC', ...side})),
+  });
+  const read = async (...actions) => {
+    axios.get.mockImplementation(async url => ({
+      data: url.includes('lastblock') ? [{thorchain: 110}] : {actions},
+    }));
+    const rows = await ThorChain().getTransactions({address: ADDRESS});
+    const [row] = rows;
+    const {data} = await ThorChain().getTransaction({
+      txHash: 'ABC',
+      address: ADDRESS,
+    });
+    return {rows, row, data};
+  };
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    [
+      'a payment',
+      action({in: [part(ADDRESS, '5')], out: [part('thor1other', '5')]}),
+      {from: ADDRESS, to: 'thor1other', amount: '5', status: 'SUCCESS'},
+    ],
+    [
+      'a payment the network refused',
+      action({
+        in: [part(ADDRESS, '5')],
+        out: [part('thor1other', '5')],
+        metadata: {send: {code: '5', memo: ''}},
+      }),
+      {from: ADDRESS, to: 'thor1other', amount: '5', status: 'FAILED'},
+    ],
+    [
+      'RUNE that came out of a swap',
+      action({
+        type: 'swap',
+        in: [usdt('TMHL', '5000000000')],
+        out: [
+          part('thor1affiliate', '7', {affiliate: true}),
+          part(ADDRESS, '900'),
+        ],
+      }),
+      {from: 'TMHL', to: ADDRESS, amount: '900', status: 'SUCCESS'},
+    ],
+    [
+      'RUNE paid into a swap',
+      action({
+        type: 'swap',
+        in: [part(ADDRESS, '400')],
+        out: [
+          part('thor1affiliate', '7', {affiliate: true}),
+          usdt('TMHL', '99'),
+        ],
+      }),
+      {from: ADDRESS, to: 'TMHL', amount: '400', status: 'SUCCESS'},
+    ],
+    [
+      'a swap that came back',
+      action({
+        type: 'refund',
+        in: [part(ADDRESS, '11048263933')],
+        out: [part(ADDRESS, '11046263933')],
+      }),
+      {from: ADDRESS, to: ADDRESS, amount: '11048263933', status: 'RETURNED'},
+    ],
+  ])('shows %s', async (_, item, expected) => {
+    const {row, data} = await read(item);
+    // Milliseconds as a number: the screens cannot read them as text.
+    expect(row).toMatchObject({...expected, date: 1798329399109});
+    expect(data).toMatchObject({...expected, date: 1798329399109});
+  });
+
+  // A limit order is written with the amount it asks for. What it really paid
+  // comes as an action of its own.
+  it.each([
+    ['still waits', [], []],
+    ['was filled', [['swap', '901']], [['901', 'SUCCESS']]],
+  ])(
+    'never shows what a limit order asks for as received (it %s)',
+    async (_, done, expected) => {
+      const order = (type, amount) =>
+        action({
+          type,
+          in: [usdt(ADDRESS, '86')],
+          out: [part(ADDRESS, amount)],
+        });
+      const {rows} = await read(
+        ...done.map(([type, amount]) => order(type, amount)),
+        order('limit_swap', '900'),
+      );
+      expect(rows.map(({amount, status}) => [amount, status])).toEqual(
+        expected,
+      );
+    },
+  );
+
+  it.each([
+    ['waits', []],
+    ['was filled', ['swap']],
+    ['came back', ['refund']],
+  ])('shows RUNE paid into a limit order once (it %s)', async (_, done) => {
+    const [first, order] = [done[0], 'limit_swap'].map(
+      type =>
+        type &&
+        action({
+          type,
+          in: [part(ADDRESS, '400')],
+          out:
+            type === 'refund' ? [part(ADDRESS, '399')] : [usdt(ADDRESS, '9')],
+        }),
+    );
+    const {rows, data} = await read(order, ...(first ? [first] : []));
+    const status = done[0] === 'refund' ? 'RETURNED' : 'SUCCESS';
+    expect(rows).toMatchObject([{from: ADDRESS, amount: '400', status}]);
+    expect(rows).toHaveLength(1);
+    expect(data).toMatchObject({amount: '400', status});
+  });
+
+  // The call itself does not name the RUNE, or it is the payment already.
+  it.each([
+    ['without', {address: ADDRESS, coins: []}],
+    ['with', part(ADDRESS, '400')],
+  ])(
+    'shows an open order of a contract once (call %s RUNE)',
+    async (_, paid) => {
+      const order = {
+        type: 'limit_swap',
+        in: [part(ADDRESS, '400')],
+        out: [usdt(ADDRESS, '9')],
+      };
+      const call = {type: 'contract', in: [{txID: 'ABC', ...paid}], out: []};
+      const {rows} = await read(action(order), action(call));
+      expect(rows).toMatchObject([{from: ADDRESS, amount: '400'}]);
+      expect(rows).toHaveLength(1);
+    },
+  );
+
+  it('says "Returned" only once the money is back', async () => {
+    const {row} = await read(
+      action({
+        type: 'refund',
+        status: 'pending',
+        in: [part(ADDRESS, '400')],
+        out: [part(ADDRESS, '399')],
+      }),
+    );
+    expect(row.status).toBe('PENDING');
+  });
+
+  it('leaves out an action that moved no RUNE of this address', async () => {
+    const {row} = await read(
+      action({
+        type: 'swap',
+        in: [part('thor1other', '400')],
+        out: [usdt(ADDRESS, '99')],
+      }),
+    );
+    expect(row).toBeUndefined();
+  });
+
+  it('comes without the newest block, too', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    axios.get.mockImplementation(async url => {
+      if (url.includes('lastblock')) {
+        throw new Error('timeout');
+      }
+      return {
+        data: {
+          actions: [action({in: [part(ADDRESS, '5')], out: [part('x', '5')]})],
+        },
+      };
+    });
+    await expect(
+      ThorChainService.getThorTransactions(ADDRESS),
+    ).resolves.toMatchObject([{amount: '5', confirmations: null}]);
+  });
+
+  it('knows that a payment failed', async () => {
+    const answer = actions =>
+      axios.get.mockResolvedValue({data: {actions}}) &&
+      ThorChainService.getTransactionStatus('ABC');
+    await expect(
+      answer([{status: 'success', metadata: {send: {code: '5'}}}]),
+    ).resolves.toEqual({status: 'failed'});
+    await expect(answer([{status: 'success'}])).resolves.toBe(true);
+    await expect(answer([])).resolves.toBe(false);
   });
 });
