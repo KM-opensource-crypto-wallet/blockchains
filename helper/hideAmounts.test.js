@@ -1,3 +1,4 @@
+import {makeError} from 'ethers';
 import {hideAmounts} from './hideAmounts';
 
 describe('hideAmounts', () => {
@@ -80,6 +81,98 @@ describe('hideAmounts', () => {
     expect(hideAmounts(text)).toBe(expected);
   });
 
+  // The texts of the network software when there is too little money.
+  it.each([
+    [
+      'insufficient funds for gas * price + value: address 0x1 have 1000 want 2000',
+      'insufficient funds for gas * price + value: address 0x1 have [AMOUNT] want [AMOUNT]',
+    ],
+    [
+      'insufficient funds for gas * price + value: balance 1000, tx cost 3000, overshot 2000',
+      'insufficient funds for gas * price + value: balance [AMOUNT], tx cost [AMOUNT], overshot [AMOUNT]',
+    ],
+    [
+      'insufficient funds for gas * price + value: balance 0, queued cost 10, tx bumped 5, overshot 15',
+      'insufficient funds for gas * price + value: balance [AMOUNT], queued cost [AMOUNT], tx bumped [AMOUNT], overshot [AMOUNT]',
+    ],
+    [
+      'insufficient funds: cost 3000 > balance 1000',
+      'insufficient funds: cost [AMOUNT] > balance [AMOUNT]',
+    ],
+    [
+      'lack of funds (1000) for max fee (3000)',
+      'lack of funds ([AMOUNT]) for max fee ([AMOUNT])',
+    ],
+    [
+      'insufficient funds for gas + value. balance: 1000, fee: 7, value: 3000',
+      'insufficient funds for gas + value. balance: [AMOUNT], fee: 7, value: [AMOUNT]',
+    ],
+    [
+      'transaction up-front gas cost 0xbb8 exceeds transaction sender account balance 0x3e8 for sender',
+      'transaction up-front gas cost [AMOUNT] exceeds transaction sender account balance [AMOUNT] for sender',
+    ],
+    [
+      'transfer value 0xbb8 exceeds transaction sender account balance 0x3e8 for sender',
+      'transfer value [AMOUNT] exceeds transaction sender account balance [AMOUNT] for sender',
+    ],
+    [
+      'Program log: Transfer: insufficient lamports 5000, need 1000000',
+      'Program log: Transfer: insufficient lamports [AMOUNT], need [AMOUNT]',
+    ],
+    [
+      'spendable balance 5000uatom is smaller than 10000uatom: insufficient funds',
+      'spendable balance [AMOUNT]uatom is smaller than [AMOUNT]uatom: insufficient funds',
+    ],
+  ])('takes the amounts out of %s', (text, expected) => {
+    expect(hideAmounts(text)).toBe(expected);
+  });
+
+  it.each([
+    ['"value": "0x16345785d8a0000"', '"value": "[AMOUNT]"'],
+    ['"value":"100000"', '"value":"[AMOUNT]"'],
+    ['"value": 100000,', '"value": [AMOUNT],'],
+    ['"value":"[BigInt: 100000]"', '"value":"[BigInt: [AMOUNT]]"'],
+    ['\\"value\\": \\"0x1634\\"', '\\"value\\": \\"[AMOUNT]\\"'],
+    ['argument="value", value="1.25"', 'argument="value", value="[AMOUNT]"'],
+    ['{"spendableBalance":"1.25"}', '{"spendableBalance":"[AMOUNT]"}'],
+    ['{"amount":0.5}', '{"amount":[AMOUNT]}'],
+  ])('takes the amount out of the field %s', (text, expected) => {
+    expect(hideAmounts(text)).toBe(expected);
+  });
+
+  // The report tool writes an error down with all its fields.
+  it.each([
+    ['as hex', '0x1bc16d674ec80000'],
+    ['as a BigInt', 2000000000000000000n],
+  ])('takes them out of a whole ethers error, value %s', (_, value) => {
+    const error = makeError(
+      'insufficient funds for intrinsic transaction cost',
+      'INSUFFICIENT_FUNDS',
+      {
+        transaction: {value, gas: '0x5208', nonce: 7},
+        info: {
+          error: {
+            code: -32000,
+            message:
+              'insufficient funds for gas * price + value: have 1500000000000000000 want 2000420000000000000',
+          },
+          payload: {params: [{value: '0x1bc16d674ec80000'}]},
+        },
+      },
+    );
+    const written = JSON.stringify(
+      {message: error.message, ...error},
+      (_k, v) => (typeof v === 'bigint' ? `[BigInt: ${v}]` : v),
+    );
+    expect(written).toMatch(/1bc16d674ec80000.*1500000000000000000/);
+    for (const text of [error.message, written]) {
+      const out = hideAmounts(text);
+      expect(out).not.toMatch(/1bc16d674ec8|15000000|20000000|20004200/);
+      expect(out).toMatch(/INSUFFICIENT_FUNDS/);
+      expect(out).toMatch(/0x5208.*-32000/);
+    }
+  });
+
   // What support needs to find an error stays.
   it.each([
     'Request failed with status code 502',
@@ -93,6 +186,11 @@ describe('hideAmounts', () => {
     'at 2026-12-27 10:20:30 GMT+0530',
     'version 1.2.3 (45)',
     'chain 0x1 has no node',
+    'intrinsic gas too low: have 21000, want 53000',
+    'nonce too low: next nonce 5, tx nonce 4',
+    'max fee per gas less than block base fee: maxFeePerGas: 1000000000, baseFee: 1200000000',
+    '{ "chainId": "0x1", "gas": "0x5208", "nonce": 7, "value": null }',
+    'invalid BigNumberish value (argument="value", value="abc", code=INVALID_ARGUMENT)',
     'no balance of 0:83dfd552e63729b472fcbcc8c45ebcc6691702558b68ec7527e1ba403a0f31a8',
     '',
   ])('leaves %s alone', text => {
@@ -105,6 +203,9 @@ describe('hideAmounts', () => {
     ['groups of three', '111,'.repeat(75000)],
     ['numbers and words', '1 AAAAAAAAAAAAAAAAAAAAAAAAAAAA_ '.repeat(9000)],
     ['spaces', `asks for${' '.repeat(300000)}`],
+    ['fields', '"value": '.repeat(33000)],
+    ['backslashes', `value${'\\\\'.repeat(300000)}`],
+    ['half a node text', 'have 1 '.repeat(43000)],
   ])('is quick with a long text of %s', (_, text) => {
     const start = Date.now();
     hideAmounts(text);
