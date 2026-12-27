@@ -334,6 +334,31 @@ const NOTHING_LOADED = {
   stakingInfo: [],
 };
 
+// The first address of a coin with its key; null when the key is not there.
+// Address and key must move together: before unlock the derive entries carry no
+// keys (stripped at rest), and the vault would later fill in the key of the
+// address used last. A Bitcoin address of a list made again from the account's
+// public key has no key of its own: it is worked out, as in
+// setSelectedDeriveAddress.
+const getDefaultAddress = coin => {
+  const first = coin?.deriveAddresses?.[0];
+  const privateKey =
+    first?.privateKey ||
+    derivePrivateKeyForPath({
+      chain_name: coin?.chain_name,
+      extendedPrivateKey: coin?.extendedPrivateKey,
+      derivePath: first?.derivePath,
+    });
+  if (!first?.address || !privateKey) {
+    return null;
+  }
+  return {
+    address: first.address,
+    privateKey,
+    ...(first.address !== coin.address && NOTHING_LOADED),
+  };
+};
+
 const refreshCoinsFromCatalog = (coins, catalog) => {
   if (!Array.isArray(catalog) || !catalog.length) {
     return coins;
@@ -370,9 +395,12 @@ const findApprovingWallet = (state, clientId) =>
   clientId ? findWalletByClientId(state, clientId) : getCurrentWallet(state);
 
 // The wallet an answer belongs to: the one it was asked for, also when another
-// one is open by now. Null when it is gone, or hidden since: the answer still
-// carries its keys, which must not come back into memory.
+// one is open by now. Null when it is gone, hidden or locked since: the answer
+// still carries its keys, which must not come back into memory.
 const findAnsweredWallet = (state, clientId) => {
+  if (state.areKeysCleared) {
+    return null;
+  }
   const wallet = findWalletByClientId(
     state,
     clientId ?? state.currentWalletClientId,
@@ -720,6 +748,14 @@ export const revealHiddenWallet = createAsyncThunk(
     const listed = selectAllWallets(getState())?.find(
       item => item?.clientId === clientId,
     );
+    // Web takes the keys out of memory when it locks, and that can happen while
+    // the code is checked: what comes out then must not go back in.
+    const refuseIfLocked = () => {
+      if (getState().wallets.areKeysCleared) {
+        closeWallet(clientId);
+        throw new Error('The wallet was locked. Sign in and try again.');
+      }
+    };
     if (isWalletSealed(clientId) && listed?.isHiddenPlaceholder) {
       // Restored from the vault without its wallet data: rebuilt from its
       // own phrase or key, under its id. It stays a hidden wallet, revealed
@@ -727,6 +763,7 @@ export const revealHiddenWallet = createAsyncThunk(
       // replaced only once the rebuilt wallet exists (createWallet), so a
       // failed rebuild leaves it as it was.
       const entry = await openWallet(clientId, code);
+      refuseIfLocked();
       const item = restoreItemOfVaultEntry(entry);
       if (!item) {
         closeWallet(clientId);
@@ -745,11 +782,18 @@ export const revealHiddenWallet = createAsyncThunk(
         closeWallet(clientId);
         throw error;
       }
+      if (getState().wallets.areKeysCleared) {
+        dispatch(clearWalletKeys({clientIds: [clientId]}));
+        dispatch(setWalletRevealed({clientId, isHidden: true}));
+      }
+      refuseIfLocked();
       return;
     }
     if (isWalletSealed(clientId)) {
       const entry = await openWallet(clientId, code);
+      refuseIfLocked();
       dispatch(hydrateWalletSecrets({v: 1, wallets: {[clientId]: entry}}));
+      dispatch(resetCoinsToDefaultAddressForPrivacyMode({clientId}));
     } else {
       const wallet = selectAllWallets(getState())?.find(
         item => item?.clientId === clientId,
@@ -774,6 +818,7 @@ export const revealHiddenWallet = createAsyncThunk(
       if (entry && entryHasKeys(entry)) {
         await sealWallet(clientId, entry, code);
       }
+      refuseIfLocked();
     }
     dispatch(setWalletRevealed({clientId, isHidden: false}));
   },
@@ -3273,6 +3318,9 @@ const initialState = {
   // while refreshAllWalletsCoins is on the same wallet); only the latest may
   // write its coins. Transient: walletsPersistTransform resets it on rehydrate.
   refreshCoinsRequestIds: {},
+  // The app is locked and dropped every key from memory (web). Transient, as
+  // above.
+  areKeysCleared: false,
   // Goes up each time a currency change drops the rates of every wallet.
   ratesDroppedCount: 0,
 };
@@ -3796,11 +3844,13 @@ export const walletsSlice = createSlice({
         current(state).allWallets,
         payload,
       );
+      state.areKeysCleared = false;
     },
     // Zeroise-on-lock: drop every secret from the in-memory wallets (the vault
     // keeps them at rest). Inverse of hydrateWalletSecrets.
     clearWalletSecrets: state => {
       state.allWallets = stripAllWalletsSecrets(current(state).allWallets);
+      state.areKeysCleared = true;
     },
     updateWalletName: (state, action) => {
       const clientId = action?.payload?.clientId;
@@ -4418,30 +4468,23 @@ export const walletsSlice = createSlice({
     reassignCurrentWalletIfHidden: state => {
       reassignCurrentWalletIfHiddenState(state);
     },
+    // `clientId`: only this wallet (one just opened with its code; at sign-in
+    // its keys were still sealed).
     resetCoinsToDefaultAddressForPrivacyMode: (state, {payload}) => {
+      const onlyWallet = payload?.clientId;
       const allWallets = Array.isArray(state.allWallets)
         ? [...state.allWallets]
         : [];
       const newWallet = [];
       for (let i = 0; i < allWallets.length; i++) {
         const currentWallet = allWallets[i] || {};
-        if (currentWallet?.privacyMode) {
+        if (
+          currentWallet?.privacyMode &&
+          (!onlyWallet || currentWallet.clientId === onlyWallet)
+        ) {
           currentWallet.coins = currentWallet.coins.map(item => {
-            const first = item?.deriveAddresses?.[0];
-            // Address and key must move together. Before unlock the derive
-            // entries carry no keys (stripped at rest); re-pointing the address
-            // then would pair the default address with whatever key the vault
-            // fills in later. Leave the coin alone and let the post-unlock
-            // dispatch (unlockFlow) do the reset with the keys in place.
-            if (!first?.address || !first?.privateKey) {
-              return item;
-            }
-            return {
-              ...item,
-              address: first.address,
-              privateKey: first.privateKey,
-              ...(first.address !== item.address && NOTHING_LOADED),
-            };
+            const defaultAddress = getDefaultAddress(item);
+            return defaultAddress ? {...item, ...defaultAddress} : item;
           });
           currentWallet.chain_existing_coin = extractChainExistingCoins(
             currentWallet.chain_existing_coin,
@@ -4472,20 +4515,9 @@ export const walletsSlice = createSlice({
             item?.deriveAddresses?.filter(
               (subItem, index) => !index || !!subItem?.isCustom,
             ) || [];
-          const first = item?.deriveAddresses?.[0];
-          // Same rule as resetCoinsToDefaultAddressForPrivacyMode: only move
-          // the address when its key is present, so the pair stays consistent.
-          const defaultAddress =
-            first?.address && first?.privateKey
-              ? {
-                  address: first.address,
-                  privateKey: first.privateKey,
-                  ...(first.address !== item.address && NOTHING_LOADED),
-                }
-              : {};
           return {
             ...item,
-            ...defaultAddress,
+            ...getDefaultAddress(item),
             deriveAddresses:
               customDeriveAddresses?.length > 1 ? customDeriveAddresses : null,
           };
@@ -4613,6 +4645,13 @@ export const walletsSlice = createSlice({
       }
       wallet.lastCoinsScanTimestamp = new Date().toISOString();
     },
+    // The scan's result was lost: it may be made again today.
+    clearLastCoinScanData: (state, {payload}) => {
+      const wallet = findWalletByClientId(state, payload?.clientId);
+      if (wallet) {
+        wallet.lastCoinsScanTimestamp = null;
+      }
+    },
     dismissCoinSyncBanner: (state, action) => {
       const clientId = action?.payload?.clientId;
       if (!clientId) {
@@ -4630,6 +4669,11 @@ export const walletsSlice = createSlice({
     },
   },
   extraReducers: builder => {
+    // Also without hydrateWalletSecrets: a new account, or one restored from
+    // this device.
+    builder.addCase('auth/vaultUnlocked', state => {
+      state.areKeysCleared = false;
+    });
     // Every rate is in the old currency now; the next refresh of a wallet
     // brings the new ones.
     builder.addCase(setLocalCurrency, state => {
@@ -4672,8 +4716,9 @@ export const walletsSlice = createSlice({
         return;
       }
       const currentWallet = findWalletByClientId(state, clientId);
-      // Hidden since the refresh started: these coins still carry its keys.
-      if (currentWallet?.hideSettings?.isHidden) {
+      // Hidden or locked since the refresh started: these coins still carry its
+      // keys.
+      if (currentWallet?.hideSettings?.isHidden || state.areKeysCleared) {
         return;
       }
       if (Array.isArray(coinData) && currentWallet) {
@@ -5126,6 +5171,7 @@ export const {
   removeUnClaimedLightningBTC,
   addCoinsToWallet,
   addLastCoinScanData,
+  clearLastCoinScanData,
   dismissCoinSyncBanner,
 } = walletsSlice.actions;
 // export default walletsSlice.reducer;

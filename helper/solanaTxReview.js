@@ -390,15 +390,40 @@ const readAddress = (data, offset) =>
     ? new PublicKey(data.slice(offset, offset + 32)).toBase58()
     : null;
 
-// The deposit into a stake pool that takes over `stakeAccount`, if any.
-const stakePoolDepositOf = (instructions, stakeAccount) =>
-  instructions.find(
-    ix =>
-      ix.program === STAKE_POOL_PROGRAM &&
-      STAKE_POOL_DEPOSITS.includes(ix.data[0]) &&
-      stakeAccount != null &&
-      ix.accounts[4] === stakeAccount,
-  );
+const associatedAccountOf = (owner, mint, tokenProgram) => {
+  try {
+    return PublicKey.findProgramAddressSync(
+      [
+        new PublicKey(owner).toBuffer(),
+        new PublicKey(tokenProgram).toBuffer(),
+        new PublicKey(mint).toBuffer(),
+      ],
+      new PublicKey(ASSOCIATED_TOKEN_PROGRAM),
+    )[0].toBase58();
+  } catch (e) {
+    return null;
+  }
+};
+
+// The deposit into a stake pool that takes the stake account `ix` gives to
+// `holder`, if any: the pool must be the new holder, and its tokens must go to
+// the wallet's own account for them. Places as in the official client; what
+// comes from a lookup table is null and never fits.
+const stakePoolDepositOf = (instructions, ix, holder, wallet) =>
+  instructions.find(({program, data, accounts}) => {
+    if (
+      program !== STAKE_POOL_PROGRAM ||
+      !STAKE_POOL_DEPOSITS.includes(data[0]) ||
+      ix.accounts[0] == null ||
+      accounts[4] !== ix.accounts[0] ||
+      holder == null ||
+      accounts[2] !== holder
+    ) {
+      return false;
+    }
+    const own = associatedAccountOf(wallet, accounts[10], accounts[13]);
+    return own !== null && accounts[7] === own;
+  });
 
 // {holder, isWithdraw} of a stake instruction that gives a right away, or
 // null for the others. A holder that cannot be read is null.
@@ -429,7 +454,7 @@ const takeoverOf = (ix, wallet, instructions = []) => {
     stakeRight?.isWithdraw &&
     stakeRight.holder !== wallet &&
     ix.accounts.includes(wallet) &&
-    !stakePoolDepositOf(instructions, ix.accounts[0])
+    !stakePoolDepositOf(instructions, ix, stakeRight.holder, wallet)
   ) {
     return 'This request lets another address withdraw the SOL of one of your stake accounts.';
   }
@@ -541,21 +566,6 @@ const SWAP_REFUSED_PROGRAMS = {
   MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA: 'marginfi',
 };
 const TOKEN_INITIALIZE_ACCOUNT = [1, 16, 18];
-
-const associatedAccountOf = (owner, mint, tokenProgram) => {
-  try {
-    return PublicKey.findProgramAddressSync(
-      [
-        new PublicKey(owner).toBuffer(),
-        new PublicKey(tokenProgram).toBuffer(),
-        new PublicKey(mint).toBuffer(),
-      ],
-      new PublicKey(ASSOCIATED_TOKEN_PROGRAM),
-    )[0].toBase58();
-  } catch (e) {
-    return null;
-  }
-};
 
 // The owner a token InitializeAccount gives the account: an account of
 // InitializeAccount, in the data of InitializeAccount2 and 3.
@@ -1240,14 +1250,15 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
       stakeRows(ix, wallet).forEach(row =>
         result.rows.push({...row, label: label(row.label)}),
       );
+      const right = stakeAuthorizeOf(ix);
       if (
-        stakeAuthorizeOf(ix)?.isWithdraw &&
+        right?.isWithdraw &&
         ix.accounts.includes(wallet) &&
-        stakePoolDepositOf(steps, ix.accounts[0])
+        stakePoolDepositOf(steps, ix, right.holder, wallet)
       ) {
         raise(
           'danger',
-          'This gives one of your stake accounts to a stake pool.',
+          'This gives one of your stake accounts to a stake pool. Anyone can make such a pool: only go on if you know this one.',
         );
       }
     }

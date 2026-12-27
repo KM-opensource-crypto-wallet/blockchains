@@ -129,6 +129,9 @@ const wallets = createSlice({
           : wallet,
       );
     },
+    deleteWallet: (state, {payload}) => {
+      state.allWallets = state.allWallets.filter(w => w.clientId !== payload);
+    },
     setCoinKey: (state, {payload}) => {
       const wallet = state.allWallets.find(
         w => w.clientId === payload.clientId,
@@ -199,6 +202,77 @@ describe('hidden wallet keys', () => {
     expect(stored.sealed.b).toBeDefined();
     expect(stored.wallets.a.phrase).toBe(PHRASE);
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  const seeCleared = () => {
+    const seen = [];
+    const {clearWalletKeys} = wallets.actions;
+    const reducer = wallets.reducer;
+    store.replaceReducer((state, action) => {
+      if (clearWalletKeys.match(action)) {
+        seen.push(action.payload);
+      }
+      return {wallets: reducer(state?.wallets, action)};
+    });
+    return seen;
+  };
+
+  it('names the addresses whose keys go, for copies that do not name a wallet', async () => {
+    const seen = seeCleared();
+    await hide();
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb']}]);
+  });
+
+  it('an address another open wallet has too keeps its key', async () => {
+    store.dispatch(
+      wallets.actions.setWallets([
+        {...shown, coins: [{address: '0xshared'}]},
+        {...secret, coins: [...secret.coins, {address: '0xshared'}]},
+      ]),
+    );
+    const seen = seeCleared();
+    await hide();
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb']}]);
+  });
+
+  // The payment was opened before the user went over to another address.
+  it('names all addresses of a coin, not only the chosen one', async () => {
+    store.dispatch(
+      wallets.actions.setWallets([
+        {
+          ...shown,
+          coins: [
+            {
+              address: '0xa',
+              deriveAddresses: [{address: '0xa'}, {address: '0xa2'}],
+            },
+          ],
+        },
+        {
+          ...secret,
+          coins: [
+            {
+              ...secret.coins[0],
+              deriveAddresses: [
+                {address: '0xb'},
+                {address: '0xb2'},
+                {address: '0xa2'},
+              ],
+            },
+          ],
+        },
+      ]),
+    );
+    const seen = seeCleared();
+    await hide();
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb', '0xb2']}]);
+  });
+
+  it('a deleted wallet is named with its addresses, too', async () => {
+    const seen = seeCleared();
+    store.dispatch(wallets.actions.deleteWallet('b'));
+    await flushAll(sync);
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb']}]);
   });
 
   it('after a restart, only the code opens the keys', async () => {

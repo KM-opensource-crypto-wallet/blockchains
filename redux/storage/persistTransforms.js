@@ -144,6 +144,7 @@ export const WALLETS_REFRESH_RESET = Object.freeze({
   isRefreshingAllWallets: false,
   refreshingWalletClientId: null,
   refreshCoinsRequestIds: {},
+  areKeysCleared: false,
 });
 
 const forceRelockHidden = (allWallets, manualRelockOption) =>

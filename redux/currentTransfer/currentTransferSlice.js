@@ -1,4 +1,4 @@
-import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
+import {createAsyncThunk, createSlice, current} from '@reduxjs/toolkit';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
   fetchBatchTransactionBalances,
@@ -12,6 +12,11 @@ import {
   selectUserCoins,
   getPendingTransactions,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {
+  clearsKeysOfAllWallets,
+  clearsKeysOfSomeWallets,
+} from 'dok-wallet-blockchain-networks/redux/wallets/keyCopies';
+import {stripCoinSecrets} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {MIN_FEE_RATES} from 'dok-wallet-blockchain-networks/helper/feesOptions';
 import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availableAmount';
@@ -987,6 +992,18 @@ export const currentTransferSlice = createSlice({
     resetUpdateTransactionData(state) {
       state.updateTransactionData = initialUpdateTransactionData;
     },
+  },
+  extraReducers: builder => {
+    builder
+      .addMatcher(clearsKeysOfAllWallets, () => initialState)
+      .addMatcher(clearsKeysOfSomeWallets, (state, {payload}) => {
+        // The rest stays: the payment may be on its way. One not sent yet is
+        // refused, because its wallet is hidden (findPayingWallet).
+        const coin = state.transferData.currentCoin;
+        if (coin?.address && payload?.addresses?.includes(coin.address)) {
+          state.transferData.currentCoin = stripCoinSecrets(current(coin));
+        }
+      });
   },
 });
 

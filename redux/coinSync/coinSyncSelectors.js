@@ -1,40 +1,60 @@
 import {createSelector} from '@reduxjs/toolkit';
+import {
+  isWalletHiddenAndLocked,
+  selectAllWallets,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 
 // Stable fallback: a fresh []/{} per call makes useSelector warn and rerender.
 // Read-only - shared by every caller.
 const EMPTY_ARRAY = [];
 
+// A scan names its wallet and shows its coins: nothing of it is shown once the
+// wallet is hidden or deleted.
+const getShownScan = state => {
+  const scan = state.coinSync;
+  if (!scan?.syncingWalletClientId) {
+    return scan;
+  }
+  const wallet = selectAllWallets(state)?.find(
+    item => item?.clientId === scan.syncingWalletClientId,
+  );
+  return wallet && !isWalletHiddenAndLocked(wallet) ? scan : null;
+};
+
 // Basic selectors
-export const selectCoinSyncStatus = state => state.coinSync?.status || 'idle';
+export const selectCoinSyncStatus = state =>
+  getShownScan(state)?.status || 'idle';
 
 export const selectCoinsWithBalance = state =>
-  state.coinSync?.coinsWithBalance || EMPTY_ARRAY;
+  getShownScan(state)?.coinsWithBalance || EMPTY_ARRAY;
 
-export const selectTotalCoins = state => state.coinSync?.totalCoins || 0;
+export const selectTotalCoins = state => getShownScan(state)?.totalCoins || 0;
 
-export const selectScannedCoins = state => state.coinSync?.scannedCoins || 0;
+export const selectScannedCoins = state =>
+  getShownScan(state)?.scannedCoins || 0;
 
 export const selectCurrentSyncingCoin = state =>
-  state.coinSync?.currentSyncingCoin || null;
+  getShownScan(state)?.currentSyncingCoin || null;
 
 export const selectSyncingWalletName = state =>
-  state.coinSync?.syncingWalletName || null;
+  getShownScan(state)?.syncingWalletName || null;
 
 // clientId of the wallet the current/last scan belongs to - may differ from
 // the current wallet (a scan can be started from another wallet's Edit
 // screen). Null when no scan is attached (idle promo banner).
 export const selectSyncingWalletClientId = state =>
-  state.coinSync?.syncingWalletClientId || null;
+  getShownScan(state)?.syncingWalletClientId || null;
 
-export const selectIsFetching = state => state.coinSync?.status === 'fetching';
+export const selectIsFetching = state =>
+  getShownScan(state)?.status === 'fetching';
 
 export const selectIsCreatingWallets = state =>
-  state.coinSync?.status === 'creating_wallets';
+  getShownScan(state)?.status === 'creating_wallets';
 
 export const selectIsSyncing = state =>
-  state.coinSync?.status === 'syncing' ||
-  state.coinSync?.status === 'creating_wallets' ||
-  state.coinSync?.status === 'fetching';
+  getShownScan(state)?.status === 'syncing' ||
+  getShownScan(state)?.status === 'creating_wallets' ||
+  getShownScan(state)?.status === 'fetching';
 
 // Count of selected coins
 export const selectSelectedCount = createSelector(

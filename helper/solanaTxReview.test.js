@@ -203,17 +203,36 @@ describe('stake accounts', () => {
     const POOL_PROGRAM = new PublicKey(
       'SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy',
     );
-    const [pool, receiver] = [11, 12].map(
+    const TOKEN = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+    const [pool, mint, stranger] = [11, 12, 13].map(
       seed =>
         Keypair.fromSeed(Uint8Array.from({length: 32}, () => seed)).publicKey,
     );
-    const deposit = taken =>
+    const [receiver] = PublicKey.findProgramAddressSync(
+      [wallet.publicKey.toBuffer(), TOKEN.toBuffer(), mint.toBuffer()],
+      new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'),
+    );
+    // The accounts of the official client, in its order.
+    const deposit = (taken, {holder = other, to = receiver, type = 9} = {}) =>
       new TransactionInstruction({
         programId: POOL_PROGRAM,
-        keys: [pool, other, other, other, taken, other, other, receiver].map(
-          pubkey => ({pubkey, isSigner: false, isWritable: false}),
-        ),
-        data: Buffer.from([9]),
+        keys: [
+          pool,
+          stranger,
+          holder,
+          stranger,
+          taken,
+          stranger,
+          stranger,
+          to,
+          stranger,
+          to,
+          mint,
+          stranger,
+          stranger,
+          TOKEN,
+        ].map(pubkey => ({pubkey, isSigner: false, isWritable: false})),
+        data: Buffer.from([type]),
       });
     const give = [...authorize(staker, other), ...authorize(withdrawer, other)];
     const r = review([...give, deposit(stake)]);
@@ -227,8 +246,19 @@ describe('stake accounts', () => {
     expect(
       getSolanaTakeoverReason(txBase64([...give, deposit(stake)]), WALLET),
     ).toBeNull();
-    // Another stake account is deposited: this one is only given away.
-    expect(review([...give, deposit(receiver)]).blocked).toBe(true);
+    expect(review([...give, deposit(stake, {type: 23})]).blocked).toBe(false);
+    // Another stake account is deposited: this one is only given away. Or the
+    // pool's tokens go to someone else, or the pool is not the new holder.
+    [
+      deposit(stranger),
+      deposit(stake, {to: stranger}),
+      deposit(stake, {holder: stranger}),
+    ].forEach(wrong => {
+      expect(review([...give, wrong]).blocked).toBe(true);
+      expect(
+        getSolanaTakeoverReason(txBase64([...give, wrong]), WALLET),
+      ).toMatch(/withdraw the SOL/);
+    });
   });
 
   it('shows the amount of a split', () => {

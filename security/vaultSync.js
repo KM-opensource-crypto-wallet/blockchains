@@ -58,6 +58,8 @@ export const IMMEDIATE_VAULT_WRITE_ACTIONS = Object.freeze([
   'wallets/add50AddressesOnCurrentCoin/fulfilled',
   'wallets/addCustomDeriveAddress/fulfilled',
   'wallets/setWalletHideSettings',
+  // A code still in the vault hides the wallet again at the next sign-in.
+  'wallets/clearWalletHideSettings',
 ]);
 
 const RESET_ACTION = 'wallets/resetWallet';
@@ -77,6 +79,31 @@ const FORGET_ACTIONS = Object.freeze([
 // slice).
 const CLEAR_KEYS_ACTION = 'wallets/clearWalletKeys';
 const LOGOUT_ACTION = 'auth/logOutSuccess';
+
+// All addresses of each coin: the copy can be of one chosen earlier.
+const addressesOf = wallet =>
+  (wallet?.coins || [])
+    .flatMap(coin => [coin, ...(coin?.deriveAddresses || [])])
+    .map(item => item?.address)
+    .filter(Boolean);
+
+// For copies of a coin that do not name their wallet (the open payment): the
+// addresses of `wallets` that no other open wallet has. Two wallets can share a
+// phrase, and a payment of the one that stays must keep its key.
+const addressesOnlyIn = (wallets, state) => {
+  const ids = wallets.map(wallet => wallet.clientId);
+  const kept = new Set(
+    (state.wallets?.allWallets || [])
+      .filter(
+        wallet =>
+          !ids.includes(wallet?.clientId) && !wallet?.hideSettings?.isHidden,
+      )
+      .flatMap(addressesOf),
+  );
+  return [...new Set(wallets.flatMap(addressesOf))].filter(
+    address => !kept.has(address),
+  );
+};
 
 // Only the user may make a wallet's keys disappear from the vault: by deleting
 // a wallet, by createWallet's `replace` (every other wallet goes) or by a
@@ -463,7 +490,13 @@ export const createVaultSync = ({
           );
         }
         await settle();
-        api.dispatch({type: CLEAR_KEYS_ACTION, payload: {clientIds: ids}});
+        api.dispatch({
+          type: CLEAR_KEYS_ACTION,
+          payload: {
+            clientIds: ids,
+            addresses: addressesOnlyIn(closing, api.getState()),
+          },
+        });
       } finally {
         ids.forEach(closeWallet);
       }
@@ -475,6 +508,7 @@ export const createVaultSync = ({
   listener.startListening({
     predicate: action => FORGET_ACTIONS.includes(action?.type),
     effect: (action, api) => {
+      const before = api.getOriginalState();
       const clientId =
         action.type === 'wallets/deleteWallet'
           ? action.payload
@@ -484,6 +518,21 @@ export const createVaultSync = ({
       );
       if (clientId && (!wallet || !wallet.hideSettings)) {
         forgetWallet(clientId);
+      }
+      // Copies of its coins go too. The action itself has only its id.
+      const deleted = wallet
+        ? null
+        : (before.wallets?.allWallets || []).find(
+            item => item?.clientId === clientId,
+          );
+      if (deleted) {
+        api.dispatch({
+          type: CLEAR_KEYS_ACTION,
+          payload: {
+            clientIds: [clientId],
+            addresses: addressesOnlyIn([deleted], api.getState()),
+          },
+        });
       }
     },
   });

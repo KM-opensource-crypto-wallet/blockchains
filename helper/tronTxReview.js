@@ -337,14 +337,16 @@ const clip = text =>
 
 // What is signed of a type the wallet does not check.
 const fieldRows = (type, value) => {
-  // A new contract has its fields one level deeper, as TronWeb reads them.
-  const fields = value.new_contract
-    ? {
-        call_token_value: value.call_token_value,
-        token_id: value.token_id,
-        ...value.new_contract,
-      }
-    : value;
+  // A new contract has its fields one level deeper, as TronWeb reads them. In
+  // any other type TronWeb ignores such a field, so it must not be shown.
+  const fields =
+    type === 'CreateSmartContract' && value.new_contract
+      ? {
+          call_token_value: value.call_token_value,
+          token_id: value.token_id,
+          ...value.new_contract,
+        }
+      : value;
   return Object.entries(SIGNED_FIELDS[type] ?? {})
     .filter(([name]) => ![undefined, null, ''].includes(fields[name]))
     .map(([name, kind]) => ({

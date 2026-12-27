@@ -370,6 +370,34 @@ describe('walletSecrets', () => {
       expect('privateKey' in hydrated.coins[2].deriveAddresses[1]).toBe(false);
     });
 
+    describe('a wallet the list calls hidden', () => {
+      const hidden = {
+        ...stripWalletSecrets(mnemonicWallet()),
+        hideSettings: {isHidden: true, relockOption: 'MANUAL'},
+      };
+      const id = hidden.clientId;
+      const {hideSettings: _, ...open} = extractVaultPayload([mnemonicWallet()])
+        .wallets[id];
+      const code = {secretCodeHash: 'h', secretCodeSalt: 's'};
+      const hydrate = entry =>
+        hydrateWalletSecrets([hidden], {v: 1, wallets: {[id]: entry}})[0];
+
+      it('is open again when the vault has its keys and no code', () => {
+        const wallet = hydrate(open);
+        expect(wallet.phrase).toBe(open.phrase);
+        expect('hideSettings' in wallet).toBe(false);
+      });
+
+      it('stays hidden with a code, or without its keys', () => {
+        expect(hydrate({...open, hideSettings: code}).hideSettings).toEqual({
+          ...hidden.hideSettings,
+          ...code,
+        });
+        expect(hydrate({hideSettings: code}).hideSettings.isHidden).toBe(true);
+        expect(hydrate({}).hideSettings.isHidden).toBe(true);
+      });
+    });
+
     it('leaves wallets with no vault entry untouched (same reference)', () => {
       const stripped = stripWalletSecrets(privateKeyWallet());
       const [out] = hydrateWalletSecrets([stripped], {v: 1, wallets: {}});

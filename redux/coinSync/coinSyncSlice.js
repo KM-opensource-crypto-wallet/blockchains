@@ -22,11 +22,17 @@ import {fetchCurrenciesAPI} from 'dok-wallet-blockchain-networks/service/dokApi'
 import {createWalletForChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {
   addLastCoinScanData,
+  clearLastCoinScanData,
   setWalletChainExistingCoin,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {getCoinSnapshot} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {selectIsSyncing} from 'dok-wallet-blockchain-networks/redux/coinSync/coinSyncSelectors';
 import {toChainExistingEntry} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
+import {
+  clearsKeysOfAllWallets,
+  clearsKeysOfSomeWallets,
+  getClearedWalletIds,
+} from 'dok-wallet-blockchain-networks/redux/wallets/keyCopies';
 import BigNumber from 'bignumber.js';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 
@@ -356,6 +362,20 @@ export const cancelSyncWithCooldown = () => (dispatch, getState) => {
   dispatch(cancelSync());
 };
 
+/**
+ * Before a lock: the found coins hold keys, so they go too. Coins that were
+ * found and not added yet do not count as today's scan. Returns whether there
+ * were any.
+ */
+export const forgetUnaddedScan = () => (dispatch, getState) => {
+  const {coinsWithBalance, syncingWalletClientId} = getState().coinSync;
+  if (!coinsWithBalance.length || !syncingWalletClientId) {
+    return false;
+  }
+  dispatch(clearLastCoinScanData({clientId: syncingWalletClientId}));
+  return true;
+};
+
 export const coinSyncSlice = createSlice({
   name: 'coinSync',
   initialState,
@@ -463,7 +483,14 @@ export const coinSyncSlice = createSlice({
         state.status = 'error';
         state.error = action.error.message;
         state.currentSyncingCoin = null;
-      });
+      })
+      // The found coins hold keys. Without its request id a running scan stops.
+      .addMatcher(clearsKeysOfAllWallets, () => initialState)
+      .addMatcher(clearsKeysOfSomeWallets, (state, action) =>
+        getClearedWalletIds(action).includes(state.syncingWalletClientId)
+          ? initialState
+          : state,
+      );
   },
 });
 

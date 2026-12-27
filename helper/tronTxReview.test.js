@@ -452,6 +452,27 @@ describe('Tron amounts', () => {
   });
 });
 
+// TronWeb reads `new_contract` for a new contract only.
+it('shows the signed values, not those of a field that is not signed', () => {
+  const values = {owner_address: OWNER_HEX, trx_num: 1, num: 2};
+  const review = reviewTronTransaction(
+    tx('AssetIssueContract', {
+      ...values,
+      total_supply: 5,
+      new_contract: {total_supply: 999},
+    }),
+  );
+  expect(row(review, 'total_supply')).toBe('5');
+  const made = reviewTronTransaction(
+    tx('CreateSmartContract', {
+      owner_address: OWNER_HEX,
+      new_contract: {name: 'Shop', call_value: 1000000},
+    }),
+  );
+  expect(row(made, 'name')).toBe('Shop');
+  expect(row(made, 'call_value')).toBe('1 TRX');
+});
+
 describe('staking and delegation rows', () => {
   it('shows what a delegation lends, to whom and for how long', () => {
     const review = reviewTronTransaction(
