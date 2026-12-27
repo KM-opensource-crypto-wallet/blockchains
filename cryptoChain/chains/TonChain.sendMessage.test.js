@@ -759,6 +759,34 @@ describe('TonChain jetton wallet check', () => {
     await expect(balance()).resolves.toBe('5000000');
     stubNode({master: OTHER});
     await expect(balance()).resolves.toBe('0');
+    // The wallet never had the token: its account for it does not exist.
+    TonClient.prototype.runMethod.mockRejectedValue(
+      new Error('Unable to execute get method. Got exit_code: -13'),
+    );
+    await expect(balance()).resolves.toBe('0');
+  });
+
+  it('has no balance without an answer', async () => {
+    stubNode();
+    TonClient.prototype.runMethod.mockRejectedValue(new Error('timeout'));
+    await expect(
+      TonChain().getTokenBalance({
+        address: wallet.address.toString(),
+        contractAddress: TOKEN.toString(),
+      }),
+    ).rejects.toThrow('timeout');
+    jest
+      .spyOn(TonClient.prototype, 'getBalance')
+      .mockRejectedValue(new Error('timeout'));
+    await expect(
+      TonChain().getBalance({address: wallet.address.toString()}),
+    ).rejects.toThrow('timeout');
+    jest
+      .spyOn(TonClient.prototype, 'getTransactions')
+      .mockRejectedValue(new Error('timeout'));
+    await expect(
+      TonChain().getTransactions({address: wallet.address.toString()}),
+    ).rejects.toThrow('timeout');
   });
 });
 

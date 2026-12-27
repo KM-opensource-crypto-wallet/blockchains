@@ -1,7 +1,10 @@
 import {getChain, getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {getTransferDataEstimateFee} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
-import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
+import {
+  getPrice,
+  NO_PRICES,
+} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {
   loadStaking,
   loadStakingBalance,
@@ -19,6 +22,7 @@ import {
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 import {
   calculatePrice,
+  convertToSmallAmount,
   createBalanceKey,
   createPendingTransactionKey,
   getStakignKey,
@@ -38,7 +42,29 @@ import {
 import BigNumber from 'bignumber.js';
 import {APP_VERSION} from 'utils/common';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
+import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {isSettledStatus} from 'dok-wallet-blockchain-networks/helper/transactionDetails';
 
+// The history that stays when the new one could not be read. `saved`: the EVM
+// payments of this wallet as they are now, when the chain could still tell.
+const withSavedPayments = (known, saved) => {
+  if (!Array.isArray(saved)) {
+    return known;
+  }
+  const savedHashes = new Set(saved.map(item => item?.link));
+  return [
+    ...saved,
+    ...known.filter(
+      item => isSettledStatus(item?.status) && !savedHashes.has(item?.link),
+    ),
+  ].sort((a, b) => new Date(b?.date) - new Date(a?.date));
+};
+
+/**
+ * The coin with what its network says now. What nobody answers stays as it was
+ * known last and is marked: `isBalanceUnread`, `isHistoryUnread`,
+ * `isPriceUnread`. Never read such a balance as 0.
+ */
 export const getCoinSnapshot = async (
   state,
   _coinDef,
@@ -66,8 +92,25 @@ export const getCoinSnapshot = async (
       wallet,
       customRpcUrl,
     );
-    let trxs = [];
+    const knownTransactions = Array.isArray(coinDef?.transactions)
+      ? coinDef.transactions
+      : [];
+    // Null: not asked for, or no answer.
+    let trxs = null;
+    let isHistoryUnread = !!coinDef?.isHistoryUnread;
+    let savedPayments;
+    let isBalanceUnread = false;
     let utxos = [];
+    let isUTXOsUnread = false;
+    // One step without an answer never costs what the others read.
+    const readOr = async (known, read) => {
+      try {
+        return await read();
+      } catch (e) {
+        console.warn('A step of the refresh got no answer', e);
+        return known;
+      }
+    };
     let balance = 0;
     let deriveAddresses = Array.isArray(nativeCoin?.deriveAddresses)
       ? nativeCoin?.deriveAddresses
@@ -87,7 +130,13 @@ export const getCoinSnapshot = async (
       coinDef,
       selectListedCoins(state),
     );
-    const currentPrice = isUnverifiedTicker ? 0 : priceObj[coinDef.symbol] || 0;
+    // The rate known last is of the user's currency: it is dropped when that
+    // changes.
+    const areNoPricesRead = priceObj === NO_PRICES;
+    const lastPrice = areNoPricesRead
+      ? coinDef.currencyRate
+      : priceObj[coinDef.symbol];
+    const currentPrice = isUnverifiedTicker ? 0 : lastPrice || 0;
     if (coinDef?.chain_name === 'tron' && coinDef?.type === 'coin') {
       ({stakingBalance, energyBalance, bandwidthBalance} =
         await loadStakingBalance({nativeCoin, coin: coinDef}));
@@ -117,56 +166,88 @@ export const getCoinSnapshot = async (
             key,
           );
         }
-        trxs = await nativeCoin.getTransactions?.({
-          pendingTransactions,
-          key,
-          deriveAddresses: coinDef?.deriveAddresses,
-        });
+        try {
+          trxs =
+            (await nativeCoin.getTransactions?.({
+              pendingTransactions,
+              key,
+              deriveAddresses: coinDef?.deriveAddresses,
+            })) ?? [];
+          isHistoryUnread = false;
+        } catch (e) {
+          isHistoryUnread = true;
+          savedPayments = e?.savedPayments;
+        }
       }
       if (fetchUTXOs) {
-        utxos = await nativeCoin.getUTXOs?.();
+        utxos = await readOr(null, () => nativeCoin.getUTXOs?.());
+        isUTXOsUnread = !utxos;
+        utxos ??= coinDef?.UTXOs;
       }
-      if (isBitcoin) {
+      try {
         const resp = (await nativeCoin.getBalance?.()) || 0;
-        balance = resp?.totalBalance || 0;
-        if (Array.isArray(resp?.deriveAddresses)) {
-          deriveAddresses = resp?.deriveAddresses;
+        if (isBitcoin) {
+          balance = resp?.totalBalance || 0;
+          if (Array.isArray(resp?.deriveAddresses)) {
+            deriveAddresses = resp?.deriveAddresses;
+          }
+          legacyScanDone = !!resp?.isLegacyScanDone;
+        } else {
+          balance = resp;
         }
-        legacyScanDone = !!resp?.isLegacyScanDone;
-      } else {
-        balance = (await nativeCoin.getBalance?.()) || 0;
+      } catch (e) {
+        isBalanceUnread = true;
+        balance = convertToSmallAmount(coinDef?.totalAmount, coinDef?.decimal);
       }
     }
     // XRP, Stellar and Polkadot keep a part of the balance back. Without an
     // answer the last known part stays.
     const minimumBalance = skipData
       ? undefined
-      : await nativeCoin.getMinimumBalance?.().catch(e => {
-          console.warn('Could not read the minimum balance', e);
-        });
+      : await readOr(undefined, () => nativeCoin.getMinimumBalance?.());
     let listOfUnClaimedDeposits;
     if (
       isFetchUnclaimDeposit &&
       isUnclaimDepositSupportedChain(coinDef?.chain_name)
     ) {
-      listOfUnClaimedDeposits =
-        (await nativeCoin.unClaimedOnChainDeposit?.()) || [];
+      listOfUnClaimedDeposits = await readOr(
+        coinDef?.listOfUnClaimedDeposits,
+        async () => (await nativeCoin.unClaimedOnChainDeposit?.()) || [],
+      );
     }
     const finalUTXOs = Array.isArray(utxos) ? utxos : [];
-    const allTransactions = Array.isArray(trxs) ? trxs : [];
-    const finalTransactions = allTransactions.map(item => {
-      const amount = item?.amount;
-      return {
-        ...item,
-        totalCourse: calculatePrice(amount, coinDef?.decimal, currentPrice),
-        amount: parseBalance(amount, coinDef?.decimal),
-      };
-    });
+    const toShown = transactions =>
+      transactions.map(item => {
+        const amount = item?.amount;
+        return {
+          ...item,
+          totalCourse: calculatePrice(amount, coinDef?.decimal, currentPrice),
+          amount: parseBalance(amount, coinDef?.decimal),
+        };
+      });
+    const finalTransactions = Array.isArray(trxs)
+      ? toShown(trxs)
+      : withSavedPayments(
+          // Kept, but with today's price.
+          knownTransactions.map(item => ({
+            ...item,
+            totalCourse: calculatePrice(
+              convertToSmallAmount(item?.amount, coinDef?.decimal),
+              coinDef?.decimal,
+              currentPrice,
+            ),
+          })),
+          savedPayments && toShown(savedPayments),
+        );
 
-    let isDelegationAvailable = false;
+    let isDelegationAvailable = !!coinDef?.isDelegationAvailable;
     if (isFetchDelegation && isEip7702SupportedChain(coinDef?.chain_name)) {
-      const result = await nativeCoin.checkDelegation?.();
-      isDelegationAvailable = result?.isDelegated ?? false;
+      const result = await readOr({error: true}, () =>
+        nativeCoin.checkDelegation?.(),
+      );
+      if (!result?.error) {
+        isDelegationAvailable = !!result?.isDelegated;
+      }
     }
 
     const totalBalanceString = new BigNumber(stakingBalance)
@@ -197,7 +278,10 @@ export const getCoinSnapshot = async (
       ),
       totalBalance: parseBalance(totalBalanceString, coinDef?.decimal),
       currencyRate: currentPrice,
+      isPriceUnread: areNoPricesRead && !isUnverifiedTicker,
       isUnverifiedTicker,
+      isBalanceUnread,
+      isHistoryUnread,
       transactions: finalTransactions,
       staking,
       stakingInfo,
@@ -208,6 +292,7 @@ export const getCoinSnapshot = async (
     if (isBitcoin) {
       newCoin.deriveAddresses = deriveAddresses;
       newCoin.UTXOs = finalUTXOs;
+      newCoin.isUTXOsUnread = isUTXOsUnread;
       // Set-only: a coin created on a fresh in-app mnemonic (wallet flagged
       // isLegacyFree) or one whose legacy usage scan completed never rescans.
       if (legacyScanDone || wallet?.isLegacyFree) {
@@ -230,11 +315,8 @@ export const getCoinSnapshot = async (
       );
     }
     if (txHash) {
-      const recentTransaction = await getSingleTransaction(
-        state,
-        coinDef,
-        wallet,
-        txHash,
+      const recentTransaction = await readOr(null, () =>
+        getSingleTransaction(state, coinDef, wallet, txHash),
       );
       if (recentTransaction) {
         newCoin.recentTransaction = recentTransaction;
@@ -419,6 +501,9 @@ export const addExistingDeriveAddress = (currentWallet, coin) => {
   return coin;
 };
 
+export const BALANCES_UNKNOWN_MESSAGE =
+  'The balances could not be read. Check your connection and open the batch again.';
+
 export const fetchBatchTransactionBalances = async (
   transactions,
   currentState,
@@ -466,7 +551,13 @@ export const fetchBatchTransactionBalances = async (
     return parseBalance(balance, decimal);
   });
 
-  const balances = await Promise.all(tPromises);
+  let balances;
+  try {
+    balances = await Promise.all(tPromises);
+  } catch (e) {
+    console.error('Error in the balances of a batch', e);
+    throw notSentError(BALANCES_UNKNOWN_MESSAGE);
+  }
   const balanceObj = {};
 
   // Create balance object and validate if requested

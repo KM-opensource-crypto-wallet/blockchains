@@ -31,7 +31,7 @@ export const ThorChain = () => {
         return resp?.data.toString();
       } catch (e) {
         console.error('error in get balance from ThorChain', e);
-        return '0';
+        throw e;
       }
     },
 
@@ -116,7 +116,7 @@ export const ThorChain = () => {
         });
       } catch (e) {
         console.error('error getting transactions for ThorChain', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {

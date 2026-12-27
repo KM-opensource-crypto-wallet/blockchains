@@ -225,6 +225,9 @@ export const RippleChain = () => {
   // The account as the last closed ledger has it, or null when the ledger
   // itself says that there is none. Without an answer it throws: the form
   // would ask for the amount a new account needs.
+  const isNoSuchAccount = e =>
+    e?.data?.error === 'actNotFound' ||
+    /account not found/i.test(e?.message ?? '');
   const getAccount = async address => {
     try {
       const resp = await rippleProvider.request({
@@ -238,10 +241,7 @@ export const RippleChain = () => {
       }
       return account;
     } catch (e) {
-      if (
-        e?.data?.error === 'actNotFound' ||
-        /account not found/i.test(e?.message ?? '')
-      ) {
+      if (isNoSuchAccount(e)) {
         return null;
       }
       throw e;
@@ -294,16 +294,11 @@ export const RippleChain = () => {
     getBalance: async ({address}) => {
       try {
         await rippleProvider.connect();
-        const balances = await rippleProvider.getBalances(address);
-        if (!balances[0]?.value) {
-          return '0';
-        }
-        return new BigNumber(balances[0].value)
-          .multipliedBy(new BigNumber(1000000))
-          .toString();
+        // In drops. No account: nobody has paid to this address yet.
+        return (await getAccount(address))?.Balance ?? '0';
       } catch (e) {
         console.error('error in get balance from ripple', e);
-        return '0';
+        throw e;
       }
     },
     // The part of the balance the account cannot send, in XRP.
@@ -389,10 +384,13 @@ export const RippleChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
+        if (isNoSuchAccount(e)) {
+          return [];
+        }
         console.error(`error getting transactions for ripple ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {

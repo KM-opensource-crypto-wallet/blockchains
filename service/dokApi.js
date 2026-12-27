@@ -408,11 +408,9 @@ export const fetchBitcoinTransactionDetails = async payload => {
   }
 };
 
-export const getWhiteLabelInfo = async domain => {
+export const getWhiteLabelInfo = async (domain, options) => {
   try {
-    const resp = await DokApi.post('/get-white-label', {
-      domain,
-    });
+    const resp = await DokApi.post('/get-white-label', {domain}, options);
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
     console.error('Error in getWhiteLabelInfo', describeApiError(e));

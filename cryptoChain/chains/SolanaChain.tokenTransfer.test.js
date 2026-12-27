@@ -292,6 +292,27 @@ describe('Solana token payments', () => {
       ).resolves.toBe('0');
     });
 
+    it('is 0 for a token the network does not have, an error without an answer', async () => {
+      const read = () =>
+        SolanaChain().getTokenBalance({
+          address: wallet.publicKey.toBase58(),
+          contractAddress: MINT.toBase58(),
+        });
+      const node = jest.spyOn(
+        Connection.prototype,
+        'getParsedTokenAccountsByOwner',
+      );
+      node.mockRejectedValue(
+        new Error(
+          'failed to get token accounts owned by account X: Invalid param: could not find mint',
+        ),
+      );
+      await expect(read()).resolves.toBe('0');
+      node.mockRejectedValue(new Error('429'));
+      await expect(read()).rejects.toThrow('429');
+      node.mockRestore();
+    });
+
     it('pays from the usual account when it covers the amount', async () => {
       walletAccounts = [
         held(otherAccount(21), 9000000),

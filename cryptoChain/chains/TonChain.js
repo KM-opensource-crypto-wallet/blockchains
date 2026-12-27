@@ -37,6 +37,7 @@ import {
   broadcastStep,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // Normalized external message hash (TEP-467): the stable identifier a wallet
 // can compute at broadcast time and later resolve to the on-chain transaction
@@ -616,10 +617,10 @@ export const TonChain = () => {
     getBalance: async ({address}) => {
       try {
         const balance = await tonClient().getBalance(address);
-        return balance?.toString() || '0';
+        return balance.toString();
       } catch (e) {
         console.error('error in get balance from ton', e);
-        return '0';
+        throw e;
       }
     },
     getTokenBalance: async ({address, contractAddress}) => {
@@ -631,8 +632,16 @@ export const TonChain = () => {
         );
         return balance.toString();
       } catch (e) {
+        // An exit code is an answer: the wallet never had this token, so its
+        // account for it does not exist yet.
+        if (
+          /exit_code/.test(e?.message ?? '') ||
+          e?.message === JETTON_WALLET_MISMATCH_MESSAGE
+        ) {
+          return '0';
+        }
         console.error(`error getting token balance for ton ${e}`);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({toAddress, amount, privateKey, memo}) => {
@@ -780,10 +789,10 @@ export const TonChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error('error getting transactions for tonchain', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address, contractAddress}) => {
@@ -878,7 +887,7 @@ export const TonChain = () => {
           address,
           contractAddress,
         });
-        const data = Array.isArray(res?.data) ? res?.data : [];
+        const data = requireHistory(res?.data);
         return data.map(transaction => {
           const txHash = toHexHash(transaction?.transaction_hash);
           // `source` is who paid, `source_wallet` only their token account.
@@ -903,7 +912,7 @@ export const TonChain = () => {
         });
       } catch (e) {
         console.error(`error getting getTokenTransactions for ton ${e}`);
-        return [];
+        throw e;
       }
     },
     send: async ({to, amount, privateKey, memo, isMax, transactionFee}) => {

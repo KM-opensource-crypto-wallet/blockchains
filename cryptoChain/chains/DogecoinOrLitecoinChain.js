@@ -64,22 +64,23 @@ const findLitecoinAddress = async ({keyPair, legacy, knownAddress}) => {
   if ([legacy, segwit].includes(knownAddress)) {
     return knownAddress;
   }
-  let balances;
   try {
-    balances = await Promise.all(
+    const balances = await Promise.all(
       [legacy, segwit].map(address =>
-        BitcoinFork.getBalanceOrThrow({chain: chainDetails.litecoin, address}),
+        BitcoinFork.getBalance({chain: chainDetails.litecoin, address}),
       ),
     );
+    if (!new BigNumber(balances[0]).eq(balances[1])) {
+      return new BigNumber(balances[0]).gt(balances[1]) ? legacy : segwit;
+    }
+    return (await wasUsed(legacy)) && !(await wasUsed(segwit))
+      ? legacy
+      : segwit;
   } catch (e) {
     throw Object.assign(new Error(LITECOIN_ADDRESS_UNKNOWN_MESSAGE), {
       userTitle: 'Wallet not imported',
     });
   }
-  if (!new BigNumber(balances[0]).eq(balances[1])) {
-    return new BigNumber(balances[0]).gt(balances[1]) ? legacy : segwit;
-  }
-  return (await wasUsed(legacy)) && !(await wasUsed(segwit)) ? legacy : segwit;
 };
 
 export const DogecoinOrLitecoinChain = chain_name => {
@@ -137,7 +138,7 @@ export const DogecoinOrLitecoinChain = chain_name => {
         });
       } catch (e) {
         console.error(`error in get balance from ${chain_name}`, e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({
@@ -194,10 +195,10 @@ export const DogecoinOrLitecoinChain = chain_name => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error(`error getting transactions for ${chain_name} ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address, deriveAddresses}) => {

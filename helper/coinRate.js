@@ -14,6 +14,9 @@ export const withoutRate = coin => ({
   ...(Array.isArray(coin?.staking) && {
     staking: coin.staking.map(item => ({...item, fiatAmount: '0'})),
   }),
+  ...(Array.isArray(coin?.transactions) && {
+    transactions: coin.transactions.map(item => ({...item, totalCourse: '0'})),
+  }),
 });
 
 /**

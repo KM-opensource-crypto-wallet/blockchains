@@ -73,11 +73,13 @@ const readFeeOffer = async server => {
 };
 
 // The account, or null when Horizon itself says that there is none.
+const isNoSuchAccount = e =>
+  e?.name === 'NotFoundError' || e?.response?.status === 404;
 const loadAccountOrNull = async (server, address) => {
   try {
     return await server.loadAccount(address);
   } catch (e) {
-    if (e?.name === 'NotFoundError' || e?.response?.status === 404) {
+    if (isNoSuchAccount(e)) {
       return null;
     }
     throw e;
@@ -393,9 +395,8 @@ export const StellarChain = () => {
     },
     getBalance: async ({address}) => {
       try {
-        const account = await stellarProvider.loadAccount(address);
-        const balances = account.balances;
-        const nativeBalance = balances.find(
+        const account = await loadAccountOrNull(stellarProvider, address);
+        const nativeBalance = account?.balances.find(
           item => item.asset_type === 'native',
         )?.balance;
         if (!nativeBalance) {
@@ -406,7 +407,7 @@ export const StellarChain = () => {
           .toString();
       } catch (e) {
         console.error('error in get balance from stellar', e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFeeForToken: async ({toAddress, contractAddress, symbol}) => {
@@ -517,8 +518,11 @@ export const StellarChain = () => {
             blockNumber: item.transaction_attr?.ledger_attr,
           }));
       } catch (e) {
+        if (isNoSuchAccount(e)) {
+          return [];
+        }
         console.error(`error getting transactions for stellar ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {

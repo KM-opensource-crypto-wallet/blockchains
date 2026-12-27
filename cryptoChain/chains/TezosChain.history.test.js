@@ -74,6 +74,16 @@ it('asks only for what this address sent or got, newest first', async () => {
   });
 });
 
+it('fails without an answer, so the known history stays', async () => {
+  await expect(list({error: 'busy'})).rejects.toThrow(
+    'The history could not be read',
+  );
+  TZKTAPI.get.mockRejectedValue(new Error('timeout'));
+  await expect(TezosChain().getTransactions({address: 'me'})).rejects.toThrow(
+    'timeout',
+  );
+});
+
 // The list comes newest first, the page oldest first.
 it('names the same receiver on the list and on the page', async () => {
   const call = {...operation('h', 'me', 'pool', 0), id: 1};

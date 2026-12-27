@@ -166,16 +166,32 @@ describe('TronChain', () => {
       );
     });
 
-    // retryFunc falls back to its default rather than surfacing the error,
-    // so a dead provider set reads as a zero balance, not a crash.
-    it('falls back to 0 when every provider fails', async () => {
+    // 0 would look as if the money was gone: the caller keeps the last balance.
+    it('fails when every provider fails', async () => {
       tronWeb.trx.getUnconfirmedAccount.mockRejectedValue(
         new Error('node down'),
       );
-      await expect(instance.getBalance({address: 'address'})).resolves.toEqual(
+      await expect(instance.getBalance({address: 'address'})).rejects.toThrow(
+        'node down',
+      );
+    });
+
+    it('is 0 for an address the network does not know', async () => {
+      tronWeb.trx.getUnconfirmedAccount.mockResolvedValue({});
+      await expect(instance.getBalance({address: 'address'})).resolves.toBe(
         '0',
       );
     });
+
+    it.each(['<html></html>', {Error: 'busy'}, null])(
+      'fails when the answer is no account: %j',
+      async answer => {
+        tronWeb.trx.getUnconfirmedAccount.mockResolvedValue(answer);
+        await expect(instance.getBalance({address: 'address'})).rejects.toThrow(
+          'could not be read',
+        );
+      },
+    );
 
     it('falls through to the next provider when the first one fails', async () => {
       // Two providers: a premium one first, then the trongrid fallback.
@@ -204,7 +220,21 @@ describe('TronChain', () => {
       ).resolves.toEqual('5000000');
     });
 
-    it('falls back to 0 when the contract call fails', async () => {
+    it('is 0 for a token the network does not have', async () => {
+      tronWeb.contract.mockImplementation(() => ({
+        balanceOf: () => ({
+          call: jest.fn().mockRejectedValue('Smart contract is not exist.'),
+        }),
+      }));
+      await expect(
+        instance.getTokenBalance({
+          address: 'address',
+          contractAddress: 'noSuchToken',
+        }),
+      ).resolves.toBe('0');
+    });
+
+    it('fails when the contract call fails', async () => {
       tronWeb.contract.mockImplementation(() => ({
         balanceOf: () => ({
           call: jest.fn().mockRejectedValue(new Error('reverted')),
@@ -215,7 +245,7 @@ describe('TronChain', () => {
           address: 'address',
           contractAddress: 'contractAddressNotOwned',
         }),
-      ).resolves.toEqual('0');
+      ).rejects.toThrow('reverted');
     });
   });
 

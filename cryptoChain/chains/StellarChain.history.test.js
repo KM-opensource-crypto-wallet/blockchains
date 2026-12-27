@@ -287,3 +287,29 @@ it('asks for failed payments too, and for all operations of a page', async () =>
   expect(operations.join).toHaveBeenCalledWith('transactions');
   expect(operations.limit.mock.calls).toEqual([[200], [100]]);
 });
+
+describe('balance and history without an answer', () => {
+  const failWith = status => {
+    const error = Object.assign(new Error(`status ${status}`), {
+      name: status === 404 ? 'NotFoundError' : 'NetworkError',
+      response: {status},
+    });
+    const {prototype} = StellarSdk.Horizon.Server;
+    jest.spyOn(prototype, 'operations').mockReturnValue(builder(error));
+    jest.spyOn(prototype, 'loadAccount').mockRejectedValue(error);
+    return StellarChain();
+  };
+
+  it('are empty for an account that does not exist yet', async () => {
+    const chain = failWith(404);
+    await expect(chain.getBalance({address: 'me'})).resolves.toBe('0');
+    await expect(chain.getTransactions({address: 'me'})).resolves.toEqual([]);
+  });
+
+  it('fail when the node does not answer', async () => {
+    const chain = failWith(504);
+    await expect(chain.getBalance({address: 'me'})).rejects.toThrow('504');
+    await expect(chain.getTransactions({address: 'me'})).rejects.toThrow('504');
+    console.error.mockClear();
+  });
+});

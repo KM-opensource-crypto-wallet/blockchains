@@ -34,6 +34,7 @@ import {
   HEDERA_MAX_QUERY_PAYMENT_HBAR,
   partsOf,
 } from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
+import {requireAmount} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 /**
  * Account model (HIP-583).
@@ -733,10 +734,14 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
     getBalance: async ({address}) => {
       try {
         const resp = await HEDERA.getAccountInfo(address);
-        return resp?.data?.balance?.balance?.toString() || '0';
+        // The ledger has no such account yet.
+        if (resp?.status === 404) {
+          return '0';
+        }
+        return requireAmount(resp?.data?.balance?.balance);
       } catch (e) {
         console.error('error in get balance from hedera', e);
-        return '0';
+        throw e;
       }
     },
 
@@ -802,10 +807,10 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
             toTransactionRecord(item, item?.transaction_id, accountId, address),
           );
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error(`error getting transactions for hedera ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {

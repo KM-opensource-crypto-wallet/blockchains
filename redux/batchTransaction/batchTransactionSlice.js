@@ -1,6 +1,7 @@
 import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
 import {selectCurrentWallet} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {
+  BALANCES_UNKNOWN_MESSAGE,
   fetchBatchTransactionBalances,
   getNativeCoin,
 } from 'dok-wallet-blockchain-networks/service/wallet.service';
@@ -51,9 +52,6 @@ const initialState = {
 // One batch: every transfer on one chain from one address of one wallet.
 const getBatchKey = (wallet_id, coin) =>
   `${wallet_id}_${coin?.chain_name}_${coin?.address}`;
-
-const BALANCES_UNKNOWN_MESSAGE =
-  'The balances could not be read. Check your connection and open the batch again.';
 
 // The list, its filter and what is ticked belong to one wallet.
 const clearList = state => {

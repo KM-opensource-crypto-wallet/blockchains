@@ -8,6 +8,7 @@
 import {BlockChair} from 'dok-wallet-blockchain-networks/service/bitcoinFork/blockChair';
 import {BlockCypher} from 'dok-wallet-blockchain-networks/service/bitcoinFork/blockCypher';
 import {BlockDaemon} from 'dok-wallet-blockchain-networks/service/bitcoinFork/blockDaemon';
+import {Cipherscan} from 'dok-wallet-blockchain-networks/service/bitcoinFork/cipherscan';
 import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
 
 const mockApi = {};
@@ -22,6 +23,10 @@ jest.mock(
 jest.mock(
   'dok-wallet-blockchain-networks/config/bitcoinFork/BlockDaemon',
   () => ({BlockDaemonAPI: {get: (...args) => mockApi.blockDaemon(...args)}}),
+);
+jest.mock(
+  'dok-wallet-blockchain-networks/config/bitcoinFork/cipherscan',
+  () => ({CipherscanAPI: {get: (...args) => mockApi.cipherscan(...args)}}),
 );
 jest.mock(
   'dok-wallet-blockchain-networks/config/bitcoinFork/litecoinSpace',
@@ -346,4 +351,66 @@ describe('the history', () => {
       expect(result.timestamp.toISOString()).toBe('2026-12-26T18:30:00.000Z');
     });
   });
+});
+
+describe('what an address holds and moved', () => {
+  const SERVERS = {
+    mempool: [Mempool, 'ltc'],
+    cipherscan: [Cipherscan, 'zec'],
+    blockCypher: [BlockCypher, 'ltc'],
+    blockDaemon: [BlockDaemon, 'ltc'],
+    blockChair: [BlockChair, 'ltc'],
+    'blockChair for Zcash': [BlockChair, 'zec'],
+  };
+  const answerWith = data =>
+    Object.keys(SERVERS).forEach(name => {
+      mockApi[name] = jest.fn(async () => ({status: 200, data}));
+    });
+
+  it.each([
+    ['mempool', []],
+    ['cipherscan', {balance: 0, transactions: []}],
+    ['blockCypher', {n_tx: 0, final_n_tx: 0}],
+    ['blockCypher', {txs: []}],
+    ['blockDaemon', {total: 0}],
+    ['blockDaemon', {total: 0, data: []}],
+    ['blockChair', {data: {set: {transaction_count: 0}, transactions: []}}],
+    ['blockChair', {data: {set: {transaction_count: 0}}}],
+    ['blockChair for Zcash', {data: {[ME]: {address: {balance: 0}}}}],
+  ])('%s: a new address has an empty history', async (name, data) => {
+    answerWith(data);
+    const [server, chain] = SERVERS[name];
+    expect(await server.getTransactions({chain, address: ME})).toEqual([]);
+  });
+
+  it.each(
+    Object.keys(SERVERS).flatMap(name =>
+      ['<html></html>', {error: 'busy'}, {data: {}}, {data: null}, null].map(
+        data => [name, data],
+      ),
+    ),
+  )('%s: %j is no empty history', async (name, data) => {
+    answerWith(data);
+    const [server, chain] = SERVERS[name];
+    await expect(
+      server.getTransactions({chain, address: ME}),
+    ).rejects.toThrow();
+  });
+
+  it.each(['mempool', 'cipherscan'])(
+    '%s: only a number is a balance',
+    async name => {
+      const [{getBalance}, chain] = SERVERS[name];
+      const read = () => getBalance({chain, address: ME});
+      answerWith({
+        balance: 0,
+        chain_stats: {funded_txo_sum: 0, spent_txo_sum: 0},
+      });
+      expect(await read()).toBe('0');
+      for (const data of ['<html></html>', {error: 'busy'}, {}, null]) {
+        answerWith(data);
+        await expect(read()).rejects.toThrow('could not be read');
+      }
+    },
+  );
 });

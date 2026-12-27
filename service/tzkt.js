@@ -5,22 +5,17 @@ export const TEZOS_LIST_ROWS = 200;
 
 export const Tzkt = {
   getTezosTransactions: async address => {
-    try {
-      // The operations of an account also hold calls between contracts that it
-      // only started, so sender and receiver are asked for.
-      const resp = await TZKTAPI.get('/v1/operations/transactions', {
-        params: {
-          'anyof.sender.target': address,
-          'sort.desc': 'id',
-          limit: TEZOS_LIST_ROWS,
-          select: 'id,hash,level,timestamp,sender,target,amount,status',
-        },
-      });
-      return {status: resp?.status, data: resp?.data};
-    } catch (e) {
-      console.error('Error in get getTezosTransaction', e);
-      return {status: 0, data: null, error: e};
-    }
+    // The operations of an account also hold calls between contracts that it
+    // only started, so sender and receiver are asked for.
+    const resp = await TZKTAPI.get('/v1/operations/transactions', {
+      params: {
+        'anyof.sender.target': address,
+        'sort.desc': 'id',
+        limit: TEZOS_LIST_ROWS,
+        select: 'id,hash,level,timestamp,sender,target,amount,status',
+      },
+    });
+    return {status: resp?.status, data: resp?.data};
   },
   getTezosTransaction: async txHash => {
     try {

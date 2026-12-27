@@ -117,6 +117,67 @@ describe('calculateEstimateFee: a balance that cannot cover the fee', () => {
   );
 });
 
+// Nodes refuse an output below their limit, and with it the whole payment.
+describe('calculateEstimateFee: a very small payment of a Bitcoin type', () => {
+  const estimate = async (
+    amount,
+    {chain_name = 'bitcoin', spendableBalance = '1'} = {},
+  ) => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest.fn(async () => ({
+        fee: '0.000002',
+        spendableBalance,
+      })),
+    });
+    const store = makeStore();
+    store.dispatch(
+      setCurrentTransferData({
+        currentCoin: {
+          ...trx,
+          chain_name,
+          symbol: 'BTC',
+          decimal: 8,
+          totalAmount: '1',
+        },
+        amount,
+        initialAmount: amount,
+      }),
+    );
+    await store.dispatch(calculateEstimateFee({toAddress: 'to', amount}));
+    return store.getState().currentTransfer.transferData;
+  };
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => console.error.mockRestore());
+
+  it.each([
+    ['typed too small', '0.00000545', 'bitcoin', '0.00000546'],
+    ['a Litecoin one', '0.0000054', 'litecoin', '0.0000546'],
+    ['a Dogecoin one', '0.000006', 'dogecoin', '0.01'],
+  ])('is stopped: %s', async (_, amount, chain_name, smallest) => {
+    const transfer = await estimate(amount, {chain_name});
+    expect(transfer.success).toBe(false);
+    expect(transfer.customError).toBe(
+      `The smallest payment this wallet sends is ${smallest} BTC.`,
+    );
+  });
+
+  it('is stopped when only the fee makes it too small', async () => {
+    await expect(
+      estimate('0.000007', {spendableBalance: '0.00000746'}),
+    ).resolves.toMatchObject({success: true, amount: '0.00000546'});
+    await expect(
+      estimate('0.000007', {spendableBalance: '0.00000745'}),
+    ).resolves.toMatchObject({success: false, amount: '0.000007'});
+  });
+
+  it('goes through at the limit', async () => {
+    await expect(estimate('0.00000546')).resolves.toMatchObject({
+      success: true,
+      amount: '0.00000546',
+    });
+  });
+});
+
 // A typed amount is the most a send may sign: the fee can lower it, never
 // raise it above what was typed. Only Max follows the fee both ways.
 const eth = {
@@ -928,13 +989,17 @@ describe('calculateEstimateFee: which coin and wallet the fee is for', () => {
       expect(feeBalance).toBe('0.003');
     });
 
-    it.each([
-      ['no node answered', async () => 0],
-      ['the request failed', async () => Promise.reject(new Error('offline'))],
-    ])('goes by the shown balance when %s', async (_, getBalance) => {
-      const {feeBalance, transfer} = await batch(getBalance);
+    it('goes by the shown balance when no node answered', async () => {
+      const {feeBalance, transfer} = await batch(async () => {
+        throw new Error('offline');
+      });
       expect(transfer.success).toBe(true);
       expect(feeBalance).toBe('7');
+    });
+
+    it('goes by 0 when the network says so', async () => {
+      const {feeBalance} = await batch(async () => '0');
+      expect(Number(feeBalance)).toBe(0);
     });
   });
 

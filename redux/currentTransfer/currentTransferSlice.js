@@ -20,6 +20,7 @@ import {stripCoinSecrets} from 'dok-wallet-blockchain-networks/redux/wallets/wal
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {MIN_FEE_RATES} from 'dok-wallet-blockchain-networks/helper/feesOptions';
 import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availableAmount';
+import {getDustLimit} from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
 import {getPickedUtxos} from 'dok-wallet-blockchain-networks/helper/pickedUtxos';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import BigNumber from 'bignumber.js';
@@ -233,9 +234,10 @@ const findPayer = (state, payload, transfer) => {
 // its accounts. null: no answer, then the screen goes by the shown one.
 const readBatchFeeBalance = async (nativeCoin, {address, chain_name}) => {
   try {
-    const balance = await nativeCoin.chain.getBalance({address, chain_name});
-    // A node answers with a text; the number 0 stands for "no node answered".
-    return typeof balance === 'string' ? parseBalance(balance, 18) : null;
+    return parseBalance(
+      await nativeCoin.chain.getBalance({address, chain_name}),
+      18,
+    );
   } catch (e) {
     console.error('Error in the balance of the batch account', e);
     return null;
@@ -499,6 +501,19 @@ export const calculateEstimateFee = createAsyncThunk(
           // send: report it (the catch below shows "Low Balance") rather
           // than store a Max of zero or less.
           throw new Error('Insufficient balance to pay the network fee');
+        }
+        // The amount the fee leaves can be too small as well.
+        const paidCoin = latest?.currentCoin;
+        if (isBitcoinTypeChain(paidCoin?.chain_name)) {
+          const smallest = parseBalance(
+            getDustLimit(paidCoin.chain_name).toString(),
+            paidCoin.decimal,
+          );
+          if (new BigNumber(fitted.amount ?? latest.amount).lt(smallest)) {
+            throw new Error(
+              `The smallest payment this wallet sends is ${smallest} ${paidCoin.symbol}.`,
+            );
+          }
         }
         dispatch(
           setCurrentTransferData({

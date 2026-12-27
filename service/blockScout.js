@@ -21,7 +21,8 @@ export const BlockScout = {
       const resp = await BlockScoutAPI.get('/v2/api', {
         params: payload,
       });
-      if (resp?.data?.status === '0') {
+      // An address without payments has status 0 too, with an empty list.
+      if (resp?.data?.status === '0' && !Array.isArray(resp.data.result)) {
         throw new Error(resp?.data?.result);
       }
       return {status: resp?.status, data: resp?.data?.result};

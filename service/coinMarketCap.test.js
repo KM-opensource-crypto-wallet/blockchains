@@ -28,11 +28,13 @@ const answer = ({params: {symbol, convert}}) =>
 
 describe('getPrice', () => {
   let getPrice;
+  let NO_PRICES;
   beforeEach(() => {
     jest.useFakeTimers({now: new Date('2026-12-23T10:00:00Z')});
     jest.isolateModules(() => {
       ({
         getPrice,
+        NO_PRICES,
       } = require('dok-wallet-blockchain-networks/service/coinMarketCap'));
     });
     CoinMarketCapAPI.get.mockReset();
@@ -51,11 +53,51 @@ describe('getPrice', () => {
     expect(CoinMarketCapAPI.get).toHaveBeenCalledTimes(2);
   });
 
+  it('asks nothing for a name without any letter or digit it could ask for', async () => {
+    const prices = await getPrice('柴犬', 'USD');
+    expect(prices).toEqual({});
+    expect(prices).not.toBe(NO_PRICES);
+    expect(CoinMarketCapAPI.get).not.toHaveBeenCalled();
+  });
+
   it('gives no price, not the old one, when the new one cannot be read', async () => {
     await getPrice('ETH,BTC', 'USD');
     CoinMarketCapAPI.get.mockRejectedValue(new Error('offline'));
     expect((await getPrice('ETH', 'JPY')).ETH).toBeUndefined();
     expect((await getPrice('ETH,BTC', 'JPY')).BTC).toBeUndefined();
+  });
+
+  it('says when the prices could not be read', async () => {
+    const {
+      getPrice: read,
+      NO_PRICES,
+    } = require('dok-wallet-blockchain-networks/service/coinMarketCap');
+    CoinMarketCapAPI.get.mockRejectedValue(new Error('offline'));
+    expect(await read('ETH', 'USD')).toBe(NO_PRICES);
+    CoinMarketCapAPI.get.mockResolvedValue({
+      data: {status: {error_code: 1010}},
+    });
+    expect(await read('ETH', 'USD')).toBe(NO_PRICES);
+    // An answer without this coin is one.
+    CoinMarketCapAPI.get.mockResolvedValue({data: {data: {}}});
+    expect(await read('ETH', 'USD')).not.toBe(NO_PRICES);
+  });
+
+  it('gives the price of a token whose symbol has small letters', async () => {
+    CoinMarketCapAPI.get.mockResolvedValue({
+      data: {
+        data: {
+          CBBTC: [{quote: {USD: {price: 100000}}}],
+          USD0: [{quote: {USD: {price: 0.99}}}],
+        },
+      },
+    });
+    const prices = await getPrice('cbBTC,USD₮0', 'USD');
+    expect(prices.cbBTC).toBe(100000);
+    // USD0 is another coin.
+    expect(prices['USD₮0']).toBeUndefined();
+    expect((await getPrice('cbBTC', 'USD')).cbBTC).toBe(100000);
+    expect(CoinMarketCapAPI.get).toHaveBeenCalledTimes(1);
   });
 
   it('uses a single price again for five minutes, whatever is asked meanwhile', async () => {

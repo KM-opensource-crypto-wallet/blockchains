@@ -299,3 +299,13 @@ describe('AptosChain tokens', () => {
     expect(await balance(`${ASSET}::usdc::USDC`)).toBe('7');
   });
 });
+
+it('takes only a number for a balance', async () => {
+  const read = () => AptosChain().getBalance({address: FROM});
+  fetchRequest.mockResolvedValue(0);
+  await expect(read()).resolves.toBe('0');
+  for (const answer of ['<html></html>', {error: 'busy'}, null]) {
+    fetchRequest.mockResolvedValue(answer);
+    await expect(read()).rejects.toThrow('could not be read');
+  }
+});

@@ -135,10 +135,14 @@ describe('the balance', () => {
     );
   });
 
-  it('is 0 for an account without ATOM, and without an answer', async () => {
-    mockFetch.mockResolvedValue({balance: null});
+  it('is 0 for an account without ATOM, never without an answer', async () => {
+    mockFetch.mockResolvedValue({balance: {denom: 'uatom', amount: '0'}});
     await expect(CosmosChain().getBalance({address: FROM})).resolves.toBe('0');
+    mockFetch.mockResolvedValue({code: 13, message: 'internal'});
+    await expect(CosmosChain().getBalance({address: FROM})).rejects.toThrow();
     mockFetch.mockRejectedValue(new Error('timeout'));
-    await expect(CosmosChain().getBalance({address: FROM})).resolves.toBe('0');
+    await expect(CosmosChain().getBalance({address: FROM})).rejects.toThrow(
+      'timeout',
+    );
   });
 });

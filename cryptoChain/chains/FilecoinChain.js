@@ -133,7 +133,7 @@ export const FilecoinChain = chain_name => {
           console.error('Error in get balance from filecoin', e);
           throw e;
         }
-      }, '0'),
+      }),
     getEstimateFee: async ({toAddress, fromAddress, amount}) =>
       retryFunc(async ({wallet}) => {
         try {
@@ -195,7 +195,7 @@ export const FilecoinChain = chain_name => {
         });
       } catch (e) {
         console.error('error in get transactions from filecoin', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {

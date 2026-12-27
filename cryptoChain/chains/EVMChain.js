@@ -1905,7 +1905,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           console.error('error in get balance from ether', e);
           throw e;
         }
-      }, 0),
+      }),
     // Signs nothing with the user's key: see estimateBatchGas.
     getEstimateFeeForBatchTransaction: async ({
       calls,
@@ -2198,26 +2198,36 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           throw new Error(reason);
         }
       }),
-    getTokenBalance: async ({address, contractAddress}) =>
-      retryFunc(async evmProvider => {
-        try {
-          const contract = new ethers.Contract(
-            contractAddress,
-            localErc20ABI,
-            evmProvider,
-          );
-          if (contract) {
+    getTokenBalance: async ({address, contractAddress}) => {
+      // An address without this token's code answers too: with nothing, or a
+      // refused call. Only when all nodes say so is there no balance.
+      let isNoToken = true;
+      try {
+        return await retryFunc(async evmProvider => {
+          try {
+            const contract = new ethers.Contract(
+              contractAddress,
+              localErc20ABI,
+              evmProvider,
+            );
             const balance = await contract.balanceOf(address);
             return balance.toString();
+          } catch (e) {
+            console.error(`error getting token balance for ether ${e}`);
+            isNoToken =
+              isNoToken && (e?.code === 'BAD_DATA' || isCallReverted(e));
+            throw e;
           }
+        });
+      } catch (e) {
+        if (isNoToken) {
           return '0';
-        } catch (e) {
-          console.error(`error getting token balance for ether ${e}`);
-          throw e;
         }
-      }, '0'),
+        throw e;
+      }
+    },
     getTransactions: async ({address, pendingTransactions, key}) => {
-      let savedPayments = [];
+      let savedPayments;
       try {
         const pending = await getPendingTransactions({
           pendingTransactions,
@@ -2296,10 +2306,17 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             (a, b) => new Date(b.date) - new Date(a.date),
           );
         }
+        // The explorer gave no list. The caller keeps the history it knows and
+        // adds the payments saved here.
+        if (EvmServices[chain_name]) {
+          throw new Error('The history could not be read');
+        }
         return savedPayments;
       } catch (e) {
         console.error(`error getting transactions for ether ${e}`);
-        return savedPayments;
+        throw Object.assign(new Error('The history could not be read'), {
+          savedPayments,
+        });
       }
     },
     getTransaction: async ({txHash, contractAddress, address}) => {
@@ -2518,7 +2535,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       pendingTransactions,
       key,
     }) => {
-      let savedPayments = [];
+      let savedPayments;
       try {
         const pending = await getPendingTransactions({
           pendingTransactions,
@@ -2604,10 +2621,17 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             (a, b) => new Date(b.date) - new Date(a.date),
           );
         }
+        // The explorer gave no list. The caller keeps the history it knows and
+        // adds the payments saved here.
+        if (EvmServices[chain_name]) {
+          throw new Error('The history could not be read');
+        }
         return savedPayments;
       } catch (e) {
         console.error(`error getting token transactions for ether ${e}`);
-        return savedPayments;
+        throw Object.assign(new Error('The history could not be read'), {
+          savedPayments,
+        });
       }
     },
     // WalletConnect eth_signTransaction / eth_sendTransaction. The payload's
@@ -3411,7 +3435,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             return {isDelegated: false, contractAddress: null};
           } catch (e) {
             console.error('Error checking delegation', e);
-            return {isDelegated: false, contractAddress: null, error: true};
+            throw e;
           }
         },
         // `error` tells "could not read" apart from "not delegated".

@@ -43,6 +43,10 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 import {feeAboveShownError} from 'dok-wallet-blockchain-networks/helper/shownFee';
 import {toTokenTransferFee} from 'dok-wallet-blockchain-networks/helper/tokenTransferFee';
+import {
+  requireAmount,
+  requireHistory,
+} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // A node's answers that do not say it turned the transaction down: an error
 // of its own, or too few neighbours when it wanted to pass it on.
@@ -1022,14 +1026,18 @@ export const TronChain = () => {
       retryFunc(async tronWeb => {
         try {
           const json = await getAccount({tronWeb, address, fresh: true});
-          const bal = json?.balance || 0;
-
-          return bal?.toString() || '0';
+          // The node answers {} for an address that is not on the chain, and
+          // leaves the balance out when it is 0.
+          const isAnswer =
+            json &&
+            typeof json === 'object' &&
+            (json.address || 'balance' in json || !Object.keys(json).length);
+          return requireAmount(isAnswer ? json.balance ?? 0 : null);
         } catch (e) {
           console.error('error in get balance from tron', e);
           throw e;
         }
-      }, '0'),
+      }),
     getStakingBalance: async ({address}) =>
       retryFunc(async tronWeb => {
         try {
@@ -1476,10 +1484,14 @@ export const TronChain = () => {
           const balance = await contract.balanceOf(address).call();
           return balance.toString();
         } catch (e) {
+          // No such token on the network: nobody can hold it.
+          if (/Smart contract is not exist/i.test(e?.message ?? e)) {
+            return '0';
+          }
           console.error(`error getting token balance tron ${e}`);
           throw e;
         }
-      }, '0'),
+      }),
     getTransactions: async ({address}) =>
       retryFunc(async tronWeb => {
         try {
@@ -1500,7 +1512,7 @@ export const TronChain = () => {
                   address)
             );
           };
-          const rows = (resp?.data ?? []).filter(isShown).slice(0, 20);
+          const rows = requireHistory(resp?.data).filter(isShown).slice(0, 20);
           return await Promise.all(
             rows.map(async transaction => {
               const contract = transaction.raw_data.contract[0];
@@ -1588,7 +1600,7 @@ export const TronChain = () => {
           console.error(`error getting transactions ${e}`);
           throw e;
         }
-      }, []),
+      }),
     // `coinContract`: the TRC-20 whose page asks; none for the TRX page. A
     // token's page reads only a transfer call to that token's own contract,
     // and the TRX page only TRX amounts; anything else gives no data.
@@ -1869,7 +1881,7 @@ export const TronChain = () => {
           // An approval moves nothing, and transfers of 0 can be made in the
           // name of any address: they only put a look-alike address into the
           // history, for the user to copy.
-          const data = (res?.data ?? []).filter(
+          const data = requireHistory(res?.data).filter(
             ({type, value}) => type !== 'Approval' && !/^0*$/.test(value ?? ''),
           );
           return data.slice(0, 20).map(transaction => {
@@ -1890,7 +1902,7 @@ export const TronChain = () => {
           console.error(`error getting getTokenTransactions ${e}`);
           throw e;
         }
-      }, []),
+      }),
     send: async ({to, from, amount, memo, privateKey}) => {
       const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
       // Build via read-retry; nothing broadcast yet, so replays are harmless.
