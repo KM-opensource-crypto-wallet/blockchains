@@ -23,7 +23,10 @@ import {
   isDexSwap,
 } from 'dok-wallet-blockchain-networks/helper';
 import {requireShownSpender} from 'dok-wallet-blockchain-networks/helper/approvalSpender';
-import {getSwapMemoProblem} from 'dok-wallet-blockchain-networks/helper/swapMemo';
+import {
+  getSwapMemoProblem,
+  hasNoSwapMinimum,
+} from 'dok-wallet-blockchain-networks/helper/swapMemo';
 import {applyApproveGasPrice} from 'dok-wallet-blockchain-networks/helper/approveFees';
 import {
   buildExchangePairKey,
@@ -391,7 +394,7 @@ export const fetchSwapMaxAmount = createAsyncThunk(
     const {selectedFromAsset, selectedFromWallet, amountFrom} =
       getExchangeContext(state);
     const {address, chain_name, type} = selectedFromAsset ?? {};
-    let fee = null;
+    let answer;
     let timer;
     if (type !== 'token') {
       try {
@@ -400,7 +403,7 @@ export const fetchSwapMaxAmount = createAsyncThunk(
           selectedFromAsset,
           selectedFromWallet,
         );
-        const answer = await Promise.race([
+        answer = await Promise.race([
           nativeCoin.getEstimateFee({
             ...getFeeSettings(state, chain_name),
             fromAddress: address,
@@ -412,7 +415,6 @@ export const fetchSwapMaxAmount = createAsyncThunk(
             timer = setTimeout(resolve, MAX_AMOUNT_TIMEOUT_MS);
           }),
         ]);
-        fee = answer?.fee ?? null;
       } catch (e) {
         console.error('Error in the fee for the largest swap', e);
       } finally {
@@ -423,7 +425,11 @@ export const fetchSwapMaxAmount = createAsyncThunk(
     return now.selectedFromAsset?._id === selectedFromAsset?._id &&
       now.selectedFromAsset?.address === address &&
       now.amountFrom === amountFrom
-      ? getSwapMaxAmount({asset: now.selectedFromAsset, fee})
+      ? getSwapMaxAmount({
+          asset: now.selectedFromAsset,
+          fee: answer?.fee,
+          spendableBalance: answer?.spendableBalance,
+        })
       : null;
   },
 );
@@ -609,14 +615,22 @@ export const calculateExchange = createAsyncThunk(
       }
       if (resp?.status === 201 || resp?.status === 200) {
         const data = resp?.data;
-        // A swap memo the provider gives must pay out to this address, and
-        // refund only to the wallet's own.
-        const memoProblem = getSwapMemoProblem({
+        // A swap memo the provider gives must pay out to this address, not far
+        // less than shown, and refund only to the wallet's own.
+        const swapMemo = {
           memo: data?.memo,
           isHex: isBitcoinChain(selectedFromAsset?.chain_name),
+        };
+        const memoProblem = getSwapMemoProblem({
+          ...swapMemo,
           destination: withdrawalAddress,
           coin: selectedToAsset,
           refundAddresses: getOwnRefundAddresses(selectedFromAsset),
+          // Without one in the order: the amount of the chosen offer.
+          amount: [data?.amountTo, getExchange(currentState).amountTo].find(
+            value => new BigNumber(value).gt(0),
+          ),
+          slippage: payload.slippage,
         });
         if (memoProblem) {
           throw new Error(memoProblem);
@@ -684,6 +698,7 @@ export const calculateExchange = createAsyncThunk(
               // Explicit null so a stale history id never survives a re-quote.
               exchangeHistoryId: data?.historyId || null,
               memo: data?.memo || null,
+              hasNoSwapMinimum: hasNoSwapMinimum(swapMemo),
               currentCoin: selectedFromAsset,
               amount: finalAmount,
               isSendFunds: false,

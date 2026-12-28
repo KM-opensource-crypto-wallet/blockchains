@@ -24,6 +24,7 @@ import {
   createCustomAlert,
   deleteAlertThunk,
   deleteAlertsForUserThunk,
+  deleteAlertsForWalletThunk,
   ensureAlertOwner,
   fetchSubscriptionsThunk,
   findCoinOfAlert,
@@ -212,6 +213,49 @@ describe('alert owner id', () => {
     finish();
     await Promise.all([reset, move]);
     expect(rows).toEqual([]);
+  });
+
+  // The id of a wallet alone would also delete the alerts another phone with
+  // the same wallet has.
+  it("deletes a wallet's alerts of this owner only", async () => {
+    useBackend({alerts: ['a']});
+    const store = newStore();
+    const remove = () =>
+      store.dispatch(deleteAlertsForWalletThunk({walletClientId: 'w1'}));
+    const calls = () => api.deleteSubscriptionsBulk.mock.calls.flat();
+    await remove();
+    expect(calls()).toEqual([{userId: INSTALL_ID, walletId: 'w1'}]);
+
+    await store.dispatch(ensureAlertOwner());
+    api.deleteSubscriptionsBulk.mockClear();
+    expect((await remove()).payload).toEqual({
+      walletClientId: 'w1',
+      deletedCount: 1,
+    });
+    expect(calls()).toEqual([
+      {userId: ownerOf(store).alertOwnerId, walletId: 'w1'},
+    ]);
+  });
+
+  it("no move starts while a wallet's alerts are being deleted", async () => {
+    useBackend({alerts: ['a']});
+    let finish;
+    api.deleteSubscriptionsBulk.mockImplementationOnce(
+      () => new Promise(resolve => (finish = resolve)),
+    );
+    const store = newStore();
+    const remove = store.dispatch(
+      deleteAlertsForWalletThunk({walletClientId: 'w1'}),
+    );
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const move = store.dispatch(ensureAlertOwner());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(api.getSubscriptionsByUser).not.toHaveBeenCalled();
+    finish({data: {deletedCount: 1}});
+    await Promise.all([remove, move]);
+    // The next try moves them.
+    await store.dispatch(ensureAlertOwner());
+    expect(ownerOf(store).isAlertOwnerReady).toBe(true);
   });
 
   it('a reset clears both ids until the move is confirmed', async () => {

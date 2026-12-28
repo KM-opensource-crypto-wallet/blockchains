@@ -5,7 +5,10 @@
  *   npx jest dok-wallet-blockchain-networks/helper/swapMemo.test.js
  */
 import {Buffer} from 'buffer';
-import {getSwapMemoProblem} from 'dok-wallet-blockchain-networks/helper/swapMemo';
+import {
+  getSwapMemoProblem,
+  hasNoSwapMinimum,
+} from 'dok-wallet-blockchain-networks/helper/swapMemo';
 
 const DEST = '0x1111111111111111111111111111111111111111';
 const OTHER = '0x2222222222222222222222222222222222222222';
@@ -202,5 +205,91 @@ describe('getSwapMemoProblem', () => {
         `The swap was stopped: its memo asks for another coin than ${coin.symbol}. Choose another provider.`,
       );
     });
+  });
+});
+
+// LIMIT, the fourth part: the least the network pays out, in 1e-8 of the coin,
+// whatever digits the coin itself has. Below it the swap is refunded.
+describe('the minimum in the memo', () => {
+  const withLimit = limit => `=:ETH.ETH:${DEST}:${limit}`;
+  // 2 ETH are shown and 3 % slippage is allowed: 1.746 is the least.
+  const checkLimit = (limit, extra) =>
+    check(withLimit(limit), {amount: '2', slippage: 3, ...extra});
+
+  it.each([
+    ['the shown amount less the slippage', '194000000'],
+    ['just enough', '174600000'],
+    ['a streaming swap', '194000000/1/0'],
+    ['short for the size', '194e6/3/10'],
+    ['short with a dot', '1.94e8'],
+    ['none: that is only said', '0/1/0'],
+    ['none, left out', ''],
+  ])('accepts %s', (_, limit) => {
+    expect(checkLimit(limit)).toBeNull();
+  });
+
+  it.each([
+    ['far below the shown amount', '174599999'],
+    ['one unit', '1'],
+    ['one unit of a streaming swap', '1/1/0'],
+    ['short and far below', '17e7'],
+  ])('stops %s', (_, limit) => {
+    expect(checkLimit(limit)).toMatch(
+      /^The swap was stopped: it could pay out only [\d.]+ of the 2 ETH shown\./,
+    );
+  });
+
+  // More fields hand the coin on to another contract, which has a minimum of
+  // its own: what arrives is then not what the memo's first fields say.
+  it.each([
+    [':aff:50:2f:0xdeadbeef:1', /goes on to another exchange/],
+    ['::::0xdeadbeef', /goes on to another exchange/],
+    ['::::', null],
+    [':aff:50', null],
+  ])('reads the fields after it: %s', (rest, problem) => {
+    const answer = checkLimit(`194000000${rest}`);
+    if (problem) {
+      expect(answer).toMatch(problem);
+    } else {
+      expect(answer).toBeNull();
+    }
+  });
+
+  it.each([['abc'], ['-5'], ['0x10'], ['1e'], ['1e999'], ['١٢']])(
+    'stops one that cannot be read: %s',
+    limit => {
+      expect(checkLimit(limit)).toMatch(/^The swap was stopped: /);
+    },
+  );
+
+  it('reads it in a memo in hex', () => {
+    const memo = hex(withLimit('1'));
+    expect(check(memo, {isHex: true, amount: '2'})).toMatch(/only 0\.00000001/);
+  });
+
+  it('allows the 10 % that prices move when no slippage is set', () => {
+    expect(checkLimit('180000000', {slippage: undefined})).toBeNull();
+    expect(checkLimit('179999999', {slippage: undefined})).toMatch(
+      /only 1\.79/,
+    );
+  });
+
+  it('cannot compare without the shown amount', () => {
+    expect(check(withLimit('1'))).toBeNull();
+  });
+
+  it.each([
+    [withLimit('0/1/0'), true],
+    [withLimit('0'), true],
+    [`=:ETH.ETH:${DEST}`, true],
+    [`=:ETH.ETH:${DEST}::aff:50`, true],
+    [withLimit('194000000'), false],
+    ['123456789', false],
+    [undefined, false],
+  ])('says when there is none: %s', (memo, expected) => {
+    expect(hasNoSwapMinimum({memo})).toBe(expected);
+    if (memo) {
+      expect(hasNoSwapMinimum({memo: hex(memo), isHex: true})).toBe(expected);
+    }
   });
 });

@@ -13,7 +13,10 @@ import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bi
 import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
 import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
 import {getPaymentSize} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
-import {isMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  isMaybeSent,
+  notSentError,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   pickCoins,
   pickCoinsForEstimate,
@@ -39,6 +42,18 @@ const P2WPKH_SCRIPT_BYTES = 22;
 
 export const LITECOIN_ADDRESS_UNKNOWN_MESSAGE =
   'The Litecoin network did not answer, so the address of this key could not be found. Check your connection and try again.';
+
+// A Bitcoin Cash coin can hold a CashToken: its output script then starts with
+// this byte and the token. Our library cannot sign such a coin, and spending it
+// would burn the token. Anybody can send one, so the payment goes without it.
+const CASH_TOKEN_PREFIX = 0xef;
+const holdsCashToken = ({scriptpubkey, txhash, vout}) => {
+  const script = scriptpubkey
+    ? // eslint-disable-next-line no-undef
+      Buffer.from(scriptpubkey, 'hex')
+    : bitcoin.Transaction.fromHex(txhash).outs[vout].script;
+  return script[0] === CASH_TOKEN_PREFIX;
+};
 
 const wasUsed = async address => {
   const history = await BitcoinFork.getTransactions({
@@ -349,7 +364,7 @@ const buildUTXO = async ({
       throw new Error('Insufficient balance to broadcast transaction');
     }
     // Only use the required utxos
-    if (isGenerateFee) {
+    const estimateWith = coins => {
       const toScript = address =>
         bitcoin.address.toOutputScript(
           convertAddress(address, chain_name),
@@ -357,8 +372,8 @@ const buildUTXO = async ({
         );
       const receiver = toScript(toAddress);
       const own = toScript(changeAddress);
-      estimate = pickCoinsForEstimate({
-        coins: utxos,
+      return pickCoinsForEstimate({
+        coins,
         amount: amountSats,
         feeRate: totalFeeRate,
         chain_name,
@@ -373,37 +388,88 @@ const buildUTXO = async ({
           }),
         sendsAll,
       });
+    };
+    // Every coin with the value its own transaction proves. Only Litecoin has
+    // segwit coins here; the others always come with their transaction.
+    const proveCoins = async picked => {
+      const requested = picked.map(item => ({
+        fromAddress: changeAddress,
+        txid: item.hash,
+        value: item.value,
+        vout: item?.vout,
+      }));
+      const resp = await BitcoinFork.fetchTransactionDetails({
+        chain: chainDetails[chain_name],
+        transactionData: requested,
+        address: changeAddress,
+      });
+      return provePrevouts({
+        requested,
+        rows: resp?.data,
+        fetchRawTx:
+          chain_name === 'litecoin'
+            ? async txid =>
+                (await Mempool.fetchTransactionHex({chain: 'ltc', txid}))?.data
+            : null,
+        isEstimate: isGenerateFee,
+      });
+    };
+    const isBitcoincash = chain_name === 'bitcoin_cash';
+    let usableCoins = utxos;
+    let usedUTXOs;
+    let inputData;
+    // Anybody can send any number of token coins, so once there is one, all
+    // others are looked at together, not one with each round. A server that
+    // cannot answer for all of them leaves it to the rounds.
+    let areAllChecked = false;
+    const findOtherTokenCoins = async () => {
+      if (areAllChecked) {
+        return [];
+      }
+      areAllChecked = true;
+      try {
+        const others = usableCoins.filter(coin => !usedUTXOs.includes(coin));
+        return others.length
+          ? (await proveCoins(others)).filter(holdsCashToken)
+          : [];
+      } catch (e) {
+        console.warn('Not all coins could be checked for tokens', e?.message);
+        return [];
+      }
+    };
+    for (;;) {
+      estimate = isGenerateFee ? estimateWith(usableCoins) : undefined;
+      usedUTXOs = estimate?.picked ?? pickCoins(usableCoins, needed);
+      inputData = await proveCoins(usedUTXOs);
+      // Only its own transaction says that a coin holds a token, so the choice
+      // is made again without the ones found.
+      const tokenCoins = isBitcoincash ? inputData.filter(holdsCashToken) : [];
+      if (!tokenCoins.length) {
+        break;
+      }
+      tokenCoins.push(...(await findOtherTokenCoins()));
+      usableCoins = usableCoins.filter(
+        ({hash, vout}) =>
+          !tokenCoins.some(
+            coin => coin.txid === hash && Number(coin.vout) === Number(vout),
+          ),
+      );
+      const left = sumCoins(usableCoins);
+      if (!left || (!sendsAll && left < needed)) {
+        throw notSentError(
+          `The wallet can send ${parseBalance(
+            left.toString(),
+            8,
+          )} BCH. The rest is on coins that hold CashTokens, which this wallet cannot send.`,
+        );
+      }
     }
-    const usedUTXOs = estimate?.picked ?? pickCoins(utxos, needed);
     // An estimate leaves the fee out of its transaction: only the size counts.
     const {change, extraFee} =
       estimate ?? splitChange(sumCoins(usedUTXOs) - needed, chain_name);
-    const fetchTransactionData = usedUTXOs.map(item => ({
-      fromAddress: changeAddress,
-      txid: item.hash,
-      value: item.value,
-      vout: item?.vout,
-    }));
-    const resp = await BitcoinFork.fetchTransactionDetails({
-      chain: chainDetails[chain_name],
-      transactionData: fetchTransactionData,
-      address: changeAddress,
-    });
-    // Every coin with the value its own transaction proves. Only Litecoin has
-    // segwit coins here; the others always come with their transaction.
-    const inputData = await provePrevouts({
-      requested: fetchTransactionData,
-      rows: resp?.data,
-      fetchRawTx:
-        chain_name === 'litecoin'
-          ? async txid =>
-              (
-                await Mempool.fetchTransactionHex({chain: 'ltc', txid})
-              )?.data
-          : null,
-      isEstimate: isGenerateFee,
-    });
-    const isBitcoincash = chain_name === 'bitcoin_cash';
+    if (usableCoins !== utxos && estimate) {
+      estimate.spendable ??= sumCoins(usableCoins);
+    }
     let extraInput = {};
     if (isBitcoincash) {
       const hashType =

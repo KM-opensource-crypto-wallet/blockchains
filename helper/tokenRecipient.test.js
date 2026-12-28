@@ -84,7 +84,7 @@ describe('refuseTokenRecipient', () => {
     ).rejects.toMatchObject({
       userTitle: 'Transaction not sent',
       message:
-        'The receiver is a TON token account, not a wallet. Ask for the wallet address.',
+        'The receiver is a token account, not a wallet. Ask for the wallet address.',
     });
     expect(chain.isTokenAccount).toHaveBeenCalledWith({address: FRIEND});
   });

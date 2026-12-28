@@ -38,11 +38,12 @@ jest.mock('@anza-xyz/solana-rpc-get-stake-activation', () => ({
 }));
 jest.mock('nanoid', () => ({nanoid: () => 'test-id'}));
 
+const ME = 'So11111111111111111111111111111111111111112';
 const VOTER = 'Vote111111111111111111111111111111111111111';
 const STAKE = new PublicKey('Stake11111111111111111111111111111111111111');
 let accounts;
 const read = async () =>
-  (await SolanaChain().getStaking({address: 'me'})).map(item => [
+  (await SolanaChain().getStaking({address: ME})).map(item => [
     item.validatorInfo.name,
     item.amount,
     item.status,
@@ -67,6 +68,42 @@ beforeEach(() => {
   });
 });
 afterEach(() => jest.restoreAllMocks());
+
+// Whoever may withdraw owns the money (byte 44 of a stake account). The one who
+// may only choose the validator (byte 12) can be named by any stranger.
+const OWNER_FILTER = {memcmp: {offset: 44, bytes: ME}};
+
+it('asks for the stakes the wallet can withdraw', async () => {
+  await read();
+  expect(accounts.mock.calls[0][1].filters).toEqual([OWNER_FILTER]);
+});
+
+describe('the staked balance', () => {
+  let programAccounts;
+  beforeEach(() => {
+    programAccounts = jest.spyOn(Connection.prototype, 'getProgramAccounts');
+  });
+  const balance = () => SolanaChain().getStakingBalance({address: ME});
+
+  it('counts all SOL of the accounts the wallet can withdraw', async () => {
+    // The second one is not delegated any more.
+    programAccounts.mockResolvedValue([
+      {pubkey: STAKE, account: {lamports: 5000000000}},
+      {pubkey: STAKE, account: {lamports: 2282880}},
+    ]);
+    await expect(balance()).resolves.toEqual({stakingBalance: '5002282880'});
+    expect(programAccounts.mock.calls[0][1].filters).toContainEqual(
+      OWNER_FILTER,
+    );
+  });
+
+  it('is 0 without stakes, but no answer is not 0', async () => {
+    programAccounts.mockResolvedValue([]);
+    await expect(balance()).resolves.toEqual({stakingBalance: '0'});
+    programAccounts.mockRejectedValue(new Error('timeout'));
+    await expect(balance()).rejects.toThrow('timeout');
+  });
+});
 
 it('names the stakes', async () => {
   expect(await read()).toEqual([['Known', 5000000000, 'active']]);

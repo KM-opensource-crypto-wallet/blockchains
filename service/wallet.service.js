@@ -8,6 +8,7 @@ import {
 import {
   loadStaking,
   loadStakingBalance,
+  NO_STAKING_BALANCE,
 } from 'dok-wallet-blockchain-networks/service/coinStaking';
 import {
   getPendingTransactions,
@@ -127,9 +128,6 @@ export const getCoinSnapshot = async (
     const isStaking = isStakingChain(stakingKey);
     // Not asked for: the lists of the last time stay.
     let {staking = [], stakingInfo = []} = coinDef;
-    let stakingBalance = 0;
-    let energyBalance = 0;
-    let bandwidthBalance = 0;
     // A token that reuses the ticker of a listed coin of its network is not
     // that coin: it gets no price from the ticker and is marked unverified.
     const isUnverifiedTicker = isTickerTakenByListedCoin(
@@ -143,10 +141,18 @@ export const getCoinSnapshot = async (
       ? coinDef.currencyRate
       : priceObj[coinDef.symbol];
     const currentPrice = isUnverifiedTicker ? 0 : lastPrice || 0;
-    if (coinDef?.chain_name === 'tron' && coinDef?.type === 'coin') {
-      ({stakingBalance, energyBalance, bandwidthBalance} =
-        await loadStakingBalance({nativeCoin, coin: coinDef}));
-    }
+    // skipData: a new phrase, with nothing on the network yet.
+    const {
+      stakingBalance,
+      energyBalance,
+      bandwidthBalance,
+      isUnread: isStakingUnread,
+    } = skipData
+      ? NO_STAKING_BALANCE
+      : await loadStakingBalance({nativeCoin, coin: coinDef});
+    // A part of the total. After an unstaking the last known amount would
+    // count twice.
+    isBalanceUnread = isStakingUnread;
     const parseStakingBalance = parseBalance(stakingBalance, coinDef?.decimal);
     if (isStaking && isFetchStaking) {
       ({staking, stakingInfo} = await loadStaking({

@@ -252,8 +252,12 @@ export const getSmartDefaultAmount = ({
 // be paid. `fee`: of a plain payment of everything. Whether the provider takes
 // a payment or a contract call is known only once the order is made; one that
 // still does not fit is refused then, with the numbers (currentTransferSlice).
-export const getSwapMaxAmount = ({asset, fee}) => {
-  const available = new BigNumber(getAvailableAmount(asset));
+export const getSwapMaxAmount = ({asset, fee, spendableBalance}) => {
+  // The chain can find less than the balance: coins it cannot sign.
+  const available = BigNumber.min(
+    getAvailableAmount(asset),
+    toPositiveBN(spendableBalance) ?? Infinity,
+  );
   const feeBN = toPositiveBN(fee);
   if (asset?.type === 'token' || !feeBN) {
     return cutToFormDecimals(available, asset);

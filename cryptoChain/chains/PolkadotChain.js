@@ -478,6 +478,12 @@ export const PolkadotChain = () => {
         const resp = await api.query.system.account(address);
         return resp?.data.free?.toString() || '0';
       }),
+    // Staked DOT is reserved: it has left the free balance.
+    getStakingBalance: async ({address}) =>
+      retryFunc(async api => {
+        const resp = await api.query.system.account(address);
+        return {stakingBalance: resp?.data?.reserved?.toString() || '0'};
+      }),
     // The part of the balance the account cannot send, in DOT.
     getMinimumBalance: async ({address}) =>
       retryFunc(async api => (await readAccount(api, address)).kept.toFixed()),

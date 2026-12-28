@@ -317,6 +317,34 @@ describe('TronChain', () => {
         to: 'from:toHex',
       });
     });
+
+    // Anyone can make a TRC-10 token, and its amount is not in TRX.
+    it('leaves out tokens of strangers, and shows no amount for own ones', async () => {
+      const token = (txID, owner_address) => ({
+        txID,
+        ret: [{contractRet: 'SUCCESS'}],
+        raw_data: {
+          contract: [
+            {
+              type: 'TransferAssetContract',
+              parameter: {
+                value: {owner_address, to_address: 'toHex', amount: 5000000},
+              },
+            },
+          ],
+        },
+      });
+      tronWeb.fullNode.request.mockResolvedValue({
+        data: [token('theirs', 'strangerHex'), token('mine', 'meHex')],
+      });
+      const rows = await instance.getTransactions({address: 'from:meHex'});
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        link: 'mine',
+        amount: '',
+        transactionType: 'smartContract',
+      });
+    });
   });
 
   describe('WalletConnect signing', () => {

@@ -98,6 +98,7 @@ const load = ({
   return {
     submitExtrinsic,
     keptBack: () => chain.getMinimumBalance({address: 'sender'}),
+    staked: () => chain.getStakingBalance({address: 'sender'}),
     estimate: (amount, options) =>
       chain.getEstimateFee({
         toAddress: 'receiver',
@@ -116,6 +117,26 @@ const load = ({
       }),
   };
 };
+
+// Staked DOT leaves the free balance; the network reserves it.
+describe('PolkadotChain staked balance', () => {
+  it.each([
+    ['nothing staked', {}, '0'],
+    ['12.5 DOT staked', {reserved: 12.5, frozen: 12.5}, '125000000000'],
+  ])('%s', async (_, sender, expected) => {
+    await expect(load({sender}).staked()).resolves.toEqual({
+      stakingBalance: expected,
+    });
+  });
+
+  it('is an error when nobody answers', async () => {
+    const {staked} = load();
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    ApiPromise.create.mockRejectedValue(new Error('offline'));
+    await expect(staked()).rejects.toThrow('offline');
+    console.log.mockRestore();
+  });
+});
 
 describe('PolkadotChain minimum balance', () => {
   beforeEach(() => {

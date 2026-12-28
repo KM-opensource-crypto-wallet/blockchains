@@ -101,7 +101,53 @@ it('counts staked TRX in the total, also when the staking cannot be read', async
     bandwidthBalance: '40.0',
   };
   const known = await refresh(trx, read);
-  expect(known).toMatchObject(total);
+  expect(known).toMatchObject({...total, isBalanceUnread: false});
+  // The total can be wrong now: after an unstaking that TRX would count twice.
   const unread = await refresh(known, {getStakingBalance: noAnswer});
-  expect(unread).toMatchObject(total);
+  expect(unread).toMatchObject({...total, isBalanceUnread: true});
+});
+
+it.each([
+  ['solana', 'SOL', 9],
+  ['polkadot', 'DOT', 10],
+  ['cardano', 'ADA', 6],
+])(
+  'counts what is staked on %s in the total',
+  async (chain, symbol, decimal) => {
+    const coin = {...trx, chain_name: chain, symbol, decimal};
+    const one = `1${'0'.repeat(decimal)}`;
+    const known = await refresh(coin, {
+      getBalance: async () => one,
+      getStakingBalance: async () => ({stakingBalance: `2${one.slice(1)}`}),
+    });
+    const total = {
+      totalAmount: '1.0',
+      stakingBalance: '2.0',
+      totalBalance: '3.0',
+    };
+    expect(known).toMatchObject(total);
+    const unread = await refresh(known, {
+      getBalance: async () => one,
+      getStakingBalance: noAnswer,
+    });
+    expect(unread).toMatchObject({...total, isBalanceUnread: true});
+  },
+);
+
+// A scan of the coins counts it as not checked: everything can be staked.
+it('marks a coin that was never read', async () => {
+  const sol = {...trx, chain_name: 'solana', symbol: 'SOL', decimal: 9};
+  expect(
+    await refresh(sol, {
+      getBalance: async () => '0',
+      getStakingBalance: noAnswer,
+    }),
+  ).toMatchObject({totalBalance: '0.0', isBalanceUnread: true});
+});
+
+it('asks nothing for a wallet with a new phrase', async () => {
+  const getStakingBalance = jest.fn();
+  getCoin.mockResolvedValue({getStakingBalance});
+  await getCoinSnapshot(state, trx, {clientId: 'w1'}, {}, true);
+  expect(getStakingBalance).not.toHaveBeenCalled();
 });

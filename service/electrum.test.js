@@ -328,6 +328,81 @@ describe('ElectrumClient failover', () => {
     });
   });
 
+  // Our own server is the first one; the others are public.
+  describe('the way back to the first server', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({doNotFake: ['setImmediate', 'nextTick']});
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+    const later = minutes => jest.setSystemTime(Date.now() + minutes * 60000);
+    const ask = client => client.batchRequest(makeCalls(1));
+
+    it('is taken after five minutes, when nothing is under way', async () => {
+      const behaviours = ['connectError', 'ok', 'ok'];
+      const {client, factoryCalls} = createFailoverHarness(behaviours);
+      await ask(client);
+      behaviours[0] = 'ok';
+      later(4);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1']);
+      later(2);
+      await Promise.all([ask(client), ask(client)]);
+      await ask(client);
+      later(60);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv0']);
+    });
+
+    it('waits another five minutes when it is still down', async () => {
+      const {client, factoryCalls} = createFailoverHarness([
+        'connectError',
+        'ok',
+      ]);
+      await ask(client);
+      later(6);
+      await expect(ask(client)).resolves.toEqual(['addr-0']);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv0', 'srv1']);
+    });
+
+    it('never cuts off a question under way', async () => {
+      const {client, factoryCalls} = createFailoverHarness([
+        'connectError',
+        'skipsBoom',
+      ]);
+      await ask(client);
+      const slow = client.batchRequest(makeCalls(1, 0)).catch(e => e);
+      await new Promise(resolve => setImmediate(resolve));
+      later(6);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1']);
+      jest.advanceTimersByTime(20000);
+      await slow;
+    });
+
+    it('is also taken after a loss in the middle of a question', async () => {
+      const behaviours = ['closeOnBatch', 'ok'];
+      const {client, factoryCalls} = createFailoverHarness(behaviours);
+      await ask(client).catch(() => {});
+      behaviours[0] = 'ok';
+      await ask(client);
+      later(6);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv0']);
+    });
+
+    it('is first again when all of them had failed', async () => {
+      const behaviours = ['connectError', 'connectError', 'connectError'];
+      const {client, factoryCalls} = createFailoverHarness(behaviours);
+      await ask(client).catch(() => {});
+      behaviours.fill('ok');
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv2', 'srv0']);
+    });
+  });
+
   it('does not rotate on an idle close', async () => {
     const {client, factoryCalls, sockets} = createFailoverHarness(['ok', 'ok']);
     await client.batchRequestChunked(makeCalls(2));

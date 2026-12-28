@@ -1009,17 +1009,16 @@ export const addToken = createAsyncThunk(
       : priceObj[tokenData.symbol] || 0;
 
     let balance = 0;
-    let energyBalance = 0;
-    let bandwidthBalance = 0;
     let deriveAddresses = [];
-    let stakingBalance = 0;
     let stakingInfo = [];
 
     // It takes long time
-    if (tokenData?.chain_name === 'tron' && tokenData?.type === 'coin') {
-      ({stakingBalance, energyBalance, bandwidthBalance} =
-        await loadStakingBalance({nativeCoin, coin: tokenData}));
-    }
+    const {
+      stakingBalance,
+      energyBalance,
+      bandwidthBalance,
+      isUnread: isStakingUnread,
+    } = await loadStakingBalance({nativeCoin, coin: tokenData});
     if (isStaking && tokenData?.type === 'coin') {
       ({stakingInfo} = await loadStaking({
         nativeCoin,
@@ -1030,7 +1029,7 @@ export const addToken = createAsyncThunk(
     }
 
     let legacyScanDone = false;
-    let isBalanceUnread = false;
+    let isBalanceUnread = isStakingUnread;
     try {
       const resp = (await nativeCoin.getBalance?.()) || 0;
       if (isBitcoin) {
@@ -4656,10 +4655,12 @@ export const walletsSlice = createSlice({
         ? [...currentWallet.coins]
         : [];
       currentWallet.coins = allCoins.map(item => {
-        const deriveAddressSupportChain = isDeriveAddressSupportChain(
-          item?.chain_name,
-        );
-        if (deriveAddressSupportChain) {
+        // Only what the switch added (addEVMAndTronDeriveAddresses): Bitcoin
+        // has several addresses of its own.
+        if (
+          isEVMChain(item?.chain_name) ||
+          ['tron', 'solana'].includes(item?.chain_name)
+        ) {
           const customDeriveAddresses =
             item?.deriveAddresses?.filter(
               (subItem, index) => !index || !!subItem?.isCustom,

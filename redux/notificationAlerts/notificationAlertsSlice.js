@@ -289,30 +289,6 @@ export const deleteAlertThunk = createAsyncThunk(
   },
 );
 
-/**
- * Delete ALL of a wallet's subscriptions in one backend call (by wallet
- * clientId) instead of looping deleteAlertThunk per alert. Also removes
- * the wallet's alerts from local state on success. Used when a wallet is
- * deleted or hidden with notifications suppressed.
- */
-export const deleteAlertsForWalletThunk = createAsyncThunk(
-  'notificationAlerts/deleteAlertsForWallet',
-  async ({walletClientId}, {rejectWithValue}) => {
-    if (!walletClientId) {
-      return rejectWithValue('walletClientId is required');
-    }
-    try {
-      const result = await deleteSubscriptionsBulk({walletId: walletClientId});
-      return {
-        walletClientId,
-        deletedCount: result?.data?.deletedCount ?? 0,
-      };
-    } catch (err) {
-      return rejectWithValue(errorMessage(err, 'Failed to delete alerts'));
-    }
-  },
-);
-
 /** Every id the alerts of this install can be under on the backend. */
 export const getAlertOwnerIds = state => {
   const {alertOwnerId, isAlertOwnerReady} = state.notificationAlerts || {};
@@ -322,41 +298,73 @@ export const getAlertOwnerIds = state => {
   ].filter(Boolean);
 };
 
-const deleteAllAlerts = async getState => {
+const deleteUnderEveryId = async (getState, filter) => {
   await Promise.allSettled([...installIdWrites]);
-  return Promise.all(
+  const results = await Promise.all(
     getAlertOwnerIds(getState()).map(userId =>
-      deleteSubscriptionsBulk({userId}),
+      deleteSubscriptionsBulk({userId, ...filter}),
     ),
+  );
+  return results.reduce(
+    (sum, result) => sum + (result?.data?.deletedCount ?? 0),
+    0,
   );
 };
 
 /**
+ * Deletes alerts of this install only. Until the move to the private owner id
+ * is confirmed they can be under either id, so both are asked for. A move
+ * meanwhile could carry them past the deletes, so none runs.
+ *
+ * @returns {Promise<number>} how many were deleted
+ */
+const deleteOwnAlerts = async (getState, filter) => {
+  while (ownerChange) {
+    await ownerChange;
+  }
+  const deletion = deleteUnderEveryId(getState, filter);
+  ownerChange = deletion
+    .catch(() => {})
+    .finally(() => {
+      ownerChange = null;
+    });
+  return deletion;
+};
+
+/**
+ * Delete ALL of a wallet's subscriptions in one backend call (by wallet
+ * clientId) instead of looping deleteAlertThunk per alert. Also removes
+ * the wallet's alerts from local state on success. Used when a wallet is
+ * deleted or hidden with notifications suppressed.
+ */
+export const deleteAlertsForWalletThunk = createAsyncThunk(
+  'notificationAlerts/deleteAlertsForWallet',
+  async ({walletClientId}, {getState, rejectWithValue}) => {
+    if (!walletClientId) {
+      return rejectWithValue('walletClientId is required');
+    }
+    try {
+      return {
+        walletClientId,
+        deletedCount: await deleteOwnAlerts(getState, {
+          walletId: walletClientId,
+        }),
+      };
+    } catch (err) {
+      return rejectWithValue(errorMessage(err, 'Failed to delete alerts'));
+    }
+  },
+);
+
+/**
  * Delete ALL of the user's subscriptions and clear local alerts. Used when
- * the whole account/wallet set is reset. Until the move to the private owner
- * id is confirmed, they can be under either id, so both are cleared.
+ * the whole account/wallet set is reset.
  */
 export const deleteAlertsForUserThunk = createAsyncThunk(
   'notificationAlerts/deleteAlertsForUser',
   async (_, {getState, rejectWithValue}) => {
-    // A move during the deletes could carry the alerts past them.
-    while (ownerChange) {
-      await ownerChange;
-    }
-    const reset = deleteAllAlerts(getState);
-    ownerChange = reset
-      .catch(() => {})
-      .finally(() => {
-        ownerChange = null;
-      });
     try {
-      const results = await reset;
-      return {
-        deletedCount: results.reduce(
-          (sum, result) => sum + (result?.data?.deletedCount ?? 0),
-          0,
-        ),
-      };
+      return {deletedCount: await deleteOwnAlerts(getState)};
     } catch (err) {
       return rejectWithValue(errorMessage(err, 'Failed to delete alerts'));
     }

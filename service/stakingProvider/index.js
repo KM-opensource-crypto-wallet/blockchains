@@ -188,26 +188,6 @@ export const EvmStakingProvider = {
       options,
     });
   },
-  getStakingBalance: async ({
-    address,
-    contractAddress,
-    stakingProviderName,
-    evmProvider: externalEvmProvider,
-  }) => {
-    const evmProvider = externalEvmProvider;
-    const provider = stakingProviderName
-      ? providers.find(p => p.name === stakingProviderName)
-      : providers[0];
-    if (!provider || typeof provider.getStakingBalance !== 'function') {
-      throw new Error(
-        `[EvmStakingProvider] No getStakingBalance found: ${stakingProviderName}`,
-      );
-    }
-    return provider.getStakingBalance(
-      {evmProvider, address, contractAddress},
-      provider,
-    );
-  },
   getlistOfProviders: async ({
     contractAddress,
     walletAddress,

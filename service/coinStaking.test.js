@@ -95,6 +95,7 @@ describe('loadStaking', () => {
 
 describe('loadStakingBalance', () => {
   const trx = {
+    type: 'coin',
     symbol: 'TRX',
     decimal: 6,
     stakingBalance: '100.0',
@@ -115,12 +116,18 @@ describe('loadStakingBalance', () => {
         nativeCoin: {getStakingBalance: async () => answer},
         coin: trx,
       }),
-    ).toEqual(answer);
+    ).toEqual({...answer, isUnread: false});
   });
 
   it.each([
     ['keeps the last known amounts', trx, '100000000', '60500000', '39500000'],
-    ['is 0 for a coin that was never read', {decimal: 6}, '0', '0', '0'],
+    [
+      'is 0 for a coin that was never read',
+      {type: 'coin', decimal: 6},
+      '0',
+      '0',
+      '0',
+    ],
   ])('%s without an answer', async (_, coinNow, staked, energy, bandwidth) => {
     expect(
       await loadStakingBalance({
@@ -135,8 +142,19 @@ describe('loadStakingBalance', () => {
       stakingBalance: staked,
       energyBalance: energy,
       bandwidthBalance: bandwidth,
+      isUnread: true,
     });
   });
+});
+
+// A token of the same network holds nothing of it.
+it('asks for the staked balance of a network coin only', async () => {
+  const getStakingBalance = jest.fn(async () => ({stakingBalance: '5'}));
+  const load = coin =>
+    loadStakingBalance({nativeCoin: {getStakingBalance}, coin});
+  expect((await load({type: 'token', decimal: 6})).stakingBalance).toBe(0);
+  expect(getStakingBalance).not.toHaveBeenCalled();
+  expect((await load({type: 'coin', decimal: 6})).stakingBalance).toBe('5');
 });
 
 describe('getRewardCoin', () => {

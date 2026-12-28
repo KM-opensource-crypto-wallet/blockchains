@@ -41,9 +41,9 @@ import {
 const OWN = '0x1111111111111111111111111111111111111111';
 const OTHER = '0x2222222222222222222222222222222222222222';
 const OWN_BTC = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
-const memoFor = (address, refund = '') =>
+const memoFor = (address, refund = '', limit = '0') =>
   Buffer.from(
-    `=:ETH.ETH:${address}${refund ? `/${refund}` : ''}:0`,
+    `=:ETH.ETH:${address}${refund ? `/${refund}` : ''}:${limit}`,
     'utf8',
   ).toString('hex');
 const BTC = {
@@ -93,6 +93,34 @@ describe('calculateExchange swap memo', () => {
     const {result, update} = await run(memoFor(OWN));
     expect(result.error).toBeUndefined();
     expect(update.memo).toBe(memoFor(OWN));
+  });
+
+  it('compares the minimum of the memo with the amount shown', async () => {
+    const order = {amount: '0.01', depositAddress: 'bc1qvault'};
+    const low = memoFor(OWN, '', '1/1/0');
+    // The amount of the order, else the one of the chosen offer.
+    for (const options of [
+      {data: {...order, amountTo: '0.3', memo: low}},
+      {data: {...order, memo: low}, exchange: {amountTo: '0.3'}},
+    ]) {
+      const {result, update} = await run(low, options);
+      expect(result.payload).toBe(
+        'The swap was stopped: it could pay out only 0.00000001 of the 0.3 ETH shown. Choose another provider.',
+      );
+      expect(update).toBeUndefined();
+    }
+    const good = memoFor(OWN, '', '29500000');
+    const {result, update} = await run(good, {
+      data: {...order, amountTo: '0.3', memo: good},
+      exchange: {slippage: '3'},
+    });
+    expect(result.error).toBeUndefined();
+    expect(update.hasNoSwapMinimum).toBe(false);
+  });
+
+  it('remembers that the memo has no minimum', async () => {
+    const {update} = await run(memoFor(OWN));
+    expect(update.hasNoSwapMinimum).toBe(true);
   });
 
   it('stops a swap whose memo asks for another coin', async () => {

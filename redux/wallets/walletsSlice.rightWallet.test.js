@@ -451,6 +451,26 @@ describe('extra addresses', () => {
     );
   });
 
+  it.each([['solana'], ['tron'], ['base']])(
+    'go when they are switched off: %s',
+    chain_name => {
+      const coin = own('A', ETH, {
+        chain_name,
+        address: '0xA2',
+        privateKey: 'key 2',
+        deriveAddresses: [FIRST, SECOND],
+      });
+      const store = makeStore([
+        walletOf('A', [], {isEVMAddressesAdded: true, coins: [coin]}),
+      ]);
+      store.dispatch(removeEVMDeriveAddresses({clientId: 'A'}));
+      expect(walletIn(store, 'A').coins[0]).toMatchObject({
+        address: '0xA',
+        deriveAddresses: null,
+      });
+    },
+  );
+
   it('leave no old balance when they are switched off', () => {
     const store = makeStore([
       walletOf('A', [], {
@@ -570,15 +590,19 @@ describe('a Bitcoin address without a key of its own', () => {
     return walletIn(store, 'A').coins[0];
   };
 
-  it.each([
-    ['privacy mode', resetCoinsToDefaultAddressForPrivacyMode()],
-    ['extra addresses off', removeEVMDeriveAddresses({clientId: 'A'})],
-  ])('%s goes back to the first address with its key', (_, action) => {
-    expect(reset(btc, action)).toMatchObject({
+  it('privacy mode goes back to the first address with its key', () => {
+    expect(
+      reset(btc, resetCoinsToDefaultAddressForPrivacyMode()),
+    ).toMatchObject({
       address: FIRST.address,
       privateKey: FIRST_KEY,
       totalAmount: '0',
     });
+  });
+
+  // That switch is for EVM, SOL and TRX only.
+  it('stays as it is when the extra addresses are switched off', () => {
+    expect(reset(btc, removeEVMDeriveAddresses({clientId: 'A'}))).toEqual(btc);
   });
 
   it('stays on its address while the keys are not there', () => {

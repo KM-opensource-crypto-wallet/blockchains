@@ -46,3 +46,26 @@ export const getKeptBackNote = coin =>
         coin.symbol
       } must stay in the account.`
     : '';
+
+// DOT and ADA rewards are only shown: the wallet cannot unstake or withdraw
+// them. TRX and SOL have their own staking pages.
+const STAKED_TEXTS = {
+  polkadot:
+    'is staked or held by the network. It counts in your total, but this wallet cannot unstake or send it.',
+  cardano:
+    'of staking rewards count in your total, but this wallet cannot withdraw or send them.',
+};
+
+/**
+ * Why the total is more than what the coin page and the send form show, ''
+ * when nothing is staked.
+ */
+export const getStakedNote = coin => {
+  const staked = new BigNumber(coin?.stakingBalance);
+  return staked.gt(0)
+    ? `${staked.toFixed()} ${coin.symbol} ${
+        STAKED_TEXTS[coin.chain_name] ??
+        'is staked. It counts in your total and can be sent after you unstake it.'
+      }`
+    : '';
+};

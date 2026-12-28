@@ -27,6 +27,7 @@ import {
   getTransferFeeConfig,
   unpackMint,
   ACCOUNT_SIZE,
+  MULTISIG_SIZE,
   NATIVE_MINT,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
@@ -558,6 +559,14 @@ const getWritableAddresses = async (message, rpc) => {
   }
   return addresses.slice(0, SIMULATE_MAX_ACCOUNTS);
 };
+
+// The stake accounts whose SOL this address can withdraw. Never ask by the
+// staker (byte 12): that one only chooses the validator, and any stranger can
+// name the user there.
+const STAKE_WITHDRAWER_OFFSET = 44;
+const ownStakeFilter = address => ({
+  memcmp: {offset: STAKE_WITHDRAWER_OFFSET, bytes: address},
+});
 
 export const SolanaChain = () => {
   const retryFunc = async (cb, defaultResponse) => {
@@ -1103,14 +1112,7 @@ export const SolanaChain = () => {
             await solanaProvider.getParsedProgramAccounts(
               StakeProgram.programId,
               {
-                filters: [
-                  {
-                    memcmp: {
-                      offset: 12, // number of bytes
-                      bytes: address, // base58 encoded string
-                    },
-                  },
-                ],
+                filters: [ownStakeFilter(address)],
               },
             );
           if (!allStakeAccounts?.length) {
@@ -1416,45 +1418,47 @@ export const SolanaChain = () => {
           throw e;
         }
       }),
+    // Whether tokens sent to `address` would be stuck there: an account of a
+    // token, or a token itself, belongs to a token program, a wallet does not.
+    // The usual token accounts are no valid receivers anyway (off the curve);
+    // this finds those with a key of their own. A shared wallet (multisig) is
+    // the program's as well, but it does own token accounts. Without an answer
+    // it counts as a wallet: a node that is down must not stop payments.
+    isTokenAccount: async ({address}) =>
+      retryFunc(async solanaProvider => {
+        const info = await solanaProvider.getAccountInfo(
+          new PublicKey(address),
+        );
+        return (
+          TOKEN_PROGRAM_IDS.some(id => id.equals(info?.owner)) &&
+          info.data?.length !== MULTISIG_SIZE
+        );
+      }, false),
+    // All SOL of the stake accounts: also of one that is not delegated any
+    // more, and the rent, which comes back with it.
     getStakingBalance: async ({address}) =>
-      retryFunc(
-        async solanaProvider => {
-          try {
-            const publicKey = new PublicKey(address);
-            const stakeAccounts = await solanaProvider.getParsedProgramAccounts(
-              StakeProgram.programId,
-              {
-                filters: [
-                  {
-                    dataSize: 200,
-                  },
-                  {
-                    memcmp: {
-                      offset: 12,
-                      bytes: publicKey.toBase58(),
-                    },
-                  },
-                ],
-              },
-            );
-            let totalStakedBalance = new BigNumber(0);
-            for (let stakeAccount of stakeAccounts) {
-              let accountInfo = stakeAccount.account.data.parsed.info;
-              const lamports = new BigNumber(
-                accountInfo?.stake?.delegation?.stake,
-              ).plus(new BigNumber(accountInfo?.meta?.rentExemptReserve));
-              totalStakedBalance = totalStakedBalance.plus(lamports);
-            }
-            return {stakingBalance: totalStakedBalance.toString() || '0'};
-          } catch (e) {
-            console.error('error in get getStakingBalance from solana', e);
-            throw e;
-          }
-        },
-        {
-          stakingBalance: '0',
-        },
-      ),
+      retryFunc(async solanaProvider => {
+        try {
+          const stakeAccounts = await solanaProvider.getProgramAccounts(
+            StakeProgram.programId,
+            {
+              filters: [ownStakeFilter(address)],
+              dataSlice: {offset: 0, length: 0},
+            },
+          );
+          return {
+            stakingBalance: stakeAccounts
+              .reduce(
+                (total, {account}) => total.plus(account.lamports),
+                new BigNumber(0),
+              )
+              .toFixed(),
+          };
+        } catch (e) {
+          console.error('error in get getStakingBalance from solana', e);
+          throw e;
+        }
+      }),
     getEstimateFeeForToken: async ({
       fromAddress,
       toAddress,

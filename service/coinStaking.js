@@ -20,18 +20,30 @@ const NOT_LOADED_NOTICE = toNotice(
 export const getStakingNotice = stakingInfo =>
   listOf(stakingInfo).find(item => item?.label === NOTICE_LABEL)?.value || '';
 
+/** For a coin that is not asked what it has staked. */
+export const NO_STAKING_BALANCE = {
+  stakingBalance: 0,
+  energyBalance: 0,
+  bandwidthBalance: 0,
+  isUnread: false,
+};
+
 /**
- * The staked amounts of Tron, in the smallest unit. Without an answer the last
- * known ones stay: with 0 the total of the wallet would fall as if the money
- * were gone.
+ * What the network's own coin has staked, in the smallest unit; 0 on chains
+ * that cannot tell. Without an answer (`isUnread`) the last known amounts
+ * stay: with 0 the total of the wallet would fall as if the money were gone.
  */
 export const loadStakingBalance = async ({nativeCoin, coin}) => {
+  if (coin?.type !== 'coin') {
+    return NO_STAKING_BALANCE;
+  }
   try {
     const answer = await nativeCoin.getStakingBalance?.();
     return {
       stakingBalance: answer?.stakingBalance || 0,
       energyBalance: answer?.energyBalance || 0,
       bandwidthBalance: answer?.bandwidthBalance || 0,
+      isUnread: false,
     };
   } catch (e) {
     console.error('Error in loadStakingBalance', e);
@@ -41,6 +53,7 @@ export const loadStakingBalance = async ({nativeCoin, coin}) => {
       stakingBalance: lastKnown('stakingBalance'),
       energyBalance: lastKnown('energyBalance'),
       bandwidthBalance: lastKnown('bandwidthBalance'),
+      isUnread: true,
     };
   }
 };

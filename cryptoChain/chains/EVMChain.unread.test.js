@@ -8,6 +8,8 @@
 import {makeError} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
 import {EvmServices} from 'dok-wallet-blockchain-networks/service/evmServices';
+import {loadStakingBalance} from 'dok-wallet-blockchain-networks/service/coinStaking';
+import {showToast} from 'utils/toast';
 
 // What each node answers: {url: {method: value or error}}.
 let mockNodes;
@@ -192,4 +194,22 @@ describe('the delegation check', () => {
       {error: true},
     );
   });
+});
+
+// Every refresh asks a network's own coin for what is staked. These networks
+// cannot tell, and that is no failure of the node the user has set.
+it('has nothing staked in the own coin, and blames no node for it', async () => {
+  const nativeCoin = EVMChain('ethereum', undefined, 'https://my-node.test');
+  const {stakingBalance, isUnread} = await loadStakingBalance({
+    nativeCoin: {
+      getStakingBalance: () => nativeCoin.getStakingBalance?.({address: ME}),
+    },
+    coin: {type: 'coin', chain_name: 'ethereum', symbol: 'ETH', decimal: 18},
+  });
+  expect({stakingBalance, isUnread}).toEqual({
+    stakingBalance: 0,
+    isUnread: false,
+  });
+  expect(showToast).not.toHaveBeenCalled();
+  expect(console.error).not.toHaveBeenCalled();
 });

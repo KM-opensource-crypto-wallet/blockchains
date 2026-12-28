@@ -7,6 +7,7 @@
  */
 import BigNumber from 'bignumber.js';
 import {AbiCoder} from 'ethers';
+import {getLeastPayout} from 'dok-wallet-blockchain-networks/helper/slippage';
 import {toTronAddress} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 
 // Calls that give another address access to tokens or to the wallet's
@@ -325,10 +326,6 @@ const refuseOutflows = ({
   }
 };
 
-// Of the amount the swap screen shows, how much must arrive: less the
-// slippage, and less a tenth for tokens that take a fee of their own.
-const PAYOUT_MARGIN = 0.9;
-
 /**
  * What the swap pays out must arrive where the swap screen says: at `address`,
  * the wallet's own or the one the user chose. `payout`: {address, symbol,
@@ -349,10 +346,7 @@ export const refuseMissingPayout = ({payout, units}) => {
   const received = new BigNumber(units.toString()).shiftedBy(
     -Number(payout.decimal),
   );
-  const least = shown
-    .multipliedBy(1 - Math.min(Number(payout.slippage) || 0, 100) / 100)
-    .multipliedBy(PAYOUT_MARGIN);
-  if (received.lt(least)) {
+  if (received.lt(getLeastPayout(payout))) {
     refuse(
       `only ${received.toFixed()} of the ${shown.toFixed()} ${
         payout.symbol

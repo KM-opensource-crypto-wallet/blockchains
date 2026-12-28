@@ -235,7 +235,7 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
     getMinimumBalance: async () =>
       await chain?.getMinimumBalance?.({address: wallet.address}),
     getStakingBalance: async () =>
-      await chain.getStakingBalance({
+      await chain?.getStakingBalance?.({
         address: wallet.address,
       }),
     getStakingValidators: async payload =>
@@ -467,7 +467,7 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
         symbol: token.symbol,
       }),
     getStakingBalance: async () =>
-      await chain.getStakingBalance({
+      await chain?.getStakingBalance?.({
         address: wallet.address,
         contractAddress: token.contractAddress,
         symbol: token.symbol,

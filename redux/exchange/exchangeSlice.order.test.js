@@ -195,6 +195,12 @@ describe('the largest amount', () => {
     });
   });
 
+  // Some coins cannot be sent (CashTokens on Bitcoin Cash).
+  it('offers no more than the network can spend', async () => {
+    answers(async () => ({fee: '0.0001', spendableBalance: '0.3'}));
+    await expect(ask()).resolves.toBe('0.2975');
+  });
+
   // Tron takes no payment to the own address, and without a fee MAX would be
   // everything.
   it('asks Tron for the fee of a payment to another address', async () => {

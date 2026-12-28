@@ -3,13 +3,16 @@
  * say what a swap pays out, and where. Before such a memo is sent, its asset
  * must be the chosen coin, its payout address the one the user chose, a refund
  * address after it (DEST/REFUND) one of the wallet's own addresses on the chain
- * the swap pays from, and its affiliate fee at most SWAP_MEMO_MAX_AFFILIATE_BPS.
+ * the swap pays from, its affiliate fee at most SWAP_MEMO_MAX_AFFILIATE_BPS, and
+ * its minimum not far below the amount shown. Nothing may come after the fee.
  * A memo in that form that asks for anything but a swap is refused: on a
  * bitcoin route any action, elsewhere the network's own actions. Other memos
  * (exchange deposit ids, binary payloads of other bridges) are passed on
  * unchanged. Pure, never throws.
  */
 import {Buffer} from 'buffer';
+import BigNumber from 'bignumber.js';
+import {getLeastPayout} from 'dok-wallet-blockchain-networks/helper/slippage';
 
 const SWAP_ACTIONS = ['SWAP', 'S', '=', '=<'];
 // The other THORChain / Maya actions and their short forms.
@@ -206,11 +209,41 @@ const totalBps = (fees, affiliateCount) => {
   return fees.length > 1 && fees.length !== affiliateCount ? null : total;
 };
 
+// LIMIT (or LIMIT/INTERVAL/QUANTITY of a swap in parts): the least the network
+// pays out, else it sends the money back. Always in 1e-8 of the coin, whatever
+// digits the coin has, and sometimes written short ("194e6"). 0 or nothing:
+// there is no minimum. Null when it cannot be read.
+const LIMIT_DECIMALS = 8;
+const readMinimum = parts => {
+  const [limit] = trimBlank(parts[3] ?? '').split('/');
+  if (!limit) {
+    return new BigNumber(0);
+  }
+  return /^\d+(\.\d+)?(e\d{1,2})?$/i.test(limit)
+    ? new BigNumber(limit).shiftedBy(-LIMIT_DECIMALS)
+    : null;
+};
+
+/** For the confirm screen, next to a swap that has no minimum. */
+export const NO_SWAP_MINIMUM_NOTE =
+  'The provider sets no minimum for this swap. If the price moves before it is done, you can receive much less than shown.';
+
+/** Whether the memo asks for a swap and sets no minimum for it. */
+export const hasNoSwapMinimum = ({memo, isHex = false}) => {
+  const parts = trimBlank(memoText(memo, isHex) ?? '').split(':');
+  return (
+    parts.length > 1 &&
+    SWAP_ACTIONS.includes(trimBlank(parts[0]).toUpperCase()) &&
+    !!readMinimum(parts)?.isZero()
+  );
+};
+
 /**
  * The reason to stop a swap whose memo pays out or refunds elsewhere, pays out
- * another coin than `coin` or takes a large affiliate fee, or null. `isHex`:
- * the memo is hex (a bitcoin OP_RETURN). `refundAddresses`: the wallet's own
- * addresses on the chain the swap pays from.
+ * another coin than `coin`, takes a large affiliate fee or could pay out far
+ * less than the `amount` shown (less the `slippage`, in percent), or null.
+ * `isHex`: the memo is hex (a bitcoin OP_RETURN). `refundAddresses`: the
+ * wallet's own addresses on the chain the swap pays from.
  */
 export const getSwapMemoProblem = ({
   memo,
@@ -218,6 +251,8 @@ export const getSwapMemoProblem = ({
   destination,
   coin,
   refundAddresses = [],
+  amount,
+  slippage,
 }) => {
   const raw = memoText(memo, isHex);
   const text = raw === null ? '' : trimBlank(raw);
@@ -258,6 +293,25 @@ export const getSwapMemoProblem = ({
     return `${STOPPED} it takes an affiliate fee above ${
       SWAP_MEMO_MAX_AFFILIATE_BPS / 100
     }%. Choose another provider.`;
+  }
+  // AGGREGATOR:TOKEN:MINIMUM: another contract takes the coin, and what arrives
+  // is not what the fields before say.
+  if (parts.slice(6).some(trimBlank)) {
+    return `${STOPPED} the coin goes on to another exchange than shown. Choose another provider.`;
+  }
+  const minimum = readMinimum(parts);
+  if (!minimum) {
+    return `${STOPPED} the minimum it pays out cannot be read. Choose another provider.`;
+  }
+  const shown = new BigNumber(amount);
+  if (
+    minimum.gt(0) &&
+    shown.gt(0) &&
+    minimum.lt(getLeastPayout({amount: shown, slippage}))
+  ) {
+    return `${STOPPED} it could pay out only ${minimum.toFixed()} of the ${shown.toFixed()} ${
+      coin?.symbol
+    } shown. Choose another provider.`;
   }
   return null;
 };

@@ -104,6 +104,8 @@ const initialState = {
     // transaction (exchangeSlice getSwapPayout).
     swapPayout: null,
     payoutReceiver: null,
+    // The memo of the swap sets no minimum: the confirm screen says so.
+    hasNoSwapMinimum: false,
     // Backend ExchangeTransaction _id for this swap; the app reports the
     // broadcast tx hash against it after sendFunds.
     exchangeHistoryId: null,

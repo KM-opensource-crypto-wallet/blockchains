@@ -3870,20 +3870,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         return [];
       }
     },
-    getStakingBalance: async ({
-      address,
-      contractAddress,
-      stakingProviderName,
-    }) =>
-      retryFunc(
-        async evmProvider =>
-          await EvmStakingProvider.getStakingBalance({
-            address,
-            contractAddress,
-            stakingProviderName,
-            evmProvider,
-          }),
-      ),
     approve: async ({
       spenderAddress,
       contractAddress,

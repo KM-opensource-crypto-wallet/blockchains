@@ -187,6 +187,91 @@ describe('the coins', () => {
   });
 });
 
+// A coin of Bitcoin Cash can hold a CashToken: its script then starts with the
+// token, and our library cannot sign it. Anybody can send one.
+describe('Bitcoin Cash coins that hold a token', () => {
+  const TOKEN = `ef${'bb'.repeat(32)}1001`;
+  // Puts the token in front of the script of the coins with these places.
+  const withTokens = places => {
+    coins = coins.map((coin, i) => {
+      if (!places.includes(i)) {
+        return coin;
+      }
+      const tx = bitcoin.Transaction.fromHex(coin.hex);
+      // eslint-disable-next-line no-undef
+      const token = Buffer.from(TOKEN, 'hex');
+      // eslint-disable-next-line no-undef
+      tx.outs[0].script = Buffer.concat([token, tx.outs[0].script]);
+      return {...coin, hash: tx.getId(), hex: tx.toHex()};
+    });
+    BitcoinFork.getUTXO.mockResolvedValue(
+      coins.map(({hex: _hex, ...item}) => item),
+    );
+  };
+  const estimate = (amount, extra) =>
+    DogecoinOrLitecoinChain('bitcoin_cash').getEstimateFee({
+      ...payment('bitcoin_cash', amount),
+      ...extra,
+    });
+  beforeEach(() => BitcoinFork.getTransactionFees.mockResolvedValue(1));
+
+  it('pays with the others', async () => {
+    arrange('bitcoin_cash', [60000, 70000, 500000]);
+    withTokens([0, 1]);
+    const {fee, spendableBalance} = await estimate('0.0005');
+    // The screens must not offer the value of the coins left out.
+    expect(spendableBalance).toBe('0.005');
+    await send('bitcoin_cash', '0.0005', fee);
+    expect(sent().spent).toEqual([500000]);
+  });
+
+  it('leaves them out of Max', async () => {
+    arrange('bitcoin_cash', [1000, 300000, 200000]);
+    withTokens([0]);
+    const {fee, spendableBalance} = await estimate('0.00501', {sendsAll: true});
+    expect(spendableBalance).toBe('0.005');
+    const rest = (0.005 - Number(fee)).toFixed(8);
+    await send('bitcoin_cash', rest, fee);
+    expect(sent().spent.sort()).toEqual([200000, 300000]);
+  });
+
+  it('says how much can be sent when the others are not enough', async () => {
+    arrange('bitcoin_cash', [400000, 100000]);
+    withTokens([0]);
+    const refusal = {
+      userTitle: 'Transaction not sent',
+      message: expect.stringMatching(/0\.001 BCH.*CashTokens/),
+    };
+    await expect(estimate('0.003')).rejects.toMatchObject(refusal);
+    await expect(
+      send('bitcoin_cash', '0.003', '0.00001'),
+    ).rejects.toMatchObject(refusal);
+    expect(BitcoinFork.createTransaction).not.toHaveBeenCalled();
+  });
+
+  // Each round asks the server; a stranger can send any number of them.
+  it('finds many of them with few questions', async () => {
+    const small = Array.from({length: 40}, (_, i) => 60000 + i);
+    arrange('bitcoin_cash', [...small, 500000]);
+    withTokens(small.map((_, i) => i));
+    BitcoinFork.fetchTransactionDetails.mockClear();
+    const {fee} = await estimate('0.0005');
+    await send('bitcoin_cash', '0.0005', fee);
+    expect(sent().spent).toEqual([500000]);
+    expect(
+      BitcoinFork.fetchTransactionDetails.mock.calls.length,
+    ).toBeLessThanOrEqual(6);
+  });
+
+  it('refuses when every coin holds one', async () => {
+    arrange('bitcoin_cash', [400000]);
+    withTokens([0]);
+    await expect(estimate('0.004', {sendsAll: true})).rejects.toMatchObject({
+      message: expect.stringMatching(/0 BCH.*CashTokens/),
+    });
+  });
+});
+
 // Dogecoin's own rate (0.005 DOGE per byte): far more per byte than the
 // address library lets a transaction pay by default.
 describe('at 500,000 per byte', () => {
