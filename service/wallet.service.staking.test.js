@@ -107,6 +107,40 @@ it('counts staked TRX in the total, also when the staking cannot be read', async
   expect(unread).toMatchObject({...total, isBalanceUnread: true});
 });
 
+// After "Unstaking" the network keeps the TRX for 14 days. It must not look as
+// if the money were gone, and it must not be counted twice after "Withdraw".
+it('counts TRX that is being unstaked in the total, but it cannot be sent', async () => {
+  const known = await refresh(trx, {
+    getStakingBalance: async () => ({
+      stakingBalance: '100000000',
+      unstakingBalance: '50000000',
+    }),
+  });
+  const total = {
+    totalAmount: '1.0',
+    totalCourse: '1.00',
+    stakingBalance: '100.0',
+    unstakingBalance: '50.0',
+    totalBalance: '151.0',
+    totalBalanceCourse: '151.00',
+  };
+  expect(known).toMatchObject({...total, isBalanceUnread: false});
+  expect(await refresh(known, {getStakingBalance: noAnswer})).toMatchObject({
+    ...total,
+    isBalanceUnread: true,
+  });
+  expect(
+    await refresh(known, {
+      getBalance: async () => '51000000',
+      getStakingBalance: async () => ({stakingBalance: '100000000'}),
+    }),
+  ).toMatchObject({
+    totalAmount: '51.0',
+    unstakingBalance: '0',
+    totalBalance: '151.0',
+  });
+});
+
 it.each([
   ['solana', 'SOL', 9],
   ['polkadot', 'DOT', 10],

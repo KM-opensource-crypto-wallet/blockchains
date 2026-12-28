@@ -7,6 +7,7 @@
  */
 import {Buffer} from 'buffer';
 import {decode, encodeForSigning} from 'ripple-binary-codec';
+import {deriveAddress} from 'ripple-keypairs';
 import {
   XRPL_TRANSACTION_TYPE_NAMES,
   extractXrplTxJson,
@@ -14,6 +15,7 @@ import {
   getXrplNetworkIdReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
+  readXrplRequest,
   reviewXrplRequest,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
@@ -970,5 +972,308 @@ describe('rights given to another account', () => {
     expect(row(r, 'Transaction 1: Sends')).toBe(`900 XRP to ${OTHER}`);
     expect(row(r, 'Transaction 2: Acts for')).toBe(OTHER);
     expect(row(r, 'Transaction 2: Number')).toBe('5');
+  });
+});
+
+/*
+ * The standard form of xrpl_signTransaction. `submit` missed, the wallet would
+ * send a payment that the site only wanted signed; `submit` read where there
+ * is none, the site waits for a payment nobody sent.
+ */
+describe('the standard form {tx_json, autofill, submit}', () => {
+  const PAYMENT = {
+    TransactionType: 'Payment',
+    Account: ACCOUNT,
+    Destination: OTHER,
+    Amount: '1500000',
+  };
+  // The account of this key is ACCOUNT_OF_KEY.
+  const KEY =
+    '034F355BDCB7CC0AF728EF3CCEB9615D90684BB5B2CA5F859AB0F0B704075871AA';
+  const ACCOUNT_OF_KEY = deriveAddress(KEY);
+  const read = (extra, tx = PAYMENT) =>
+    readXrplRequest({tx_json: tx, ...extra});
+  const review = (extra, tx = PAYMENT) =>
+    reviewXrplRequest({tx_json: tx, ...extra}, tx.Account);
+
+  it.each([
+    ['nothing', {}, true, true],
+    ['submit off', {submit: false}, false, true],
+    ['submit off in the options', {options: {submit: false}}, false, true],
+    ['both places', {submit: false, options: {submit: false}}, false, true],
+    ['autofill off', {autofill: false}, true, false],
+    ['both on', {autofill: true, submit: true}, true, true],
+    [
+      'both off in the options',
+      {options: {autofill: false, submit: false}},
+      false,
+      false,
+    ],
+  ])('reads the switches: %s', (_, extra, isSent, autofill) => {
+    const complete = {
+      ...PAYMENT,
+      Fee: '12',
+      Sequence: 5,
+      LastLedgerSequence: 9,
+    };
+    const {refusal, ...others} = read(extra, complete);
+    expect(refusal).toBeNull();
+    expect(others).toMatchObject({isStandard: true, isSent, autofill});
+    expect(others.tx).toEqual(complete);
+  });
+
+  it.each([
+    ['a text', {submit: 'false'}],
+    ['a number', {submit: 0}],
+    ['null', {submit: null}],
+    ['null in the options', {options: {submit: null}}],
+    ['two values', {submit: true, options: {submit: false}}],
+    ['two values the other way', {submit: false, options: {submit: true}}],
+    ['autofill as a text', {autofill: 'false'}],
+  ])('blocks a switch that is not clear: %s', (_, extra) => {
+    expect(read(extra).refusal).toMatch(/does not say clearly/);
+    expect(read(extra).isSent).toBe(false);
+    const r = review(extra);
+    expect(r.blocked).toBe(true);
+    expect(r.reasons.join()).toMatch(/does not say clearly.*cannot be signed/);
+  });
+
+  it('says on the screen what happens after Confirm', () => {
+    expect(row(review({}), 'When you confirm')).toBe('Sent to the network');
+    expect(row(review({submit: false}), 'When you confirm')).toBe(
+      'Only signed, the site can send it',
+    );
+    expect(review({}).level).toBe('none');
+    expect(row(review({}), 'Sends')).toBe(`1.5 XRP to ${OTHER}`);
+  });
+
+  it('says nothing about it for the older form, which has no switches', () => {
+    const old = {transaction: PAYMENT, submit: true, autofill: false};
+    expect(readXrplRequest(old)).toMatchObject({
+      isStandard: false,
+      isSent: false,
+      refusal: null,
+      tx: PAYMENT,
+    });
+    expect(row(reviewXrplRequest(old, ACCOUNT), 'When you confirm')).toBe(
+      undefined,
+    );
+  });
+
+  // The other method always had one form only, and its name says "submit".
+  it('takes the form for xrpl_signTransaction only', () => {
+    const data = {tx_json: PAYMENT, submit: false};
+    const blocked = method => reviewXrplRequest(data, ACCOUNT, method).blocked;
+    expect(blocked('xrpl_signTransaction')).toBe(false);
+    expect(blocked('xrpl_submitTransaction')).toBe(true);
+  });
+
+  it('shows the last ledger of the site, which is signed as it is', () => {
+    const r = review({}, {...PAYMENT, LastLedgerSequence: 90});
+    expect(row(r, 'Last ledger (set by the site)')).toBe('90');
+  });
+
+  it.each([
+    ['everything', {}, /network fee, no sequence number and no last ledger/],
+    ['the fee', {Sequence: 1, LastLedgerSequence: 9}, /has no network fee\./],
+    ['the last ledger', {Sequence: 1, Fee: '12'}, /has no last ledger\./],
+    [
+      'a sequence that is null',
+      {Sequence: null, Fee: '12', LastLedgerSequence: 9},
+      /has no sequence number\./,
+    ],
+    [
+      'settings as numbers',
+      {
+        Sequence: 1,
+        Fee: '12',
+        LastLedgerSequence: 9,
+        Flags: {tfPartialPayment: true},
+      },
+      /names its settings/,
+    ],
+  ])('blocks autofill: false without %s', (_, fields, reason) => {
+    const r = review({autofill: false}, {...PAYMENT, ...fields});
+    expect(r.blocked).toBe(true);
+    expect(r.reasons.join()).toMatch(reason);
+  });
+
+  it('warns about a signed transaction that never runs out', () => {
+    const tx = {...PAYMENT, Fee: '12', Sequence: 0, TicketSequence: 4};
+    const r = review({autofill: false, submit: false}, tx);
+    expect(r).toMatchObject({blocked: false, level: 'warn'});
+    expect(r.reasons.join()).toMatch(/at any later time/);
+  });
+
+  it.each([
+    ['tx_signer', {tx_signer: OTHER}, {}],
+    ['Signers', {}, {Signers: []}],
+    ['an empty key', {}, {SigningPubKey: ''}],
+  ])('blocks a request for a shared account: %s', (_, extra, fields) => {
+    const r = review(extra, {...PAYMENT, ...fields});
+    expect(r.blocked).toBe(true);
+    expect(r.reasons.join()).toMatch(/shared account/);
+  });
+
+  it('takes the key of the wallet only', () => {
+    const tx = {...PAYMENT, Account: ACCOUNT_OF_KEY};
+    expect(review({}, {...tx, SigningPubKey: KEY}).blocked).toBe(false);
+    expect(review({}, {...tx, SigningPubKey: KEY.toLowerCase()}).blocked).toBe(
+      false,
+    );
+    for (const SigningPubKey of [`02${KEY.slice(2)}`, 'junk', 7]) {
+      const r = review({}, {...tx, SigningPubKey});
+      expect(r.blocked).toBe(true);
+      expect(r.reasons.join()).toMatch(/not the key of this wallet/);
+    }
+  });
+
+  it('blocks two transactions in one request', () => {
+    const r = review({transaction: {...PAYMENT, Amount: '1'}});
+    expect(r.blocked).toBe(true);
+    expect(r.reasons.join()).toMatch(/two transactions/);
+  });
+
+  it.each([
+    ['a text', JSON.stringify(PAYMENT)],
+    ['null', null],
+    ['a list', [PAYMENT]],
+    ['one inside another', {tx_json: PAYMENT}],
+    ['one inside a transaction', {transaction: PAYMENT}],
+  ])('blocks a tx_json that is %s', (_, tx_json) => {
+    expect(reviewXrplRequest({tx_json}, ACCOUNT).blocked).toBe(true);
+  });
+
+  it.each([
+    [{fee: {amount: 5}}, 'fee'],
+    [{options: {includesFee: true, submit: true}}, 'options.includesFee'],
+    [{options: 'submit'}, 'options'],
+  ])('names what it does not use: %j', (extra, name) => {
+    const r = review(extra);
+    expect(row(r, 'Not used')).toBe(name);
+    expect(r).toMatchObject({level: 'danger', blocked: false});
+  });
+
+  it.each([
+    ['another account', {Account: OTHER}, /another XRP account/],
+    ['another network', {NetworkID: 21337}, /another network/],
+    [
+      'a new key',
+      {TransactionType: 'SetRegularKey', RegularKey: OTHER},
+      /sign for your XRP account/,
+    ],
+    ['a value cut short', {DestinationTag: '4x'}, /as it is written/],
+  ])('keeps the checks of the older form: %s', (_, fields, reason) => {
+    const r = reviewXrplRequest({tx_json: {...PAYMENT, ...fields}}, ACCOUNT);
+    expect(r.blocked).toBe(true);
+    expect(r.reasons.join()).toMatch(reason);
+  });
+
+  it('keeps the warning about a very high fee', () => {
+    expect(review({}, {...PAYMENT, Fee: '90000000'}).level).toBe('danger');
+  });
+
+  // Without the wallet's own end the signature can be good for years.
+  it('warns when a transaction that is only signed ends when the site says', () => {
+    const tx = {...PAYMENT, LastLedgerSequence: 4294967295};
+    const r = review({submit: false}, tx);
+    expect(r).toMatchObject({blocked: false, level: 'warn'});
+    expect(r.reasons.join()).toMatch(/until the last ledger/);
+    expect(review({}, tx).level).toBe('none');
+    expect(review({submit: false}).level).toBe('none');
+  });
+
+  // The site compares the answer with what it asked for.
+  it.each([
+    ['a field the wallet cannot sign', {CredentialIDs: ['AB'.repeat(32)]}],
+    ['two different amounts', {DeliverMax: '7'}],
+  ])('blocks %s', (_, fields) => {
+    const r = review({}, {...PAYMENT, ...fields});
+    expect(r.blocked).toBe(true);
+    expect(r.reasons.join()).toMatch(
+      new RegExp(`\\(${Object.keys(fields)[0]}\\).*cannot be signed`),
+    );
+  });
+
+  it('reads the older form when tx_json is null beside it', () => {
+    const data = {transaction: PAYMENT, tx_json: null};
+    expect(readXrplRequest(data)).toMatchObject({
+      isStandard: false,
+      tx: PAYMENT,
+    });
+  });
+});
+
+// The two versions of the library read such a value in different ways: one
+// sent 5000 XRP where the other one stopped.
+describe('a value that is not what the ledger format wants', () => {
+  const PAYMENT = {
+    TransactionType: 'Payment',
+    Account: ACCOUNT,
+    Destination: OTHER,
+    Amount: '1',
+  };
+  it.each([
+    ['Amount', '5e9'],
+    ['Amount', ' 5 '],
+    ['Amount', '0x10'],
+    ['Amount', '-5'],
+    ['Amount', '1.5'],
+    ['Amount', ''],
+    ['Amount', 5],
+    ['Amount', null],
+    ['SendMax', '5e9'],
+    ['DeliverMin', '5e9'],
+    ['Fee', '5e6'],
+    ['Fee', 12],
+    ['Destination', null],
+    ['LastLedgerSequence', {}],
+    ['LastLedgerSequence', [600]],
+    ['LastLedgerSequence', '4294967900'],
+    ['Sequence', 4294967301],
+    ['DestinationTag', 4294967296],
+    ['Flags', '131072'],
+  ])('blocks %s: %j', (name, value) => {
+    const tx = {...PAYMENT, [name]: value};
+    for (const data of [request(tx), {tx_json: tx}]) {
+      const r = reviewXrplRequest(data, ACCOUNT);
+      expect(r.blocked).toBe(true);
+      expect(r.reasons.join()).toContain(`(${name})`);
+    }
+  });
+
+  it('blocks an amount given twice, once as null', () => {
+    const tx = {...PAYMENT, Amount: null, DeliverMax: '5000000000'};
+    expect(reviewXrplRequest(request(tx), ACCOUNT).blocked).toBe(true);
+  });
+
+  it.each([
+    ['OfferCreate', 'TakerGets', {TakerPays: '1'}],
+    ['OfferCreate', 'TakerPays', {TakerGets: '1'}],
+    ['EscrowCreate', 'Amount', {Destination: OTHER}],
+  ])('blocks %s with an odd %s', (TransactionType, name, others) => {
+    const tx = {TransactionType, Account: ACCOUNT, ...others, [name]: '5e9'};
+    expect(reviewXrplRequest(request(tx), ACCOUNT).blocked).toBe(true);
+  });
+
+  it.each([
+    {Fee: null},
+    {Account: null},
+    {Fee: '12'},
+    {Amount: '100000000000000000'},
+    {Amount: {currency: 'USD', issuer: OTHER, value: '1.5'}},
+    {DestinationTag: 4294967295},
+    {DestinationTag: '7'},
+    {Flags: 131072},
+    {Flags: {tfPartialPayment: false}},
+  ])('still takes %j', fields => {
+    const tx = {...PAYMENT, ...fields};
+    expect(reviewXrplRequest(request(tx), ACCOUNT).blocked).toBe(false);
+  });
+
+  it('blocks what it cannot read', () => {
+    const tx = {...PAYMENT, Amount: {value: '1'}};
+    const r = reviewXrplRequest(request(tx), ACCOUNT);
+    expect(r).toMatchObject({blocked: true, level: 'danger'});
   });
 });

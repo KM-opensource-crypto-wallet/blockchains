@@ -15,6 +15,7 @@
  * does not have are named as not signed: the signer leaves them out.
  */
 import {DEFAULT_DEFINITIONS, decode, encode} from 'ripple-binary-codec';
+import {deriveAddress} from 'ripple-keypairs';
 import {memoRow} from 'dok-wallet-blockchain-networks/helper/memoRow';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -330,6 +331,19 @@ const toXrplTypeName = type => {
 const isLedgerField = name =>
   DEFAULT_DEFINITIONS.field[name]?.isSerialized === true;
 
+const getUnknownFields = tx =>
+  Object.keys(tx ?? {}).filter(
+    name => tx[name] !== undefined && !hasOwn(DEFAULT_DEFINITIONS.field, name),
+  );
+/**
+ * A transaction without the fields the signer does not know. The library that
+ * sends it can know them, and the signature would not fit what it sends.
+ */
+export const withoutUnknownFields = tx =>
+  Object.fromEntries(
+    Object.entries(tx).filter(([name]) => !getUnknownFields(tx).includes(name)),
+  );
+
 const pickXrplTxJson = data => {
   if (!data) {
     return {};
@@ -361,11 +375,11 @@ const withClassicReceiver = tx =>
     ? {...tx, ...decode(encode({Destination: tx.Destination}))}
     : tx;
 
-// The tx JSON a WalletConnect request carries, with its type as a name;
-// RippleChain signs this object. DeliverMax is a newer name for the Amount of
-// a payment, which the ledger format itself does not have.
-export const extractXrplTxJson = data => {
-  const tx = withClassicReceiver(withTypeName(pickXrplTxJson(data)));
+// A tx JSON as the wallet signs it, with its type as a name. DeliverMax is a
+// newer name for the Amount of a payment, which the ledger format itself does
+// not have.
+const toSignedForm = json => {
+  const tx = withClassicReceiver(withTypeName(json));
   if (
     tx?.TransactionType !== 'Payment' ||
     tx.DeliverMax === undefined ||
@@ -376,6 +390,140 @@ export const extractXrplTxJson = data => {
   }
   const {DeliverMax, ...rest} = tx;
   return {...rest, Amount: DeliverMax};
+};
+
+// The tx JSON of a request in the older form.
+export const extractXrplTxJson = data => toSignedForm(pickXrplTxJson(data));
+
+const isPlainObject = value =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+
+// A switch of a request in the standard form: on when it is missing, null when
+// it is not a plain true / false or says two things.
+const readSwitch = (data, name) => {
+  const values = [data[name], data.options?.[name]].filter(
+    value => value !== undefined,
+  );
+  const [first = true] = values;
+  return typeof first === 'boolean' && values.every(value => value === first)
+    ? first
+    : null;
+};
+
+// `autofill: false`: the wallet adds nothing, so all of it must be there.
+const getIncompleteReason = (tx, isSent) => {
+  const missing = [
+    [tx.Fee, 'network fee'],
+    [tx.Sequence, 'sequence number'],
+    // Without it nobody could say when the payment can no longer happen.
+    [isSent ? tx.LastLedgerSequence : 0, 'last ledger'],
+  ]
+    .filter(([value]) => value === undefined || value === null)
+    .map(([, name]) => `no ${name}`);
+  if (missing.length) {
+    const last = missing.pop();
+    return `This request does not let the wallet fill in anything, but it has ${
+      missing.length ? `${missing.join(', ')} and ${last}` : last
+    }.`;
+  }
+  return typeof tx.Flags === 'object'
+    ? 'This request names its settings, but does not let the wallet turn them into the number that is signed.'
+    : null;
+};
+
+const getStandardRefusal = (data, tx, isSent, autofill) => {
+  if (data.transaction !== undefined) {
+    return 'This request holds two transactions.';
+  }
+  if (isSent === null || autofill === null) {
+    return 'This request does not say clearly whether the transaction is sent or only signed, or what the wallet may fill in.';
+  }
+  if (
+    data.tx_signer !== undefined ||
+    tx?.Signers !== undefined ||
+    tx?.SigningPubKey === ''
+  ) {
+    return 'This request asks for one of the signatures of a shared account, which the wallet does not support.';
+  }
+  // Left out, the site would get back another transaction than it asked for.
+  const unknown = getUnknownFields(tx);
+  if (unknown.length) {
+    return `This request has a part (${unknown.join(
+      ', ',
+    )}) that the wallet does not know.`;
+  }
+  return tx?.TransactionType && !autofill
+    ? getIncompleteReason(tx, isSent)
+    : null;
+};
+
+const SUBMIT_METHOD = 'xrpl_submitTransaction';
+
+/**
+ * A request to sign a transaction, read the same way by the screen, the signer
+ * and the approval step. Two forms:
+ *
+ * - `{tx_json, autofill, submit}`, the standard: `submit` says whether the
+ *   wallet sends the transaction (`isSent`) or only signs it. Both switches are
+ *   on when they are missing, and some sites put them into `options`.
+ * - `{transaction}`, the older one, filled in by the wallet. Here the method
+ *   says whether it is sent; xrpl_submitTransaction only has this form.
+ *
+ * `refusal` is why it cannot be signed, `notUsed` what the wallet ignores.
+ */
+export const readXrplRequest = (data, method) => {
+  if (
+    method === SUBMIT_METHOD ||
+    !isPlainObject(data) ||
+    (data.tx_json ?? null) === null
+  ) {
+    return {
+      tx: extractXrplTxJson(data?.transaction),
+      isStandard: false,
+      isSent: method === SUBMIT_METHOD,
+      autofill: true,
+      refusal: null,
+      notUsed: [],
+    };
+  }
+  const tx = isPlainObject(data.tx_json) ? toSignedForm(data.tx_json) : null;
+  const isSent = readSwitch(data, 'submit');
+  const autofill = readSwitch(data, 'autofill');
+  const others = (object, known, prefix = '') =>
+    Object.keys(object)
+      .filter(name => object[name] !== undefined && !known.includes(name))
+      .map(name => prefix + name);
+  const switches = ['autofill', 'submit'];
+  const refusal = getStandardRefusal(data, tx, isSent, autofill);
+  return {
+    tx,
+    isStandard: true,
+    isSent: isSent === true && !refusal,
+    autofill: autofill === true,
+    refusal,
+    notUsed: isPlainObject(data.options)
+      ? [
+          ...others(data, ['tx_json', 'options', ...switches]),
+          ...others(data.options, switches, 'options.'),
+        ]
+      : others(data, ['tx_json', ...switches]),
+  };
+};
+
+/** A standard request that names a key other than the one that will sign. */
+export const getXrplOtherKeyReason = ({isStandard, tx}, walletAddress) => {
+  const key = tx?.SigningPubKey;
+  if (!isStandard || key === undefined || key === null) {
+    return null;
+  }
+  try {
+    if (deriveAddress(key) === walletAddress) {
+      return null;
+    }
+  } catch (e) {
+    // Not a key at all.
+  }
+  return 'This request names a key that is not the key of this wallet.';
 };
 
 // The transactions inside a Batch, or null when they cannot be read.
@@ -406,19 +554,38 @@ const uintOf = value => {
     : null;
 };
 
+const UINT_LIMITS = {UInt8: 0xff, UInt16: 0xffff, UInt32: 0xffffffff};
+// Null there means that the wallet fills it in.
+const MAY_BE_NULL = ['Fee', 'Account'];
+
 // The signer reads a number or a hex text up to the first character that does
-// not belong to it and drops the rest, so such a value is never signed.
+// not belong to it and drops the rest, and one version of the library reads an
+// amount of '5e9' as 5000 XRP. Such a value is never signed.
 const isExactValue = ([name, value]) => {
   const type = DEFAULT_DEFINITIONS.field[name]?.type?.name;
   if (value === undefined || name === 'TransactionType') {
     return true;
   }
-  if (value && typeof value === 'object') {
-    // Lists, objects, and flags given by name.
-    return Object.entries(value).every(isExactValue);
+  if (value === null) {
+    return !type || MAY_BE_NULL.includes(name);
   }
-  if (['UInt8', 'UInt16', 'UInt32'].includes(type)) {
-    return uintOf(value) !== null;
+  const limit = UINT_LIMITS[type];
+  if (typeof value === 'object') {
+    // Lists, objects, and flags given by name.
+    return (
+      (!limit || name === 'Flags') && Object.entries(value).every(isExactValue)
+    );
+  }
+  if (limit) {
+    const number = uintOf(value);
+    return (
+      number !== null &&
+      number <= limit &&
+      (name !== 'Flags' || typeof value === 'number')
+    );
+  }
+  if (type === 'Amount') {
+    return typeof value === 'string' && /^\d+$/.test(value);
   }
   return (
     type !== 'Blob' ||
@@ -998,7 +1165,38 @@ const reviewFields = (tx, result, raise) => {
 export const XRPL_NO_TRANSACTION_REASON =
   'This XRP Ledger transaction could not be read, so it cannot be signed.';
 
-export const reviewXrplRequest = (signTypeData, walletAddress) => {
+// What the standard form says beside the transaction itself.
+const reviewStandardForm = ({tx, isSent, autofill, notUsed}, result, raise) => {
+  result.rows.push({
+    label: 'When you confirm',
+    value: isSent ? 'Sent to the network' : 'Only signed, the site can send it',
+  });
+  const lastLedger = tx.LastLedgerSequence ?? null;
+  if (lastLedger !== null) {
+    result.rows.push({
+      label: 'Last ledger (set by the site)',
+      value: String(lastLedger),
+    });
+  }
+  // The wallet's own last ledger is about a minute away.
+  if (!isSent && (lastLedger !== null || !autofill)) {
+    raise(
+      'warn',
+      lastLedger === null
+        ? 'This transaction has no end: the site can send it at any later time.'
+        : 'The site can send this transaction until the last ledger it names. The wallet cannot tell how far away that is.',
+    );
+  }
+  if (notUsed.length) {
+    result.rows.push({label: 'Not used', value: notUsed.join(', ')});
+    raise(
+      'danger',
+      'This request has settings the wallet does not know. They are not used.',
+    );
+  }
+};
+
+export const reviewXrplRequest = (signTypeData, walletAddress, method) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
     if (LEVEL_RANK[level] > LEVEL_RANK[result.level]) {
@@ -1009,7 +1207,8 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
     }
   };
   try {
-    const tx = extractXrplTxJson(signTypeData?.transaction);
+    const request = readXrplRequest(signTypeData, method);
+    const {tx} = request;
     const type = tx?.TransactionType;
     const unreadableType = getXrplUnreadableTypeReason(tx);
     if (unreadableType) {
@@ -1023,8 +1222,11 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
       return result;
     }
     result.rows.push({label: 'Type', value: String(type)});
+    if (request.isStandard && !request.refusal) {
+      reviewStandardForm(request, result, raise);
+    }
     // A number the site sets can take the place of a waiting payment.
-    if (tx.Sequence !== undefined) {
+    if (tx.Sequence !== undefined && tx.Sequence !== null) {
       result.rows.push({
         label: 'Sequence (set by the site)',
         value: String(tx.Sequence),
@@ -1061,6 +1263,8 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
       }
     }
     const takeover =
+      request.refusal ||
+      getXrplOtherKeyReason(request, walletAddress) ||
       getXrplOtherAccountReason(tx, walletAddress) ||
       getXrplNetworkIdReason(tx) ||
       getXrplTakeoverReason(tx) ||
@@ -1072,7 +1276,8 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
       reviewFields(tx, result, raise);
     }
   } catch (e) {
-    raise('danger', 'This XRP Ledger transaction could not be read.');
+    result.blocked = true;
+    raise('danger', XRPL_NO_TRANSACTION_REASON);
   }
   return result;
 };

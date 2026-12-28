@@ -300,6 +300,27 @@ const tronRowStatus = transaction => {
   return result && result !== 'SUCCESS' ? 'FAILED' : result;
 };
 
+const ZERO = new BigNumber(0);
+
+// TRX the network gives back 14 days after "Unstaking", the next one first. It
+// is neither in the balance nor in `frozenV2`, until "Withdraw".
+const getUnstaking = account =>
+  (Array.isArray(account?.unfrozenV2) ? account.unfrozenV2 : [])
+    .map(item => ({
+      amount: new BigNumber(item?.unfreeze_amount || 0),
+      until: item?.unfreeze_expire_time || 0,
+    }))
+    .filter(({amount}) => amount.gt(ZERO))
+    .sort((a, b) => a.until - b.until);
+
+// TRX whose energy or bandwidth goes to other accounts. It is staked and
+// votes, but `frozenV2` leaves it out, and it must be taken back before it can
+// be unstaked.
+const getStakedForOthers = account =>
+  new BigNumber(account?.delegated_frozenV2_balance_for_bandwidth || 0).plus(
+    account?.account_resource?.delegated_frozenV2_balance_for_energy || 0,
+  );
+
 export const TronChain = () => {
   // Only `fullHost` is read: TronWeb derives solidityNode and eventServer
   // from it, so one instance can never straddle two providers. The backend's
@@ -487,6 +508,12 @@ export const TronChain = () => {
   // (~57 s) behind, so right after a send it still shows the old balance
   // while the transfer already reports success. Cached for 10 s for the
   // estimate's and staking's repeated lookups; balance reads pass `fresh`.
+  // The node answers {} for an address that is not on the chain, and leaves
+  // the balance out when it is 0. Anything else is no answer.
+  const isAccount = json =>
+    !!json &&
+    typeof json === 'object' &&
+    (!!json.address || 'balance' in json || !Object.keys(json).length);
   const getAccount = async ({tronWeb, address, fresh = false}) => {
     if (
       fresh ||
@@ -494,8 +521,12 @@ export const TronChain = () => {
       !lastCallTimeStamp ||
       dayjs().diff(dayjs(lastCallTimeStamp), 'seconds') > 10
     ) {
+      const answer = await tronWeb.trx.getUnconfirmedAccount(address);
+      if (!isAccount(answer)) {
+        throw new Error('The account could not be read');
+      }
       lastCallTimeStamp = dayjs();
-      accountInfo = await tronWeb.trx.getUnconfirmedAccount(address);
+      accountInfo = answer;
     }
     return accountInfo;
   };
@@ -1026,13 +1057,7 @@ export const TronChain = () => {
       retryFunc(async tronWeb => {
         try {
           const json = await getAccount({tronWeb, address, fresh: true});
-          // The node answers {} for an address that is not on the chain, and
-          // leaves the balance out when it is 0.
-          const isAnswer =
-            json &&
-            typeof json === 'object' &&
-            (json.address || 'balance' in json || !Object.keys(json).length);
-          return requireAmount(isAnswer ? json.balance ?? 0 : null);
+          return requireAmount(json.balance ?? 0);
         } catch (e) {
           console.error('error in get balance from tron', e);
           throw e;
@@ -1041,7 +1066,8 @@ export const TronChain = () => {
     getStakingBalance: async ({address}) =>
       retryFunc(async tronWeb => {
         try {
-          const json = await getAccount({tronWeb, address});
+          // Fresh, like the balance it is added to.
+          const json = await getAccount({tronWeb, address, fresh: true});
           const stakeAmounts = Array.isArray(json?.frozenV2)
             ? json?.frozenV2
             : [];
@@ -1064,7 +1090,12 @@ export const TronChain = () => {
             },
           );
           return {
-            stakingBalance: totals?.totalStakeBalance?.toString() || '0',
+            stakingBalance: totals.totalStakeBalance
+              .plus(getStakedForOthers(json))
+              .toFixed(),
+            unstakingBalance: getUnstaking(json)
+              .reduce((total, {amount}) => total.plus(amount), ZERO)
+              .toFixed(),
             energyBalance: totals?.totalEnergyBalance?.toString() || '0',
             bandwidthBalance: totals?.totalBandwidthBalance?.toString() || '0',
           };
@@ -1744,21 +1775,21 @@ export const TronChain = () => {
           }
           const {count: availableUnfreezeCount} =
             await tronWeb.trx.getAvailableUnfreezeCount(address);
-          const unfrozenV2 = Array.isArray(json?.unfrozenV2)
-            ? json?.unfrozenV2
-            : [];
-          const totalWithdrawAmount = unfrozenV2.reduce(
-            (totalBalance, {unfreeze_amount, unfreeze_expire_time}) => {
-              if (dayjs(unfreeze_expire_time).isBefore(dayjs())) {
-                const amountBN = unfreeze_amount
-                  ? new BigNumber(unfreeze_amount)
-                  : new BigNumber(0);
-                return totalBalance.plus(amountBN);
-              }
-              return totalBalance;
-            },
-            new BigNumber(0),
-          );
+          let totalWithdrawAmount = ZERO;
+          // One row per day: the lists tell their rows apart by the label.
+          const unstakingByDay = new Map();
+          getUnstaking(json).forEach(({amount, until}) => {
+            if (dayjs(until).isBefore(dayjs())) {
+              totalWithdrawAmount = totalWithdrawAmount.plus(amount);
+            } else {
+              const day = dayjs(until).format('D MMM YYYY');
+              unstakingByDay.set(
+                day,
+                amount.plus(unstakingByDay.get(day) ?? ZERO),
+              );
+            }
+          });
+          const stakedForOthers = getStakedForOthers(json);
           const stakingInfo = [
             {
               label: 'Stake',
@@ -1771,7 +1802,19 @@ export const TronChain = () => {
                 .integerValue(BigNumber.ROUND_FLOOR)} TRX`,
             },
           ];
-          if (totalWithdrawAmount.gt(new BigNumber(0))) {
+          if (stakedForOthers.gt(ZERO)) {
+            stakingInfo.push({
+              label: 'Staked for others',
+              value: `${tronWeb.fromSun(stakedForOthers.toFixed())} TRX`,
+            });
+          }
+          unstakingByDay.forEach((amount, day) => {
+            stakingInfo.push({
+              label: `Unstaking until ${day}`,
+              value: `${tronWeb.fromSun(amount.toFixed())} TRX`,
+            });
+          });
+          if (totalWithdrawAmount.gt(ZERO)) {
             const withdrawTrx = tronWeb.fromSun(
               totalWithdrawAmount?.toString(),
             );

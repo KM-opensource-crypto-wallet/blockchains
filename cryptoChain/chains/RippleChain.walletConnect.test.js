@@ -15,6 +15,9 @@ const mockClient = {
   isConnected: jest.fn(() => true),
   autofill: jest.fn(async tx => ({...tx, Sequence: 1, Fee: '12'})),
   submitAndWait: jest.fn(async () => ({result: {hash: 'H'}})),
+  submit: jest.fn(),
+  getLedgerIndex: jest.fn(async () => 500),
+  request: jest.fn(),
   on: jest.fn(),
 };
 jest.mock('xrpl', () => ({
@@ -63,14 +66,16 @@ describe('RippleChain WalletConnect signing', () => {
     },
   );
 
-  it.each(['signRawTransaction', 'sendRawTransaction'])(
+  it.each([
+    ['signRawTransaction', {}],
+    ['sendRawTransaction', {}],
+    // The standard form belongs to xrpl_signTransaction only.
+    ['sendRawTransaction', {tx_json: {TransactionType: 'Payment'}}],
+  ])(
     '%s refuses a request without a transaction in it',
-    async method => {
+    async (method, signTypeData) => {
       await expect(
-        RippleChain()[method]({
-          payload: {signTypeData: {tx_json: {TransactionType: 'Payment'}}},
-          privateKey,
-        }),
+        RippleChain()[method]({payload: {signTypeData}, privateKey}),
       ).rejects.toThrow(/could not be read/);
       expect(mockClient.autofill).not.toHaveBeenCalled();
       expect(mockClient.submitAndWait).not.toHaveBeenCalled();
@@ -312,5 +317,311 @@ describe('signMessage', () => {
     ['the start of a payment channel claim', 'CLM\0abc'],
   ])('refuses %s', (_, value) => {
     expect(() => sign(value)).toThrow();
+  });
+});
+
+/*
+ * {tx_json, autofill, submit}: the request says whether the wallet sends it.
+ * Sites compare the answer with what they asked for. A difference reads as
+ * "failed" there, after the money went out.
+ */
+describe('the standard form', () => {
+  const ACCOUNT = deriveAddress(PUBLIC_KEY);
+  const HASH = 'AB'.repeat(32);
+  const PAYMENT = {
+    TransactionType: 'Payment',
+    Account: ACCOUNT,
+    Destination: OTHER,
+    Amount: '1',
+  };
+  const COMPLETE = {
+    ...PAYMENT,
+    Fee: '10',
+    Sequence: 7,
+    LastLedgerSequence: 520,
+  };
+  const FOUND = {
+    result: {validated: true, meta: {TransactionResult: 'tesSUCCESS'}},
+  };
+  const NOT_FOUND = Object.assign(new Error('not found'), {
+    data: {error: 'txnNotFound'},
+  });
+  const onPending = jest.fn();
+  const ask = async signTypeData => {
+    const answer = RippleChain()
+      .signRawTransaction({payload: {signTypeData}, privateKey, onPending})
+      .catch(e => e);
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+    return answer;
+  };
+  const expectNothingSent = () => {
+    expect(mockClient.submit).not.toHaveBeenCalled();
+    expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.useFakeTimers();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    // As the library does it: only what is missing.
+    mockClient.autofill.mockImplementation(async tx => ({
+      Sequence: 1,
+      Fee: '12',
+      LastLedgerSequence: 520,
+      ...tx,
+    }));
+    mockClient.submit.mockResolvedValue({
+      result: {engine_result: 'tesSUCCESS'},
+    });
+    mockClient.getLedgerIndex.mockResolvedValue(500);
+    mockClient.request.mockResolvedValue(FOUND);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    console.error.mockRestore();
+    mockClient.autofill.mockImplementation(async tx => ({
+      ...tx,
+      Sequence: 1,
+      Fee: '12',
+    }));
+  });
+
+  it.each([
+    ['missing', {}],
+    ['on', {submit: true}],
+  ])('signs and sends with submit %s', async (_, extra) => {
+    const answer = await ask({tx_json: PAYMENT, ...extra});
+    expect(answer).toEqual({
+      tx_json: {
+        ...PAYMENT,
+        Sequence: 1,
+        Fee: '12',
+        LastLedgerSequence: 520,
+        SigningPubKey: PUBLIC_KEY,
+        TxnSignature: expect.any(String),
+        hash: HASH,
+      },
+    });
+    const {hash, ...signed} = answer.tx_json;
+    expect(
+      verify(encodeForSigning(signed), signed.TxnSignature, PUBLIC_KEY),
+    ).toBe(true);
+    expect(mockClient.submit).toHaveBeenCalledTimes(1);
+    expect(mockClient.submit).toHaveBeenCalledWith(signed);
+    expect(onPending).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['at the top', {submit: false}],
+    ['in the options', {options: {submit: false}}],
+  ])('only signs with submit off %s', async (_, extra) => {
+    const answer = await ask({tx_json: PAYMENT, ...extra});
+    expect(answer.tx_json).toMatchObject({...PAYMENT, hash: HASH});
+    expect(answer.tx_json.TxnSignature).toEqual(expect.any(String));
+    expectNothingSent();
+  });
+
+  it.each([[{}], [{submit: false}], [{autofill: false}]])(
+    'keeps every field the site set: %j',
+    async extra => {
+      expect((await ask({tx_json: COMPLETE, ...extra})).tx_json).toMatchObject(
+        COMPLETE,
+      );
+    },
+  );
+
+  it('fills in nothing when the site says so', async () => {
+    await ask({tx_json: COMPLETE, autofill: false});
+    expect(mockClient.autofill).not.toHaveBeenCalled();
+    mockClient.submit.mockClear();
+    const {Fee, ...withoutFee} = COMPLETE;
+    expect((await ask({tx_json: withoutFee, autofill: false})).message).toMatch(
+      /no network fee.*not signed/,
+    );
+    expectNothingSent();
+  });
+
+  it.each([[{}], [{submit: false}], [{autofill: false}]])(
+    'signs nothing when the last ledger of the site has passed: %j',
+    async extra => {
+      for (const ledger of [520, 9000]) {
+        mockClient.getLedgerIndex.mockResolvedValue(ledger);
+        const answer = await ask({tx_json: COMPLETE, ...extra});
+        expect(answer).toBeInstanceOf(Error);
+        expect(answer.message).toMatch(/time .* is over.*not signed/i);
+        expect(answer.maybeSent).toBeUndefined();
+      }
+      expectNothingSent();
+    },
+  );
+
+  it('signs nothing when nobody can say whether it has passed', async () => {
+    mockClient.getLedgerIndex.mockRejectedValue(new Error('timeout'));
+    expect(await ask({tx_json: COMPLETE})).toBeInstanceOf(Error);
+    expectNothingSent();
+  });
+
+  // A ledger hours away must not keep the user waiting for hours.
+  it('gives the site the hash when the network takes long', async () => {
+    mockClient.request.mockRejectedValue(NOT_FOUND);
+    const tx = {...COMPLETE, LastLedgerSequence: 4000000000};
+    expect((await ask({tx_json: tx})).tx_json.hash).toBe(HASH);
+    expect(onPending).toHaveBeenCalledTimes(1);
+    const asked = mockClient.request.mock.calls.length;
+    expect(asked).toBeLessThan(50);
+    await jest.advanceTimersByTimeAsync(10 * 60 * 1000);
+    expect(mockClient.request).toHaveBeenCalledTimes(asked);
+  });
+
+  it('asks again after a question without an answer', async () => {
+    mockClient.request
+      .mockRejectedValueOnce(new Error('socket closed'))
+      .mockRejectedValueOnce(NOT_FOUND)
+      .mockResolvedValue(FOUND);
+    expect((await ask({tx_json: PAYMENT})).tx_json.hash).toBe(HASH);
+    expect(onPending).not.toHaveBeenCalled();
+    expect(mockClient.submit).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that it was not sent once its last ledger closed without it', async () => {
+    mockClient.request.mockRejectedValue(NOT_FOUND);
+    mockClient.getLedgerIndex.mockResolvedValueOnce(500).mockResolvedValue(521);
+    const answer = await ask({tx_json: COMPLETE});
+    expect(answer.message).toMatch(/Nothing was sent/);
+    expect(answer.maybeSent).toBeUndefined();
+  });
+
+  it('may have been sent when the answer was lost', async () => {
+    mockClient.submit.mockRejectedValue(new Error('socket closed'));
+    expect(await ask({tx_json: PAYMENT})).toMatchObject({
+      maybeSent: true,
+      txHash: HASH,
+    });
+  });
+
+  it('was not sent when the network refused it', async () => {
+    mockClient.submit.mockResolvedValue({
+      result: {
+        engine_result: 'temBAD_FEE',
+        engine_result_message: 'Invalid fee.',
+      },
+    });
+    const answer = await ask({tx_json: PAYMENT});
+    expect(answer.message).toMatch(/refused.*temBAD_FEE.*Nothing was sent/);
+    expect(answer.maybeSent).toBeUndefined();
+  });
+
+  // It cannot land any more, unless it already has: a few ledgers show that.
+  // "Pending" would look like a payment that is on its way.
+  it('was not sent when it can no longer land', async () => {
+    mockClient.submit.mockResolvedValue({
+      result: {
+        engine_result: 'tefPAST_SEQ',
+        engine_result_message: 'This sequence number has already passed.',
+        validated_ledger_index: 500,
+      },
+    });
+    let ledger = 500;
+    mockClient.getLedgerIndex.mockImplementation(async () => ledger++);
+    mockClient.request.mockRejectedValue(NOT_FOUND);
+    const tx = {...COMPLETE, LastLedgerSequence: 900000};
+    const answer = await ask({tx_json: tx});
+    expect(answer.message).toMatch(/tefPAST_SEQ.*Nothing was sent/);
+    expect(answer.maybeSent).toBeUndefined();
+    expect(onPending).not.toHaveBeenCalled();
+    // Looked for before it said so.
+    expect(mockClient.request.mock.calls.length).toBeGreaterThan(3);
+  });
+
+  it('was sent when it had already landed', async () => {
+    mockClient.submit.mockResolvedValue({
+      result: {engine_result: 'tefPAST_SEQ', validated_ledger_index: 500},
+    });
+    mockClient.request
+      .mockRejectedValueOnce(NOT_FOUND)
+      .mockResolvedValue(FOUND);
+    expect((await ask({tx_json: COMPLETE})).tx_json.hash).toBe(HASH);
+  });
+
+  it('is an error when the ledger took it and it failed there', async () => {
+    mockClient.request.mockResolvedValue({
+      result: {validated: true, meta: {TransactionResult: 'tecPATH_DRY'}},
+    });
+    const answer = await ask({tx_json: PAYMENT});
+    expect(answer.message).toMatch(/failed \(tecPATH_DRY\)/);
+    expect(answer.maybeSent).toBeUndefined();
+  });
+
+  it.each([
+    ['a shared account', {tx_signer: OTHER}, {}],
+    ['a key that is not ours', {}, {SigningPubKey: `02${'11'.repeat(32)}`}],
+    ['two transactions', {transaction: PAYMENT}, {}],
+    ['a switch that is a text', {submit: 'false'}, {}],
+    ['a field it cannot sign', {}, {CredentialIDs: ['AB'.repeat(32)]}],
+    ['an amount of 5e9', {}, {Amount: '5e9'}],
+    ['another account', {}, {Account: OTHER}],
+    ['another network', {}, {NetworkID: 21337}],
+    ['a new key', {}, {TransactionType: 'SetRegularKey', RegularKey: OTHER}],
+  ])('refuses %s before it asks the network', async (_, extra, fields) => {
+    const answer = await ask({tx_json: {...PAYMENT, ...fields}, ...extra});
+    expect(answer).toBeInstanceOf(Error);
+    expect(answer.message).toMatch(/not signed/);
+    expect(mockClient.connect).not.toHaveBeenCalled();
+    expectNothingSent();
+  });
+});
+
+// The request screen says that such a field is left out. The library that sends
+// can know a field that the one that signs does not, and the signature would
+// not fit.
+it.each(['signRawTransaction', 'sendRawTransaction'])(
+  '%s leaves out what it does not sign in the older form',
+  async method => {
+    jest.clearAllMocks();
+    mockClient.autofill.mockImplementationOnce(async tx => ({
+      ...tx,
+      Sequence: 1,
+      Fee: '12',
+    }));
+    await RippleChain()[method]({
+      payload: payload({
+        TransactionType: 'Payment',
+        Destination: OTHER,
+        Amount: '1',
+        CredentialIDs: ['AB'.repeat(32)],
+      }),
+      privateKey,
+    });
+    const [tx] = mockClient.autofill.mock.calls[0];
+    expect(tx).toMatchObject({Destination: OTHER, Amount: '1'});
+    expect(tx).not.toHaveProperty('CredentialIDs');
+  },
+);
+
+// With a ticket the network wants 0 there. Both versions of the library fill
+// in the number of the account, and the network refuses that.
+it.each([
+  ['the standard form', tx => ({tx_json: tx, submit: false})],
+  ['the older form', tx => ({transaction: tx})],
+])('gives a transaction with a ticket the sequence 0: %s', async (_, form) => {
+  mockClient.autofill.mockImplementationOnce(async tx => ({
+    ...tx,
+    Sequence: tx.Sequence ?? 7,
+    Fee: '12',
+  }));
+  const answer = await RippleChain().signRawTransaction({
+    payload: {
+      signTypeData: form({
+        TransactionType: 'Payment',
+        Destination: OTHER,
+        Amount: '1',
+        TicketSequence: 42,
+      }),
+    },
+    privateKey,
+  });
+  expect(answer.tx_json ?? answer).toMatchObject({
+    Sequence: 0,
+    TicketSequence: 42,
   });
 });

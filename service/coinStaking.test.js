@@ -99,6 +99,7 @@ describe('loadStakingBalance', () => {
     symbol: 'TRX',
     decimal: 6,
     stakingBalance: '100.0',
+    unstakingBalance: '50.0',
     energyBalance: '60.5',
     bandwidthBalance: '39.5',
   };
@@ -108,6 +109,7 @@ describe('loadStakingBalance', () => {
   it('gives what the network says', async () => {
     const answer = {
       stakingBalance: '5',
+      unstakingBalance: '4',
       energyBalance: '3',
       bandwidthBalance: '2',
     };
@@ -120,31 +122,43 @@ describe('loadStakingBalance', () => {
   });
 
   it.each([
-    ['keeps the last known amounts', trx, '100000000', '60500000', '39500000'],
+    [
+      'keeps the last known amounts',
+      trx,
+      '100000000',
+      '50000000',
+      '60500000',
+      '39500000',
+    ],
     [
       'is 0 for a coin that was never read',
       {type: 'coin', decimal: 6},
       '0',
       '0',
       '0',
+      '0',
     ],
-  ])('%s without an answer', async (_, coinNow, staked, energy, bandwidth) => {
-    expect(
-      await loadStakingBalance({
-        nativeCoin: {
-          getStakingBalance: async () => {
-            throw new Error('504');
+  ])(
+    '%s without an answer',
+    async (_, coinNow, staked, unstaking, energy, bandwidth) => {
+      expect(
+        await loadStakingBalance({
+          nativeCoin: {
+            getStakingBalance: async () => {
+              throw new Error('504');
+            },
           },
-        },
-        coin: coinNow,
-      }),
-    ).toEqual({
-      stakingBalance: staked,
-      energyBalance: energy,
-      bandwidthBalance: bandwidth,
-      isUnread: true,
-    });
-  });
+          coin: coinNow,
+        }),
+      ).toEqual({
+        stakingBalance: staked,
+        unstakingBalance: unstaking,
+        energyBalance: energy,
+        bandwidthBalance: bandwidth,
+        isUnread: true,
+      });
+    },
+  );
 });
 
 // A token of the same network holds nothing of it.

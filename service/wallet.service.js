@@ -144,6 +144,7 @@ export const getCoinSnapshot = async (
     // skipData: a new phrase, with nothing on the network yet.
     const {
       stakingBalance,
+      unstakingBalance,
       energyBalance,
       bandwidthBalance,
       isUnread: isStakingUnread,
@@ -264,6 +265,7 @@ export const getCoinSnapshot = async (
     }
 
     const totalBalanceString = new BigNumber(stakingBalance)
+      .plus(new BigNumber(unstakingBalance))
       .plus(new BigNumber(balance))
       .toString();
     const newCoin = {
@@ -284,6 +286,7 @@ export const getCoinSnapshot = async (
         currentPrice,
       ),
       stakingBalance: parseStakingBalance,
+      unstakingBalance: parseBalance(unstakingBalance, coinDef?.decimal),
       totalBalanceCourse: calculatePrice(
         totalBalanceString,
         coinDef?.decimal,

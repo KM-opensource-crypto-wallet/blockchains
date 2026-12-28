@@ -1015,6 +1015,7 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
     coins: [
       bitcoinCoin('own0', [entry('own1', '5')]),
       {_id: 'dot', chain_name: 'polkadot', type: 'coin', address: 'dot0'},
+      {_id: 'xrp', chain_name: 'ripple', type: 'coin', address: 'rMe'},
     ],
     walletData: {session1: []},
   };
@@ -1049,6 +1050,7 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
         }),
       ),
     );
+    return store;
   };
 
   beforeEach(() => {
@@ -1107,6 +1109,65 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
     };
     await expect(titleOf(true)).resolves.toBe('Sending transaction');
     await expect(titleOf(false)).resolves.toBe('Signing request');
+  });
+
+  describe('XRP in the standard form', () => {
+    const chainId = 'xrpl:0';
+    const TX = {TransactionType: 'Payment', Account: 'rMe', Amount: '1'};
+    const signRawTransaction = jest.fn();
+    const approveXrpl = async extra => {
+      showToast.mockClear();
+      signRawTransaction.mockResolvedValue({tx_json: {...TX, hash: 'AB'}});
+      getCoin.mockResolvedValue({chain: {signRawTransaction}});
+      const store = await approve(
+        'xrpl_signTransaction',
+        {tx_json: TX, ...extra},
+        {chainId},
+        {chainId, chain_name: 'ripple', walletAddress: 'rMe'},
+      );
+      const {calls} = showToast.mock;
+      return {
+        store,
+        first: calls[0][0].title,
+        last: calls[calls.length - 1][0],
+      };
+    };
+    const refreshes = store =>
+      store.getActions().filter(({type}) => type.includes('refresh')).length;
+
+    it('says "Sending" when the wallet sends it, and refreshes the coin', async () => {
+      const {first, last, store} = await approveXrpl({});
+      expect(first).toBe('Sending transaction');
+      expect(last.title).toBe('Transaction submitted');
+      expect(refreshes(store)).toBeGreaterThan(0);
+      expect(
+        connector.respondSessionRequest.mock.calls[0][0].response.result,
+      ).toEqual({
+        tx_json: {...TX, hash: 'AB'},
+      });
+    });
+
+    it.each([
+      [{submit: false}],
+      [{options: {submit: false}}],
+      [{submit: 'false'}],
+    ])('says "Signing" for %j, and refreshes nothing', async extra => {
+      const {first, last, store} = await approveXrpl(extra);
+      expect(first).toBe('Signing request');
+      expect(last.title).toBe('Signed');
+      expect(refreshes(store)).toBe(0);
+    });
+
+    it('says "pending", not "sent", while the network has no answer', async () => {
+      signRawTransaction.mockImplementationOnce(async ({onPending}) => {
+        onPending();
+        return {tx_json: TX};
+      });
+      expect((await approveXrpl({})).last).toMatchObject({
+        type: 'warningToast',
+        title: 'Transaction pending',
+      });
+    });
   });
 
   it('says "Signing" for a Polkadot payload, which the site sends itself', async () => {

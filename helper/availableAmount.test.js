@@ -68,6 +68,31 @@ describe('getStakedNote', () => {
     expect(getStakedNote(coin)).toMatch(expected);
   });
 
+  const trx = {
+    symbol: 'TRX',
+    chain_name: 'tron',
+    stakingBalance: '100.0',
+    energyBalance: '60.0',
+    bandwidthBalance: '40.0',
+  };
+  const STAKED =
+    '100 TRX is staked. It counts in your total and can be sent after you unstake it.';
+  const UNSTAKING =
+    '50.5 TRX is being unstaked. It counts in your total. The staking page shows when you can withdraw it.';
+  it.each([
+    ['staked', {}, STAKED],
+    ['unstaking', {stakingBalance: '0.0', unstakingBalance: '50.5'}, UNSTAKING],
+    ['both', {unstakingBalance: '50.5'}, `${STAKED} ${UNSTAKING}`],
+    [
+      'staked for others',
+      {energyBalance: '35.0'},
+      `${STAKED} 25 TRX of it is staked for other accounts: take it back before you unstake it.`,
+    ],
+    ['from an older version', {energyBalance: undefined}, STAKED],
+  ])('says what happens to TRX: %s', (_, fields, expected) => {
+    expect(getStakedNote({...trx, ...fields})).toBe(expected);
+  });
+
   it.each([[undefined], ['0'], ['0.0'], [null]])(
     'says nothing for %p',
     stakingBalance => {

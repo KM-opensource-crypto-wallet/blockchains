@@ -61,6 +61,21 @@ describe('reviewWalletConnectRequest', () => {
     expect(review.blocked).toBe(true);
   });
 
+  // The standard form belongs to xrpl_signTransaction: the other method would
+  // send what `submit: false` says is only signed.
+  it('tells the XRPL review which method it is', () => {
+    const blocked = method =>
+      reviewWalletConnectRequest({
+        method,
+        signTypeData: {
+          tx_json: {TransactionType: 'OfferCancel', OfferSequence: 1},
+          submit: false,
+        },
+      }).blocked;
+    expect(blocked('xrpl_signTransaction')).toBe(false);
+    expect(blocked('xrpl_submitTransaction')).toBe(true);
+  });
+
   it('routes TON, Tezos, Aptos and Polkadot requests to their reviews', () => {
     const ton = reviewWalletConnectRequest({
       method: 'ton_sendMessage',

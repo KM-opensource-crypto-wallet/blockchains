@@ -148,6 +148,7 @@ import {
   getWalletSendCallsDigest,
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {getBitcoinAccount} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
+import {readXrplRequest} from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 import {
   applyWalletConnectFeeOverrides,
   validateWalletConnectFeeOverrides,
@@ -313,6 +314,7 @@ const BALANCE_FIELDS = [
   'totalBalance',
   'totalBalanceCourse',
   'stakingBalance',
+  'unstakingBalance',
   'stakingCourse',
   'energyBalance',
   'bandwidthBalance',
@@ -364,6 +366,7 @@ const NOTHING_LOADED = {
   totalBalance: '0',
   totalBalanceCourse: '0',
   stakingBalance: '0',
+  unstakingBalance: '0',
   stakingCourse: '0',
   energyBalance: '0',
   bandwidthBalance: '0',
@@ -1018,6 +1021,7 @@ export const addToken = createAsyncThunk(
     // It takes long time
     const {
       stakingBalance,
+      unstakingBalance,
       energyBalance,
       bandwidthBalance,
       isUnread: isStakingUnread,
@@ -1053,6 +1057,7 @@ export const addToken = createAsyncThunk(
     }
 
     const totalBalanceString = new BigNumber(stakingBalance)
+      .plus(new BigNumber(unstakingBalance))
       .plus(new BigNumber(balance))
       .toString();
     let coinObj = {
@@ -1078,6 +1083,7 @@ export const addToken = createAsyncThunk(
         currentPrice,
       ),
       stakingBalance: parseBalance(stakingBalance, tokenData?.decimal),
+      unstakingBalance: parseBalance(unstakingBalance, tokenData?.decimal),
       totalBalanceCourse: calculatePrice(
         totalBalanceString,
         tokenData?.decimal,
@@ -2158,8 +2164,13 @@ export const walletConnect = createAsyncThunk(
         wcMethod === 'signPsbt' &&
         !!(Array.isArray(signTypeData) ? signTypeData[0] : signTypeData)
           ?.broadcast;
+      // XRP: in the standard form the request says whether the wallet sends it.
+      const isSentXrpl =
+        method === 'xrpl_signTransaction' &&
+        readXrplRequest(signTypeData, method).isSent;
       const isSigningOnly =
         !isBroadcastPsbt &&
+        !isSentXrpl &&
         // Named "send" in the methods list, but the site sends it.
         (method === 'polkadot_signTransaction' ||
           [
@@ -2180,7 +2191,7 @@ export const walletConnect = createAsyncThunk(
       });
 
       let tx;
-      let batchConfirmation;
+      let confirmation;
       if (isBatch) {
         const calls = canonicalTx.calls.map(call => ({
           ...call,
@@ -2207,14 +2218,14 @@ export const walletConnect = createAsyncThunk(
         // Broadcast success isn't transaction success — the batch is one
         // atomic on-chain call, so wait for it to mine before telling the
         // dApp it succeeded, otherwise a revert gets reported as a win.
-        batchConfirmation = await waitForSent(() =>
+        confirmation = await waitForSent(() =>
           nativeCoin.waitForConfirmation({
             transaction: res,
             interval: 5000,
             retries: 15,
           }),
         );
-        if (batchConfirmation?.status === 'failed') {
+        if (confirmation?.status === 'failed') {
           throw new Error('Your batch transaction failed on the network.');
         }
       } else {
@@ -2296,6 +2307,13 @@ export const walletConnect = createAsyncThunk(
           privateKey: privateKey,
           ...(bitcoinAccount ? {bitcoinAccount} : {}),
           ...(shownFeeSats != null ? {shownFeeSats} : {}),
+          ...(isSentXrpl
+            ? {
+                onPending: () => {
+                  confirmation = 'pending';
+                },
+              }
+            : {}),
         });
       }
 
@@ -2342,7 +2360,7 @@ export const walletConnect = createAsyncThunk(
         } else {
           let successTitle = 'Transaction submitted';
           let successMessage = 'Your transaction was sent successfully';
-          if (batchConfirmation === 'pending') {
+          if (confirmation === 'pending') {
             successTitle = 'Transaction pending';
             successMessage =
               'Transaction is taking longer than expected. Please check again later.';
@@ -2351,14 +2369,13 @@ export const walletConnect = createAsyncThunk(
             successMessage = 'The signature was returned to the dApp';
           }
           showToast({
-            type:
-              batchConfirmation === 'pending' ? 'warningToast' : 'successToast',
+            type: confirmation === 'pending' ? 'warningToast' : 'successToast',
             title: successTitle,
             message: successMessage,
             toastId,
           });
         }
-        if (isBatch || wcMethod === 'sendRawTransaction') {
+        if (isBatch || isSentXrpl || wcMethod === 'sendRawTransaction') {
           // Only an EVM hash string is a usable transaction id for the coin's
           // own history lookup; other chains return protocol-specific objects.
           const txHash =

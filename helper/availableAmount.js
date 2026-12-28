@@ -56,16 +56,38 @@ const STAKED_TEXTS = {
     'of staking rewards count in your total, but this wallet cannot withdraw or send them.',
 };
 
+// Tron: energy and bandwidth are what the wallet itself can unstake.
+const stakedForOthers = coin =>
+  coin?.chain_name === 'tron'
+    ? new BigNumber(coin.stakingBalance)
+        .minus(coin.energyBalance)
+        .minus(coin.bandwidthBalance)
+    : new BigNumber(0);
+
 /**
  * Why the total is more than what the coin page and the send form show, ''
- * when nothing is staked.
+ * when nothing is staked and nothing is being unstaked.
  */
 export const getStakedNote = coin => {
-  const staked = new BigNumber(coin?.stakingBalance);
-  return staked.gt(0)
-    ? `${staked.toFixed()} ${coin.symbol} ${
-        STAKED_TEXTS[coin.chain_name] ??
-        'is staked. It counts in your total and can be sent after you unstake it.'
-      }`
-    : '';
+  const note = (amount, text) => {
+    const value = new BigNumber(amount);
+    return value.gt(0) ? `${value.toFixed()} ${coin.symbol} ${text}` : '';
+  };
+  return [
+    note(
+      coin?.stakingBalance,
+      STAKED_TEXTS[coin?.chain_name] ??
+        'is staked. It counts in your total and can be sent after you unstake it.',
+    ),
+    note(
+      stakedForOthers(coin),
+      'of it is staked for other accounts: take it back before you unstake it.',
+    ),
+    note(
+      coin?.unstakingBalance,
+      'is being unstaked. It counts in your total. The staking page shows when you can withdraw it.',
+    ),
+  ]
+    .filter(Boolean)
+    .join(' ');
 };

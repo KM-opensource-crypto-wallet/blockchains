@@ -87,8 +87,8 @@ const REVIEWERS = {
     reviewStellarTransaction(signTypeData, walletAddress),
   xrpl_signTransaction: ({signTypeData, walletAddress}) =>
     reviewXrplRequest(signTypeData, walletAddress),
-  xrpl_submitTransaction: ({signTypeData, walletAddress}) =>
-    reviewXrplRequest(signTypeData, walletAddress),
+  xrpl_submitTransaction: ({method, signTypeData, walletAddress}) =>
+    reviewXrplRequest(signTypeData, walletAddress, method),
   hedera_signAndExecuteTransaction: ({method, signTypeData, decoded}) =>
     reviewHederaRequest(method, signTypeData, decoded),
   hedera_signAndExecuteQuery: ({method, signTypeData}) =>
