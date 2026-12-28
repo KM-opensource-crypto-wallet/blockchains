@@ -11,14 +11,12 @@ import {
   BATCH_TRANSACTION_CONTRACT_ADDRESS,
 } from 'dok-wallet-blockchain-networks/config/config';
 
-import bs58 from 'bs58';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {rpcSessionAdapter} from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
 import {
   decodeBatchExecuteCalls,
   decodeEvmCalldata,
 } from 'dok-wallet-blockchain-networks/helper/evmCalldata';
-import {hasConflictingPaymentFields} from 'dok-wallet-blockchain-networks/helper/paymentLinkFields';
 import axios from 'axios';
 dayjs.extend(duration);
 
@@ -70,71 +68,6 @@ export function debounce(callback, timer) {
       callback.apply(context, args);
     }, timer);
   };
-}
-
-// `hasConflict`: the code names a field twice with different values, so there
-// is nothing to pay in the answer.
-export function parseCryptoQrCodeString(qrCodeString) {
-  if (hasConflictingPaymentFields(qrCodeString)) {
-    return {hasConflict: true};
-  }
-  const parts = qrCodeString.split(':');
-  if (parts.length !== 2) {
-    return {address: qrCodeString};
-  }
-
-  const scheme = parts[0]?.toUpperCase();
-  const addressPart = parts[1].split('?');
-
-  if (addressPart.length < 1) {
-    throw new Error('Invalid QR code string format');
-  }
-
-  const address = addressPart[0];
-  const parameters = {};
-
-  if (addressPart.length > 1) {
-    const queryParams = addressPart[1].split('&');
-    queryParams.forEach(queryParam => {
-      const [key, value] = queryParam.split('=');
-      parameters[key] = decodeQrValue(value);
-    });
-  }
-
-  return {
-    scheme,
-    address,
-    parameters,
-    // The memo / destination tag the code asks for, so a scan does not drop
-    // it (a payment to an exchange without its tag is not credited).
-    memo: readQrMemo(parameters),
-  };
-}
-
-const QR_MEMO_PARAMETERS = ['memo', 'dt', 'tag'];
-
-function decodeQrValue(value) {
-  if (typeof value !== 'string') {
-    return value;
-  }
-  try {
-    return decodeURIComponent(value);
-  } catch (e) {
-    return value;
-  }
-}
-
-function readQrMemo(parameters) {
-  for (const [key, value] of Object.entries(parameters)) {
-    if (
-      QR_MEMO_PARAMETERS.includes(key?.toLowerCase?.()) &&
-      typeof value === 'string' &&
-      value.trim()
-    ) {
-      return value.trim();
-    }
-  }
-  return undefined;
 }
 
 export function validateSupportedChain(chain_name) {
@@ -427,6 +360,10 @@ const PRIVATE_KEY_NOT_SUPPORTED_CHAINS = chainsWith(
 );
 
 export const isBitcoinChain = chain_name => BITCOIN_CHAINS.includes(chain_name);
+// Networks where a payment spends whole coins and pays by its size.
+export const isBitcoinTypeChain = chain_name =>
+  isBitcoinChain(chain_name) ||
+  ['litecoin', 'dogecoin', 'bitcoin_cash'].includes(chain_name);
 
 export const isLitecoinChain = chain_name =>
   LITECOIN_CHAINS.includes(chain_name);
@@ -619,7 +556,7 @@ const BITCOIN_ADDRESS_PREFIXES = {
   bitcoin_legacy: [['1'], ['m', 'n']],
 };
 
-const hasBitcoinAddressPrefix = (chain_name, address) => {
+export const hasBitcoinAddressPrefix = (chain_name, address) => {
   const prefixes = BITCOIN_ADDRESS_PREFIXES[chain_name]?.[IS_SANDBOX ? 1 : 0];
   return !!prefixes?.some(prefix => address?.startsWith(prefix));
 };
@@ -684,8 +621,11 @@ export const multiplyBNWithFixed = (value, value2, fixed) => {
   if (!isNaN(Number(value)) && !isNaN(Number(value2))) {
     const product = new BigNumber(value).multipliedBy(new BigNumber(value2));
     // A value far beyond any balance (a link amount of 1e5000000) is
-    // refused by the form; it gets no fiat value.
-    return product.e > MAX_AMOUNT_EXPONENT ? '0' : product.toFixed(fixed);
+    // refused by the form; it gets no fiat value. Neither does an empty field
+    // or a missing rate, which Number() reads as 0 and BigNumber as NaN.
+    return product.isNaN() || product.e > MAX_AMOUNT_EXPONENT
+      ? '0'
+      : product.toFixed(fixed);
   }
   return '0';
 };
@@ -1130,16 +1070,6 @@ export function isEqualArray(arr1, arr2) {
   return Object.values(frequencyMap).every(count => count === 0);
 }
 
-export function decodeSolMessage(msg) {
-  try {
-    const buffer = bs58.decode(msg);
-    // eslint-disable-next-line no-undef
-    return Buffer.from(buffer).toString();
-  } catch (e) {
-    return msg;
-  }
-}
-
 export function safelyJsonParse(data) {
   try {
     return JSON.parse(data);
@@ -1191,7 +1121,7 @@ export async function fetchRequest(url, options) {
       body?.title ||
       body?.error ||
       (typeof body === 'string' && body.trim().slice(0, 200));
-    const detail = typeof candidate === 'string' ? errorMessage : null;
+    const detail = typeof errorMessage === 'string' ? errorMessage : null;
     if (detail) {
       e.message = `${detail} (status ${e.response.status})`;
     }
@@ -1223,8 +1153,10 @@ export const isNewerVersion = (v1, v2) => {
     : false;
 };
 
+// The contract is part of it: two tokens of one network can share a symbol.
 export const createBalanceKey = coinInfo => {
-  return `${coinInfo?.chain_name?.toLowerCase()}_${coinInfo?.symbol?.toLowerCase()}_${coinInfo?.address?.toLowerCase()}`;
+  const contract = coinInfo?.contractAddress?.toLowerCase() || '';
+  return `${coinInfo?.chain_name?.toLowerCase()}_${coinInfo?.symbol?.toLowerCase()}_${coinInfo?.address?.toLowerCase()}_${contract}`;
 };
 
 export const isValidEVMTransactionHash = hash => {

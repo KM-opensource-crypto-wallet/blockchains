@@ -38,15 +38,24 @@ jest.mock('utils/scheduledPaymentNotifications', () => ({
 import {configureStore} from '@reduxjs/toolkit';
 import {MainNavigation} from 'utils/navigation';
 import {
+  addToken,
+  refreshAllWalletsCoins,
   refreshCoins,
   refreshCurrentCoin,
   sendFunds,
   setCurrentWalletClientId,
+  setSelectedDeriveAddress,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
-import {settingsSlice} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
+import {
+  setLocalCurrency,
+  settingsSlice,
+} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
-import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
+import {
+  getPrice,
+  NO_PRICES,
+} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 
 const coin = (_id, chain_name, owner, extra) => ({
   _id,
@@ -344,5 +353,204 @@ describe('what changes while all coins are refreshed', () => {
   ])('keeps %s, and takes the new balance', async (_, fields) => {
     const [eth] = await refreshWith(change('eth', fields));
     expect(eth).toMatchObject({...fields, totalAmount: '5'});
+  });
+});
+
+it.each([
+  ['shows nothing of the old address', 'ethereum', 0, []],
+  ['keeps the sum of all addresses on Bitcoin', 'bitcoin', 10, ['old row']],
+])('a coin that moved to another address %s', (_, chain, amount, history) => {
+  const wallet = walletOf('main');
+  wallet.coins[0] = coin('eth', chain, 'main', {
+    address: 'A1',
+    totalAmount: '10',
+    transactions: [{link: 'old row'}],
+    isDelegationAvailable: true,
+    deriveAddresses: ['A1', 'A2'].map(address => ({address, privateKey: 'k'})),
+  });
+  const store = makeStore([wallet]);
+  const pick = address =>
+    store.dispatch(setSelectedDeriveAddress({address, chain_name: chain}));
+  pick('A1');
+  expect(coinOf(store, 'main', 'eth').totalAmount).toBe('10');
+  pick('A2');
+  const moved = coinOf(store, 'main', 'eth');
+  expect(moved.address).toBe('A2');
+  expect(Number(moved.totalAmount)).toBe(amount);
+  expect(moved.transactions.map(({link}) => link)).toEqual(history);
+});
+
+describe('without an answer', () => {
+  // Only this coin's network is down, or its wallet cannot even be read.
+  const failFor = (symbol, whole) => {
+    const answering = getCoin.getMockImplementation();
+    getCoin.mockImplementation(async (phrase, item, ...rest) => {
+      const down = async () => {
+        throw new Error('timeout');
+      };
+      if (item.symbol !== symbol) {
+        return answering(phrase, item, ...rest);
+      }
+      return whole
+        ? down()
+        : {...(await answering(phrase, item, ...rest)), getBalance: down};
+    });
+  };
+
+  it.each([
+    ['its balance fails', false],
+    ['it cannot be read at all', true],
+  ])('a coin keeps its amount when %s', async (_, whole) => {
+    const store = makeStore();
+    failFor('ATOM', whole);
+    await store.dispatch(refreshCoins());
+    expect(coinOf(store, 'main', 'atom')).toMatchObject({
+      totalAmount: '1',
+      isBalanceUnread: true,
+    });
+    expect(Number(coinOf(store, 'main', 'eth').totalAmount)).toBe(5);
+    expect(coinOf(store, 'main', 'eth').isBalanceUnread).toBe(false);
+    setBalance('7');
+    await store.dispatch(refreshCoins());
+    expect(Number(coinOf(store, 'main', 'atom').totalAmount)).toBe(7);
+    expect(coinOf(store, 'main', 'atom').isBalanceUnread).toBe(false);
+  });
+
+  it('the open coin keeps its amount', async () => {
+    const store = makeStore();
+    failFor('ETH', true);
+    await store.dispatch(refreshCurrentCoin({fetchTransaction: true}));
+    expect(coinOf(store, 'main', 'eth')).toMatchObject({
+      totalAmount: '1',
+      isBalanceUnread: true,
+      isHistoryUnread: true,
+    });
+  });
+
+  it('an older refresh never puts its amount over a newer one', async () => {
+    const store = makeStore();
+    let fail;
+    getCoin.mockImplementation(async (phrase, item) => ({
+      address: item.address,
+      getBalance: () =>
+        item.symbol === 'ETH'
+          ? new Promise((_, reject) => (fail = () => reject(new Error('429'))))
+          : Promise.resolve('5'),
+    }));
+    const older = store.dispatch(refreshCoins());
+    await settle();
+    setBalance('9');
+    await store.dispatch(refreshCurrentCoin());
+    fail();
+    await older;
+    const {totalAmount, isBalanceUnread} = coinOf(store, 'main', 'eth');
+    expect([Number(totalAmount), isBalanceUnread]).toEqual([9, false]);
+  });
+
+  it('an old copy of the coin (swap form) changes neither amount nor rate', async () => {
+    const store = makeStore();
+    getPrice.mockResolvedValue({ETH: 3000});
+    await store.dispatch(refreshCurrentCoin());
+    const currentCoin = coinOf(store, 'main', 'eth');
+    store.dispatch(setLocalCurrency('JPY'));
+    setBalance('9');
+    await store.dispatch(refreshCurrentCoin());
+    store.dispatch(setLocalCurrency('INR'));
+    getPrice.mockResolvedValue(NO_PRICES);
+    failFor('ETH');
+    await store.dispatch(
+      refreshCurrentCoin({
+        currentCoin,
+        currentWallet: store.getState().wallets.allWallets[0],
+      }),
+    );
+    const {totalAmount, currencyRate, totalCourse} = coinOf(
+      store,
+      'main',
+      'eth',
+    );
+    expect([totalAmount, currencyRate, totalCourse].map(Number)).toEqual([
+      9, 0, 0,
+    ]);
+  });
+
+  it('counts a wallet with an unread balance as not refreshed', async () => {
+    const store = makeStore();
+    failFor('ATOM');
+    const {payload} = await store.dispatch(refreshAllWalletsCoins());
+    expect(payload).toEqual({total: 2, failed: 2});
+  });
+
+  // One history request fails while another refresh of the coin is running.
+  describe('two refreshes at once', () => {
+    const NEW = [{link: 'new row'}];
+    let answers;
+    const start = (store, thunk) => store.dispatch(thunk);
+    beforeEach(() => {
+      answers = [];
+      getCoin.mockImplementation(async (phrase, item) => ({
+        address: item.address,
+        getBalance: () =>
+          item.symbol === 'ETH'
+            ? new Promise(resolve => answers.push(() => resolve('5')))
+            : Promise.resolve('5'),
+        getTransactions: async () => {
+          if (answers.length) {
+            throw new Error('timeout');
+          }
+          return NEW;
+        },
+      }));
+    });
+    const history = store => {
+      const {transactions, isHistoryUnread} = coinOf(store, 'main', 'eth');
+      return [transactions.map(({link}) => link), isHistoryUnread];
+    };
+
+    it('a refresh of all coins keeps the mark of the history', async () => {
+      const store = makeStore();
+      const all = start(store, refreshCoins());
+      await settle();
+      const one = start(store, refreshCurrentCoin({fetchTransaction: true}));
+      await settle();
+      answers[1]();
+      await one;
+      expect(history(store)).toEqual([[], true]);
+      answers[0]();
+      await all;
+      expect(history(store)).toEqual([[], true]);
+    });
+
+    it('a history that failed does not replace one read meanwhile', async () => {
+      const store = makeStore();
+      // Its history is asked while no other refresh waits: it is read.
+      const read = start(store, refreshCurrentCoin({fetchTransaction: true}));
+      await settle();
+      const failed = start(store, refreshCurrentCoin({fetchTransaction: true}));
+      await settle();
+      answers[0]();
+      await read;
+      expect(history(store)).toEqual([['new row'], false]);
+      answers[1]();
+      await failed;
+      expect(history(store)).toEqual([['new row'], false]);
+    });
+  });
+
+  it('a new coin is added all the same', async () => {
+    const store = makeStore();
+    failFor('XRP');
+    const {_id, chain_name, symbol, type, decimal} = coin('xrp', 'ripple');
+    await store.dispatch(
+      addToken({
+        _id,
+        chain_name,
+        symbol,
+        type,
+        decimal,
+        address: 'rMe',
+      }),
+    );
+    expect(coinOf(store, 'main', 'xrp')).toMatchObject({isBalanceUnread: true});
   });
 });

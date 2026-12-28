@@ -16,6 +16,7 @@ import {BitcoinChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/Bi
 import {
   fetchBitcoinAddressUsage,
   fetchBitcoinBalances,
+  fetchBitcoinUTXO,
   isAddressUsageScanAvailable,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
 
@@ -711,5 +712,30 @@ describe('bitcoin_taproot (BIP-86)', () => {
     });
     expect(result.deriveAddresses).toHaveLength(STANDARD_COUNT);
     expect(result.isLegacyScanDone).toBe(true);
+  });
+});
+
+describe('BitcoinChain without a real answer', () => {
+  const deriveAddresses = [{address: FIRST_RECEIVE_ADDRESS}];
+
+  it('has no balance, never 0', async () => {
+    for (const data of ['<html></html>', {error: 'busy'}, {}]) {
+      fetchBitcoinBalances.mockResolvedValue({data});
+      await expect(
+        BitcoinChain().getBalance({
+          address: FIRST_RECEIVE_ADDRESS,
+          chain_name: 'bitcoin',
+          deriveAddresses,
+          isLegacyScanDone: true,
+        }),
+      ).rejects.toThrow('could not be read');
+    }
+  });
+
+  it('has no list of coins, never an empty one', async () => {
+    fetchBitcoinUTXO.mockRejectedValueOnce(new Error('timeout'));
+    await expect(BitcoinChain().getUTXOs({deriveAddresses})).rejects.toThrow(
+      'timeout',
+    );
   });
 });

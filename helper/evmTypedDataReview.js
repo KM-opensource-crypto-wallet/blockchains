@@ -15,11 +15,16 @@
  * so the screen and the signature always come from the same data.
  */
 import BigNumber from 'bignumber.js';
+import {
+  describeTime,
+  NO_EXPIRY,
+  PERMIT2_ENDS_AT_ONCE,
+} from 'dok-wallet-blockchain-networks/helper/describeTime';
 import {decodeEvmCalldata} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 import {classifyEvmTxRisk} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
+import {isUnlimitedAmount} from 'dok-wallet-blockchain-networks/helper/unlimitedAmount';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
-const UNLIMITED = 2n ** 128n;
 const PERMIT2_ALLOWANCE_TYPES = ['PermitSingle', 'PermitBatch'];
 const PERMIT2_TRANSFER_TYPES = [
   'PermitTransferFrom',
@@ -34,7 +39,6 @@ const TRANSFER_AUTHORIZATION_TYPES = [
   'TransferWithAuthorization',
   'ReceiveWithAuthorization',
 ];
-const V1_ROW_LIMIT = 20;
 const V1_VALUE_LIMIT = 200;
 const FIELD_ROW_LIMIT = 40;
 const ZERO_ADDRESS = /^0x0{40}$/i;
@@ -73,29 +77,12 @@ const describeAmount = value => {
   if (amount === null) {
     return `${String(value)} (could not be read)`;
   }
-  return amount >= UNLIMITED ? 'Unlimited' : amount.toString();
+  return isUnlimitedAmount(amount) ? 'Unlimited' : amount.toString();
 };
 
 const isUnlimited = value => {
   const amount = readAmount(value);
-  return amount === null || amount >= UNLIMITED;
-};
-
-// `zero`: what a 0 means for this field, when it is not a date. DAI's permit
-// has no expiry at 0; a Permit2 allowance set to 0 ends in the block that
-// sets it.
-const NO_EXPIRY = 'No expiry';
-const PERMIT2_ENDS_AT_ONCE = 'When it is used (same block)';
-const describeTime = (seconds, zero) => {
-  if (zero !== undefined && toBigInt(seconds) === 0n) {
-    return zero;
-  }
-  const value = Number(seconds);
-  const date = new Date(value * 1000);
-  if (!Number.isFinite(value) || Number.isNaN(date.getTime())) {
-    return NO_EXPIRY;
-  }
-  return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+  return amount === null || isUnlimitedAmount(amount);
 };
 
 const isPlainObject = value =>
@@ -247,17 +234,45 @@ const hasChangingAmount = item =>
 
 // Seaport moves an amount from startAmount to endAmount over the order period,
 // so both ends are shown when they differ.
-const describeOrderItem = item => {
-  const amount = hasChangingAmount(item)
+// An item for a whole collection, or for a list of its NFTs, names no number.
+const orderItemRow = (label, item) => {
+  const isChanging = hasChangingAmount(item);
+  const amount = item?.endAmount ?? item?.startAmount;
+  const isMore = isChanging || toBigInt(amount) !== 1n;
+  const count = isChanging
     ? `${item.startAmount} → ${item.endAmount}`
-    : item?.endAmount ?? item?.startAmount;
+    : describeAmount(amount);
   switch (Number(item?.itemType)) {
     case 0:
-      return `${amount} (native coin, smallest unit)`;
+      return {
+        label,
+        value: isChanging
+          ? `${describeNative(item.startAmount)} → ${describeNative(
+              item.endAmount,
+            )}`
+          : describeNative(amount),
+      };
     case 1:
-      return `${amount} of ${item?.token}`;
+      return isChanging
+        ? {label, value: `${count} of ${item?.token}`}
+        : tokenAmountRow(label, item?.token, amount);
+    case 4:
+    case 5:
+      return {
+        label,
+        value: `${isMore ? `${count} × ` : ''}${
+          toBigInt(item?.identifierOrCriteria) === 0n
+            ? 'Any NFT'
+            : 'One of a list of NFTs'
+        } of ${item?.token}`,
+      };
     default:
-      return `NFT ${item?.token} #${item?.identifierOrCriteria}`;
+      return {
+        label,
+        value: `${isMore ? `${count} × ` : ''}NFT ${item?.token} #${
+          item?.identifierOrCriteria
+        }`,
+      };
   }
 };
 
@@ -266,6 +281,17 @@ const describeValue = value => {
     return clip(value);
   }
   return clip(JSON.stringify(value) ?? String(value));
+};
+
+// At most FIELD_ROW_LIMIT rows; the last one says how many are left out.
+const limitRows = rows => {
+  const left = rows.length - FIELD_ROW_LIMIT;
+  return left > 0
+    ? [
+        ...rows.slice(0, FIELD_ROW_LIMIT),
+        {label: 'More fields', value: `${left} more, see the raw data`},
+      ]
+    : rows;
 };
 
 // Every signed value as a row, nested structs and lists under their path
@@ -285,13 +311,7 @@ const fieldRows = (fields, path = '') => {
     }
   };
   add(fields, path);
-  const left = rows.length - FIELD_ROW_LIMIT;
-  return left > 0
-    ? [
-        ...rows.slice(0, FIELD_ROW_LIMIT),
-        {label: 'More fields', value: `${left} more, see the raw data`},
-      ]
-    : rows;
+  return limitRows(rows);
 };
 
 const describeNative = value => {
@@ -311,10 +331,219 @@ const tokenAmountRow = (label, token, value) => {
   return {
     label,
     value: `${describeAmount(value)} of ${token}`,
-    ...(amount !== null && amount < UNLIMITED
+    ...(amount !== null && !isUnlimitedAmount(amount)
       ? {asset: {contract: String(token), amount: amount.toString()}}
       : {}),
   };
+};
+
+const ORDER_REASON =
+  'This signature creates a marketplace order that can sell items from your wallet. Check what you give and what is paid to you.';
+
+// Seaport (OpenSea and others): everything the offerer gives, what the buyer
+// must pay to them, and what the buyer must pay to somebody else.
+const reviewSeaportOrder = (message, walletAddress, {result, raise}) => {
+  result.kind = 'order';
+  const {offerer} = message;
+  const owner = walletAddress || offerer;
+  const itemsOf = value => (Array.isArray(value) ? value : []);
+  const offer = itemsOf(message.offer);
+  const paid = itemsOf(message.consideration);
+  const paidToYou = paid.filter(item => sameAddress(item?.recipient, owner));
+  const paidToOthers = paid.filter(item => !paidToYou.includes(item));
+  if (!sameAddress(offerer, owner)) {
+    result.rows.push({label: 'Order of', value: String(offerer)});
+  }
+  result.rows.push(
+    ...(offer.length
+      ? limitRows(offer.map(item => orderItemRow('You give', item)))
+      : [{label: 'You give', value: 'Nothing'}]),
+    ...(paidToYou.length
+      ? limitRows(paidToYou.map(item => orderItemRow('Paid to you', item)))
+      : [{label: 'Paid to you', value: 'Nothing'}]),
+    ...limitRows(
+      paidToOthers.map(item => {
+        const row = orderItemRow('Paid to others', item);
+        const suffix = ` to ${item?.recipient}`;
+        return {
+          ...row,
+          value: `${row.value}${suffix}`,
+          ...(row.asset ? {asset: {...row.asset, suffix}} : {}),
+        };
+      }),
+    ),
+    [...offer, ...paid].some(hasChangingAmount)
+      ? {
+          label: 'Order period',
+          value: `${describeTime(message.startTime)} to ${describeTime(
+            message.endTime,
+          )}`,
+        }
+      : {label: 'Valid until', value: describeTime(message.endTime)},
+  );
+  raise('danger', ORDER_REASON);
+  if (offer.length && !paidToYou.length) {
+    raise('danger', 'Nothing is paid to this wallet for what it gives.');
+  }
+};
+
+// A Seaport bulk listing: one signature for a whole tree of orders. Places in
+// the tree that are not used hold empty orders. Null for anything else.
+const BULK_ORDER_LIMIT = 50;
+const readBulkOrders = ({primaryType, types}, message) => {
+  const fields = primaryType === 'BulkOrder' ? types?.BulkOrder : null;
+  if (
+    fields?.length !== 1 ||
+    !/^OrderComponents(\[\d*\])+$/.test(String(fields[0].type))
+  ) {
+    return null;
+  }
+  const orders = [message[fields[0].name]]
+    .flat(Infinity)
+    .filter(order => order?.offer?.length || order?.consideration?.length);
+  return orders.length ? orders : null;
+};
+
+const reviewBulkOrders = (orders, walletAddress, {result, raise}) => {
+  result.kind = 'order';
+  // Every order is checked, also those without a place on the screen; the ones
+  // with a warning of their own come first.
+  const reviewed = orders.map((order, index) => {
+    const one = {rows: [], index, isRisky: false};
+    reviewSeaportOrder(order, walletAddress, {
+      result: one,
+      raise: (level, reason) => {
+        one.isRisky = one.isRisky || reason !== ORDER_REASON;
+        if (!result.reasons.includes(reason)) {
+          raise(level, reason);
+        }
+      },
+    });
+    return one;
+  });
+  [
+    ...reviewed.filter(one => one.isRisky),
+    ...reviewed.filter(one => !one.isRisky),
+  ]
+    .slice(0, BULK_ORDER_LIMIT)
+    .forEach(one =>
+      result.rows.push(
+        ...one.rows.map(row => ({
+          ...row,
+          label: `Order ${one.index + 1}: ${row.label}`,
+        })),
+      ),
+    );
+  if (orders.length > BULK_ORDER_LIMIT) {
+    result.rows.push({
+      label: 'More orders',
+      value: `${orders.length - BULK_ORDER_LIMIT} more, see the raw data`,
+    });
+    raise(
+      'danger',
+      `This signs ${orders.length} orders, and only ${BULK_ORDER_LIMIT} of them are shown here.`,
+    );
+  }
+};
+
+// Blur counts fees in hundredths of a percent.
+const BLUR_FULL_RATE = 10000n;
+const HIGH_FEE_RATE = 1000n;
+const BLUR_SIDES = {0: 'Buy', 1: 'Sell'};
+// ETH kept in Blur's own pool contract.
+const BLUR_POOL = /^0x0000000000a39bb272e79075ade125fd351887ac$/i;
+const BLUR_SHOWN_FIELDS = [
+  'trader',
+  'side',
+  'collection',
+  'tokenId',
+  'amount',
+  'paymentToken',
+  'price',
+  'fees',
+  'makerFee',
+  'expirationTime',
+];
+
+const describeRate = rate => `${Number(rate) / 100} %`;
+
+const reviewBlurOrder = (message, walletAddress, {result, raise}) => {
+  result.kind = 'order';
+  if (walletAddress && !sameAddress(message.trader, walletAddress)) {
+    result.rows.push({label: 'Order of', value: String(message.trader)});
+  }
+  if (hasOwn(message, 'side')) {
+    result.rows.push({
+      label: 'Order',
+      value: BLUR_SIDES[message.side] ?? `Unknown (${String(message.side)})`,
+    });
+  }
+  if (hasOwn(message, 'tokenId')) {
+    const count = readAmount(message.amount ?? 1);
+    result.rows.push({
+      label: 'Item',
+      value: `${
+        count === 1n ? '' : `${describeAmount(message.amount)} × `
+      }NFT ${message.collection} #${message.tokenId}`,
+    });
+  } else {
+    result.rows.push({label: 'Collection', value: String(message.collection)});
+  }
+  if (hasOwn(message, 'price')) {
+    const token = String(message.paymentToken);
+    result.rows.push(
+      ZERO_ADDRESS.test(token) || BLUR_POOL.test(token)
+        ? {label: 'Price', value: describeNative(message.price)}
+        : tokenAmountRow('Price', token, message.price),
+    );
+  } else {
+    result.rows.push({label: 'Price', value: 'Not in this request'});
+  }
+  const fees = Array.isArray(message.fees)
+    ? message.fees
+    : message.makerFee
+    ? [message.makerFee]
+    : [];
+  result.rows.push(
+    ...limitRows(
+      fees.map(fee => {
+        const rate = readAmount(fee?.rate);
+        return {
+          label: 'Fee',
+          value: `${
+            rate === null
+              ? `${String(fee?.rate)} (could not be read)`
+              : describeRate(rate)
+          } to ${fee?.recipient}`,
+        };
+      }),
+    ),
+    {label: 'Valid until', value: describeTime(message.expirationTime)},
+    ...fieldRows(
+      Object.fromEntries(
+        Object.entries(message).filter(
+          ([name]) => !BLUR_SHOWN_FIELDS.includes(name),
+        ),
+      ),
+    ),
+  );
+  raise('danger', ORDER_REASON);
+  if (!hasOwn(message, 'price')) {
+    raise(
+      'danger',
+      'This order names only a code for its items and prices, so the wallet cannot show them.',
+    );
+  }
+  const totalRate = fees.reduce(
+    (sum, fee) => sum + (readAmount(fee?.rate) ?? BLUR_FULL_RATE),
+    0n,
+  );
+  if (totalRate >= HIGH_FEE_RATE) {
+    raise(
+      'danger',
+      `${describeRate(totalRate)} of the price goes to somebody else as a fee.`,
+    );
+  }
 };
 
 // 1inch `makerTraits` (v4): the order is filled whole or not at all; it has an
@@ -511,15 +740,11 @@ export const reviewEvmTypedData = (
   const {data} = parsed;
   if (parsed.version === 'V1') {
     result.kind = 'typedDataV1';
-    data.slice(0, V1_ROW_LIMIT).forEach(item =>
-      result.rows.push({
+    result.rows = limitRows(
+      data.map(item => ({
         label: clip(item.name),
-        value: clip(
-          typeof item.value === 'string'
-            ? item.value
-            : JSON.stringify(item.value) ?? String(item.value),
-        ),
-      }),
+        value: describeValue(item.value),
+      })),
     );
     raise(
       'warn',
@@ -546,6 +771,7 @@ export const reviewEvmTypedData = (
   }
 
   const swapOrder = readSwapOrder(primaryType, message);
+  const bulkOrders = readBulkOrders(data, message);
   const tokenLabel = domain.name
     ? `${domain.name} (${domain.verifyingContract})`
     : domain.verifyingContract;
@@ -573,16 +799,33 @@ export const reviewEvmTypedData = (
       result.rows.push({label: 'Spender', value: String(spender)});
       return result;
     }
+    // The permit of an NFT collection names one NFT, not an amount.
+    if (hasOwn(message, 'tokenId')) {
+      const number = String(message.tokenId);
+      result.rows.push(
+        {label: 'Spender', value: String(spender)},
+        {label: 'NFT collection', value: String(tokenLabel)},
+        {label: 'NFT number', value: number},
+        {
+          label: 'Signature valid until',
+          value: describeTime(message.deadline),
+        },
+      );
+      raise(
+        'danger',
+        `Lets ${spender} take NFT number ${number} of this collection from your wallet, without another approval.`,
+      );
+      return result;
+    }
     // EIP-2612 names the amount `value`; some tokens name it `amount`.
     const amount = hasOwn(message, 'value') ? message.value : message.amount;
     const unlimited = isDai || isUnlimited(amount);
     result.rows.push(
       {label: 'Spender', value: String(spender)},
       {label: 'Token', value: String(tokenLabel)},
-      {
-        label: 'Amount',
-        value: isDai ? 'Unlimited' : describeAmount(amount),
-      },
+      {label: 'Amount', value: isDai ? 'Unlimited' : describeAmount(amount)},
+      // Neither an amount nor an NFT: every signed field too.
+      ...(isDai || amount !== undefined ? [] : fieldRows(message)),
       {
         label: 'Signature valid until',
         value: isDai
@@ -683,44 +926,15 @@ export const reviewEvmTypedData = (
         `Lets ${spender} take this amount of the token from your wallet once, without another approval.`,
       );
     }
+  } else if (primaryType === 'OrderComponents') {
+    reviewSeaportOrder(message, walletAddress, {result, raise});
+  } else if (bulkOrders) {
+    reviewBulkOrders(bulkOrders, walletAddress, {result, raise});
   } else if (
-    primaryType === 'OrderComponents' ||
-    (primaryType === 'Order' && /blur/i.test(String(domain.name || '')))
+    primaryType === 'Order' &&
+    /blur/i.test(String(domain.name || ''))
   ) {
-    result.kind = 'order';
-    const offerer = message.offerer ?? message.trader;
-    const offer = Array.isArray(message.offer) ? message.offer : [];
-    const paidToYou = (
-      Array.isArray(message.consideration) ? message.consideration : []
-    ).filter(item => sameAddress(item?.recipient, offerer));
-    if (primaryType === 'OrderComponents') {
-      result.rows.push(
-        {label: 'You give', value: `${offer.length} item(s)`},
-        {
-          label: 'Paid to you',
-          value: paidToYou.length
-            ? paidToYou.map(describeOrderItem).join(', ')
-            : 'Nothing',
-        },
-      );
-      if ([...offer, ...paidToYou].some(hasChangingAmount)) {
-        result.rows.push({
-          label: 'Order period',
-          value: `${describeTime(message.startTime)} to ${describeTime(
-            message.endTime,
-          )}`,
-        });
-      }
-    } else {
-      result.rows.push(
-        {label: 'Collection', value: String(message.collection)},
-        {label: 'Price', value: String(message.price)},
-      );
-    }
-    raise(
-      'danger',
-      'This signature creates a marketplace order that can sell items from your wallet. Check what you give and what is paid to you.',
-    );
+    reviewBlurOrder(message, walletAddress, {result, raise});
   } else if (TRANSFER_AUTHORIZATION_TYPES.includes(primaryType)) {
     result.kind = 'permitTransfer';
     const receiver = message.to;

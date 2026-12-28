@@ -1,9 +1,15 @@
+import {selectCurrentWalletClientId} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+
 // Stable fallback: a fresh []/{} per call makes useSelector warn and rerender.
 // Read-only - shared by every caller.
 const EMPTY_ARRAY = [];
 
+// The list of the wallet before stays in the store until the next request.
 export const selectExchangeTransactions = state =>
-  state.exchangeHistory?.transactions || EMPTY_ARRAY;
+  (state.exchangeHistory?.walletClientId ===
+    selectCurrentWalletClientId(state) &&
+    state.exchangeHistory?.transactions) ||
+  EMPTY_ARRAY;
 
 export const selectExchangeHistoryMeta = state => state.exchangeHistory?.meta;
 

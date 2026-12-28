@@ -1,5 +1,6 @@
 import BigNumber from 'bignumber.js';
 import {FilScanApi} from 'dok-wallet-blockchain-networks/config/filScan';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // FilScan reports mempool messages with exit_code 'Pending(-1)' while
 // height/block_time are already set to the current tip, so exit_code is
@@ -16,34 +17,27 @@ const mapExitCodeToStatus = exitCode => {
 
 export const FilScan = {
   getTransactions: async ({address}) => {
-    try {
-      const res = await FilScanApi.post('/MessagesByAccountID', {
-        account_id: address,
-        filters: {
-          index: 0,
-          limit: 20,
-          method_name: '',
-        },
-      });
-      if (Array.isArray(res?.data?.result?.messages_by_account_id_list)) {
-        const list = res.data.result.messages_by_account_id_list.map(item => {
-          return {
-            txHash: item?.cid,
-            to: item?.to,
-            from: item?.from,
-            amount: item?.value,
-            status: mapExitCodeToStatus(item?.exit_code),
-            timestamp: item?.block_time * 1000,
-            blockNumber: item?.height * 1000,
-          };
-        });
-        return list;
-      }
-      return [];
-    } catch (e) {
-      console.error('Error in getTransactions for filScan', e);
-      return [];
-    }
+    const res = await FilScanApi.post('/MessagesByAccountID', {
+      account_id: address,
+      filters: {
+        index: 0,
+        limit: 20,
+        method_name: '',
+      },
+    });
+    const result = res?.data?.result;
+    // An unused address has a result without a list.
+    return requireHistory(
+      result && (result.messages_by_account_id_list ?? []),
+    ).map(item => ({
+      txHash: item?.cid,
+      to: item?.to,
+      from: item?.from,
+      amount: item?.value,
+      status: mapExitCodeToStatus(item?.exit_code),
+      timestamp: item?.block_time * 1000,
+      blockNumber: item?.height,
+    }));
   },
   getTransaction: async ({txHash}) => {
     try {

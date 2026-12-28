@@ -11,6 +11,7 @@ import * as bitcoin from 'bitcoinjs-lib';
 import {
   BitcoinChain,
   isPlainBitcoinAddress,
+  OLD_BITCOIN_KEY_MESSAGE,
 } from 'dok-wallet-blockchain-networks/cryptoChain/chains/BitcoinChain';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -85,5 +86,89 @@ describe('Bitcoin recipient addresses', () => {
     expect(isPlainBitcoinAddress(segwit)).toBe(true);
     expect(isPlainBitcoinAddress(CASH)).toBe(false);
     expect(isPlainBitcoinAddress('')).toBe(false);
+  });
+});
+
+// Keys from before 2012 (WIF 5…): their address starts with 1 and is made of
+// the long public key. A newer address of such a key cannot be spent.
+describe('an old Bitcoin key', () => {
+  const old = ECPairFactory(ecc).fromPrivateKey(
+    // eslint-disable-next-line no-undef
+    Buffer.alloc(32, 7),
+    {network, compressed: false},
+  );
+  const oldKey = old.toWIF();
+  const newKey = key.toWIF();
+  const chain = BitcoinChain();
+
+  // Its bc1q… and 3… outputs cannot be spent.
+  it('is taken as Bitcoin Legacy or Taproot', () => {
+    expect(oldKey.startsWith('5')).toBe(true);
+    const legacyAnswer = {privateKey: oldKey, chain_name: 'bitcoin_legacy'};
+    expect(chain.isValidPrivateKey(legacyAnswer)).toBe(true);
+    expect(chain.getPrivateKeyProblem(legacyAnswer)).toBeNull();
+    const wallet = chain.createWalletByPrivateKey(legacyAnswer);
+    expect(wallet).toEqual({
+      address: bitcoin.payments.p2pkh({pubkey: old.publicKey, network}).address,
+      privateKey: oldKey,
+    });
+    expect(wallet.address).not.toBe(legacy);
+    const taproot = {privateKey: oldKey, chain_name: 'bitcoin_taproot'};
+    expect(chain.isValidPrivateKey(taproot)).toBe(true);
+    expect(chain.getPrivateKeyProblem(taproot)).toBeNull();
+    expect(chain.createWalletByPrivateKey(taproot).address).toBe(
+      chain.createWalletByPrivateKey({...taproot, privateKey: newKey}).address,
+    );
+    for (const chain_name of ['bitcoin', 'bitcoin_segwit', undefined]) {
+      const answer = {privateKey: oldKey, chain_name};
+      expect(chain.isValidPrivateKey(answer)).toBe(false);
+      expect(chain.getPrivateKeyProblem(answer)).toBe(OLD_BITCOIN_KEY_MESSAGE);
+    }
+  });
+
+  it('leaves other keys as they were', () => {
+    for (const chain_name of ['bitcoin', 'bitcoin_legacy', 'bitcoin_taproot']) {
+      const answer = {privateKey: newKey, chain_name};
+      expect(chain.isValidPrivateKey(answer)).toBe(true);
+      expect(chain.getPrivateKeyProblem(answer)).toBeNull();
+      const wrong = {privateKey: 'not-a-key', chain_name};
+      expect(chain.isValidPrivateKey(wrong)).toBe(false);
+      expect(chain.getPrivateKeyProblem(wrong)).toBeNull();
+    }
+  });
+
+  // BIP-137: the first byte says which form of the public key to recover.
+  it('signs a message that gives back its own address', () => {
+    for (const [privateKey, pair, first] of [
+      [oldKey, old, 27],
+      [newKey, key, 31],
+    ]) {
+      const {address, signature} = chain.signMessage({
+        signTypeData: {message: 'hello'},
+        privateKey,
+        chain_name: 'bitcoin_legacy',
+      });
+      expect(address).toBe(
+        bitcoin.payments.p2pkh({pubkey: pair.publicKey, network}).address,
+      );
+      // eslint-disable-next-line no-undef
+      const bytes = Buffer.from(signature, 'hex');
+      expect(bytes[0] - first).toBeGreaterThanOrEqual(0);
+      expect(bytes[0] - first).toBeLessThan(4);
+      const hash = bitcoin.crypto.hash256(
+        // eslint-disable-next-line no-undef
+        Buffer.from('\x18Bitcoin Signed Message:\n\x05hello', 'latin1'),
+      );
+      const recovered = ecc.recover(
+        hash,
+        bytes.subarray(1),
+        bytes[0] - first,
+        pair.compressed,
+      );
+      // eslint-disable-next-line no-undef
+      expect(Buffer.from(recovered).equals(Buffer.from(pair.publicKey))).toBe(
+        true,
+      );
+    }
   });
 });

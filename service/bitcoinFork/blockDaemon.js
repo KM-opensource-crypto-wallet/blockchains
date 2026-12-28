@@ -1,8 +1,11 @@
 import {BlockDaemonAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/BlockDaemon';
 import BigNumber from 'bignumber.js';
 import {Mempool} from './mempool';
+import {collectCoinDetails} from './coinDetails';
+import {readWalletTransfer} from './walletTransfer';
 import {convertToSmallAmount} from 'dok-wallet-blockchain-networks/helper';
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const chainName = {
   btc: 'bitcoin',
@@ -13,72 +16,27 @@ const chainName = {
 
 const network = IS_SANDBOX ? 'testnet' : 'mainnet';
 
-const parseBlockdaemonTransactions = (txs, walletAddresses) => {
-  // Convert wallet addresses to lowercase Set for fast lookup
-  const walletSet = new Set(walletAddresses.map(addr => addr.toLowerCase()));
-
-  return txs
+const parseBlockdaemonTransactions = (txs, walletAddresses) =>
+  txs
     .map(tx => {
-      // Extract different event types from the events array
-      const inputEvents =
-        tx.events?.filter(event => event.type === 'utxo_input') || [];
-      const outputEvents =
-        tx.events?.filter(event => event.type === 'utxo_output') || [];
-      const feeEvents = tx.events?.filter(event => event.type === 'fee') || [];
-
-      // Check if any input belongs to our wallet (we're sending)
-      const isOutgoing = inputEvents.some(input =>
-        walletSet.has(input.source?.toLowerCase()),
-      );
-
-      // Separate outputs into external (actual transfers) and internal (change)
-      const externalOutputs = [];
-      const internalOutputs = [];
-
-      outputEvents.forEach(output => {
-        const address = output.destination?.toLowerCase();
-        if (walletSet.has(address)) {
-          internalOutputs.push(output);
-        } else {
-          externalOutputs.push(output);
-        }
-      });
-
-      // Calculate amount based on transaction direction using BigNumber
-      let transferAmount;
-      if (isOutgoing) {
-        // For outgoing: amount sent = external outputs (what we sent to others)
-        transferAmount = externalOutputs.reduce(
-          (sum, output) => sum.plus(new BigNumber(output.amount || 0)),
-          new BigNumber(0),
-        );
-      } else {
-        // For incoming: amount received = internal outputs (what we received)
-        transferAmount = internalOutputs.reduce(
-          (sum, output) => sum.plus(new BigNumber(output.amount || 0)),
-          new BigNumber(0),
-        );
-      }
-
-      // Get fee amount using BigNumber
-      const fee = new BigNumber(feeEvents[0]?.amount || 0);
-
-      // Get primary recipient (first external output)
-      const primaryRecipient = externalOutputs[0]?.destination;
-
-      // Get sender address (first input from our wallet)
-      const senderAddress = inputEvents.find(input =>
-        walletSet.has(input.source?.toLowerCase()),
-      )?.source;
-
+      const eventsOf = type =>
+        (tx.events || []).filter(event => event.type === type);
       return {
         hash: tx.id,
         timestamp: tx.date ? new Date(tx.date * 1000) : null,
         status: tx.status === 'completed',
-        amount: transferAmount.toString(),
-        fee: fee.toString(),
-        from: isOutgoing ? senderAddress : inputEvents[0]?.source,
-        to: isOutgoing ? primaryRecipient : internalOutputs[0]?.destination,
+        fee: new BigNumber(eventsOf('fee')[0]?.amount || 0).toString(),
+        ...readWalletTransfer({
+          inputs: eventsOf('utxo_input').map(({source, amount}) => ({
+            address: source,
+            value: amount,
+          })),
+          outputs: eventsOf('utxo_output').map(({destination, amount}) => ({
+            address: destination,
+            value: amount,
+          })),
+          walletAddresses,
+        }),
         blockNumber: tx?.block_number,
         confirmations: tx?.confirmations,
       };
@@ -86,7 +44,6 @@ const parseBlockdaemonTransactions = (txs, walletAddresses) => {
     .sort(
       (a, b) => (b.timestamp?.getTime() || 0) - (a.timestamp?.getTime() || 0),
     );
-};
 
 export const BlockDaemon = {
   getBalance: async ({chain, address}) => {
@@ -100,7 +57,9 @@ export const BlockDaemon = {
     const resp = await BlockDaemonAPI.get(
       `universal/v1/${chainName[chain]}/${network}/account/${address}/txs?order=desc&limit=20`,
     );
-    const txs = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
+    const txs = requireHistory(
+      resp?.data?.data ?? (resp?.data?.total === 0 ? [] : null),
+    );
     const finalAddresses = Array.isArray(derive_addresses)
       ? derive_addresses
       : [address];
@@ -125,50 +84,29 @@ export const BlockDaemon = {
       );
 
       const data = Array.isArray(resp?.data?.data) ? resp?.data?.data : [];
-      let finalData = [];
-      let needToFetchTransactionHash = [];
-      transactionData.forEach(item => {
-        const txid = item.txid;
-        const foundTx = data?.find(subItem => subItem?.mined?.tx_id === txid);
-        if (foundTx) {
-          const value = item.value;
-          const vout = item.vout;
-          const scriptType = foundTx?.mined?.meta?.script_type;
-          const script = foundTx?.mined?.meta?.script;
-          if (scriptType?.toLowerCase()?.includes('witness')) {
-            finalData.push({
-              txid,
-              value,
-              scriptpubkey: script,
-              vout: vout,
-            });
-          } else {
-            needToFetchTransactionHash.push(item);
-          }
-        }
+      const finalData = await collectCoinDetails({
+        coins: transactionData,
+        findOutput: coin => {
+          const mined = data.find(
+            item =>
+              item?.mined?.tx_id === coin.txid &&
+              Number(item.mined.index) === Number(coin.vout),
+          )?.mined;
+          return (
+            mined && {
+              scriptpubkey: mined.meta?.script_type
+                ?.toLowerCase()
+                ?.includes('witness')
+                ? mined.meta.script
+                : undefined,
+            }
+          );
+        },
+        fetchHex: async txid =>
+          (
+            await Mempool.fetchTransactionHex({chain, txid})
+          )?.data,
       });
-      if (needToFetchTransactionHash.length) {
-        const transactionHashResp = await Promise.all(
-          needToFetchTransactionHash.map(item =>
-            Mempool.fetchTransactionHex({chain, txid: item?.txid}),
-          ),
-        );
-        transactionHashResp.forEach((item, index) => {
-          const previousData = transactionData[index];
-          const txhash = item.data;
-          const txid = previousData.txid;
-          const value = previousData.value;
-          const vout = previousData.vout;
-          if (txhash && typeof txhash === 'string') {
-            finalData.push({
-              txid,
-              value,
-              txhash,
-              vout: vout,
-            });
-          }
-        });
-      }
       if (!finalData?.length) {
         throw new Error('Something went wrong get transactions in blockdaemon');
       }

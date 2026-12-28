@@ -1,0 +1,165 @@
+import {sumOwnTransfers} from 'dok-wallet-blockchain-networks/helper/ownTransfers';
+
+/*
+ * What a parsed Solana transaction moved for one wallet. An address can be
+ * named in a transaction of other people: a batch payment, a stake that is not
+ * its own. So only the parts of the own address count.
+ */
+
+const messageOf = item => item?.transaction?.message || {};
+
+const parsedOf = (item, program) =>
+  (messageOf(item).instructions || [])
+    .filter(instruction => instruction?.program === program)
+    .map(({parsed}) => ({type: parsed?.type, info: parsed?.info || {}}));
+
+// SOL that moves in the instructions of the transaction itself.
+const readLamports = item =>
+  [...parsedOf(item, 'system'), ...parsedOf(item, 'vote')]
+    .filter(({info}) => info.lamports != null)
+    .map(({info}) => ({
+      from: info.source ?? info.nonceAccount ?? info.voteAccount,
+      to: info.destination ?? info.newAccount,
+      amount: info.lamports.toString(),
+    }));
+
+const sum = amounts =>
+  amounts.reduce((total, amount) => total + BigInt(amount), 0n).toString();
+
+// The step that says what the transaction is for, first one first.
+const STAKE_STEPS = Object.freeze([
+  ['deactivate', 'unstake'],
+  ['withdraw', 'withdraw'],
+  ['initialize', 'stake'],
+  ['initializeChecked', 'stake'],
+  ['delegate', 'stake'],
+]);
+
+const readOwnStaking = (item, address) => {
+  const own = parsedOf(item, 'stake').filter(({info}) =>
+    [
+      info.stakeAuthority,
+      info.withdrawAuthority,
+      info.authority,
+      info.authorized?.staker,
+      info.authorized?.withdrawer,
+      info.staker,
+      info.withdrawer,
+      info.destination,
+    ].includes(address),
+  );
+  if (!own.length) {
+    return null;
+  }
+  const [stepType, transactionType] =
+    STAKE_STEPS.find(([type]) => own.some(step => step.type === type)) || [];
+  const steps = own.filter(({type}) => type === stepType).map(({info}) => info);
+  const [first] = steps;
+  switch (transactionType) {
+    case 'unstake': {
+      const accountKeys = messageOf(item).accountKeys || [];
+      const balances = item?.meta?.postBalances || item?.meta?.preBalances;
+      return {
+        transactionType,
+        from: address,
+        to: first.stakeAccount || address,
+        amount: sum(
+          steps.map(({stakeAccount}) => {
+            const index = accountKeys.findIndex(
+              key => key?.pubkey?.toString() === stakeAccount,
+            );
+            return balances?.[index] ?? 0;
+          }),
+        ),
+      };
+    }
+    case 'withdraw':
+      return {
+        transactionType,
+        from: first.stakeAccount || address,
+        to: first.destination || address,
+        amount: sum(steps.map(({lamports}) => lamports ?? 0)),
+      };
+    case 'stake': {
+      const accounts = steps.map(({stakeAccount}) => stakeAccount);
+      return {
+        transactionType,
+        from: address,
+        to: first.voteAccount || first.stakeAccount || address,
+        amount: sum(
+          readLamports(item)
+            .filter(({to}) => accounts.includes(to))
+            .map(({amount}) => amount),
+        ),
+      };
+    }
+    // Split, merge, a change of the authority: no amount of its own.
+    default:
+      return {
+        transactionType: 'stake',
+        from: address,
+        to: address,
+        amount: '0',
+      };
+  }
+};
+
+/**
+ * The SOL page: {from, to, amount, transactionType}, or null when the
+ * transaction neither moved SOL of this address nor touched its stake.
+ */
+export const readSolTransfer = (item, address) => {
+  const staking = readOwnStaking(item, address);
+  if (staking) {
+    return staking;
+  }
+  const own = sumOwnTransfers(readLamports(item), address);
+  return own && {...own, transactionType: 'regular'};
+};
+
+/**
+ * The page of a token: {from, to, amount} of `mint`, or null. One payment can
+ * take the tokens from several accounts of the sender.
+ */
+export const readTokenTransfer = (item, mint, address) => {
+  const {accountKeys = [], instructions = []} = messageOf(item);
+  const {preTokenBalances, postTokenBalances} = item?.meta || {};
+  const balanceOf = (account, lists) =>
+    account &&
+    lists
+      .flatMap(list => list || [])
+      .find(
+        balance =>
+          accountKeys[balance?.accountIndex]?.pubkey?.toString() === account,
+      );
+  const parts = instructions
+    .filter(({parsed} = {}) =>
+      ['transfer', 'transferChecked'].includes(parsed?.type),
+    )
+    .map(({parsed: {info}}) => {
+      const amount = info?.amount ?? info?.tokenAmount?.amount;
+      const source = balanceOf(info?.source, [
+        preTokenBalances,
+        postTokenBalances,
+      ]);
+      const destination = balanceOf(info?.destination, [
+        postTokenBalances,
+        preTokenBalances,
+      ]);
+      return {
+        amount,
+        // A plain transfer does not name its mint; the token balances the node
+        // lists for the transaction do.
+        mint: info?.mint || source?.mint || destination?.mint,
+        // Both ends are token accounts: people are their owners.
+        from:
+          source?.owner ||
+          info?.authority ||
+          info?.multisigAuthority ||
+          info?.source,
+        to: destination?.owner || info?.destination,
+      };
+    })
+    .filter(part => part.amount != null && part.mint === mint);
+  return sumOwnTransfers(parts, address);
+};

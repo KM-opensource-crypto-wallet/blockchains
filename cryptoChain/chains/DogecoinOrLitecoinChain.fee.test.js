@@ -111,6 +111,23 @@ describe('DogecoinOrLitecoinChain send fee', () => {
     expect(BitcoinFork.createTransaction).toHaveBeenCalledTimes(1);
   });
 
+  it('says that it may have been sent when the answer was lost', async () => {
+    withCoin(2000000);
+    BitcoinFork.createTransaction.mockRejectedValueOnce(
+      Object.assign(new Error('timeout'), {maybeSent: true}),
+    );
+    await expect(send()).rejects.toMatchObject({maybeSent: true});
+    // A server that knows it already is answered with this id.
+    const [{txHex, txid}] = BitcoinFork.createTransaction.mock.calls[0];
+    expect(txid).toBe(bitcoin.Transaction.fromHex(txHex).getId());
+  });
+
+  it('ends without an id when every server refused', async () => {
+    withCoin(2000000);
+    BitcoinFork.createTransaction.mockRejectedValueOnce(new Error('dust'));
+    await expect(send()).resolves.toBeUndefined();
+  });
+
   it('does not send when the inputs would pay more in fees than shown', async () => {
     // Listed as 0.02 LTC, really 0.5 LTC: the difference would become fee.
     withCoin(2000000, 50000000);

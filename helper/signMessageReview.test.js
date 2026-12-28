@@ -9,6 +9,7 @@ import {Buffer} from 'buffer';
 import bs58 from 'bs58';
 import {
   decodeTezosSignMessage,
+  readSignMessageText,
   reviewNonEvmSignMessage,
 } from 'dok-wallet-blockchain-networks/helper/signMessageReview';
 
@@ -19,7 +20,8 @@ const BINARY = Buffer.from([0x01, 0x00, 0xff, 0x13, 0x80, 0x02]);
 
 describe('reviewNonEvmSignMessage', () => {
   it('returns null for methods it does not review', () => {
-    expect(reviewNonEvmSignMessage('tron_signMessage', 'hi')).toBeNull();
+    expect(reviewNonEvmSignMessage('ton_signData', [{}])).toBeNull();
+    expect(reviewNonEvmSignMessage('toString', 'hi')).toBeNull();
     expect(reviewNonEvmSignMessage('solana_signTransaction', {})).toBeNull();
   });
 
@@ -31,6 +33,7 @@ describe('reviewNonEvmSignMessage', () => {
     ['tezos_sign', [{payload: hex('hello')}]],
     ['aptos_signMessage', {message: 'Welcome to the dApp', nonce: '1'}],
     ['aptos_signMessage', 'Welcome'],
+    ['xrpl_signMessage', 'Log in to site'],
   ])('reads %s text as readable', (method, signTypeData) => {
     expect(reviewNonEvmSignMessage(method, signTypeData)).toEqual({
       digestSized: false,
@@ -46,6 +49,8 @@ describe('reviewNonEvmSignMessage', () => {
     ['tezos_sign', {payload: undefined}],
     ['aptos_signMessage', {message: 'a‮b', nonce: '1'}],
     ['aptos_signMessage', {message: {x: 1}}],
+    ['xrpl_signMessage', 'a\u202Eb'],
+    ['xrpl_signMessage', undefined],
     // The nonce is part of the signed text too.
     ['aptos_signMessage', {message: 'Welcome', nonce: 'a\u202Eb'}],
   ])('flags %s binary or hidden content as unreadable', (method, data) => {
@@ -53,6 +58,42 @@ describe('reviewNonEvmSignMessage', () => {
       digestSized: false,
       readable: false,
     });
+  });
+});
+
+describe('what the user can read', () => {
+  // Each network's params for a message that is signed as `text`.
+  const PARAMS = {
+    solana_signMessage: text => bs58.encode(Buffer.from(text, 'utf8')),
+    tron_signMessage: text => text,
+    xrpl_signMessage: text => text,
+    stellar_signMessage: text => text,
+    hedera_signMessage: text => ({message: text}),
+    aptos_signMessage: text => ({message: text}),
+    polkadot_signMessage: text => ({message: `0x${hex(text)}`}),
+    tezos_sign: text => ({payload: hex(text)}),
+    signMessage: text => [{message: text}],
+  };
+
+  it.each(Object.keys(PARAMS))('%s', method => {
+    const review = text =>
+      reviewNonEvmSignMessage(method, PARAMS[method](text)).readable;
+    expect(review('Log in to example.org\nNonce: 4711')).toBe(true);
+    expect(readSignMessageText(method, PARAMS[method]('Log in'))).toBe(
+      'Log in',
+    );
+    // Hidden, reversed and control characters; a bare code.
+    expect(review('Pay \u202e001')).toBe(false);
+    expect(review('Log\u200bin')).toBe(false);
+    expect(review('Log\u0000in')).toBe(false);
+    expect(review('ab'.repeat(32))).toBe(false);
+    expect(review(`0x${'AB'.repeat(65)}`)).toBe(false);
+    expect(review(`Nonce: ${'ab'.repeat(32)}`)).toBe(true);
+    // Not a text at all.
+    for (const data of [{}, {a: 1}, [1, 2], 7, null, undefined]) {
+      expect(reviewNonEvmSignMessage(method, data).readable).toBe(false);
+      expect(readSignMessageText(method, data)).toBeNull();
+    }
   });
 });
 

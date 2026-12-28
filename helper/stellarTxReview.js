@@ -3,7 +3,8 @@
  * Refused: setOptions that adds or re-weights a signer, or changes the master
  * weight or a threshold (that is how an account is handed to another key).
  * An account merge (sends the whole balance away and closes the account) and
- * Soroban contract calls are danger; classic payment, DEX and trustline
+ * Soroban contract calls are danger, a call with its contract, function,
+ * values and every other call it is allowed to make; classic payment, DEX and trustline
  * operations are shown with their amounts, without a warning. Every operation
  * has a row of its own, also the account it acts for when that is not the
  * wallet's. The most the transaction can pay in network fees is always shown.
@@ -13,7 +14,13 @@
  * wallet's account lock reserves too (until removed): shown, a warning above
  * 1 XLM and danger above 5 XLM.
  */
-import {MuxedAccount, Networks, TransactionBuilder} from '@stellar/stellar-sdk';
+import {
+  Address,
+  MuxedAccount,
+  Networks,
+  scValToNative,
+  TransactionBuilder,
+} from '@stellar/stellar-sdk';
 import {Buffer} from 'buffer';
 import {isPrintable} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
@@ -82,6 +89,113 @@ const VERY_HIGH_FEE_STROOPS = 100n * STROOPS_PER_XLM;
 const BASE_RESERVE_STROOPS = STROOPS_PER_XLM / 2n;
 const ENTRY_RESERVE_WARN_STROOPS = 1n * STROOPS_PER_XLM;
 const HIGH_RESERVE_STROOPS = 5n * STROOPS_PER_XLM;
+
+const MAX_CONTRACT_CALLS = 20;
+const VALUE_LIMIT = 2000;
+// Calls of a token contract that move tokens or let somebody move them.
+const TOKEN_CALLS = [
+  'transfer',
+  'transfer_from',
+  'approve',
+  'burn',
+  'burn_from',
+];
+
+// A value of a contract call: bytes as hex, big numbers as plain digits.
+const describeNative = value => {
+  if (value instanceof Uint8Array) {
+    return `0x${Buffer.from(value).toString('hex')}`;
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(describeNative).join(', ')}]`;
+  }
+  return value && typeof value === 'object'
+    ? `{${Object.entries(value)
+        .map(([key, item]) => `${key}: ${describeNative(item)}`)
+        .join(', ')}}`
+    : String(value);
+};
+const describeContractValue = value => {
+  const text = describeNative(scValToNative(value));
+  return text.length > VALUE_LIMIT ? `${text.slice(0, VALUE_LIMIT)}…` : text;
+};
+
+// {contract, name, values} of an InvokeContractArgs.
+const readContractCall = call => ({
+  contract: Address.fromScAddress(call.contractAddress()).toString(),
+  name: call.functionName().toString(),
+  values: call.args().map(describeContractValue),
+});
+const contractCallText = ({contract, name, values}) =>
+  `${name}(${values.join(', ')}) of ${contract}`;
+
+// The calls a signed authorization allows: the first one and all it makes.
+const readAllowedCalls = invocation => {
+  const allowed = invocation.function();
+  const call =
+    allowed.switch().name === 'sorobanAuthorizedFunctionTypeContractFn'
+      ? readContractCall(allowed.contractFn())
+      : null;
+  return [
+    {
+      text: call ? contractCallText(call) : 'creates a contract',
+      movesTokens: TOKEN_CALLS.includes(call?.name),
+    },
+    ...invocation.subInvocations().flatMap(readAllowedCalls),
+  ];
+};
+
+// What an invokeHostFunction operation runs and allows.
+const reviewContractCall = (op, result, raise) => {
+  raise(
+    'danger',
+    'This calls a Soroban contract the wallet cannot check. Only continue if you trust this site.',
+  );
+  try {
+    let main = null;
+    if (op.func.switch().name === 'hostFunctionTypeInvokeContract') {
+      const call = readContractCall(op.func.invokeContract());
+      main = contractCallText(call);
+      result.rows.push(
+        {label: 'Contract', value: call.contract},
+        {label: 'Function', value: call.name},
+        ...call.values.map((value, index) => ({
+          label: `Value ${index + 1}`,
+          value,
+        })),
+      );
+    } else {
+      result.rows.push({
+        label: 'Contract',
+        value: 'puts a new contract on the network',
+      });
+    }
+    const allowed = (op.auth ?? [])
+      .flatMap(entry => readAllowedCalls(entry.rootInvocation()))
+      .filter(call => call.text !== main);
+    // Those that move tokens first, whatever the number of the others.
+    [
+      ...allowed.filter(call => call.movesTokens),
+      ...allowed.filter(call => !call.movesTokens),
+    ]
+      .slice(0, MAX_CONTRACT_CALLS)
+      .forEach(({text}) =>
+        result.rows.push({label: 'Also allows', value: text}),
+      );
+    if (allowed.length > MAX_CONTRACT_CALLS) {
+      result.rows.push({
+        label: 'Also allows',
+        value: `${allowed.length - MAX_CONTRACT_CALLS} more calls`,
+      });
+      raise(
+        'danger',
+        `This allows ${allowed.length} more contract calls, and only ${MAX_CONTRACT_CALLS} of them are shown here.`,
+      );
+    }
+  } catch (e) {
+    result.rows.push({label: 'Contract call', value: 'Could not be read'});
+  }
+};
 
 const isZero = amount => Number(amount) === 0;
 const isNewOffer = (amount, offerId) =>
@@ -387,6 +501,20 @@ const reviewReserve = (result, raise, claimantCount, entryReserves) => {
   );
 };
 
+// A transaction without an end time can be sent whenever the site likes.
+const describeEnd = transaction => {
+  const {maxTime} =
+    (transaction?.innerTransaction ?? transaction)?.timeBounds ?? {};
+  const seconds = Number(maxTime ?? 0);
+  if (!seconds) {
+    return 'No end time';
+  }
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime())
+    ? 'No end time'
+    : `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+};
+
 export const reviewStellarTransaction = (
   xdr,
   walletAddress,
@@ -436,6 +564,11 @@ export const reviewStellarTransaction = (
       )}. That is higher than usual.`,
     );
   }
+  result.rows.push({
+    label: 'Valid until',
+    value: describeEnd(transaction),
+    isDetail: true,
+  });
   const memo = memoOf(transaction);
   if (memo) {
     result.rows.push({label: 'Memo', value: memo});
@@ -689,10 +822,7 @@ export const reviewStellarTransaction = (
         );
         break;
       case 'invokeHostFunction':
-        raise(
-          'danger',
-          'This calls a Soroban contract the wallet cannot check. Only continue if you trust this site.',
-        );
+        reviewContractCall(op, result, raise);
         break;
       default:
         if (REVOKED_SPONSORSHIPS[op.type]) {

@@ -105,6 +105,24 @@ describe('addBatchTransaction batch size', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
+  // The key of the account is taken from the wallet when the batch is sent.
+  it('keeps no key in the added transfer', async () => {
+    const action = await addBatchTransaction({
+      transactionId: 'new',
+      selectedCoin: {
+        chain_name: 'ethereum',
+        address: ADDRESS,
+        privateKey: `0x${'11'.repeat(32)}`,
+      },
+      transferData: {amount: '1'},
+    })(jest.fn(), () => ({batchTransaction: {transactions: {}}}), undefined);
+
+    expect(action.payload.transaction.coinInfo.address).toBe(ADDRESS);
+    expect(JSON.stringify(action.payload.transaction.coinInfo)).not.toMatch(
+      /11{10}|privateKey/,
+    );
+  });
+
   it('counts only the batch the transfer joins', async () => {
     const action = await add([
       ...queued(32, {address: OTHER_ADDRESS}),

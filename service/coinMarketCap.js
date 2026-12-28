@@ -8,10 +8,13 @@ const PRICE_AGE_LIMIT_MINUTES = 5;
 // price is never used for another currency than the one it was asked in.
 const knownPrices = {};
 
+/** What getPrice gives when the prices could not be read: compare with ===. */
+export const NO_PRICES = Object.freeze({});
+
 /**
  * Prices of `symbol` (one symbol, or several joined by commas) in `currency`,
- * by symbol. One coin's price is used again for a few minutes; a list is
- * always asked anew. {} when the prices cannot be read.
+ * by symbol as it was asked. One coin's price is used again for a few minutes;
+ * a list is always asked anew. NO_PRICES when the prices cannot be read.
  */
 export const getPrice = async (symbol, currency) => {
   try {
@@ -22,21 +25,27 @@ export const getPrice = async (symbol, currency) => {
     ) {
       return {[symbol]: known.price};
     }
-    const cleanedSymbols = symbol
-      .split(',')
-      .map(s =>
-        s
-          .trim()
-          .toUpperCase()
-          .replace(/[^A-Z0-9]/g, ''),
-      )
+    const askedSymbols = symbol.split(',').map(s => s.trim());
+    const cleanedSymbols = askedSymbols
+      .map(s => s.toUpperCase().replace(/[^A-Z0-9]/g, ''))
       .filter(Boolean)
       .filter((v, i, arr) => arr.indexOf(v) === i) // remove duplicates
       .join(',');
+    if (!cleanedSymbols) {
+      return {};
+    }
     const resp = await CoinMarketCapAPI.get('/cryptocurrency/quotes/latest', {
       params: {symbol: cleanedSymbols, convert: currency},
     });
     const prices = formatCurrencyPrice(resp?.data?.data, currency);
+    // The answer names cbBTC as CBBTC. Only the case may differ: with its signs
+    // taken out, USD₮0 would get the price of another coin, USD0.
+    askedSymbols.forEach(asked => {
+      const price = prices[asked.toUpperCase()];
+      if (price) {
+        prices[asked] = price;
+      }
+    });
     const readAt = new Date();
     knownPrices[currency] = {
       ...knownPrices[currency],
@@ -47,7 +56,7 @@ export const getPrice = async (symbol, currency) => {
     return prices;
   } catch (e) {
     console.error('Error in getPrice', JSON.stringify(e));
-    return {};
+    return NO_PRICES;
   }
 };
 

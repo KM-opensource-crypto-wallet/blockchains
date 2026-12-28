@@ -129,6 +129,14 @@ const wallets = createSlice({
           : wallet,
       );
     },
+    clearLastCoinScanData: (state, {payload}) => {
+      state.allWallets.find(
+        w => w.clientId === payload.clientId,
+      ).lastCoinsScanTimestamp = null;
+    },
+    deleteWallet: (state, {payload}) => {
+      state.allWallets = state.allWallets.filter(w => w.clientId !== payload);
+    },
     setCoinKey: (state, {payload}) => {
       const wallet = state.allWallets.find(
         w => w.clientId === payload.clientId,
@@ -153,7 +161,8 @@ const secret = {
 const flushAll = async sync => {
   for (let i = 0; i < 5; i++) {
     await sync.flush();
-    await new Promise(resolve => setImmediate(resolve));
+    // Sealing runs beside the queue, on another thread.
+    await new Promise(resolve => setTimeout(resolve, 5));
   }
 };
 
@@ -198,6 +207,122 @@ describe('hidden wallet keys', () => {
     expect(stored.sealed.b).toBeDefined();
     expect(stored.wallets.a.phrase).toBe(PHRASE);
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  const seeCleared = () => {
+    const seen = [];
+    const {clearWalletKeys} = wallets.actions;
+    const reducer = wallets.reducer;
+    store.replaceReducer((state, action) => {
+      if (clearWalletKeys.match(action)) {
+        seen.push(action.payload);
+      }
+      return {wallets: reducer(state?.wallets, action)};
+    });
+    return seen;
+  };
+
+  it('names the addresses whose keys go, for copies that do not name a wallet', async () => {
+    const seen = seeCleared();
+    await hide();
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb']}]);
+  });
+
+  it('an address another open wallet has too keeps its key', async () => {
+    store.dispatch(
+      wallets.actions.setWallets([
+        {...shown, coins: [{address: '0xshared'}]},
+        {...secret, coins: [...secret.coins, {address: '0xshared'}]},
+      ]),
+    );
+    const seen = seeCleared();
+    await hide();
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb']}]);
+  });
+
+  // The payment was opened before the user went over to another address.
+  it('names all addresses of a coin, not only the chosen one', async () => {
+    store.dispatch(
+      wallets.actions.setWallets([
+        {
+          ...shown,
+          coins: [
+            {
+              address: '0xa',
+              deriveAddresses: [{address: '0xa'}, {address: '0xa2'}],
+            },
+          ],
+        },
+        {
+          ...secret,
+          coins: [
+            {
+              ...secret.coins[0],
+              deriveAddresses: [
+                {address: '0xb'},
+                {address: '0xb2'},
+                {address: '0xa2'},
+              ],
+            },
+          ],
+        },
+      ]),
+    );
+    const seen = seeCleared();
+    await hide();
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb', '0xb2']}]);
+  });
+
+  describe('with coins of a scan nobody added yet', () => {
+    const scanOf = (syncingWalletClientId, isCancelled = false) => {
+      const coinSync = {
+        syncingWalletClientId,
+        isCancelled,
+        coinsWithBalance: [{symbol: 'X', privateKey: HEX(8)}],
+      };
+      store.replaceReducer((state, action) => ({
+        wallets: wallets.reducer(state?.wallets, action),
+        coinSync,
+      }));
+      store.dispatch(
+        wallets.actions.setWallets(
+          [shown, secret].map(wallet => ({
+            ...wallet,
+            lastCoinsScanTimestamp: 'today',
+          })),
+        ),
+      );
+    };
+    const scans = () =>
+      store
+        .getState()
+        .wallets.allWallets.map(wallet => wallet.lastCoinsScanTimestamp);
+
+    it('hiding the wallet lets it be scanned again today', async () => {
+      scanOf('b');
+      await hide();
+      expect(scans()).toEqual(['today', null]);
+      // The change is saved without the keys.
+      const stored = await vault.readSecrets();
+      expect(JSON.stringify(stored.wallets)).not.toContain(HEX(7));
+      expect(stored.sealed.b).toBeDefined();
+    });
+
+    it.each([
+      ['the scan of another wallet', 'a', false],
+      ['a scan the user stopped', 'b', true],
+    ])('%s still counts', async (_, clientId, isCancelled) => {
+      scanOf(clientId, isCancelled);
+      await hide();
+      expect(scans()).toEqual(['today', 'today']);
+    });
+  });
+
+  it('a deleted wallet is named with its addresses, too', async () => {
+    const seen = seeCleared();
+    store.dispatch(wallets.actions.deleteWallet('b'));
+    await flushAll(sync);
+    expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb']}]);
   });
 
   it('after a restart, only the code opens the keys', async () => {

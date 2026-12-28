@@ -30,11 +30,14 @@ import {
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import {createListenerMiddleware} from '@reduxjs/toolkit';
 import {captureError} from 'services/logger';
+import {showToast} from 'utils/toast';
+import {withoutVaultWallets} from './vaultOnlyWallets';
 import * as vault from './vault';
 import {
   extractVaultPayload,
   vaultPayloadHasSecrets,
 } from '../redux/wallets/walletSecrets';
+import {getUnaddedScanWalletId} from '../redux/wallets/keyCopies';
 
 export const VAULT_SYNC_DEBOUNCE_MS = 500;
 // A failed vault write keeps its snapshot dirty and retries with doubling
@@ -56,6 +59,8 @@ export const IMMEDIATE_VAULT_WRITE_ACTIONS = Object.freeze([
   'wallets/add50AddressesOnCurrentCoin/fulfilled',
   'wallets/addCustomDeriveAddress/fulfilled',
   'wallets/setWalletHideSettings',
+  // A code still in the vault hides the wallet again at the next sign-in.
+  'wallets/clearWalletHideSettings',
 ]);
 
 const RESET_ACTION = 'wallets/resetWallet';
@@ -74,21 +79,59 @@ const FORGET_ACTIONS = Object.freeze([
 // walletsSlice.clearWalletKeys (by type: this module does not import the
 // slice).
 const CLEAR_KEYS_ACTION = 'wallets/clearWalletKeys';
+const FORGET_SCAN_ACTION = 'wallets/clearLastCoinScanData';
 const LOGOUT_ACTION = 'auth/logOutSuccess';
 
-// The only actions that may make a wallet's keys disappear from the vault:
-// the user deleting a wallet, and createWallet's `replace` (every other
-// wallet goes). A payload that drops a keyed wallet for any other reason is a
-// defect (a reducer emptying allWallets, a partial hydrate) and must never
-// overwrite the vault: it is reported and skipped.
-export const KEY_DROPPING_ACTIONS = Object.freeze([
-  'wallets/deleteWallet',
-  RESET_ACTION,
-]);
-const dropsKeysByDesign = action =>
-  KEY_DROPPING_ACTIONS.includes(action?.type) ||
-  (action?.type === 'wallets/createWallet/fulfilled' &&
-    Boolean(action?.payload?.replace));
+// All addresses of each coin: the copy can be of one chosen earlier.
+const addressesOf = wallet =>
+  (wallet?.coins || [])
+    .flatMap(coin => [coin, ...(coin?.deriveAddresses || [])])
+    .map(item => item?.address)
+    .filter(Boolean);
+
+// For copies of a coin that do not name their wallet (the open payment): the
+// addresses of `wallets` that no other open wallet has. Two wallets can share a
+// phrase, and a payment of the one that stays must keep its key.
+const addressesOnlyIn = (wallets, state) => {
+  const ids = wallets.map(wallet => wallet.clientId);
+  const kept = new Set(
+    (state.wallets?.allWallets || [])
+      .filter(
+        wallet =>
+          !ids.includes(wallet?.clientId) && !wallet?.hideSettings?.isHidden,
+      )
+      .flatMap(addressesOf),
+  );
+  return [...new Set(wallets.flatMap(addressesOf))].filter(
+    address => !kept.has(address),
+  );
+};
+
+// Only the user may make a wallet's keys disappear from the vault: by deleting
+// a wallet, by createWallet's `replace` (every other wallet goes) or by a
+// reset. A payload that drops a keyed wallet for any other reason is a defect
+// (a reducer emptying allWallets, a partial hydrate) and must never overwrite
+// the vault: it is reported and skipped.
+const removedWalletIds = (action, previousState) => {
+  switch (action?.type) {
+    case 'wallets/deleteWallet':
+      return [action.payload];
+    case 'wallets/createWallet/fulfilled':
+      return action.payload?.replace
+        ? (previousState?.wallets?.allWallets || []).map(w => w?.clientId)
+        : [];
+    default:
+      return [];
+  }
+};
+
+const showKeysNotSaved = () =>
+  showToast({
+    type: 'errorToast',
+    title: 'Wallet keys not saved',
+    message:
+      'Your device could not save the keys of your wallets. Write down the recovery phrase of any new wallet before you close the app.',
+  });
 
 const walletHasKeys = entry =>
   Boolean(entry?.phrase) ||
@@ -146,6 +189,28 @@ export const createVaultSync = ({
   // while that snapshot is still the newest one: a stale retry landing after
   // a reset or a newer write would put old key material back into the vault.
   let revision = 0;
+  // Wallets the user has removed ({clientId: revision}): the vault may lose
+  // their keys, now or in any later write when this one fails. Until a write
+  // without them is saved (one that is in the vault after that was restored in
+  // another tab), or the list has such a wallet again.
+  const removed = new Map();
+  // The revision of a "Reset Wallet" the vault does not hold yet: until then
+  // nothing that is in the vault is kept.
+  let resetRevision = null;
+  // The user has been told that keys are not saved (once, until they are).
+  let isUserTold = false;
+
+  const startOver = () => {
+    removed.clear();
+    resetRevision = null;
+    isUserTold = false;
+  };
+  const tellUser = () => {
+    if (!isUserTold) {
+      isUserTold = true;
+      showKeysNotSaved();
+    }
+  };
 
   const takeSnapshot = (allWallets, action) => ({
     wallets: allWallets,
@@ -180,6 +245,11 @@ export const createVaultSync = ({
 
   const writeNow = snapshot => async () => {
     let payload = extractVaultPayload(snapshot.wallets);
+    for (const [id, rev] of removed) {
+      if (payload.wallets[id] && snapshot.rev > rev) {
+        removed.delete(id);
+      }
+    }
     for (const [id, entry] of Object.entries(carried)) {
       if (payload.wallets[id]) {
         // The list has it again: the list's copy is the one kept from now
@@ -214,7 +284,9 @@ export const createVaultSync = ({
     // that (first write of a session) the vault itself is read.
     // A failed read must not skip the guard: the write waits for a retry.
     let previous = null;
-    if (lastWritten) {
+    if (resetRevision !== null) {
+      // Everything in the vault goes.
+    } else if (lastWritten) {
       previous = JSON.parse(lastWritten);
     } else {
       try {
@@ -228,7 +300,7 @@ export const createVaultSync = ({
         return;
       }
     }
-    if (keepUnknownWallets) {
+    if (keepUnknownWallets && resetRevision === null) {
       // Another tab may have written since: wallets it added (in the vault,
       // never in this store) are kept, now and in every later write.
       let stored = previous;
@@ -244,9 +316,25 @@ export const createVaultSync = ({
           return;
         }
       }
+      // Nothing of a removed wallet is taken back, its sealed copy included.
+      stored = withoutVaultWallets(
+        stored,
+        [...removed.keys()].filter(id => !payload.wallets[id]),
+      );
       for (const [id, entry] of Object.entries(stored?.wallets || {})) {
         if (!payload.wallets[id] && !previous?.wallets?.[id]) {
           carried[id] = entry;
+          payload.wallets[id] = entry;
+        } else if (
+          // Listed here without keys (this tab signed in before the other one
+          // had saved them): its keys stay. A hidden wallet has its keys in
+          // the sealed copy.
+          payload.wallets[id] &&
+          !walletHasKeys(payload.wallets[id]) &&
+          walletHasKeys(entry) &&
+          !isWalletSealed(id) &&
+          !stored.sealed?.[id]
+        ) {
           payload.wallets[id] = entry;
         }
       }
@@ -269,8 +357,10 @@ export const createVaultSync = ({
     // Hidden wallets: re-seal the revealed ones, keep only the sealed copy
     // of the hidden ones (security/hiddenWalletVault).
     payload = await applyHiddenWalletsToPayload(payload);
-    const dropped = previous ? droppedKeyedWallets(previous, payload) : [];
-    if (dropped.length && !dropsKeysByDesign(snapshot.action)) {
+    const dropped = previous
+      ? droppedKeyedWallets(previous, payload).filter(id => !removed.has(id))
+      : [];
+    if (dropped.length) {
       onError(new Error('Vault write would drop wallet keys'), {
         tags: {area: 'vault', op: 'write_refused_key_drop'},
         extra: {
@@ -279,18 +369,32 @@ export const createVaultSync = ({
           kept: keyedWalletIds(payload).length,
         },
       });
+      tellUser();
       return;
     }
     try {
       await vault.saveSecrets(payload);
       lastWritten = JSON.stringify(payload);
       lastPlain = plainSerialized;
+      for (const id of [...removed.keys()]) {
+        if (!payload.wallets[id]) {
+          removed.delete(id);
+        }
+      }
+      if (resetRevision !== null && snapshot.rev >= resetRevision) {
+        resetRevision = null;
+      }
       retryDelayMs = debounceMs;
+      isUserTold = false;
     } catch (error) {
       onError(error, {
         tags: {area: 'vault', op: 'save_secrets'},
         extra: {retryInMs: retryDelayMs},
       });
+      // One failed try is repeated half a second later.
+      if (retryDelayMs > debounceMs) {
+        tellUser();
+      }
       keepDirty(snapshot);
     }
   };
@@ -309,13 +413,21 @@ export const createVaultSync = ({
   };
 
   const schedule = (allWallets, action) => {
-    // A debounced snapshot keeps the first key-dropping action that led to
-    // it, so a deleteWallet followed by a balance refresh is still allowed.
-    const carried =
-      pending && dropsKeysByDesign(pending.action) ? pending.action : action;
-    pending = takeSnapshot(allWallets, carried);
+    pending = takeSnapshot(allWallets, action);
     armTimer(debounceMs);
   };
+
+  // First of all listeners, so the write this action starts knows about it.
+  listener.startListening({
+    predicate: (action, currentState, previousState) =>
+      removedWalletIds(action, previousState).length > 0,
+    effect: (action, api) => {
+      for (const id of removedWalletIds(action, api.getOriginalState())) {
+        removed.set(id, revision);
+        delete carried[id];
+      }
+    },
+  });
 
   listener.startListening({
     predicate: (action, currentState, previousState) =>
@@ -380,7 +492,21 @@ export const createVaultSync = ({
           );
         }
         await settle();
-        api.dispatch({type: CLEAR_KEYS_ACTION, payload: {clientIds: ids}});
+        const scanned = getUnaddedScanWalletId(api.getState());
+        api.dispatch({
+          type: CLEAR_KEYS_ACTION,
+          payload: {
+            clientIds: ids,
+            addresses: addressesOnlyIn(closing, api.getState()),
+          },
+        });
+        // After the keys, so that no write of this change holds them.
+        if (ids.includes(scanned)) {
+          api.dispatch({
+            type: FORGET_SCAN_ACTION,
+            payload: {clientId: scanned},
+          });
+        }
       } finally {
         ids.forEach(closeWallet);
       }
@@ -392,6 +518,7 @@ export const createVaultSync = ({
   listener.startListening({
     predicate: action => FORGET_ACTIONS.includes(action?.type),
     effect: (action, api) => {
+      const before = api.getOriginalState();
       const clientId =
         action.type === 'wallets/deleteWallet'
           ? action.payload
@@ -401,6 +528,21 @@ export const createVaultSync = ({
       );
       if (clientId && (!wallet || !wallet.hideSettings)) {
         forgetWallet(clientId);
+      }
+      // Copies of its coins go too. The action itself has only its id.
+      const deleted = wallet
+        ? null
+        : (before.wallets?.allWallets || []).find(
+            item => item?.clientId === clientId,
+          );
+      if (deleted) {
+        api.dispatch({
+          type: CLEAR_KEYS_ACTION,
+          payload: {
+            clientIds: [clientId],
+            addresses: addressesOnlyIn([deleted], api.getState()),
+          },
+        });
       }
     },
   });
@@ -413,12 +555,15 @@ export const createVaultSync = ({
       lastWritten = null;
       lastPlain = null;
       carried = {};
+      startOver();
       resetHiddenWalletVault();
       // The empty payload goes through the same path as any other write so a
       // failure is reported, kept dirty and retried (timer / flush) instead of
       // leaving the old wallets' keys in the blob. Locked → nothing to do,
       // exactly as writeNow decides for a secret-free payload.
-      await enqueue(writeNow(takeSnapshot([], {type: RESET_ACTION})));
+      const snapshot = takeSnapshot([], {type: RESET_ACTION});
+      resetRevision = snapshot.rev;
+      await enqueue(writeNow(snapshot));
     },
   });
 
@@ -430,6 +575,7 @@ export const createVaultSync = ({
       lastWritten = null;
       lastPlain = null;
       carried = {};
+      startOver();
       resetHiddenWalletVault();
       revision += 1; // an in-flight write that fails now has nothing to retry
       await enqueue(async () => {
@@ -465,15 +611,19 @@ export const createVaultSync = ({
      * After unlock+hydrate: the vault already holds this payload.
      * `carryForward`: vault entries missing from the wallet list
      * ({clientId: entry}), kept in every write until the list has them.
+     * `deleted`: ids the vault still holds and the user has deleted; the next
+     * change drops them.
      */
-    markSynced: (payload, {carryForward} = {}) => {
+    markSynced: (payload, {carryForward, deleted} = {}) => {
       lastWritten = JSON.stringify(payload);
       // The plain part only: when memory differs from it (a hidden wallet's
       // plain keys left from a write made while it was shown), the next
       // write runs and drops them; otherwise it is skipped as before.
       const {sealed: _sealed, openKeys: _openKeys, ...plain} = payload || {};
-      lastPlain = JSON.stringify(plain);
+      lastPlain = deleted?.length ? null : JSON.stringify(plain);
       carried = {...(carryForward || {})};
+      startOver();
+      (deleted || []).forEach(id => removed.set(id, revision));
     },
     /** Force the next write regardless of the last one (tests, migration). */
     reset: () => {
@@ -482,6 +632,7 @@ export const createVaultSync = ({
       lastWritten = null;
       lastPlain = null;
       carried = {};
+      startOver();
       revision += 1;
     },
   };

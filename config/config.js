@@ -383,6 +383,9 @@ export const CHAIN_CONFIG = {
       label: 'Optimism Binance Smart Chain',
       order: 15,
     },
+    // Etherscan does not list this network any more: the page sends the user
+    // to the explorer.
+    tx_list_not_supported: true,
     scan_service: 'etherscan',
     tx_hash_path: 'hash',
     gas_oracle: '0x420000000000000000000000000000000000000F',
@@ -479,6 +482,9 @@ export const CHAIN_CONFIG = {
       label: 'Fantom',
       order: 8,
     },
+    // Etherscan does not list this network any more: the page sends the user
+    // to the explorer.
+    tx_list_not_supported: true,
     scan_service: 'etherscan',
     tx_hash_path: 'hash',
     gas_fee_options: true,
@@ -624,6 +630,9 @@ export const CHAIN_CONFIG = {
       label: 'zkSync Era',
       order: 20,
     },
+    // Etherscan does not list this network any more: the page sends the user
+    // to the explorer.
+    tx_list_not_supported: true,
     scan_service: 'etherscan',
     tx_hash_path: 'hash',
     private_key_list: {
@@ -1288,7 +1297,8 @@ export const CHAIN_CONFIG = {
     },
     network_string: {
       messagePrefix: '\x19Dogecoin Signed Message:\n',
-      bech32: 'doge',
+      // Dogecoin has no segwit: money sent to a doge1… address would be lost.
+      bech32: '',
       bip32: {
         public: 0x02facafd,
         private: 0x02fac398,
@@ -1315,13 +1325,14 @@ export const CHAIN_CONFIG = {
     },
     network_string: {
       messagePrefix: '\x18BitcoinCash Signed Message:\n',
-      bech32: 'bitcoincash',
+      // No segwit here either: bitcoincash1… would be lost money.
+      bech32: '',
       bip32: {
         private: 0x0488ade4,
         public: 0x0488b21e,
       },
       pubKeyHash: 0x00,
-      scriptHash: 0x32,
+      scriptHash: 0x05,
       wif: 0x80,
     },
   },

@@ -23,6 +23,13 @@ const BATCH_SIZE = 100;
 // Bounded because the public ElectrumX fallbacks rate-limit on concurrent cost.
 const MAX_INFLIGHT_CHUNKS = 4;
 
+// Nothing was sent to a server. Phones word this in many ways, and some
+// sockets give the reason as a plain text, so it is marked where it happens.
+const notReachedError = reason =>
+  Object.assign(reason instanceof Error ? reason : new Error(String(reason)), {
+    notReached: true,
+  });
+
 export class ElectrumClient {
   constructor({servers, socketFactory} = {}) {
     // No defaults on purpose: the transport that owns the platform owns these.
@@ -42,6 +49,9 @@ export class ElectrumClient {
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = '';
+    // How many pieces of data have arrived, from any server: tells a server
+    // that is slow with one answer from one that says nothing at all.
+    this.receivedCount = 0;
     // Per-client, not module-global: two clients in one process (mobile's
     // socket, the web server's) must not serve each other stale or poisoned
     // entries, and a long-lived server process must not grow one unbounded.
@@ -80,7 +90,7 @@ export class ElectrumClient {
         this.serverIndex += 1;
       }
     }
-    throw lastError || new Error('No electrum server reachable');
+    throw notReachedError(lastError || 'No electrum server reachable');
   }
 
   _connectTo(server) {
@@ -158,6 +168,7 @@ export class ElectrumClient {
   }
 
   _onData(chunk) {
+    this.receivedCount += 1;
     this.buffer += chunk.toString();
     let newlineIndex;
     while ((newlineIndex = this.buffer.indexOf('\n')) !== -1) {
@@ -198,10 +209,21 @@ export class ElectrumClient {
   }
 
   _registerRequest(id) {
+    const {socket, receivedCount} = this;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        const error = new Error('Electrum request timeout');
+        // Nothing has come from this server since the request: the connection
+        // is dead or the server hangs, and every next request would wait the
+        // same 20 seconds. Closing it rejects all that wait here, and the next
+        // request goes to the next server. A server that still answers others
+        // is kept.
+        if (this.socket === socket && this.receivedCount === receivedCount) {
+          this._teardown(error);
+          return;
+        }
         this.pending.delete(id);
-        reject(new Error('Electrum request timeout'));
+        reject(error);
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, {resolve, reject, timer});
     });
@@ -221,7 +243,7 @@ export class ElectrumClient {
 
   _send(method, params) {
     if (!this.socket) {
-      return Promise.reject(new Error('Electrum not connected'));
+      return Promise.reject(notReachedError('Electrum not connected'));
     }
     const id = this.nextId++;
     const promise = this._registerRequest(id);
@@ -251,7 +273,7 @@ export class ElectrumClient {
     }
     await this.connect();
     if (!this.socket) {
-      throw new Error('Electrum not connected');
+      throw notReachedError('Electrum not connected');
     }
     const payload = [];
     const promises = [];

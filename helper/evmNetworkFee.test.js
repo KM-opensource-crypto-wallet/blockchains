@@ -36,6 +36,30 @@ describe('computeEvmNetworkFee', () => {
     });
   });
 
+  it('adds what a rollup charges for the bytes', () => {
+    const l1Fee = 7n * GWEI;
+    const input = {tx: base, gasNeeded: '46000', ...network};
+    const plain = computeEvmNetworkFee({...input, balanceWei: String(ONE_ETH)});
+    const fee = computeEvmNetworkFee({
+      ...input,
+      balanceWei: String(ONE_ETH),
+      l1FeeWei: String(l1Fee),
+    });
+    for (const field of ['feeWei', 'maxFeeWei', 'totalWei']) {
+      expect(BigInt(fee[field])).toBe(BigInt(plain[field]) + l1Fee);
+    }
+    // The gas price stays what the signer sets.
+    expect(fee.maxPriceWei).toBe(plain.maxPriceWei);
+    const problemWith = balance =>
+      computeEvmNetworkFee({
+        ...input,
+        balanceWei: String(balance),
+        l1FeeWei: String(l1Fee),
+      }).problem;
+    expect(problemWith(BigInt(plain.totalWei))).toBe(EVM_FEE_PROBLEMS.BALANCE);
+    expect(problemWith(BigInt(plain.totalWei) + l1Fee)).toBeNull();
+  });
+
   it('uses the site gas price for a legacy request', () => {
     const fee = computeEvmNetworkFee({
       tx: {...base, gasLimit: '0x5208', gasPrice: String(5n * GWEI)},

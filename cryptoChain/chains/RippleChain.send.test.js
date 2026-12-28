@@ -9,12 +9,33 @@
  */
 import {RippleChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/RippleChain';
 
+// What the ledger says of a transaction or a history, and of each account.
+const mockLookup = jest.fn();
+let mockAccounts = {};
+let mockInfo;
 const mockClient = {
   connect: jest.fn(async () => {}),
   isConnected: jest.fn(() => true),
   autofill: jest.fn(),
   submitAndWait: jest.fn(),
-  request: jest.fn(),
+  request: jest.fn(async arg => {
+    if (arg.command === 'server_info') {
+      return {result: {info: mockInfo}};
+    }
+    if (arg.command !== 'account_info') {
+      return mockLookup(arg);
+    }
+    const account = mockAccounts[arg.account];
+    if (account instanceof Error) {
+      throw account;
+    }
+    if (!account) {
+      throw Object.assign(new Error('Account not found.'), {
+        data: {error: 'actNotFound'},
+      });
+    }
+    return {result: {account_data: account}};
+  }),
   getLedgerIndex: jest.fn(),
   on: jest.fn(),
 };
@@ -55,6 +76,25 @@ const payment = (extra = {}) => ({
   gasFee: '0.000012',
   ...extra,
 });
+// 10 XRP, one object, and the reserves of the ledger: 1 XRP and 0.2 for each
+// object.
+const account = extra => ({
+  Balance: '10000000',
+  OwnerCount: 1,
+  Flags: 0,
+  ...extra,
+});
+beforeEach(() => {
+  mockAccounts = {[FROM]: account(), [TO]: account()};
+  mockInfo = {
+    load_factor: 1,
+    validated_ledger: {
+      base_fee_xrp: 0.00001,
+      reserve_base_xrp: 1,
+      reserve_inc_xrp: 0.2,
+    },
+  };
+});
 const validated = (code = 'tesSUCCESS', hash = 'H') => ({
   result: {hash, validated: true, meta: {TransactionResult: code}},
 });
@@ -75,7 +115,7 @@ describe('RippleChain.send', () => {
     }));
     mockClient.submitAndWait.mockResolvedValue(validated());
     mockClient.getLedgerIndex.mockResolvedValue(500);
-    mockClient.request.mockRejectedValue(notFound());
+    mockLookup.mockRejectedValue(notFound());
     mockNow = START;
     jest.spyOn(Date, 'now').mockImplementation(() => mockNow);
   });
@@ -136,9 +176,7 @@ describe('RippleChain.send', () => {
       await RippleChain()
         .send(args)
         .catch(() => {});
-      mockClient.request.mockResolvedValueOnce(
-        validated('tesSUCCESS', 'LANDED'),
-      );
+      mockLookup.mockResolvedValueOnce(validated('tesSUCCESS', 'LANDED'));
       const error = await RippleChain()
         .send(args)
         .catch(e => e);
@@ -147,6 +185,7 @@ describe('RippleChain.send', () => {
         message:
           'This payment is already in your history. Press Send again to make another one.',
       });
+      expect(error.sentHash).toMatch(/^HASH-/);
       expect(error.maybeSent).toBeUndefined();
       expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);
@@ -158,9 +197,7 @@ describe('RippleChain.send', () => {
       await RippleChain()
         .send(args)
         .catch(() => {});
-      mockClient.request.mockResolvedValueOnce(
-        validated('tesSUCCESS', 'LANDED'),
-      );
+      mockLookup.mockResolvedValueOnce(validated('tesSUCCESS', 'LANDED'));
       await expect(RippleChain().send(args)).rejects.toMatchObject({
         userTitle: 'Already sent',
       });
@@ -175,7 +212,7 @@ describe('RippleChain.send', () => {
       await RippleChain()
         .send(args)
         .catch(() => {});
-      mockClient.request.mockResolvedValueOnce(
+      mockLookup.mockResolvedValueOnce(
         validated('tecUNFUNDED_PAYMENT', 'FAILED'),
       );
       await expect(RippleChain().send(args)).resolves.toEqual(validated());
@@ -255,7 +292,7 @@ describe('RippleChain.send', () => {
       await RippleChain()
         .send(args)
         .catch(() => {});
-      mockClient.request.mockRejectedValueOnce(new Error('websocket down'));
+      mockLookup.mockRejectedValueOnce(new Error('websocket down'));
       await expect(RippleChain().send(args)).rejects.toMatchObject({
         maybeSent: true,
       });
@@ -275,7 +312,7 @@ describe('RippleChain.send', () => {
         landed = true;
         return 521;
       });
-      mockClient.request.mockImplementation(async () => {
+      mockLookup.mockImplementation(async () => {
         if (landed) {
           return validated();
         }
@@ -299,7 +336,7 @@ describe('RippleChain.send', () => {
       await expect(RippleChain().send(args)).rejects.toMatchObject({
         maybeSent: true,
       });
-      mockClient.request.mockResolvedValueOnce(validated());
+      mockLookup.mockResolvedValueOnce(validated());
       await expect(RippleChain().send(args)).rejects.toMatchObject({
         userTitle: 'Already sent',
       });
@@ -347,13 +384,13 @@ describe('RippleChain.send', () => {
     it('does not say maybe sent when its last ledger closed without it', async () => {
       mockClient.submitAndWait.mockRejectedValueOnce(LEDGER_PASSED);
       await expect(RippleChain().send(payment())).resolves.toBeUndefined();
-      expect(mockClient.request).toHaveBeenCalledTimes(1);
+      expect(mockLookup).toHaveBeenCalledTimes(1);
     });
 
     it('returns a payment that landed in its last ledger', async () => {
       const args = payment();
       mockClient.submitAndWait.mockRejectedValueOnce(LEDGER_PASSED);
-      mockClient.request.mockResolvedValueOnce(validated());
+      mockLookup.mockResolvedValueOnce(validated());
       await expect(RippleChain().send(args)).resolves.toEqual(validated());
       // It is finished: the same payment again is a new one.
       await RippleChain().send(args);
@@ -370,7 +407,7 @@ describe('RippleChain.send', () => {
       await RippleChain().send(args);
       await RippleChain().send(args);
       expect(mockClient.autofill).toHaveBeenCalledTimes(2);
-      expect(mockClient.request).not.toHaveBeenCalled();
+      expect(mockLookup).not.toHaveBeenCalled();
     });
   });
 
@@ -484,7 +521,7 @@ describe('RippleChain.send', () => {
     });
 
     it('history marks an included but failed transaction as failed', async () => {
-      mockClient.request.mockResolvedValueOnce({
+      mockLookup.mockResolvedValueOnce({
         result: {
           transactions: [
             {
@@ -515,11 +552,11 @@ describe('RippleChain.send', () => {
   // Web's xrpl library asks in the old form otherwise, and the answer then has
   // none of the fields read here (tx_json, hash, close_time_iso).
   it('asks for the history in the form it reads', async () => {
-    mockClient.request.mockResolvedValue({result: {transactions: []}});
+    mockLookup.mockResolvedValue({result: {transactions: []}});
     await RippleChain().getTransactions({address: FROM});
     await RippleChain().getTransaction({txHash: 'A'});
     const asked = command =>
-      mockClient.request.mock.calls.find(([arg]) => arg.command === command)[0];
+      mockLookup.mock.calls.find(([arg]) => arg.command === command)[0];
     expect(asked('account_tx').api_version).toBe(2);
     expect(asked('tx').api_version).toBe(2);
   });
@@ -541,14 +578,14 @@ describe('RippleChain.send', () => {
       tx_json: {Account: TO, Destination: FROM, DeliverMax: max, ...tx},
     });
     const listAmount = async item => {
-      mockClient.request.mockResolvedValueOnce({
+      mockLookup.mockResolvedValueOnce({
         result: {transactions: [item]},
       });
       const [row] = await RippleChain().getTransactions({address: FROM});
       return row?.amount;
     };
     const detailsAmount = async item => {
-      mockClient.request
+      mockLookup
         .mockResolvedValueOnce({result: item})
         .mockResolvedValueOnce({result: {ledger_current_index: 5}});
       return (await RippleChain().getTransaction({txHash: 'A'})).data?.amount;
@@ -600,7 +637,7 @@ describe('RippleChain.send', () => {
     });
 
     it('keeps the other rows beside a token payment', async () => {
-      mockClient.request.mockResolvedValueOnce({
+      mockLookup.mockResolvedValueOnce({
         result: {
           transactions: [
             record({delivered: '7'}),
@@ -611,5 +648,110 @@ describe('RippleChain.send', () => {
       const history = await RippleChain().getTransactions({address: FROM});
       expect(history.map(item => item.amount)).toEqual(['7', '0']);
     });
+  });
+});
+
+describe('RippleChain.getEstimateFee', () => {
+  const NEEDS_TAG = 0x00020000;
+  const estimate = extra =>
+    RippleChain().getEstimateFee({
+      fromAddress: FROM,
+      toAddress: TO,
+      amount: '1',
+      ...extra,
+    });
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => console.error.mockRestore());
+
+  it('says what the account can send: all but its reserve', async () => {
+    await expect(estimate()).resolves.toMatchObject({
+      fee: '0.00001',
+      minimumBalance: '1.2',
+      spendableBalance: '8.8',
+    });
+    await expect(
+      RippleChain().getMinimumBalance({address: FROM}),
+    ).resolves.toBe('1.2');
+  });
+
+  it('never says less than nothing', async () => {
+    mockAccounts[FROM] = account({Balance: '900000'});
+    expect((await estimate()).spendableBalance).toBe('0');
+  });
+
+  it('takes the usual reserves when the node leaves them out', async () => {
+    delete mockInfo.validated_ledger.reserve_base_xrp;
+    delete mockInfo.validated_ledger.reserve_inc_xrp;
+    expect((await estimate()).minimumBalance).toBe('1.2');
+  });
+
+  it('asks 1 XRP, not 10, for an account the ledger does not have', async () => {
+    mockAccounts = {[FROM]: account()};
+    await expect(estimate({amount: '1'})).resolves.toMatchObject({
+      fee: '0.00001',
+    });
+    await expect(estimate({amount: '0.9'})).rejects.toThrow(
+      /greater than or equal to 1 XRP/,
+    );
+    await expect(RippleChain().getMinimumBalance({address: TO})).resolves.toBe(
+      '0',
+    );
+  });
+
+  // Typed 1.000004 of 1.000005 XRP that can be sent: the fee lowers it below
+  // the 1 XRP a new account needs, and the ledger would take the fee only.
+  it('counts what is left after the fee for a new account', async () => {
+    mockAccounts = {[FROM]: account({Balance: '2200005'})};
+    await expect(estimate({amount: '1.000004'})).rejects.toThrow(
+      /greater than or equal to 1 XRP.*can send 0\.999995 XRP/,
+    );
+    mockAccounts = {[FROM]: account({Balance: '2200010'})};
+    await expect(estimate({amount: '1.000004'})).resolves.toMatchObject({
+      spendableBalance: '1.00001',
+    });
+  });
+
+  it('does not price a payment as one to a new account when the lookup fails', async () => {
+    mockAccounts[TO] = new Error('socket closed');
+    await expect(estimate()).rejects.toThrow('socket closed');
+  });
+
+  it('refuses a payment without a tag to an account that needs one', async () => {
+    mockAccounts[TO] = account({Flags: NEEDS_TAG + 0x00080000});
+    const refusal = {userTitle: 'This address needs a destination tag'};
+    await expect(estimate()).rejects.toMatchObject(refusal);
+    await expect(estimate({memo: ' '})).rejects.toMatchObject(refusal);
+    await expect(estimate({memo: '0'})).resolves.toMatchObject({
+      fee: '0.00001',
+    });
+    await expect(RippleChain().send(payment())).rejects.toMatchObject(refusal);
+    expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+  });
+});
+
+// 0 or an empty history would look as if the money was gone.
+describe('balance and history', () => {
+  const chain = () => RippleChain();
+  const refused = error => Object.assign(new Error(error), {data: {error}});
+
+  it('are empty for an account the ledger does not have', async () => {
+    mockAccounts = {};
+    mockLookup.mockRejectedValue(refused('actNotFound'));
+    await expect(chain().getBalance({address: FROM})).resolves.toBe('0');
+    await expect(chain().getTransactions({address: FROM})).resolves.toEqual([]);
+  });
+
+  it('give the balance in drops', async () => {
+    mockAccounts = {[FROM]: {Balance: '20000001'}};
+    await expect(chain().getBalance({address: FROM})).resolves.toBe('20000001');
+  });
+
+  it('fail without an answer', async () => {
+    mockAccounts = {[FROM]: refused('noNetwork')};
+    mockLookup.mockRejectedValue(refused('noNetwork'));
+    await expect(chain().getBalance({address: FROM})).rejects.toThrow();
+    await expect(chain().getTransactions({address: FROM})).rejects.toThrow();
   });
 });

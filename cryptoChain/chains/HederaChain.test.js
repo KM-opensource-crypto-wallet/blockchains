@@ -351,14 +351,102 @@ describe('HederaChain', () => {
     it.each(['', 'hello', '0x1234', 'abc.def.ghi'])('rejects %s', address => {
       expect(chain.isValidAddress({address})).toBe(false);
     });
+
+    const {ledger, wrongLedger} =
+      require('dok-wallet-blockchain-networks/config/config').IS_SANDBOX
+        ? {ledger: 'testnet', wrongLedger: 'mainnet'}
+        : {ledger: 'mainnet', wrongLedger: 'testnet'};
+    // The letters the library itself writes.
+    const lettersOf = (id, name) =>
+      sdk.AccountId.fromString(id)
+        .toStringWithChecksum({
+          _network: {_ledgerId: sdk.LedgerId.fromString(name)},
+        })
+        .split('-')[1];
+
+    it.each(['0.0.1', '0.0.123', ACCOUNT_ID, '0.0.9223372036854775807'])(
+      'knows the check letters of %s',
+      id => {
+        const letters = lettersOf(id, ledger);
+        expect(chain.isValidAddress({address: `${id}-${letters}`})).toBe(true);
+        const wrong = `${letters.slice(0, 4)}${letters[4] === 'a' ? 'b' : 'a'}`;
+        expect(chain.isValidAddress({address: `${id}-${wrong}`})).toBe(false);
+        expect(
+          chain.isValidAddress({
+            address: `${id}-${lettersOf(id, wrongLedger)}`,
+          }),
+        ).toBe(false);
+      },
+    );
+
+    it('accepts an id that names a public key', () => {
+      const key = sdk.PrivateKey.fromStringECDSA(PRIVATE_KEY).publicKey;
+      const address = `0.0.${key.toStringDer()}`;
+      expect(chain.isValidAddress({address})).toBe(true);
+    });
+
+    it('accepts an EVM address the way the library writes it', () => {
+      const address = sdk.AccountId.fromString(EVM).toString();
+      expect(address).toMatch(/^0\.0\.[0-9a-f]{40}$/);
+      expect(chain.isValidAddress({address})).toBe(true);
+    });
+
+    it.each([
+      ['nobody', '0.0.0'],
+      ['nobody as an EVM address', `0.0.${'0'.repeat(40)}`],
+      ['an EVM address in another shard', `1.0.${'ab'.repeat(20)}`],
+      ['the zero address', `0x${'0'.repeat(40)}`],
+      ['one number', '123'],
+      ['another shard', '1.0.5'],
+      ['too large a number', '0.0.9223372036854775808'],
+      ['letters in the number', '0.0.12ab'],
+      ['a leading zero', '0.0.0123'],
+      ['spaces', ' 0.0.123'],
+      ['no text', 123],
+      ['nothing', undefined],
+      [
+        'a mistyped mixed-case address',
+        EVM_CHECKSUMMED.replace('Ab5801', 'aB5801'),
+      ],
+    ])('rejects %s', (_name, address) => {
+      expect(chain.isValidAddress({address})).toBe(false);
+    });
+
+    it('signs nothing for such an address', async () => {
+      await expect(
+        chain.send({
+          to: '0.0.0',
+          from: ACCOUNT_ID,
+          amount: '1',
+          privateKey: PRIVATE_KEY,
+        }),
+      ).rejects.toMatchObject({userTitle: 'Transaction not sent'});
+      expect(sdk.__execute).not.toHaveBeenCalled();
+    });
   });
 
   describe('getBalance', () => {
-    it('reads zero for an address with no account and does not throw', async () => {
+    it('fails when the answer has no balance', async () => {
+      HEDERA.getAccountInfo.mockResolvedValue({
+        status: 200,
+        data: {balance: {balance: 0}},
+      });
+      await expect(HederaChain().getBalance({address: EVM})).resolves.toBe('0');
+      for (const data of ['<html></html>', {error: 'busy'}, null]) {
+        HEDERA.getAccountInfo.mockResolvedValue({status: 200, data});
+        await expect(HederaChain().getBalance({address: EVM})).rejects.toThrow(
+          'could not be read',
+        );
+      }
+    });
+
+    it('reads zero for an address with no account, never without an answer', async () => {
       HEDERA.getAccountInfo.mockResolvedValue({status: 404, data: null});
       await expect(HederaChain().getBalance({address: EVM})).resolves.toBe('0');
       HEDERA.getAccountInfo.mockRejectedValue(new Error('timeout'));
-      await expect(HederaChain().getBalance({address: EVM})).resolves.toBe('0');
+      await expect(HederaChain().getBalance({address: EVM})).rejects.toThrow(
+        'timeout',
+      );
     });
   });
 
@@ -389,11 +477,14 @@ describe('HederaChain', () => {
             {account: ACCOUNT_ID, amount: -105},
             {account: '0.0.900', amount: 100},
           ]),
-          mirrorTx([
-            {account: '0.0.98', amount: 3},
-            {account: '0.0.777', amount: -53},
-            {account: ACCOUNT_ID, amount: 50},
-          ]),
+          mirrorTx(
+            [
+              {account: '0.0.98', amount: 3},
+              {account: '0.0.777', amount: -53},
+              {account: ACCOUNT_ID, amount: 50},
+            ],
+            {transaction_id: '0.0.777-1700000000-000000001'},
+          ),
         ],
       });
       const list = await HederaChain().getTransactions({address: EVM});
@@ -410,14 +501,88 @@ describe('HederaChain', () => {
       expect(list[1]).toMatchObject({from: '0.0.777', to: EVM, amount: '50'});
     });
 
+    // The fee and a staking reward are in the same number as the payment.
+    it.each([
+      [
+        'a payment whose fee somebody else paid',
+        {transaction_id: '0.0.5000-1700000000-000000001'},
+        [
+          {account: ACCOUNT_ID, amount: -100},
+          {account: '0.0.6000', amount: 100},
+          {account: '0.0.5000', amount: -5},
+          {account: '0.0.98', amount: 5},
+        ],
+        {from: EVM, to: '0.0.6000', amount: '100'},
+      ],
+      [
+        'a payment that also brought a staking reward',
+        {staking_reward_transfers: [{account: ACCOUNT_ID, amount: 30}]},
+        [
+          {account: ACCOUNT_ID, amount: -75},
+          {account: '0.0.6000', amount: 100},
+          {account: '0.0.800', amount: -30},
+          {account: '0.0.98', amount: 5},
+        ],
+        {from: EVM, to: '0.0.6000', amount: '100'},
+      ],
+      [
+        'money received, with a larger reward',
+        {
+          transaction_id: '0.0.6000-1700000000-000000001',
+          staking_reward_transfers: [{account: ACCOUNT_ID, amount: 900}],
+        },
+        [
+          {account: ACCOUNT_ID, amount: 950},
+          {account: '0.0.6000', amount: -55},
+          {account: '0.0.800', amount: -900},
+          {account: '0.0.98', amount: 5},
+        ],
+        {from: '0.0.6000', to: EVM, amount: '50'},
+      ],
+      [
+        'money received in a transaction this wallet paid the fee of',
+        {},
+        [
+          {account: ACCOUNT_ID, amount: -2},
+          {account: '0.0.6000', amount: -3},
+          {account: '0.0.98', amount: 5},
+        ],
+        {from: '0.0.6000', to: EVM, amount: '3'},
+      ],
+      [
+        'a payment that failed: only the fee was taken',
+        {result: 'INSUFFICIENT_PAYER_BALANCE'},
+        [
+          {account: ACCOUNT_ID, amount: -5},
+          {account: '0.0.98', amount: 5},
+        ],
+        {from: EVM, to: null, amount: '0', status: 'FAIL'},
+      ],
+    ])('reads %s', async (_, extra, transfers, expected) => {
+      HEDERA.getAccountByEvmAddress.mockResolvedValue(ACCOUNT_ID);
+      const item = mirrorTx(transfers, extra);
+      HEDERA.getTransactions.mockResolvedValue({data: [item]});
+      HEDERA.getTransaction.mockResolvedValue({data: item});
+      const [row] = await HederaChain().getTransactions({address: EVM});
+      expect(row).toMatchObject(expected);
+      const {data} = await HederaChain().getTransaction({
+        txHash: 'x',
+        address: EVM,
+      });
+      expect(data).toMatchObject(expected);
+    });
+
     it('keeps 0.0.N as the self side for legacy wallets', async () => {
       HEDERA.getTransactions.mockResolvedValue({
         data: [
-          mirrorTx([
-            {account: '0.0.98', amount: 3},
-            {account: '0.0.777', amount: -53},
-            {account: ACCOUNT_ID, amount: 50},
-          ]),
+          mirrorTx(
+            [
+              {account: '0.0.98', amount: 3},
+              {account: '0.0.777', amount: -53},
+              {account: ACCOUNT_ID, amount: 50},
+            ],
+            {transaction_id: '0.0.777-1700000000-000000001'},
+          ),
         ],
       });
       const list = await HederaChain().getTransactions({address: ACCOUNT_ID});
@@ -430,6 +595,7 @@ describe('HederaChain', () => {
     it('picks the parties out of the transfer list instead of fixed indexes', async () => {
       HEDERA.getTransaction.mockResolvedValue({
         data: {
+          transaction_id: `${ACCOUNT_ID}-1700000000-000000001`,
           consensus_timestamp: '1700000000.5',
           result: 'SUCCESS',
           charged_tx_fee: 5,

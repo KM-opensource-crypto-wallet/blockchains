@@ -11,8 +11,10 @@
  * keys are never lost) and rebuilt into the list from their own phrase or
  * private key, under their original id. A wallet the user deleted leaves its
  * id in `deletedWalletIds` and is never brought back: its keys are dropped
- * from the vault instead. A wallet that had a hide code is only carried
- * forward, never rebuilt, so it does not reappear as a visible wallet.
+ * from the vault instead. A wallet that has a hide code comes back hidden:
+ * one sealed with its code as an entry its code finds (walletsSlice
+ * addHiddenWalletPlaceholders), an older one, whose keys are not sealed yet,
+ * rebuilt as a hidden wallet.
  */
 
 export const DELETED_WALLET_IDS_LIMIT = 50;
@@ -20,9 +22,10 @@ export const DELETED_WALLET_IDS_LIMIT = 50;
 const hasHideCode = entry => Boolean(entry?.hideSettings?.secretCodeHash);
 
 /**
- * {carry, rebuild, deleted}: `carry` every vault-only entry to keep in the
- * vault ({clientId: entry}), `rebuild` the ids of those to rebuild into the
- * list, `deleted` the ids whose keys go: the user deleted the wallet, or the
+ * {carry, rebuild, hidden, deleted}: `carry` every vault-only entry to keep in
+ * the vault ({clientId: entry}), `rebuild` the ids of those to rebuild into the
+ * list, `hidden` the sealed ones ({clientId, hideSettings}), `deleted` the ids
+ * whose keys go: the user deleted the wallet, or the
  * list already has a wallet with the same phrase or key (the user imported
  * it again), so the entry is a duplicate. `allWallets` is the list after
  * the secrets were put back.
@@ -42,6 +45,7 @@ export const findVaultOnlyWallets = (payload, allWallets, deletedWalletIds) => {
   );
   const carry = {};
   const rebuild = [];
+  const hidden = [];
   const deleted = [];
   for (const [id, entry] of Object.entries(payload?.wallets || {})) {
     if (listed.has(id)) {
@@ -54,21 +58,28 @@ export const findVaultOnlyWallets = (payload, allWallets, deletedWalletIds) => {
       continue;
     }
     carry[id] = entry;
-    if (!hasHideCode(entry)) {
+    if (payload.sealed?.[id]) {
+      hidden.push({clientId: id, hideSettings: entry?.hideSettings});
+    } else {
       rebuild.push(id);
     }
   }
-  return {carry, rebuild, deleted};
+  return {carry, rebuild, hidden, deleted};
 };
 
-/** The payload without the given wallets. */
+/** The payload without the given wallets, their sealed copies included. */
 export const withoutVaultWallets = (payload, ids) => {
   if (!ids?.length) {
     return payload;
   }
-  const wallets = {...(payload?.wallets || {})};
-  ids.forEach(id => delete wallets[id]);
-  return {...payload, wallets};
+  const rest = {...payload};
+  for (const part of ['wallets', 'sealed', 'openKeys']) {
+    if (rest[part]) {
+      rest[part] = {...rest[part]};
+      ids.forEach(id => delete rest[part][id]);
+    }
+  }
+  return rest;
 };
 
 // The chain of a private-key wallet: the chain_existing entry or coin whose
@@ -97,6 +108,43 @@ export const restoreItemOfVaultEntry = entry => {
   }
   const chain_name = entry?.privateKey ? chainOfPrivateKey(entry) : null;
   return chain_name ? {privateKey: entry.privateKey, chain_name} : null;
+};
+
+/** What createWallet needs to rebuild a wallet with a hide code as hidden. */
+export const hiddenRestoreOptions = (clientId, entry) =>
+  hasHideCode(entry)
+    ? {
+        restoreClientId: clientId,
+        hideSettings: entry.hideSettings,
+        staysHidden: true,
+        keepCurrentWallet: true,
+      }
+    : null;
+
+/**
+ * For a vault without any wallet list: `plan` what createWallet needs for each
+ * wallet, in the original order, `hidden` the ones sealed with their code
+ * ({clientId, hideSettings}: only that code opens them, a plain copy written
+ * while such a wallet was revealed is never used), `skipped` how many have
+ * nothing to rebuild from.
+ */
+export const buildRestorePlan = payload => {
+  const plan = [];
+  const hidden = [];
+  let skipped = 0;
+  for (const [clientId, entry] of Object.entries(payload?.wallets || {})) {
+    if (payload.sealed?.[clientId]) {
+      hidden.push({clientId, hideSettings: entry?.hideSettings});
+      continue;
+    }
+    const item = restoreItemOfVaultEntry(entry);
+    if (item) {
+      plan.push({...item, ...hiddenRestoreOptions(clientId, entry)});
+    } else {
+      skipped += 1;
+    }
+  }
+  return {plan, hidden, skipped};
 };
 
 /** Adds a deleted wallet's id, keeping the newest DELETED_WALLET_IDS_LIMIT. */

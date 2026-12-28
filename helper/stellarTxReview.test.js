@@ -7,15 +7,19 @@
 import {Buffer} from 'buffer';
 import {
   Account,
+  Address,
   Asset,
   Claimant,
   Keypair,
   LiquidityPoolAsset,
   LiquidityPoolFeeV18,
   Memo,
+  nativeToScVal,
   Networks,
   Operation,
+  StrKey,
   TransactionBuilder,
+  xdr,
 } from '@stellar/stellar-sdk';
 import {
   getStellarTakeoverReason,
@@ -46,7 +50,10 @@ describe('operations with a row of their own', () => {
   const asset = new Asset('USD', wallet.publicKey());
   const own = r =>
     r.rows.filter(
-      item => !['Operations', 'Network fee (max)'].includes(item.label),
+      item =>
+        !['Operations', 'Network fee (max)', 'Valid until'].includes(
+          item.label,
+        ),
     );
   it.each([
     [
@@ -218,6 +225,99 @@ describe('operations with a row of their own', () => {
   });
 });
 
+// Soroban: what the call does, and what the signature allows on top of it.
+describe('contract calls', () => {
+  const CONTRACT = StrKey.encodeContract(Buffer.alloc(32, 1));
+  const TOKEN = StrKey.encodeContract(Buffer.alloc(32, 2));
+  const argsOf = (contract, name, ...values) =>
+    new xdr.InvokeContractArgs({
+      contractAddress: new Address(contract).toScAddress(),
+      functionName: name,
+      args: values,
+    });
+  const allow = (args, ...subInvocations) =>
+    new xdr.SorobanAuthorizedInvocation({
+      function:
+        xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+          args,
+        ),
+      subInvocations,
+    });
+  const review = (func, ...invocations) =>
+    reviewStellarTransaction(
+      xdrOf(
+        Operation.invokeHostFunction({
+          func,
+          auth: invocations.map(
+            rootInvocation =>
+              new xdr.SorobanAuthorizationEntry({
+                credentials:
+                  xdr.SorobanCredentials.sorobanCredentialsSourceAccount(),
+                rootInvocation,
+              }),
+          ),
+        }),
+      ),
+      wallet.publicKey(),
+    );
+  const swap = argsOf(
+    CONTRACT,
+    'swap',
+    new Address(wallet.publicKey()).toScVal(),
+    nativeToScVal(25000000n, {type: 'i128'}),
+    xdr.ScVal.scvBytes(Buffer.from('beef', 'hex')),
+    nativeToScVal({amount: 7n, path: ['a', 'b']}),
+  );
+  const invoke = args => xdr.HostFunction.hostFunctionTypeInvokeContract(args);
+
+  it('shows the contract, the function and its values', () => {
+    const r = review(invoke(swap), allow(swap));
+    expect(row(r, 'Contract')).toBe(CONTRACT);
+    expect(row(r, 'Function')).toBe('swap');
+    expect(row(r, 'Value 1')).toBe(wallet.publicKey());
+    expect(row(r, 'Value 2')).toBe('25000000');
+    expect(row(r, 'Value 3')).toBe('0xbeef');
+    expect(row(r, 'Value 4')).toBe('{amount: 7, path: [a, b]}');
+    expect(row(r, 'Also allows')).toBeUndefined();
+    expect(r.level).toBe('danger');
+  });
+
+  it('shows every other call the signature allows', () => {
+    const pay = argsOf(
+      TOKEN,
+      'transfer',
+      new Address(wallet.publicKey()).toScVal(),
+      new Address(other).toScVal(),
+      nativeToScVal(990000000n, {type: 'i128'}),
+    );
+    const r = review(invoke(swap), allow(swap, allow(pay)));
+    expect(row(r, 'Also allows')).toBe(
+      `transfer(${wallet.publicKey()}, ${other}, 990000000) of ${TOKEN}`,
+    );
+    const many = review(
+      invoke(swap),
+      allow(swap, ...Array.from({length: 23}, () => allow(pay))),
+    );
+    expect(many.rows.filter(x => x.label === 'Also allows')).toHaveLength(21);
+    expect(many.rows.map(x => x.value)).toContain('3 more calls');
+    expect(many.reasons.join(' ')).toMatch(/only 20 of them are shown/);
+    // One that moves tokens is never among those left out.
+    const checks = Array.from({length: 23}, (_, index) =>
+      allow(argsOf(CONTRACT, `check_${index}`)),
+    );
+    const hidden = review(invoke(swap), allow(swap, ...checks, allow(pay)));
+    expect(row(hidden, 'Also allows')).toMatch(/^transfer\(/);
+  });
+
+  it('says so when it puts a contract on the network', () => {
+    const r = review(
+      xdr.HostFunction.hostFunctionTypeUploadContractWasm(Buffer.from([1])),
+    );
+    expect(row(r, 'Contract')).toMatch(/new contract/);
+    expect(r.level).toBe('danger');
+  });
+});
+
 describe('reviewStellarTransaction', () => {
   it('shows a payment without a warning', () => {
     const r = reviewStellarTransaction(
@@ -297,6 +397,47 @@ describe('reviewStellarTransaction', () => {
 
   it('flags unreadable XDR as danger', () => {
     expect(reviewStellarTransaction('not-xdr').level).toBe('danger');
+  });
+});
+
+describe('how long a transaction can be sent', () => {
+  const op = Operation.bumpSequence({bumpTo: '5'});
+  const until = r => r.rows.find(x => x.label === 'Valid until');
+  const timed = maxTime => {
+    const builder = new TransactionBuilder(
+      new Account(wallet.publicKey(), '1'),
+      {
+        fee: '100',
+        networkPassphrase: Networks.TESTNET,
+        timebounds: {minTime: 0, maxTime},
+      },
+    );
+    return builder.addOperation(op).build();
+  };
+
+  it('is shown under Show more', () => {
+    expect(until(reviewStellarTransaction(xdrOf(op)))).toEqual({
+      label: 'Valid until',
+      value: 'No end time',
+      isDetail: true,
+    });
+    expect(
+      until(reviewStellarTransaction(timed(1798761600).toXDR())).value,
+    ).toBe('2027-01-01 00:00 UTC');
+  });
+
+  it('is read from the transaction inside a fee bump', () => {
+    const inner = timed(1798761600);
+    inner.sign(wallet);
+    const bump = TransactionBuilder.buildFeeBumpTransaction(
+      wallet,
+      '200',
+      inner,
+      Networks.TESTNET,
+    );
+    expect(until(reviewStellarTransaction(bump.toXDR()))?.value).toBe(
+      '2027-01-01 00:00 UTC',
+    );
   });
 });
 

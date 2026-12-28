@@ -1,4 +1,5 @@
 import {PolkadotScanApi} from 'dok-wallet-blockchain-networks/config/polkadotScan';
+import {POLKADOT_LIST_ROWS} from 'dok-wallet-blockchain-networks/helper/polkadotHistory';
 
 // Subscan for Polkadot Asset Hub, reached through the `polkadot` scan proxy
 // (the worker holds the API key and the upstream host). Asset Hub's v2
@@ -8,16 +9,17 @@ import {PolkadotScanApi} from 'dok-wallet-blockchain-networks/config/polkadotSca
 
 export const PolkadotScan = {
   getTransactions: async (address, contractaddress = null) => {
-    try {
-      const resp = await PolkadotScanApi.post('/api/v2/scan/transfers', {
-        address: address,
-        row: 20,
-      });
-
-      return {status: resp?.status, data: resp?.data?.data?.transfers};
-    } catch (e) {
-      console.error('Error in get transaction PolkadotScan', e);
+    const resp = await PolkadotScanApi.post('/api/v2/scan/transfers', {
+      address: address,
+      // More than the history shows: other tokens are taken out of it.
+      row: POLKADOT_LIST_ROWS,
+    });
+    const answer = resp?.data?.data;
+    if (!answer) {
+      throw new Error('The Polkadot history could not be read');
     }
+    // An address without any transfer has no list.
+    return {status: resp?.status, data: answer.transfers ?? []};
   },
   getTransaction: async txHash => {
     try {

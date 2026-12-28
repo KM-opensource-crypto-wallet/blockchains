@@ -312,6 +312,14 @@ const hydrateCoin = (coin, walletSecrets) => {
 };
 
 /** Returns a new allWallets array with vault secrets merged back in. */
+// The vault holds the plain keys of a wallet the list calls hidden, and no code.
+// A sealed one has no plain keys (prepareHiddenWalletsForUnlock).
+const isWithoutCode = (wallet, secrets) =>
+  isPlainObject(wallet.hideSettings) &&
+  !hasValue(wallet.hideSettings.secretCodeHash) &&
+  !hasValue(secrets.hideSettings?.secretCodeHash) &&
+  (hasValue(secrets.phrase) || hasValue(secrets.privateKey));
+
 export const hydrateWalletSecrets = (allWallets, payload) => {
   if (!Array.isArray(allWallets) || !isPlainObject(payload?.wallets)) {
     return allWallets;
@@ -322,7 +330,11 @@ export const hydrateWalletSecrets = (allWallets, payload) => {
       return wallet;
     }
     let out = fill(wallet, secrets, SECRET_WALLET_FIELDS.wallet);
-    if (secrets.hideSettings && isPlainObject(wallet.hideSettings)) {
+    if (isWithoutCode(wallet, secrets)) {
+      // The list is older than the vault (another tab, or a save that failed):
+      // its code was removed. Still hidden, no code could ever open it.
+      out = omit(out, ['hideSettings']);
+    } else if (secrets.hideSettings && isPlainObject(wallet.hideSettings)) {
       const hideSettings = fill(
         wallet.hideSettings,
         secrets.hideSettings,

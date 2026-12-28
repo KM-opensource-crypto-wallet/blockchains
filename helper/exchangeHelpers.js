@@ -2,7 +2,10 @@ import BigNumber from 'bignumber.js';
 import {
   getCustomizePublicAddress,
   isBitcoinChain,
+  isBitcoinTypeChain,
+  isEVMChain,
 } from 'dok-wallet-blockchain-networks/helper';
+import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availableAmount';
 import {removeInvisibleCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
 // A token's contract for comparing: EVM contracts are hex, any letter case is
@@ -16,13 +19,54 @@ const contractKey = contract => {
 const tickerKey = coin =>
   `${coin?.chain_name}_${String(coin?.symbol ?? '').toUpperCase()}`;
 
+// Capital letters of other alphabets (Cyrillic, Greek) and the tugrik sign that
+// are drawn like a Latin one.
+const LOOKALIKES = {
+  A: '\u0410\u0391',
+  B: '\u0412\u0392',
+  C: '\u0421\u03f9',
+  D: '\u0500',
+  E: '\u0415\u0395',
+  G: '\u050c',
+  H: '\u041d\u0397\u04ba',
+  I: '\u0406\u0399\u04c0',
+  J: '\u0408\u037f',
+  K: '\u041a\u039a',
+  M: '\u041c\u039c',
+  N: '\u039d',
+  O: '\u041e\u039f',
+  P: '\u0420\u03a1',
+  Q: '\u051a',
+  S: '\u0405',
+  T: '\u0422\u03a4\u20ae',
+  V: '\u0474',
+  W: '\u051c',
+  X: '\u0425\u03a7',
+  Y: '\u0423\u04ae\u03a5',
+  Z: '\u0396',
+};
+const LATIN_OF = new Map(
+  Object.entries(LOOKALIKES).flatMap(([latin, others]) =>
+    [...others].map(other => [other, latin]),
+  ),
+);
+
 // The same for two symbols that read the same on the screen: no spaces, no
-// characters that are drawn as nothing, wide letters as normal ones.
+// characters that are drawn as nothing, wide and look-alike letters as normal
+// ones.
 const shownTickerKey = coin =>
-  removeInvisibleCharacters(tickerKey(coin).normalize('NFKC')).replace(
-    /\s/g,
-    '',
-  );
+  [
+    ...removeInvisibleCharacters(tickerKey(coin).normalize('NFKC')).replace(
+      /\s/g,
+      '',
+    ),
+  ]
+    .map(letter => LATIN_OF.get(letter) ?? letter)
+    .join('');
+
+// Other letters can look like Latin ones too, so such a symbol never stands
+// alone.
+const hasUnusualLetter = coin => /[^\x20-\x7e]/.test(String(coin?.symbol));
 
 // Names one asset. Anyone can create a token with the symbol of another one
 // on the same network, so a token is named by its contract too.
@@ -33,7 +77,8 @@ export const getSwapCoinKey = coin => {
 
 // The rows of the swap's coin picker: every asset that is switched on in one
 // of the wallets, once. `contract_label` is set only when another row has the
-// same symbol (as shown) and network, so the user can tell the two apart.
+// same symbol (as shown) and network, or may have, so the user can tell the two
+// apart.
 export const buildSwapCoinOptions = allWallets => {
   const coins = new Map();
   for (const wallet of allWallets ?? []) {
@@ -46,7 +91,8 @@ export const buildSwapCoinOptions = allWallets => {
   }
   const tickers = [...coins.values()].map(shownTickerKey);
   return [...coins].map(([value, coin]) => {
-    const hasTwin =
+    const needsLabel =
+      hasUnusualLetter(coin) ||
       tickers.filter(ticker => ticker === shownTickerKey(coin)).length > 1;
     return {
       value,
@@ -57,7 +103,7 @@ export const buildSwapCoinOptions = allWallets => {
         currencyRate: coin.currencyRate,
         chain_symbol: coin.chain_symbol,
         contract_address: coin.contractAddress,
-        ...(hasTwin && coin.contractAddress
+        ...(needsLabel && coin.contractAddress
           ? {contract_label: getCustomizePublicAddress(coin.contractAddress)}
           : {}),
         icon: coin.icon,
@@ -74,10 +120,14 @@ export const buildSwapCoinOptions = allWallets => {
 
 // The wallets that can take part in a swap of the picked option, and the one
 // selected at first: the current wallet when it has the asset switched on.
+// `chosen` ({walletClientId} or {address}): the wallet picked before. It stays
+// picked while it has the asset, so coming back to the screen or turning the
+// swap around never pays from, or into, another wallet.
 export const getSwapCoinDetails = ({
   option,
   allWallets,
   currentWalletClientId,
+  chosen,
 }) => {
   const wantedKey = getSwapCoinKey({
     chain_name: option?.options?.chain_name,
@@ -85,6 +135,7 @@ export const getSwapCoinDetails = ({
     contractAddress: option?.options?.contract_address,
   });
   const possibleCoinDetails = [];
+  let kept = null;
   let selected = null;
   for (const walletDetails of allWallets ?? []) {
     const coinDetails = walletDetails?.coins?.find(
@@ -101,11 +152,21 @@ export const getSwapCoinDetails = ({
       options: {coinDetails, walletDetails},
     };
     possibleCoinDetails.push(entry);
+    const isChosen = chosen?.walletClientId
+      ? walletDetails.clientId === chosen.walletClientId
+      : !!chosen?.address && coinDetails.address === chosen.address;
+    // Two wallets can hold the same address: the open one goes first.
+    if (
+      isChosen &&
+      (!kept || walletDetails.clientId === currentWalletClientId)
+    ) {
+      kept = entry;
+    }
     if (walletDetails.clientId === currentWalletClientId) {
       selected = entry;
     }
   }
-  selected = selected ?? possibleCoinDetails[0];
+  selected = kept ?? selected ?? possibleCoinDetails[0];
   return {
     possibleCoinDetails,
     selectedCoinDetails: selected?.options?.coinDetails ?? {},
@@ -134,9 +195,33 @@ const toPositiveBN = value => {
   return bn.isFinite() && bn.gt(0) ? bn : null;
 };
 
+// The digits an amount of the swap form is cut to.
+const cutToFormDecimals = (amountBN, asset) =>
+  amountBN
+    .decimalPlaces(
+      Math.min(Number(asset?.decimal ?? 8), 8),
+      BigNumber.ROUND_DOWN,
+    )
+    .toFixed();
+
+// What a swap by contract can cost: on EVM networks about 25 times a payment.
+const CONTRACT_SWAP_TIMES = 25;
+const CONTRACT_SWAP_COST = {tron: '50', solana: '0.01'};
+// Kept back for it only while that is a small part of the balance: other
+// providers take a plain payment.
+const CONTRACT_SWAP_SHARE = 0.1;
+// Room for a fee that rises until the user confirms. A memo can almost double
+// the size of a Bitcoin payment.
+const PAYMENT_FEE_MARGIN = 1.2;
+const BITCOIN_FEE_MARGIN = 2;
+// What a payment of almost everything needs beside the fee: SOL and ADA accept
+// no smaller rest, and TRX takes it for a deposit address that is new.
+const PAYMENT_EXTRA = {solana: '0.0009', cardano: '1.2', tron: '1.1'};
+
 // Pre-fill for the amount input when a pair is picked: roughly targetUsd
 // worth of the from-coin (so most providers clear their minimums), capped at
-// the user's balance. Falls back to slightly above the lowest known provider
+// what the user can spend; a network's own coin leaves a tenth for the fee.
+// Falls back to slightly above the lowest known provider
 // minimum when no fiat rate is available, and to '' when nothing sensible
 // can be derived. Only ever used when the amount field is empty — a typed
 // amount is never overwritten.
@@ -146,7 +231,9 @@ export const getSmartDefaultAmount = ({
   targetUsd = 100,
 }) => {
   const rate = toPositiveBN(fromAsset?.currencyRate);
-  const balance = toPositiveBN(fromAsset?.totalAmount);
+  const balance = toPositiveBN(getAvailableAmount(fromAsset))?.multipliedBy(
+    fromAsset?.type === 'token' ? 1 : 1 - CONTRACT_SWAP_SHARE,
+  );
   let amountBN = rate ? new BigNumber(targetUsd).dividedBy(rate) : null;
   if (!amountBN) {
     const minBN = toPositiveBN(lowestMinimum);
@@ -158,8 +245,38 @@ export const getSmartDefaultAmount = ({
   if (balance && amountBN.gt(balance)) {
     amountBN = balance;
   }
-  const decimals = Math.min(Number(fromAsset?.decimal) || 8, 8);
-  return amountBN.decimalPlaces(decimals, BigNumber.ROUND_DOWN).toFixed();
+  return cutToFormDecimals(amountBN, fromAsset);
+};
+
+// MAX of a network's own coin: the balance less the fee, so that the swap can
+// be paid. `fee`: of a plain payment of everything. Whether the provider takes
+// a payment or a contract call is known only once the order is made; one that
+// still does not fit is refused then, with the numbers (currentTransferSlice).
+export const getSwapMaxAmount = ({asset, fee}) => {
+  const available = new BigNumber(getAvailableAmount(asset));
+  const feeBN = toPositiveBN(fee);
+  if (asset?.type === 'token' || !feeBN) {
+    return cutToFormDecimals(available, asset);
+  }
+  const contractCost = isEVMChain(asset?.chain_name)
+    ? feeBN.multipliedBy(CONTRACT_SWAP_TIMES)
+    : new BigNumber(CONTRACT_SWAP_COST[asset?.chain_name] ?? 0);
+  const paymentCost = feeBN
+    .multipliedBy(
+      isBitcoinTypeChain(asset?.chain_name)
+        ? BITCOIN_FEE_MARGIN
+        : PAYMENT_FEE_MARGIN,
+    )
+    .plus(PAYMENT_EXTRA[asset?.chain_name] ?? 0);
+  const kept = contractCost.gt(available.multipliedBy(CONTRACT_SWAP_SHARE))
+    ? paymentCost
+    : BigNumber.max(paymentCost, contractCost);
+  // Too little for the fee: the whole amount, and the form or the confirm
+  // screen says what is missing.
+  return cutToFormDecimals(
+    available.gt(kept) ? available.minus(kept) : available,
+    asset,
+  );
 };
 
 // The maximum derive addresses a wallet can hold (walletsSlice's own hard

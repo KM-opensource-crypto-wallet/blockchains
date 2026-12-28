@@ -95,8 +95,15 @@ it('answers unavailable without a network call for a message signature', async (
 
 it('simulates an EVM transaction with only from, to, data and value', async () => {
   mockEvm.simulateWalletConnectCalls.mockResolvedValue(bscUsdt.answer.result);
-  const simulation = await fetchWalletConnectSimulation(evmRequest);
-  expect(EVMChain).toHaveBeenCalledWith('binance_smart_chain');
+  const simulation = await fetchWalletConnectSimulation({
+    ...evmRequest,
+    customRpcUrl: 'https://my-node.test',
+  });
+  expect(EVMChain).toHaveBeenCalledWith(
+    'binance_smart_chain',
+    undefined,
+    'https://my-node.test',
+  );
   expect(mockEvm.simulateWalletConnectCalls).toHaveBeenCalledWith({
     from: evmTx.from,
     calls: [{from: evmTx.from, to: evmTx.to, data: evmTx.data, value: '0x0'}],

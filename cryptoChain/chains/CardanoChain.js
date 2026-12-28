@@ -64,7 +64,7 @@ export const CardanoChain = () => {
         return resp.data;
       } catch (e) {
         console.error('error in get balance from cardano', e);
-        return '0';
+        throw e;
       }
     },
     getTokenBalance: () => {
@@ -115,16 +115,17 @@ export const CardanoChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error('error in get balance from cardano', e);
-        return [];
+        throw e;
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
         const transaction = await CardanoChainService.getCardanoTransaction({
           txHash,
+          address,
         });
         if (transaction) {
           return {

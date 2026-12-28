@@ -6,18 +6,24 @@ import {
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
-import {WL_APP_NAME} from 'utils/wlData';
 import {
   markMaybeSent,
   refuseOtherWalletPhrase,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+
+export const THOR_FEE_UNKNOWN_MESSAGE =
+  'The network fee could not be read. Check your connection and try again.';
 
 const THOR_BROADCAST_FAILED = /can not broadcast transaction/i;
 
 export const ThorChain = () => {
   return {
     isValidAddress: ({address}) => {
-      return decode(address).prefix === 'thor';
+      try {
+        return decode(address).prefix === 'thor';
+      } catch {
+        return false;
+      }
     },
     getBalance: async ({address}) => {
       try {
@@ -25,13 +31,18 @@ export const ThorChain = () => {
         return resp?.data.toString();
       } catch (e) {
         console.error('error in get balance from ThorChain', e);
-        return '0';
+        throw e;
       }
     },
 
     getEstimateFee: async () => {
       try {
         const fee = await ThorChainService.getBaseThorFee();
+        // The network always takes its fee: without the number Max would send
+        // too much, and the screen would promise a free payment.
+        if (!(Number(fee) > 0)) {
+          throw new Error(THOR_FEE_UNKNOWN_MESSAGE);
+        }
         const parseFee = parseBalance(fee, 8);
         return {
           fee: parseFee?.toString(),
@@ -62,7 +73,7 @@ export const ThorChain = () => {
             const txid = await thorClient.transfer({
               amount: finalAmount,
               recipient: to,
-              memo: memo || `transfer from ${WL_APP_NAME}`,
+              memo: memo || '',
               asset: AssetRuneNative,
             });
             resolve(txid);
@@ -88,13 +99,12 @@ export const ThorChain = () => {
           address,
         );
         return transactions.map(item => {
-          const bnValue = BigInt(item?.amount);
           const txHash = item?.txhash;
           return {
-            amount: bnValue.toString(),
+            amount: item?.amount,
             link: txHash,
             url: getExplorerTxUrl('thorchain', txHash),
-            status: 'SUCCESS',
+            status: item?.status || 'PENDING',
             date: item?.timestamp, //new Date(transaction.raw_data.timestamp),
             from: item?.from,
             to: item?.to,
@@ -106,16 +116,20 @@ export const ThorChain = () => {
         });
       } catch (e) {
         console.error('error getting transactions for ThorChain', e);
-        return [];
+        throw e;
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
-        const transaction = await ThorChainService.getThorTransaction(txHash);
+        const transaction = await ThorChainService.getThorTransaction(
+          txHash,
+          address,
+        );
         if (transaction) {
           return {
             data: {
-              amount: transaction.amount?.toString() || '0',
+              isStatusOnly: !transaction.isOwn,
+              amount: transaction.amount,
               link: txHash,
               url: getExplorerTxUrl('thorchain', txHash),
               status: transaction?.status || 'PENDING',

@@ -4,6 +4,7 @@ import aavePoolABI from '../../abis/aave_pool.json';
 import aaveDataProviderABI from '../../abis/aave_data_provider.json';
 import aaveRewardsControllerABI from '../../abis/aave_rewards_controller.json';
 import {getTokenLogoUrl} from 'dok-wallet-blockchain-networks/helper';
+import {estimateDepositGas} from './depositGas';
 
 export const aavePoolContractAddress =
   '0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2';
@@ -117,19 +118,17 @@ export const aaveProvider = {
       aavePoolABI,
       walletSigner,
     );
-    let estimateGas;
-    try {
-      estimateGas = await pool.supply.estimateGas(
-        contractAddress,
-        amountInWei,
-        from,
-        0,
-      );
-      estimateGas = (estimateGas * 110n) / 100n; // add 10% buffer
-    } catch (e) {
-      console.error('Error in estimateGas:', e?.message);
-      estimateGas = 330_000n; // fallback when allowance not yet set
-    }
+    const estimateGas = await estimateDepositGas({
+      estimate: () =>
+        pool.supply.estimateGas(contractAddress, amountInWei, from, 0),
+      fallback: 330_000n,
+      providerName: 'Aave',
+      contractAddress,
+      owner: from,
+      spender: aavePoolContractAddress,
+      amountInWei,
+      walletSigner,
+    });
     return {
       estimateGas,
       toAddress: aavePoolContractAddress,

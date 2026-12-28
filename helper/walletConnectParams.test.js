@@ -86,7 +86,39 @@ describe('getWalletConnectParamsError', () => {
     }
   });
 
+  // Every place the signer of the method takes its message from.
+  const NON_EVM_PARAMS = {
+    solana_signMessage: message => ({message}),
+    tron_signMessage: message => ({address: 'T', message}),
+    xrpl_signMessage: message => ({message}),
+    stellar_signMessage: message => [{message}],
+    hedera_signMessage: message => ({signerAccountId: 'hedera:a:0', message}),
+    aptos_signMessage: message => ({message, nonce: '1'}),
+    polkadot_signMessage: message => ({address: '1', data: message}),
+    tezos_sign: message => ({account: 'tz1', payload: message}),
+    signMessage: message => ({account: 'bc1', message}),
+  };
+  it.each(Object.keys(NON_EVM_PARAMS))('wants text for %s', method => {
+    const check = message =>
+      getWalletConnectParamsError(method, NON_EVM_PARAMS[method](message));
+    expect(check('Log in')).toBeNull();
+    expect(check('')).toBeNull();
+    for (const message of [
+      [87, 101, 98],
+      {text: 'Log in'},
+      new Uint8Array([87]),
+      7,
+      true,
+      ...(method === 'signMessage' ? [] : [null, undefined]),
+    ]) {
+      expect(check(message)).toMatch(/must be text/);
+    }
+    expect(getWalletConnectParamsError(method, undefined)).not.toBeNull();
+  });
+
   it('has no opinion on other methods and never throws', () => {
+    expect(getWalletConnectParamsError('ton_signData', [{}])).toBeNull();
+    expect(getWalletConnectParamsError('sendTransfer', undefined)).toBeNull();
     expect(getWalletConnectParamsError('eth_sendTransaction', [{}])).toBeNull();
     expect(
       getWalletConnectParamsError('solana_signMessage', {message: 'x'}),

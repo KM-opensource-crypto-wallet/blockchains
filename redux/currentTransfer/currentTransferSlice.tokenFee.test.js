@@ -69,9 +69,15 @@ describe('fetchTokenTransferFee', () => {
     expect(tokenFeeOf(store)).toEqual(FEE);
   });
 
+  it('asks for a Tron token too', async () => {
+    const store = makeStore({currentCoin: {...token, chain_name: 'tron'}});
+    await store.dispatch(fetchTokenTransferFee());
+    expect(tokenFeeOf(store)).toEqual(FEE);
+  });
+
   it.each([
     ['a coin', {currentCoin: {...token, type: 'coin'}}],
-    ['another network', {currentCoin: {...token, chain_name: 'tron'}}],
+    ['another network', {currentCoin: {...token, chain_name: 'solana'}}],
     ['a swap', {swapData: {to: '0x1'}}],
     ['a batch', {calls: [{to: '0x1'}]}],
   ])('asks nothing for %s', async (_, transferData) => {

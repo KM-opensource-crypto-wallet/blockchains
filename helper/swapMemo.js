@@ -1,13 +1,13 @@
 /*
  * Swap memos in THORChain / Maya form (SWAP:ASSET:DEST:LIMIT:AFFILIATE:FEE)
- * say where a swap pays out. Before such a memo is sent, its payout address
- * must be the one the user chose, a refund address after it
- * (DEST/REFUND) one of the wallet's own addresses on the chain the swap pays
- * from, and its affiliate fee at most SWAP_MEMO_MAX_AFFILIATE_BPS. A memo in
- * that form that asks for anything
- * but a swap is refused: on a bitcoin route any action, elsewhere the
- * network's own actions. Other memos (exchange deposit ids, binary payloads
- * of other bridges) are passed on unchanged. Pure, never throws.
+ * say what a swap pays out, and where. Before such a memo is sent, its asset
+ * must be the chosen coin, its payout address the one the user chose, a refund
+ * address after it (DEST/REFUND) one of the wallet's own addresses on the chain
+ * the swap pays from, and its affiliate fee at most SWAP_MEMO_MAX_AFFILIATE_BPS.
+ * A memo in that form that asks for anything but a swap is refused: on a
+ * bitcoin route any action, elsewhere the network's own actions. Other memos
+ * (exchange deposit ids, binary payloads of other bridges) are passed on
+ * unchanged. Pure, never throws.
  */
 import {Buffer} from 'buffer';
 
@@ -116,6 +116,76 @@ const sameAddress = (a, b) => {
   );
 };
 
+// How the memo names the networks, and its one or two letter names of coins.
+// Two of those mean another coin on Maya than on THORChain.
+const MEMO_CHAINS = {
+  bitcoin: 'BTC',
+  bitcoin_legacy: 'BTC',
+  bitcoin_segwit: 'BTC',
+  bitcoin_taproot: 'BTC',
+  bitcoin_cash: 'BCH',
+  litecoin: 'LTC',
+  dogecoin: 'DOGE',
+  zcash: 'ZEC',
+  ethereum: 'ETH',
+  base: 'BASE',
+  arbitrum: 'ARB',
+  avalanche: 'AVAX',
+  binance_smart_chain: 'BSC',
+  polygon: 'POL',
+  cosmos: 'GAIA',
+  thorchain: 'THOR',
+  cardano: 'ADA',
+  tron: 'TRON',
+  ripple: 'XRP',
+  solana: 'SOL',
+};
+const SHORT_ASSETS = {
+  A: ['AVAX.AVAX', 'ARB.ETH'],
+  B: ['BTC.BTC'],
+  C: ['BCH.BCH'],
+  D: ['DOGE.DOGE', 'DASH.DASH'],
+  E: ['ETH.ETH'],
+  F: ['BASE.ETH'],
+  G: ['GAIA.ATOM'],
+  K: ['KUJI.KUJI'],
+  L: ['LTC.LTC'],
+  M: ['MAYA.CACAO'],
+  P: ['POL.POL'],
+  R: ['THOR.RUNE'],
+  RUNE: ['THOR.RUNE'],
+  S: ['BSC.BNB'],
+  TR: ['TRON.TRX'],
+  X: ['XRP.XRP', 'XRD.XRD'],
+  Z: ['ZEC.ZEC'],
+};
+
+// Whether `asset` is the coin: CHAIN.SYMBOL, for a token also with its contract
+// (CHAIN.SYMBOL-CONTRACT, in full or only the last characters). The network
+// itself finds a token by those characters, so the symbol, which our list can
+// write in another way, does not have to be the same then. Other separators
+// stand for claims the network keeps itself, not for the coin.
+const MIN_CONTRACT_END = 4;
+const isMemoAssetOf = (asset, coin) => {
+  const [, chain, symbol, contract] =
+    /^([^./~-]+)\.([^-]+)(?:-(.+))?$/.exec(asset) ?? [];
+  const chainCode =
+    MEMO_CHAINS[coin?.chain_name] ?? String(coin?.chain_name).toUpperCase();
+  const coinContract = String(coin?.contractAddress || '').toUpperCase();
+  if (chain !== chainCode || (contract && !coinContract.endsWith(contract))) {
+    return false;
+  }
+  return (
+    symbol === String(coin?.symbol ?? '').toUpperCase() ||
+    contract?.length >= MIN_CONTRACT_END
+  );
+};
+
+const namesCoin = (asset, coin) => {
+  const name = trimBlank(asset ?? '').toUpperCase();
+  return (SHORT_ASSETS[name] ?? [name]).some(item => isMemoAssetOf(item, coin));
+};
+
 // The network takes a single fee once for every affiliate named, for at most
 // MAX_AFFILIATES; several fees go one to each affiliate, in order.
 const MAX_AFFILIATES = 5;
@@ -137,15 +207,16 @@ const totalBps = (fees, affiliateCount) => {
 };
 
 /**
- * The reason to stop a swap whose memo pays out or refunds elsewhere or takes
- * a large affiliate fee, or null. `isHex`: the memo is hex (a bitcoin
- * OP_RETURN). `refundAddresses`: the wallet's own addresses on the chain the
- * swap pays from.
+ * The reason to stop a swap whose memo pays out or refunds elsewhere, pays out
+ * another coin than `coin` or takes a large affiliate fee, or null. `isHex`:
+ * the memo is hex (a bitcoin OP_RETURN). `refundAddresses`: the wallet's own
+ * addresses on the chain the swap pays from.
  */
 export const getSwapMemoProblem = ({
   memo,
   isHex = false,
   destination,
+  coin,
   refundAddresses = [],
 }) => {
   const raw = memoText(memo, isHex);
@@ -164,6 +235,9 @@ export const getSwapMemoProblem = ({
     return `${STOPPED} its memo cannot be read. Choose another provider.`;
   }
   const parts = text.split(':');
+  if (!namesCoin(parts[1], coin)) {
+    return `${STOPPED} its memo asks for another coin than ${coin?.symbol}. Choose another provider.`;
+  }
   // DEST may be followed by "/<refund address>".
   const [payout, ...refunds] = (parts[2] ?? '').split('/');
   if (!sameAddress(payout, destination)) {

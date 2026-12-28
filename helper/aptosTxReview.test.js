@@ -11,11 +11,17 @@ import {
   normalizeAptosFunctionId,
   reviewAptosTransaction,
 } from 'dok-wallet-blockchain-networks/helper/aptosTxReview';
+import {UNKNOWN_TOKEN_REASON} from 'dok-wallet-blockchain-networks/helper/tokenReview';
 
 const TO = '0x' + 'ab'.repeat(32);
 const row = (r, label) => r.rows.find(x => x.label === label)?.value;
 const sign = payload =>
-  reviewAptosTransaction('aptos_signTransaction', payload);
+  reviewAptosTransaction({
+    method: 'aptos_signTransaction',
+    signTypeData: payload,
+  });
+const refusalOf = (payload, wallet) =>
+  getAptosRefusalReason('aptos_signTransaction', payload, wallet);
 
 describe('normalizeAptosFunctionId', () => {
   it('shortens the address and keeps the names as they are', () => {
@@ -71,8 +77,9 @@ describe('reviewAptosTransaction', () => {
         transaction: payload,
       }),
     ).toBe(payload);
-    const r = reviewAptosTransaction('aptos_signAndSubmitTransaction', {
-      transaction: payload,
+    const r = reviewAptosTransaction({
+      method: 'aptos_signAndSubmitTransaction',
+      signTypeData: {transaction: payload},
     });
     expect(row(r, 'Sends')).toBe(`1 APT to ${TO}`);
   });
@@ -83,18 +90,68 @@ describe('reviewAptosTransaction', () => {
       type_arguments: ['0xf22b::asset::USDT'],
       arguments: [TO, '2500000'],
     });
-    expect(row(coin, 'Sends')).toBe(
-      `2500000 (smallest unit) of 0xf22b::asset::USDT to ${TO}`,
-    );
+    expect(row(coin, 'Sends')).toBe(`2500000 (smallest unit) to ${TO}`);
+    expect(row(coin, 'Token')).toBe('0xf22b::asset::USDT');
+    expect(coin.level).toBe('warn');
+    expect(coin.reasons).toEqual([UNKNOWN_TOKEN_REASON]);
     const asset = sign({
       function: '0x1::primary_fungible_store::transfer',
       type_arguments: ['0x1::fungible_asset::Metadata'],
       arguments: ['0x357b', TO, '7'],
     });
-    expect(row(asset, 'Sends')).toBe(
-      `7 (smallest unit) of asset 0x357b to ${TO}`,
-    );
-    expect(asset.level).toBe('none');
+    expect(row(asset, 'Sends')).toBe(`7 (smallest unit) to ${TO}`);
+    expect(row(asset, 'Token')).toBe('0x357b');
+    expect(asset.level).toBe('warn');
+  });
+
+  // The view shows the amount of the wallet's own tokens in whole units.
+  it.each([
+    ['0x00f22b::asset::usdt', '0xf22b::asset::USDT', false],
+    ['0x357b', '0x0357B', true],
+    ['0x357b::usdc::usdc', '0x357b', true],
+  ])('knows a token of the wallet (%s)', (known, asset, isAsset) => {
+    const r = reviewAptosTransaction({
+      method: 'aptos_signTransaction',
+      signTypeData: isAsset
+        ? {
+            function: '0x1::primary_fungible_store::transfer',
+            arguments: [asset, TO, '7'],
+          }
+        : {
+            function: '0x1::coin::transfer',
+            type_arguments: [asset],
+            arguments: [TO, '7'],
+          },
+      knownTokens: ['0x1::other::token', known],
+    });
+    expect(r.level).toBe('none');
+    expect(r.rows.find(item => item.label === 'Sends').asset).toEqual({
+      contract: known,
+      amount: '7',
+      suffix: ` to ${TO}`,
+    });
+  });
+
+  it('does not take a coin for the asset of the same account', () => {
+    const r = reviewAptosTransaction({
+      method: 'aptos_signTransaction',
+      signTypeData: {
+        function: '0x1::coin::transfer',
+        type_arguments: ['0x357b::evil::EVIL'],
+        arguments: [TO, '7'],
+      },
+      knownTokens: ['0x357b::usdc::usdc', '0x357b'],
+    });
+    expect(r.level).toBe('warn');
+  });
+
+  it('shows APT sent as a fungible asset', () => {
+    const r = sign({
+      function: '0x1::primary_fungible_store::transfer',
+      arguments: ['0x' + 'a'.padStart(64, '0'), TO, '150000000'],
+    });
+    expect(row(r, 'Sends')).toBe(`1.5 APT to ${TO}`);
+    expect(r.level).toBe('none');
   });
 
   it('marks any other function as danger and shows its arguments', () => {
@@ -123,12 +180,54 @@ describe('reviewAptosTransaction', () => {
       '0x1::account::rotate_authentication_key_call',
       `0x${'0'.repeat(63)}1::account::rotate_authentication_key_call`,
       '0x1::account::offer_signer_capability',
+      '0x1::account::upsert_ed25519_backup_key_on_keyless_account',
+      '0x1::account::upsert_ed25519_backup_key_and_encrypt_dk',
+      '0x1::account_abstraction::add_authentication_function',
+      '0x1::account_abstraction::add_dispatchable_authentication_function',
+      '0x1::multisig_account::create_with_existing_account_call',
+      '0x1::multisig_account::create_with_existing_account_and_revoke_auth_key_call',
     ]) {
       const payload = {function: fn, arguments: ['0x' + 'cd'.repeat(32)]};
       const r = sign(payload);
       expect(r.blocked).toBe(true);
       expect(r.level).toBe('danger');
-      expect(getAptosRefusalReason(payload)).toMatch(/controls your Aptos/);
+      expect(refusalOf(payload)).toMatch(/controls your Aptos/);
+    }
+  });
+
+  it('leaves what takes such a right back, and a new shared account', () => {
+    for (const fn of [
+      '0x1::account::revoke_any_signer_capability',
+      '0x1::account_abstraction::remove_authenticator',
+      '0x1::multisig_account::create_with_owners',
+    ]) {
+      expect(sign({function: fn, arguments: []}).blocked).toBe(false);
+    }
+  });
+
+  it('blocks a request for another account', () => {
+    const wallet = `0x${'0'.repeat(62)}ab`;
+    const payload = {
+      function: '0x1::aptos_account::transfer',
+      arguments: [TO, '1'],
+    };
+    const review = signTypeData =>
+      reviewAptosTransaction({
+        method: 'aptos_signAndSubmitTransaction',
+        signTypeData,
+        walletAddress: wallet,
+      });
+    expect(review({transaction: payload}).blocked).toBe(false);
+    expect(review({transaction: payload, sender: '0xAB'}).blocked).toBe(false);
+    for (const request of [
+      {transaction: {...payload, multisigAddress: TO}},
+      {transaction: {...payload, multisig_address: TO}},
+      {...payload, multisigAddress: TO},
+      {transaction: payload, sender: TO},
+      {transaction: {...payload, sender: {data: [1]}}},
+    ]) {
+      expect(review(request).blocked).toBe(true);
+      expect(review(request).reasons.join(' ')).toMatch(/another Aptos/);
     }
   });
 
@@ -140,16 +239,12 @@ describe('reviewAptosTransaction', () => {
     ]) {
       const r = sign({function: fn, arguments: []});
       expect(r.blocked).toBe(true);
-      expect(getAptosRefusalReason({function: fn})).toMatch(
-        /could not be read/,
-      );
+      expect(refusalOf({function: fn})).toMatch(/could not be read/);
     }
     expect(sign(undefined).blocked).toBe(true);
   });
 
   it('has no objection to an ordinary function', () => {
-    expect(
-      getAptosRefusalReason({function: '0x1::aptos_account::transfer'}),
-    ).toBeNull();
+    expect(refusalOf({function: '0x1::aptos_account::transfer'})).toBeNull();
   });
 });

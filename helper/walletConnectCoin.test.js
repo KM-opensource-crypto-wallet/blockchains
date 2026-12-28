@@ -81,6 +81,14 @@ describe('toWalletConnectError', () => {
     });
   });
 
+  it('says clearly that a transaction may have been sent', () => {
+    const e = Object.assign(new Error('socket hang up'), {maybeSent: true});
+    expect(toWalletConnectError(e)).toEqual({
+      code: 5000,
+      message: expect.stringMatching(/may have been sent.*before/i),
+    });
+  });
+
   it('maps any other failure to the generic user-facing code', () => {
     expect(toWalletConnectError(new Error('boom'))).toEqual({
       code: 5000,

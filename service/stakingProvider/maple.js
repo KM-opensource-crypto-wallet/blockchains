@@ -1,6 +1,8 @@
 import {ethers, formatUnits} from 'ethers';
 import maplePoolABI from '../../abis/maple_pool.json';
 import mapleSyrupRouterABI from '../../abis/maple_syrup_router.json';
+import {readApy} from './apy';
+import {estimateDepositGas} from './depositGas';
 
 const MAPLE_DEPOSIT_DATA = ethers.encodeBytes32String('0:dokwallet');
 
@@ -79,6 +81,23 @@ const fetchMapleAPY = async poolAddress => {
   return (parseFloat(raw) / 1e28).toFixed(2);
 };
 
+// A wallet that is no lender yet authorizes itself in the same transaction.
+const getDepositCall = ({router, isSyrupLender, authSig, amountInWei}) =>
+  isSyrupLender
+    ? {method: router.deposit, args: [amountInWei, MAPLE_DEPOSIT_DATA]}
+    : {
+        method: router.authorizeAndDeposit,
+        args: [
+          authSig.bitmap,
+          authSig.deadline,
+          authSig.v,
+          authSig.r,
+          authSig.s,
+          amountInWei,
+          MAPLE_DEPOSIT_DATA,
+        ],
+      };
+
 export const mapleProvider = {
   icon: 'https://assets.kimlgrow.com/common/maple.png',
   name: 'Maple',
@@ -116,30 +135,17 @@ export const mapleProvider = {
         walletSigner,
       );
 
+      const {method, args} = getDepositCall({
+        router,
+        isSyrupLender,
+        authSig,
+        amountInWei,
+      });
       const gasLimit =
         typeof estimateGas === 'bigint'
           ? estimateGas
-          : await router.deposit.estimateGas(amountInWei, MAPLE_DEPOSIT_DATA);
-
-      let tx;
-      if (isSyrupLender) {
-        tx = await router.deposit.populateTransaction(
-          amountInWei,
-          MAPLE_DEPOSIT_DATA,
-          {gasLimit},
-        );
-      } else {
-        tx = await router.authorizeAndDeposit.populateTransaction(
-          authSig.bitmap,
-          authSig.deadline,
-          authSig.v,
-          authSig.r,
-          authSig.s,
-          amountInWei,
-          MAPLE_DEPOSIT_DATA,
-          {gasLimit},
-        );
-      }
+          : await method.estimateGas(...args);
+      const tx = await method.populateTransaction(...args, {gasLimit});
       tx.nonce = currentNonce;
 
       return tx;
@@ -180,17 +186,26 @@ export const mapleProvider = {
       walletSigner,
     );
 
-    let estimateGas;
-    try {
-      estimateGas = await router.deposit.estimateGas(
-        amountInWei,
-        MAPLE_DEPOSIT_DATA,
-      );
-      estimateGas = (estimateGas * 110n) / 100n; // add 10% buffer
-    } catch (e) {
-      console.error('Error in estimateGas:', e?.message);
-      estimateGas = 330_000n; // fallback when allowance not yet set
-    }
+    const estimateGas = await estimateDepositGas({
+      estimate: () => {
+        // The call createStaking sends: the plain deposit of a wallet that
+        // is not a lender yet would be refused.
+        const {method, args} = getDepositCall({
+          router,
+          isSyrupLender,
+          authSig,
+          amountInWei,
+        });
+        return method.estimateGas(...args);
+      },
+      fallback: 330_000n,
+      providerName: 'Maple',
+      contractAddress,
+      owner: from,
+      spender: config.routerAddress,
+      amountInWei,
+      walletSigner,
+    });
     return {
       estimateGas,
       toAddress: config.routerAddress,
@@ -321,17 +336,16 @@ export const mapleProvider = {
       const config = getVaultConfig(contractAddress);
       if (!config) return null;
 
-      const apy = await fetchMapleAPY(config.poolAddress);
-
       const pool = new ethers.Contract(
         config.poolAddress,
         maplePoolABI,
         evmProvider,
       );
 
-      const [totalAssets, userShares] = await Promise.all([
+      const [totalAssets, userShares, apy] = await Promise.all([
         pool.totalAssets(),
         walletAddress ? pool.balanceOf(walletAddress) : Promise.resolve(null),
+        readApy(fetchMapleAPY(config.poolAddress)),
       ]);
 
       const totalStaked = formatUnits(totalAssets, tokenDecimals);
@@ -347,7 +361,7 @@ export const mapleProvider = {
       return {apy, stakedAmount, stakedAmountRaw, totalStaked};
     } catch (error) {
       console.warn('[mapleProvider] fetchData error:', error);
-      return null;
+      throw error;
     }
   },
 };

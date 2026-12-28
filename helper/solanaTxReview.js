@@ -2,9 +2,10 @@
  * Review of Solana WalletConnect transactions (pure, never throws). The bytes
  * are decoded exactly as SolanaChain signs them (base64 VersionedTransaction).
  * Refused: assigning the wallet account to another program (also by creating
- * an account on its address), and handing the owner or close authority of a
+ * an account on its address), handing the owner or close authority of a
  * token account the wallet controls (alone or as one of its signers) to
- * someone else. SOL leaving the wallet (transfers, new accounts it funds, closed token
+ * someone else, and giving someone else the right to withdraw from one of its
+ * stake accounts. SOL leaving the wallet (transfers, new accounts it funds, closed token
  * accounts) is shown; System instructions for the wallet that it cannot read
  * are danger. Token delegations are graded like EVM approvals, and a plain
  * Approve (it names neither the token nor its decimals) is danger for any
@@ -18,6 +19,8 @@
  */
 import {PublicKey, VersionedTransaction} from '@solana/web3.js';
 import {Buffer} from 'buffer';
+import {describeTime} from 'dok-wallet-blockchain-networks/helper/describeTime';
+import {memoRow} from 'dok-wallet-blockchain-networks/helper/memoRow';
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
@@ -27,10 +30,43 @@ const TOKEN_PROGRAMS = [
 ];
 const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111';
 const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
-const READ_ONLY_PROGRAMS = [
+const MEMO_PROGRAMS = [
   'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr',
   'Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo',
 ];
+const STAKE_PROGRAM = 'Stake11111111111111111111111111111111111111';
+const STAKE_INITIALIZE = 0;
+const STAKE_SET_LOCKUP = 6;
+const STAKE_INITIALIZE_CHECKED = 9;
+const STAKE_SET_LOCKUP_CHECKED = 12;
+// Other stake instructions in plain words, by their number.
+const STAKE_INSTRUCTIONS = {
+  2: 'Stakes with a validator',
+  5: 'Stops staking',
+  7: 'Joins two stake accounts',
+};
+// Those that move an amount from the first account to the second.
+const STAKE_MOVES = {
+  3: 'Splits a stake account',
+  4: 'Withdraws stake',
+  16: 'Moves stake',
+  17: 'Moves SOL of a stake account',
+};
+// Instructions that give a right on a stake account to someone else: where
+// the right stands (0: to stake, 1: to withdraw), and the new holder: in the
+// data, or as an account.
+const STAKE_AUTHORIZE = {
+  1: {holderAt: 4, rightAt: 36},
+  8: {holderAt: 4, rightAt: 36},
+  10: {rightAt: 4},
+  11: {rightAt: 4},
+};
+const CLOCK_ACCOUNT = 'SysvarC1ock11111111111111111111111111111111';
+const RENT_ACCOUNT = 'SysvarRent111111111111111111111111111111111';
+// A stake pool takes a stake account that the same transaction gives to it.
+const STAKE_POOL_PROGRAM = 'SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy';
+const STAKE_POOL_DEPOSITS = [9, 23];
+const STAKE_RIGHT_WITHDRAW = 1;
 // ComputeBudget instructions (first data byte).
 const BUDGET_REQUEST_UNITS_DEPRECATED = 0;
 const BUDGET_SET_UNIT_LIMIT = 2;
@@ -107,6 +143,10 @@ const TOKEN_TRANSFER_CHECKED = 12;
 const TOKEN_APPROVE_CHECKED = 13;
 const TOKEN_MINT_TO_CHECKED = 14;
 const TOKEN_BURN_CHECKED = 15;
+// Several token instructions in one.
+const TOKEN_BATCH = 255;
+// SOL out of a wrapped SOL account: source, destination, owner.
+const TOKEN_UNWRAP_LAMPORTS = 45;
 // Token-2022 TransferFeeExtension, sub-instruction TransferCheckedWithFee.
 const TOKEN_TRANSFER_FEE_EXTENSION = 26;
 const TRANSFER_CHECKED_WITH_FEE = 1;
@@ -306,7 +346,118 @@ const isFeeTransfer = ix =>
 const newAuthorityOf = data =>
   data[2] === 1 ? new PublicKey(data.slice(3, 35)).toBase58() : null;
 
-const takeoverOf = (ix, wallet) => {
+// The instructions of a token batch: for each one the number of its accounts,
+// the length of its data and the data; the accounts stand one after another.
+// Any other instruction, or a batch that cannot be read, stays as it is.
+const openTokenBatch = ix => {
+  if (!TOKEN_PROGRAMS.includes(ix.program) || ix.data[0] !== TOKEN_BATCH) {
+    return [ix];
+  }
+  const inside = [];
+  let at = 1;
+  let account = 0;
+  while (at < ix.data.length) {
+    const accountsEnd = account + ix.data[at];
+    const dataEnd = at + 2 + ix.data[at + 1];
+    if (
+      !(dataEnd > at + 2 && dataEnd <= ix.data.length) ||
+      accountsEnd > ix.accounts.length
+    ) {
+      return [ix];
+    }
+    inside.push({
+      program: ix.program,
+      accounts: ix.accounts.slice(account, accountsEnd),
+      data: ix.data.slice(at + 2, dataEnd),
+    });
+    at = dataEnd;
+    account = accountsEnd;
+  }
+  return inside.length ? inside : [ix];
+};
+
+// The new holder of a right that a stake instruction names as an account: the
+// second one after the stake account. The Stake program takes these with and
+// without the network's own `sysvar` account among them. Null when that place
+// is not known (a lookup table).
+const stakeHolderOf = (ix, sysvar) => {
+  const others = ix.accounts.slice(1).filter(address => address !== sysvar);
+  return others[0] == null ? null : others[1] ?? null;
+};
+
+const readAddress = (data, offset) =>
+  data.length >= offset + 32
+    ? new PublicKey(data.slice(offset, offset + 32)).toBase58()
+    : null;
+
+const associatedAccountOf = (owner, mint, tokenProgram) => {
+  try {
+    return PublicKey.findProgramAddressSync(
+      [
+        new PublicKey(owner).toBuffer(),
+        new PublicKey(tokenProgram).toBuffer(),
+        new PublicKey(mint).toBuffer(),
+      ],
+      new PublicKey(ASSOCIATED_TOKEN_PROGRAM),
+    )[0].toBase58();
+  } catch (e) {
+    return null;
+  }
+};
+
+// The deposit into a stake pool that takes the stake account `ix` gives to
+// `holder`, if any: the pool must be the new holder, and its tokens must go to
+// the wallet's own account for them. Places as in the official client; what
+// comes from a lookup table is null and never fits.
+const stakePoolDepositOf = (instructions, ix, holder, wallet) =>
+  instructions.find(({program, data, accounts}) => {
+    if (
+      program !== STAKE_POOL_PROGRAM ||
+      !STAKE_POOL_DEPOSITS.includes(data[0]) ||
+      ix.accounts[0] == null ||
+      accounts[4] !== ix.accounts[0] ||
+      holder == null ||
+      accounts[2] !== holder
+    ) {
+      return false;
+    }
+    const own = associatedAccountOf(wallet, accounts[10], accounts[13]);
+    return own !== null && accounts[7] === own;
+  });
+
+// {holder, isWithdraw} of a stake instruction that gives a right away, or
+// null for the others. A holder that cannot be read is null.
+const stakeAuthorizeOf = ix => {
+  const place =
+    ix.program === STAKE_PROGRAM && ix.data.length >= 4
+      ? STAKE_AUTHORIZE[readU32(ix.data, 0)]
+      : null;
+  if (!place) {
+    return null;
+  }
+  const {holderAt, rightAt} = place;
+  return {
+    holder:
+      holderAt === undefined
+        ? stakeHolderOf(ix, CLOCK_ACCOUNT)
+        : readAddress(ix.data, holderAt),
+    // Anything but the right to stake alone.
+    isWithdraw: ix.data.length < rightAt + 4 || readU32(ix.data, rightAt) !== 0,
+  };
+};
+
+// `instructions`: those of the whole transaction, when a deposit into a stake
+// pool is allowed.
+const takeoverOf = (ix, wallet, instructions = []) => {
+  const stakeRight = stakeAuthorizeOf(ix);
+  if (
+    stakeRight?.isWithdraw &&
+    stakeRight.holder !== wallet &&
+    ix.accounts.includes(wallet) &&
+    !stakePoolDepositOf(instructions, ix, stakeRight.holder, wallet)
+  ) {
+    return 'This request lets another address withdraw the SOL of one of your stake accounts.';
+  }
   if (
     ix.program === SYSTEM_PROGRAM &&
     ix.data.length >= 4 &&
@@ -387,8 +538,9 @@ export const getSolanaTakeoverReason = (base64Tx, walletAddress) => {
   if (!tx) {
     return null;
   }
-  for (const ix of instructionsOf(tx)) {
-    const reason = takeoverOf(ix, walletAddress);
+  const instructions = instructionsOf(tx).flatMap(openTokenBatch);
+  for (const ix of instructions) {
+    const reason = takeoverOf(ix, walletAddress, instructions);
     if (reason) {
       return reason;
     }
@@ -414,21 +566,6 @@ const SWAP_REFUSED_PROGRAMS = {
   MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA: 'marginfi',
 };
 const TOKEN_INITIALIZE_ACCOUNT = [1, 16, 18];
-
-const associatedAccountOf = (owner, mint, tokenProgram) => {
-  try {
-    return PublicKey.findProgramAddressSync(
-      [
-        new PublicKey(owner).toBuffer(),
-        new PublicKey(tokenProgram).toBuffer(),
-        new PublicKey(mint).toBuffer(),
-      ],
-      new PublicKey(ASSOCIATED_TOKEN_PROGRAM),
-    )[0].toBase58();
-  } catch (e) {
-    return null;
-  }
-};
 
 // The owner a token InitializeAccount gives the account: an account of
 // InitializeAccount, in the data of InitializeAccount2 and 3.
@@ -519,13 +656,24 @@ const swapInstructionRefusal = (ix, wallet) => {
   ) {
     return 'It has a System instruction for your wallet that the wallet cannot read.';
   }
-  if (
-    !TOKEN_PROGRAMS.includes(ix.program) ||
-    tokenRoleOf(ix, wallet) === null
-  ) {
+  if (!TOKEN_PROGRAMS.includes(ix.program)) {
     return null;
   }
   const op = ix.data[0];
+  // A batch of token instructions, SOL taken out of a token account to another
+  // address, or a newer one.
+  if (
+    !(op === TOKEN_UNWRAP_LAMPORTS && ix.accounts[1] === wallet) &&
+    !TOKEN_READ.includes(op) &&
+    !TOKEN_HARMLESS.includes(op) &&
+    !isFeeTransfer(ix) &&
+    ix.accounts.includes(wallet)
+  ) {
+    return 'It has a token instruction for your wallet that the wallet cannot read. Choose another provider.';
+  }
+  if (tokenRoleOf(ix, wallet) === null) {
+    return null;
+  }
   if (op === TOKEN_APPROVE || op === TOKEN_APPROVE_CHECKED) {
     return 'This request lets another address spend tokens from one of your token accounts.';
   }
@@ -626,6 +774,98 @@ export const getSolanaSwapRefusal = (legs, walletAddress, {mint, units}) => {
   return null;
 };
 
+// The lock of a stake account: until when, and who can lift it before.
+const stakeLockRows = ({time, epoch, custodian}) => [
+  ...(time ? [{label: 'Locked until', value: describeTime(time)}] : []),
+  ...(epoch ? [{label: 'Locked until', value: `epoch ${epoch}`}] : []),
+  ...(custodian ? [{label: 'Can lift the lock', value: custodian}] : []),
+];
+// SetLockup: a mark and a value for the time, the epoch and the custodian,
+// each only when it changes. The checked form names the custodian as account.
+const readNewLock = (ix, isChecked) => {
+  let at = 4;
+  const next = (size, read) => {
+    const isSet = ix.data[at] === 1;
+    at += 1;
+    const value = isSet ? read(ix.data, at) : null;
+    at += isSet ? size : 0;
+    return value;
+  };
+  const time = next(8, readLamports);
+  const epoch = next(8, readLamports);
+  return {
+    time,
+    epoch,
+    custodian: isChecked ? ix.accounts[2] : next(32, readAddress),
+  };
+};
+
+// What a Stake instruction for the wallet does.
+const stakeRows = (ix, wallet) => {
+  if (ix.data.length < 4) {
+    return [];
+  }
+  const index = readU32(ix.data, 0);
+  const account = ix.accounts[0] ?? LOOKUP_TABLE_ADDRESS;
+  if (index === STAKE_INITIALIZE || index === STAKE_INITIALIZE_CHECKED) {
+    // The wallet is not among the accounts here, also when it pays for it.
+    const holder =
+      index === STAKE_INITIALIZE
+        ? readAddress(ix.data, 36)
+        : stakeHolderOf(ix, RENT_ACCOUNT);
+    const time = index === STAKE_INITIALIZE ? readLamports(ix.data, 68) : null;
+    const epoch = index === STAKE_INITIALIZE ? readLamports(ix.data, 76) : null;
+    return [
+      {label: 'New stake account', value: account},
+      {label: 'May withdraw', value: holder ?? LOOKUP_TABLE_ADDRESS},
+      ...(time || epoch
+        ? stakeLockRows({time, epoch, custodian: readAddress(ix.data, 84)})
+        : []),
+    ];
+  }
+  if (!ix.accounts.includes(wallet)) {
+    return [];
+  }
+  const right = stakeAuthorizeOf(ix);
+  if (right) {
+    return [
+      {label: 'Stake account', value: account},
+      {
+        label: right.isWithdraw ? 'May withdraw now' : 'May stake now',
+        value: right.holder ?? LOOKUP_TABLE_ADDRESS,
+      },
+    ];
+  }
+  if (index === STAKE_SET_LOCKUP || index === STAKE_SET_LOCKUP_CHECKED) {
+    return [
+      {label: 'Changes the lock of', value: account},
+      ...stakeLockRows(readNewLock(ix, index === STAKE_SET_LOCKUP_CHECKED)),
+    ];
+  }
+  if (STAKE_MOVES[index]) {
+    const lamports = readLamports(ix.data, 4);
+    return [
+      {
+        label: STAKE_MOVES[index],
+        value: `${
+          lamports === null
+            ? 'an amount the wallet cannot read'
+            : formatSol(lamports)
+        } of ${account} to ${ix.accounts[1] ?? LOOKUP_TABLE_ADDRESS}`,
+      },
+    ];
+  }
+  return [
+    {
+      label: STAKE_INSTRUCTIONS[index] ?? `Stake instruction #${index}`,
+      value: ix.accounts
+        .filter(address => address !== wallet && !/^Sysvar/.test(address ?? ''))
+        .map(address => address ?? LOOKUP_TABLE_ADDRESS)
+        .join(', '),
+    },
+  ];
+};
+
 const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
   const tx = decode(base64Tx);
   if (!tx) {
@@ -684,8 +924,9 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
     }
     return addresses.map(address => address ?? LOOKUP_TABLE_ADDRESS);
   };
-  instructions.forEach(ix => {
-    const takeover = takeoverOf(ix, wallet);
+  const steps = instructions.flatMap(openTokenBatch);
+  steps.forEach(ix => {
+    const takeover = takeoverOf(ix, wallet, steps);
     if (takeover) {
       result.blocked = true;
       raise('danger', `${takeover} It cannot be signed.`);
@@ -764,6 +1005,12 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
                 )} of ${mint} to token account ${destination}`
               : `${amount} (smallest unit) to token account ${destination}`,
           });
+          if (!checked) {
+            raise(
+              'warn',
+              'A transfer in this request does not name its token, so the amount is shown in its smallest unit. Check that it is the token you want to send.',
+            );
+          }
         }
         return;
       }
@@ -994,8 +1241,40 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
       }
       return;
     }
-    if (READ_ONLY_PROGRAMS.includes(ix.program)) {
+    if (MEMO_PROGRAMS.includes(ix.program)) {
+      const memo = memoRow(ix.data);
+      result.rows.push({...memo, label: label(memo.label)});
       return;
+    }
+    if (ix.program === STAKE_PROGRAM) {
+      stakeRows(ix, wallet).forEach(row =>
+        result.rows.push({...row, label: label(row.label)}),
+      );
+      const right = stakeAuthorizeOf(ix);
+      if (
+        right?.isWithdraw &&
+        ix.accounts.includes(wallet) &&
+        stakePoolDepositOf(steps, ix, right.holder, wallet)
+      ) {
+        raise(
+          'danger',
+          'This gives one of your stake accounts to a stake pool. Anyone can make such a pool: only go on if you know this one.',
+        );
+      }
+    }
+    if (
+      ix.program === STAKE_POOL_PROGRAM &&
+      STAKE_POOL_DEPOSITS.includes(ix.data[0])
+    ) {
+      const [pool, account, receiver] = shown(
+        ix.accounts[0],
+        ix.accounts[4],
+        ix.accounts[7],
+      );
+      result.rows.push(
+        {label: label('Stake pool'), value: `${pool} takes ${account}`},
+        {label: label('Pool tokens go to'), value: receiver},
+      );
     }
     const program = ix.program ?? 'unknown';
     if (!unknownPrograms.includes(program)) {

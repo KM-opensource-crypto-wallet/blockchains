@@ -82,6 +82,17 @@ describe('multiplyBNWithFixed', () => {
     expect(multiplyBNWithFixed('1e5000000', '1234.5', 2)).toBe('0');
   });
 
+  // An emptied amount field, a coin without a price.
+  it.each([
+    ['', '2'],
+    ['1', ''],
+    ['1', null],
+    [null, '2'],
+    ['x', '2'],
+  ])('gives 0 for %p times %p, never "NaN"', (value, rate) => {
+    expect(multiplyBNWithFixed(value, rate, 2)).toBe('0');
+  });
+
   it('still multiplies real amounts', () => {
     expect(multiplyBNWithFixed('1.5', '2', 2)).toBe('3.00');
     expect(multiplyBNWithFixed('1e50', '2', 0)).toBe(`2${'0'.repeat(50)}`);

@@ -9,6 +9,8 @@ import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTrans
 import {createSelector} from '@reduxjs/toolkit';
 import dayjs from 'dayjs';
 import {BATCH_DELEGATION_NOTICE_ADDRESSES} from 'dok-wallet-blockchain-networks/config/config';
+import {findAccountPrivateKey} from 'dok-wallet-blockchain-networks/helper/coinKeyPair';
+import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 // Stable fallbacks so selectors don't hand useSelector a fresh []/{} every
 // call. Treat both as read-only - they are shared by every selector below.
@@ -22,6 +24,22 @@ export const selectAllWallets = state => {
 export const isWalletHiddenAndLocked = wallet =>
   !wallet?.walletName || !!wallet?.hideSettings?.isHidden;
 
+// At least one wallet must stay that is not hidden with a code (a revealed one
+// hides itself again), as the "Hide wallet" screens demand it, and that has its
+// keys: with none, the next sign-in is refused.
+const isPublicWallet = wallet =>
+  !!wallet?.walletName &&
+  !wallet?.hideSettings &&
+  Boolean(
+    wallet?.phrase ||
+      wallet?.privateKey ||
+      wallet?.coins?.some(coin => coin?.privateKey || coin?.extendedPrivateKey),
+  );
+export const isLastPublicWallet = (allWallets, clientId) => {
+  const publicWallets = (allWallets || []).filter(isPublicWallet);
+  return publicWallets.length === 1 && publicWallets[0].clientId === clientId;
+};
+
 // Memoized: these build new arrays, so without createSelector every call
 // returns a fresh reference and useSelector re-renders on unrelated updates.
 export const selectVisibleWallets = createSelector(
@@ -29,6 +47,15 @@ export const selectVisibleWallets = createSelector(
   allWallets =>
     (allWallets || []).filter(wallet => !isWalletHiddenAndLocked(wallet)),
 );
+
+/**
+ * False: the user has to create or import a wallet first. Asks for the hidden
+ * mark only: a wallet saved without a name (possible in old versions) opens.
+ */
+export const hasVisibleWallet = state =>
+  (selectAllWallets(state) || []).some(
+    wallet => wallet && !wallet.hideSettings?.isHidden,
+  );
 
 // Names of the wallets the user can see. Name checks and default names use
 // these only, so a hidden wallet's name never shows up in a message and a
@@ -127,32 +154,122 @@ export const countTotalAssets = state => {
   let totalAsset = 0;
   coins.forEach(coin => {
     if (coin?.isInWallet) {
-      const totalCourseNumber = isNaN(Number(coin.totalCourse))
-        ? 0
-        : Number(coin.totalCourse);
-      totalAsset += totalCourseNumber;
+      // With what is staked, as in the row of the coin.
+      const totalCourseNumber = Number(
+        coin.totalBalanceCourse ?? coin.totalCourse,
+      );
+      totalAsset += isNaN(totalCourseNumber) ? 0 : totalCourseNumber;
     }
   });
   return totalAsset.toFixed(2);
 };
 
-export const getBalanceForNativeCoin = state => {
-  const transferData = getTransferData(state);
-  const currentCoin = transferData?.currentCoin;
-  let amount;
-  if (currentCoin?.type === 'token') {
-    const allCoins = selectUserCoins(state);
-    const foundNativeCoin = allCoins.find(
-      item =>
-        item.symbol === currentCoin?.chain_symbol &&
-        item.chain_name === currentCoin?.chain_name,
+// The wallet a payment comes from: the one it names (a swap, a batch), else
+// the one that holds the coin (a sale names no wallet; the open wallet goes
+// first), else the open one. It can be a hidden one: see findPayingWallet.
+const locatePayingWallet = (state, coin, namedWallet) => {
+  const allWallets = selectAllWallets(state) || EMPTY_ARRAY;
+  if (namedWallet) {
+    return (
+      allWallets.find(wallet => wallet?.clientId === namedWallet.clientId) ??
+      namedWallet
     );
-    amount = foundNativeCoin?.totalAmount || 0;
-  } else {
-    amount = currentCoin?.totalAmount;
   }
-  return amount || 0;
+  const holdsCoin = wallet =>
+    !!wallet?.coins?.some(
+      item => item?._id === coin?._id && item?.address === coin?.address,
+    );
+  const activeWallet = selectCurrentWallet(state);
+  if (!coin?.address || holdsCoin(activeWallet)) {
+    return activeWallet;
+  }
+  const holders = allWallets.filter(holdsCoin);
+  return (
+    holders.find(wallet => !wallet.hideSettings?.isHidden) ??
+    holders[0] ??
+    activeWallet
+  );
 };
+
+// Says nothing about hiding: who reads it may not be meant to know.
+export const PAYING_WALLET_MISSING_MESSAGE =
+  'The wallet of this payment is not available. Nothing was sent. Please start the payment again.';
+
+/**
+ * The wallet a payment comes from. Refuses a hidden one: its keys are sealed,
+ * and another wallet must never pay in its place.
+ */
+export const findPayingWallet = (state, coin, namedWallet) => {
+  const wallet = locatePayingWallet(state, coin, namedWallet);
+  if (wallet?.hideSettings?.isHidden) {
+    throw notSentError(PAYING_WALLET_MISSING_MESSAGE);
+  }
+  return wallet;
+};
+
+export const BATCH_ACCOUNT_MISSING_MESSAGE =
+  'The account this batch is paid from is not in this wallet any more. Nothing was sent. Remove these payments and add them again.';
+
+/**
+ * {wallet, coin} that pays a batch. Its payments hold no key (nothing that is
+ * saved does), so the key of their account is taken from its wallet. Without
+ * it the wallet's first account would pay.
+ */
+export const findBatchPayer = (state, transaction) => {
+  const {coinInfo, wallet_id} = transaction || {};
+  const wallet = findPayingWallet(
+    state,
+    coinInfo,
+    wallet_id ? {clientId: wallet_id} : null,
+  );
+  const privateKey = findAccountPrivateKey(wallet?.coins, coinInfo);
+  if (!privateKey) {
+    throw notSentError(BATCH_ACCOUNT_MISSING_MESSAGE);
+  }
+  return {wallet, coin: {...coinInfo, privateKey}};
+};
+
+/** Balance of the coin that pays the fees of `chainName`, in `wallet`. */
+const nativeBalanceOf = (wallet, chainName, chainSymbol) =>
+  wallet?.coins?.find(
+    item =>
+      item?.isInWallet &&
+      item.symbol === chainSymbol &&
+      item.chain_name === chainName &&
+      item.type !== 'token',
+  )?.totalAmount || 0;
+
+/**
+ * For the approval windows: the fee is paid by the wallet the payment names,
+ * else by the open one.
+ */
+export const selectNativeBalance =
+  ({chainName, chainSymbol, walletClientId}) =>
+  state =>
+    nativeBalanceOf(
+      walletClientId
+        ? (selectAllWallets(state) || EMPTY_ARRAY).find(
+            wallet => wallet?.clientId === walletClientId,
+          )
+        : selectCurrentWallet(state),
+      chainName,
+      chainSymbol,
+    );
+
+export const getBalanceForNativeCoin = state => {
+  const {currentCoin, feeBalance} = getTransferData(state) || {};
+  if (feeBalance != null) {
+    return feeBalance;
+  }
+  return currentCoin?.type === 'token'
+    ? nativeBalanceOf(
+        locatePayingWallet(state, currentCoin),
+        currentCoin?.chain_name,
+        currentCoin?.chain_symbol,
+      )
+    : currentCoin?.totalAmount || 0;
+};
+
 // Select supported coins not in the wallet
 export const selectOtherCoins = createSelector(
   [selectCoinsForCurrentWallet],
@@ -223,6 +340,7 @@ export const getUserCoinsOptions = createSelector(
           symbol: currentCoin.symbol,
           icon: currentCoin?.icon,
           walletAddress: getHederaLedgerAddress(currentCoin),
+          contractAddress: currentCoin?.contractAddress,
           type: currentCoin?.type,
           chain_name: currentCoin?.chain_name,
           chain_display_name:
