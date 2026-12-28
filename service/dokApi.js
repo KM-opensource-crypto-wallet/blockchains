@@ -199,6 +199,9 @@ export const getiOSBuyCryptoCountries = async payload => {
     const resp = await DokApi.post('/get-ios-buy-crypto-country', {
       country_code: payload?.country,
       from_device: payload?.fromDevice,
+      // Without it the server takes a phone app for an old one, which it can
+      // tell to update.
+      app_version: payload?.appVersion,
       is_sandbox: IS_SANDBOX,
     });
     return {status: resp?.status, data: resp?.data?.data};

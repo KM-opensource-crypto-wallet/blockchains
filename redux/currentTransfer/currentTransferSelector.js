@@ -10,6 +10,14 @@ export const getTransferDataRefreshing = state =>
 export const getTransferDataSubmitting = state =>
   state.currentTransfer?.transferData?.isSubmitting;
 
+// A payment, a Speed up or a Cancel is being sent.
+export const isPaymentRunning = state =>
+  !!(
+    state.currentTransfer?.transferData?.isSubmitting ||
+    state.currentTransfer?.pendingTransferData?.isSubmitting ||
+    state.currentTransfer?.updateTransactionData?.isSubmitting
+  );
+
 export const getTransferDataEstimateFee = state =>
   state.currentTransfer?.transferData?.transactionFee;
 

@@ -70,7 +70,6 @@ const initialState = {
   loading: false,
   error: null,
   fingerprintAuth: false,
-  lastUpdateCheckTimestamp: null,
   attempts: [],
   maxAttempt: 5,
   lastAttempt: false,
@@ -120,9 +119,6 @@ export const authSlice = createSlice({
     },
     loadingOff: state => {
       state.loading = false;
-    },
-    setLastUpdateCheckTimestamp(state, {payload}) {
-      state.lastUpdateCheckTimestamp = payload;
     },
     recordFailureAttempts: state => {
       if (!Array.isArray(state.attempts)) {
@@ -175,7 +171,6 @@ export const {
   fingerprintAuthOut,
   loadingOn,
   loadingOff,
-  setLastUpdateCheckTimestamp,
   recordFailureAttempts,
   resetAttempts,
   setLastAttempt,

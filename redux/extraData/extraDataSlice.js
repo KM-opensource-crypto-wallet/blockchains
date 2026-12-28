@@ -8,7 +8,6 @@ const initialState = {
   privateKey: null,
   routeStateData: {},
   paymentData: null,
-  isUpdateAvailable: '',
   isWalletConnectInitialized: false,
   wcUri: '',
 };
@@ -35,9 +34,6 @@ export const extraDataSlice = createSlice({
     setPaymentData(state, {payload}) {
       state.paymentData = payload;
     },
-    setIsUpdateAvailable(state, {payload}) {
-      state.isUpdateAvailable = payload;
-    },
     setIsWalletConnectInitialized(state, {payload}) {
       state.isWalletConnectInitialized = payload;
     },
@@ -62,7 +58,6 @@ export const {
   setPrivateKey,
   setRouteStateData,
   setPaymentData,
-  setIsUpdateAvailable,
   setIsWalletConnectInitialized,
   setWcUri,
 } = extraDataSlice.actions;

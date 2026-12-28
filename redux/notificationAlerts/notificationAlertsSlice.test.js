@@ -89,7 +89,10 @@ describe('alert owner id', () => {
   it('keeps the install id while the backend does not confirm the move', async () => {
     useBackend({alerts: ['a'], canMove: false});
     const store = newStore();
-    await store.dispatch(ensureAlertOwner());
+    // Rejects, so the start tries it again.
+    await expect(
+      store.dispatch(ensureAlertOwner()).unwrap(),
+    ).rejects.toMatchObject({message: 'The alerts are not moved yet'});
     expect(ownerOf(store).isAlertOwnerReady).toBe(false);
 
     await store.dispatch(updateAlertThunk({payload: {id: 1, backendId: 'a'}}));

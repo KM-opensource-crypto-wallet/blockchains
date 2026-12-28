@@ -198,17 +198,14 @@ export const checkNewCoinAvailable = createAsyncThunk(
 export const checkNewsAvailable = createAsyncThunk(
   'currency/checkNewsAvailable',
   async (payload, thunkAPI) => {
-    try {
-      const key = payload?.key;
-      const resp = await getNewsAPI(key);
-      const data = Array?.isArray(resp?.data) ? resp?.data : [];
-      const foundData = data.find(item => item.key === key);
-      const message = foundData?.message;
-      if (message && typeof message === 'string') {
-        thunkAPI.dispatch(setNewsMessage(message));
-      }
-    } catch (e) {
-      console.error('Error in get news', e);
+    const key = payload?.key;
+    const resp = await getNewsAPI(key);
+    if (!Array.isArray(resp?.data)) {
+      throw new Error('The server sent no news list');
+    }
+    const message = resp.data.find(item => item?.key === key)?.message;
+    if (message && typeof message === 'string') {
+      thunkAPI.dispatch(setNewsMessage(message));
     }
   },
 );

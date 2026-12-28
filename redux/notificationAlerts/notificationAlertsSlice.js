@@ -125,11 +125,17 @@ const writeAlert = async (thunkAPI, write) => {
   }
 };
 
-/** Run at app start, so installs that never open the alerts move too. */
+/**
+ * Run at app start, so installs that never open the alerts move too. Rejects
+ * while they are not moved, so it is tried again (retryingTasks).
+ */
 export const ensureAlertOwner = createAsyncThunk(
   'notificationAlerts/ensureAlertOwner',
   async (_, thunkAPI) => {
     await resolveAlertUserId(thunkAPI);
+    if (!thunkAPI.getState().notificationAlerts?.isAlertOwnerReady) {
+      throw new Error('The alerts are not moved yet');
+    }
   },
 );
 

@@ -6,6 +6,7 @@ import {
 import {
   debounce,
   formatExchangeArray,
+  isValidObject,
 } from 'dok-wallet-blockchain-networks/helper';
 import {getSelectedCountry} from 'dok-wallet-blockchain-networks/redux/cryptoProviders/cryptoProvidersSelectors';
 import {CHAIN_CONFIG} from 'dok-wallet-blockchain-networks/config/config';
@@ -24,8 +25,19 @@ const initialState = {
   error: null,
   country: 'US',
   fetchProvider: true,
+  // The user's own request for the providers of a country, while it runs.
+  countryRequestId: null,
+  areProvidersLoaded: false,
   messageAllowUrls: [],
+  // May this app be used? The text is shown instead of the app.
   disableMessage: '',
+  // The text asks for an update, a newer version may go on.
+  isUpdateRequired: false,
+  // The app version these two were sent to.
+  statusAppVersion: null,
+  // The newest versions: of the app on our site, and in the store.
+  android_latest_version: '',
+  storeVersion: '',
   google_analytics_key: '',
   exchangeProviders: '',
   bitcoin_fee_multiplier: {...CHAIN_CONFIG.bitcoin.fee_multiplier},
@@ -43,16 +55,29 @@ const initialState = {
   ),
 };
 
+const toVersion = value => (typeof value === 'string' ? value : '');
+
+/**
+ * The settings of the brand, and the providers of a country.
+ * `isBackground`: the app asks by itself, not the user who picked a country.
+ */
 export const fetchSupportedBuyCryptoCurrency = createAsyncThunk(
   'cryptoProvider/fetchSupportedBuyCryptoCurrency',
   async (payload, thunkAPI) => {
     const currentState = thunkAPI.getState();
     const country = payload?.country || getSelectedCountry(currentState);
     const fromDevice = payload?.fromDevice;
-    const dispatch = thunkAPI.dispatch;
-    dispatch(setFetchProvider(true));
-    const resp = await getiOSBuyCryptoCountries({country, fromDevice});
+    const appVersion = payload?.appVersion;
+    const resp = await getiOSBuyCryptoCountries({
+      country,
+      fromDevice,
+      appVersion,
+    });
     const data = resp?.data;
+    // Not "nothing is disabled": the last known answer stays.
+    if (!isValidObject(data)) {
+      throw new Error('The server sent no settings');
+    }
     return {
       providers: Array.isArray(data?.cryptoProviders)
         ? data?.cryptoProviders
@@ -65,6 +90,7 @@ export const fetchSupportedBuyCryptoCurrency = createAsyncThunk(
         ? data?.messageAllowUrls
         : [],
       disableMessage: data?.disableMessage,
+      isUpdateRequired: data?.update_required === true,
       google_analytics_key: data?.google_analytics_key,
       exchangeProviders: data?.exchangeProviders,
       bitcoin_fee_multiplier: data?.bitcoin_fee_multiplier || {},
@@ -74,7 +100,7 @@ export const fetchSupportedBuyCryptoCurrency = createAsyncThunk(
       zcash_fee_multiplier: data?.zcash_fee_multiplier || {},
       additional_l1_fee_percentages: data?.additional_l1_fee_percentages || {},
       is_max_wallet_limit_reached: data?.is_max_wallet_limit_reached || false,
-      android_latest_version: data?.android_latest_version || null,
+      android_latest_version: toVersion(data?.android_latest_version),
       tutorial_videos: Array.isArray(data?.tutorial_videos)
         ? data?.tutorial_videos
         : [],
@@ -130,9 +156,6 @@ export const cryptoProviderSlice = createSlice({
     setCryptoProviderLoading(state, {payload}) {
       state.loading = payload;
     },
-    setFetchProvider(state, {payload}) {
-      state.fetchProvider = payload;
-    },
     setBuyCryptoOffers(state, {payload}) {
       state.offers = payload;
       state.loading = false;
@@ -153,6 +176,9 @@ export const cryptoProviderSlice = createSlice({
     setCountry(state, {payload}) {
       state.country = payload;
     },
+    setStoreVersion(state, {payload}) {
+      state.storeVersion = toVersion(payload);
+    },
   },
   extraReducers: builder => {
     // Nothing of the coin, currency or amount before stays while an answer is
@@ -166,14 +192,42 @@ export const cryptoProviderSlice = createSlice({
     builder
       .addCase(fetchBuyCryptoQuote.pending, startOffers)
       .addCase(debounceFetchBuyCryptoQuote.pending, startOffers);
+    // The button of the country page waits for its own request, not for one the
+    // app makes meanwhile.
+    const endCountryRequest = (state, {meta}) => {
+      if (state.countryRequestId === meta.requestId) {
+        state.countryRequestId = null;
+      }
+      state.fetchProvider = !!state.countryRequestId;
+    };
+    builder.addCase(
+      fetchSupportedBuyCryptoCurrency.pending,
+      (state, {meta}) => {
+        if (!meta.arg?.isBackground) {
+          state.countryRequestId = meta.requestId;
+          state.fetchProvider = true;
+        }
+      },
+    );
     builder.addCase(
       fetchSupportedBuyCryptoCurrency.fulfilled,
-      (state, {payload}) => {
+      (state, action) => {
+        const {payload, meta} = action;
+        endCountryRequest(state, action);
+        state.disableMessage = payload?.disableMessage?.toString() || '';
+        state.isUpdateRequired = payload?.isUpdateRequired;
+        state.statusAppVersion = meta.arg?.appVersion ?? null;
+        state.android_latest_version = payload?.android_latest_version;
+        // Asked for again only to learn the status above: the rest belongs to
+        // the country, and the user can have picked another one meanwhile.
+        if (meta.arg?.isBackground && state.areProvidersLoaded) {
+          return;
+        }
+        state.areProvidersLoaded = true;
         state.providers = payload?.providers;
         state.sellCryptoProviders = payload?.sellCryptoProviders;
         state.shownOTC = payload?.shownOTC;
         state.messageAllowUrls = payload?.messageAllowUrls;
-        state.disableMessage = payload?.disableMessage?.toString();
         state.google_analytics_key = payload?.google_analytics_key?.toString();
         state.bitcoin_fee_multiplier = {
           ...state.bitcoin_fee_multiplier,
@@ -199,13 +253,11 @@ export const cryptoProviderSlice = createSlice({
           ...state.additional_l1_fee_percentages,
           ...payload?.additional_l1_fee_percentages,
         };
-        state.fetchProvider = false;
         state.exchangeProviders = formatExchangeArray(
           payload?.exchangeProviders,
         );
         state.is_max_wallet_limit_reached =
           payload?.is_max_wallet_limit_reached;
-        state.android_latest_version = payload?.android_latest_version;
         state.tutorial_videos = Array.isArray(payload?.tutorial_videos)
           ? payload?.tutorial_videos
           : [];
@@ -213,9 +265,11 @@ export const cryptoProviderSlice = createSlice({
     );
     builder.addCase(
       fetchSupportedBuyCryptoCurrency.rejected,
-      (state, {payload}) => {
-        state.error = payload;
-        state.fetchProvider = false;
+      (state, action) => {
+        if (!action.meta.arg?.isBackground) {
+          state.error = action.payload;
+        }
+        endCountryRequest(state, action);
       },
     );
   },
@@ -227,5 +281,5 @@ export const {
   clearBuyCryptoOffers,
   setCryptoProviderError,
   setCountry,
-  setFetchProvider,
+  setStoreVersion,
 } = cryptoProviderSlice.actions;

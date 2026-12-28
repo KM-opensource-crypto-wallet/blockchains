@@ -1,8 +1,15 @@
 import configureMockStore from 'redux-mock-store';
 import {thunk} from 'redux-thunk';
 import {selectUserCoins} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
-import {searchAndAddCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySlice';
-import {fetchCurrenciesAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {
+  checkNewsAvailable,
+  searchAndAddCoins,
+  setNewsMessage,
+} from 'dok-wallet-blockchain-networks/redux/currency/currencySlice';
+import {
+  fetchCurrenciesAPI,
+  getNewsAPI,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
 
 // currencySlice reaches the network and the wallet selectors; neither is under
 // test here - only which coin `currency` resolves to.
@@ -156,5 +163,42 @@ describe('searchAndAddCoins missing coins', () => {
     await expect(offered('ethereum:steth', catalogue)).resolves.toEqual([
       ['c1', 'c2'],
     ]);
+  });
+});
+
+describe('checkNewsAvailable', () => {
+  const KEY = 'ios_0.0.45_1';
+  const ask = async () => {
+    const store = mockStore({});
+    const asked = store.dispatch(checkNewsAvailable({key: KEY})).unwrap();
+    await asked;
+    return store
+      .getActions()
+      .filter(action => action.type === setNewsMessage.type)
+      .map(action => action.payload);
+  };
+
+  it('shows the news of this version only', async () => {
+    getNewsAPI.mockResolvedValue({
+      data: [
+        {key: 'other', message: 'no'},
+        {key: KEY, message: 'Hello'},
+      ],
+    });
+    await expect(ask()).resolves.toEqual(['Hello']);
+  });
+
+  it('no news is an answer', async () => {
+    getNewsAPI.mockResolvedValue({data: []});
+    await expect(ask()).resolves.toEqual([]);
+  });
+
+  it('rejects without an answer, so it is asked again', async () => {
+    getNewsAPI.mockRejectedValue(new Error('Network Error'));
+    await expect(ask()).rejects.toMatchObject({message: 'Network Error'});
+    getNewsAPI.mockResolvedValue({data: '<html>'});
+    await expect(ask()).rejects.toMatchObject({
+      message: 'The server sent no news list',
+    });
   });
 });

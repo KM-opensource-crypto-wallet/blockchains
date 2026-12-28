@@ -32,6 +32,11 @@ export const getCryptoProvidersLoading = state =>
 export const getSelectedCountry = state => state?.cryptoProvider?.country;
 export const getFetchProvider = state => state?.cryptoProvider?.fetchProvider;
 export const getDisableMessage = state => state?.cryptoProvider?.disableMessage;
+export const getIsUpdateRequired = state =>
+  !!state?.cryptoProvider?.isUpdateRequired;
+export const getStatusAppVersion = state =>
+  state?.cryptoProvider?.statusAppVersion;
+export const getStoreVersion = state => state?.cryptoProvider?.storeVersion;
 export const getExchangeProviders = state =>
   state?.cryptoProvider?.exchangeProviders || '';
 export const getSellCryptoAllProviders = state =>
