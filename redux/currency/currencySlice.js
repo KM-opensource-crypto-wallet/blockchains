@@ -310,7 +310,7 @@ export const searchAndAddCoins = createAsyncThunk(
       if (hasChain) {
         coinsList.push(hasChain);
       } else {
-        const fetched = await searchCoins(chainName.replace(/_/g, ' '));
+        const fetched = await searchCoins(chainName.split('_').join(' '));
         const found = fetched.find(
           coin => isChain(coin) && coin.type === 'coin',
         );

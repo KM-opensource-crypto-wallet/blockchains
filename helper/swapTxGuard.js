@@ -343,7 +343,10 @@ export const refuseMissingPayout = ({payout, units}) => {
     );
   }
   // Without the amount or the digits of the coin only its arrival counts.
-  if (!payout.amount || !Number.isInteger(Number(payout.decimal ?? NaN))) {
+  if (
+    !payout.amount ||
+    !Number.isInteger(Number(payout.decimal ?? Number.NaN))
+  ) {
     return;
   }
   const shown = new BigNumber(payout.amount);

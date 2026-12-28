@@ -37,7 +37,7 @@ export const getHederaChecksum = (accountId, ledger = 'mainnet') => {
   code = (code * 1000003) % P5;
   let letters = '';
   for (let i = 0; i < 5; i++) {
-    letters = String.fromCharCode(97 + (code % 26)) + letters;
+    letters = String.fromCodePoint(97 + (code % 26)) + letters;
     code = Math.floor(code / 26);
   }
   return letters;

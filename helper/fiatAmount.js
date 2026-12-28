@@ -6,12 +6,14 @@ import BigNumber from 'bignumber.js';
  * be typed, never be "NaN".
  */
 export const getCoinAmountFromFiat = (fiatAmount, currencyRate, decimals) => {
-  const fiat = new BigNumber(fiatAmount === '' ? NaN : fiatAmount ?? NaN);
-  const rate = new BigNumber(currencyRate ?? NaN);
+  const fiat = new BigNumber(
+    fiatAmount === '' ? Number.NaN : fiatAmount ?? Number.NaN,
+  );
+  const rate = new BigNumber(currencyRate ?? Number.NaN);
   if (!fiat.isFinite() || !rate.isFinite() || rate.lte(0)) {
     return '';
   }
-  const places = Number(decimals ?? NaN);
+  const places = Number(decimals ?? Number.NaN);
   return fiat
     .dividedBy(rate)
     .toFixed(Number.isInteger(places) && places >= 0 ? places : 8);
@@ -36,7 +38,7 @@ export const getAmountsForCoin = (fiatAmount, coin, typedAmount) => {
   if (!typed.gt(0)) {
     return {amount: '', currencyAmount: ''};
   }
-  const places = Number(coin?.decimal ?? NaN);
+  const places = Number(coin?.decimal ?? Number.NaN);
   const amount =
     Number.isInteger(places) && places >= 0
       ? typed.decimalPlaces(places, BigNumber.ROUND_DOWN)

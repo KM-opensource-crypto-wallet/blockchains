@@ -79,7 +79,7 @@ export const getCoinSlug = coin => {
   const slug = `${coin.chain_name}-${coin.symbol}`.toLowerCase();
   try {
     // Older versions do not decode the name, and "$" is safe in an address.
-    return encodeURIComponent(slug).replace(/%24/g, '$');
+    return encodeURIComponent(slug).split('%24').join('$');
   } catch (e) {
     return slug;
   }

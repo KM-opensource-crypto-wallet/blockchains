@@ -121,7 +121,8 @@ const isShown = (code, index, codes) => {
 };
 const codesOf = text => Array.from(text, char => char.codePointAt(0));
 
-export const isPrintable = text => codesOf(text).every(isShown);
+export const isPrintable = text =>
+  codesOf(text).every((code, index, codes) => isShown(code, index, codes));
 
 /** `text` with a mark such as [U+202E] for every character nobody can see. */
 export const markHiddenCharacters = text =>

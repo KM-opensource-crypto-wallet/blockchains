@@ -161,7 +161,7 @@ export const countTotalAssets = state => {
       const totalCourseNumber = Number(
         coin.totalBalanceCourse ?? coin.totalCourse,
       );
-      totalAsset += isNaN(totalCourseNumber) ? 0 : totalCourseNumber;
+      totalAsset += Number.isNaN(totalCourseNumber) ? 0 : totalCourseNumber;
     }
   });
   return totalAsset.toFixed(2);

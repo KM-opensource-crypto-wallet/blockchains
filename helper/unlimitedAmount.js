@@ -11,4 +11,4 @@ const SMALLEST_FULL_FIELD = 2n ** 64n - 1n;
 export const isUnlimitedAmount = amount =>
   amount >= UNLIMITED_FROM ||
   // eslint-disable-next-line no-bitwise
-  (amount >= SMALLEST_FULL_FIELD && (amount & (amount + 1n)) === 0n);
+  (amount >= SMALLEST_FULL_FIELD && !(amount & (amount + 1n)));

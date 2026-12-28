@@ -41,7 +41,7 @@ const NODE_PAIR_RES = [
   '(\\black of funds \\()N(\\) for max fee \\()N',
   '(\\binsufficient lamports )N(, need )N',
   '(\\bspendable balance )N(uatom is smaller than )N',
-].map(text => new RegExp(text.replace(/N/g, '\\d{1,80}'), 'gi'));
+].map(text => new RegExp(text.split('N').join('\\d{1,80}'), 'gi'));
 
 // A field of an error that was written down as text: "value": "0x…" (also with
 // \" inside another text), value=1.2, "balance":"[BigInt: 5]".

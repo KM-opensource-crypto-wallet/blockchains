@@ -1086,7 +1086,8 @@ export const SolanaChain = () => {
         // wallet's own sends. The site chose the blockhash, so its deadline
         // is not known here.
         await broadcastRawTransaction({serializedTx, signature});
-        rebroadcastUntilSettled({serializedTx, signature});
+        // Not waited for. It writes down its own errors.
+        rebroadcastUntilSettled({serializedTx, signature}).catch(() => {});
         return {signature};
       } catch (e) {
         console.error('Error in solana signAndSendTransaction', e);
@@ -2495,7 +2496,9 @@ const readPayoutUnits = ([owner, ...tokenAccounts], {contractAddress}) =>
 // How much less SOL than shown may arrive because the wallet pays the fee and
 // new accounts itself: never so much that a swap that pays nothing passes.
 const getPayoutAllowance = ({amount}) => {
-  const half = new BigNumber(amount ?? NaN).dividedBy(2).multipliedBy(1e9);
+  const half = new BigNumber(amount ?? Number.NaN)
+    .dividedBy(2)
+    .multipliedBy(1e9);
   return half.lt(SWAP_SOL_ALLOWANCE_LAMPORTS.toString())
     ? BigInt(half.toFixed(0))
     : SWAP_SOL_ALLOWANCE_LAMPORTS;

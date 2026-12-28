@@ -1191,7 +1191,7 @@ export const TronChain = () => {
     }) => {
       let timer;
       try {
-        const decimals = Number(decimal ?? NaN);
+        const decimals = Number(decimal ?? Number.NaN);
         const value = BigInt(convertToSmallAmount(amount, decimals));
         if (value <= 0n || from === to) {
           return null;
