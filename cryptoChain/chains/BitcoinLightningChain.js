@@ -18,10 +18,14 @@ export const BitcoinLightningChain = (_, phrase) => {
   return {
     getBalance: async () => {
       try {
-        return await getLightningBalance(phrase);
+        const balance = await getLightningBalance(phrase);
+        if (balance == null) {
+          throw new Error('The Lightning balance could not be read');
+        }
+        return balance;
       } catch (e) {
         console.error('Error getting lightning balance', e);
-        return '0';
+        throw e;
       }
     },
     isValidAddress: async ({address}) => {
@@ -35,10 +39,14 @@ export const BitcoinLightningChain = (_, phrase) => {
     },
     getTransactions: async () => {
       try {
-        return await getLightningTransactions(phrase);
+        const transactions = await getLightningTransactions(phrase);
+        if (!Array.isArray(transactions)) {
+          throw new Error('The Lightning history could not be read');
+        }
+        return transactions;
       } catch (e) {
         console.error('Error getting lightning transactions', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {

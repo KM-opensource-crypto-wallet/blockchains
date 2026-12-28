@@ -25,13 +25,14 @@ import {
   extractXrplTxJson as extractTxJson,
   getXrplNetworkIdReason,
   getXrplOtherAccountReason,
+  getXrplInexactValueReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
 // WalletConnect: a transaction for another account or another network, one
-// that hands over or switches off the account's key, or one whose type cannot
-// be read, is never signed. Returns the tx JSON to sign (its type as a name,
+// that hands over or switches off the account's key, or one whose type or
+// values cannot be read, is never signed. Returns the tx JSON to sign (its type as a name,
 // exactly as the review screen read it, and the wallet's own account).
 const checkedTxJson = (data, walletAddress) => {
   const txJson = extractTxJson(data);
@@ -39,7 +40,8 @@ const checkedTxJson = (data, walletAddress) => {
     getXrplUnreadableTypeReason(txJson) ||
     getXrplOtherAccountReason(txJson, walletAddress) ||
     getXrplNetworkIdReason(txJson) ||
-    getXrplTakeoverReason(txJson);
+    getXrplTakeoverReason(txJson) ||
+    getXrplInexactValueReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
@@ -223,6 +225,9 @@ export const RippleChain = () => {
   // The account as the last closed ledger has it, or null when the ledger
   // itself says that there is none. Without an answer it throws: the form
   // would ask for the amount a new account needs.
+  const isNoSuchAccount = e =>
+    e?.data?.error === 'actNotFound' ||
+    /account not found/i.test(e?.message ?? '');
   const getAccount = async address => {
     try {
       const resp = await rippleProvider.request({
@@ -236,10 +241,7 @@ export const RippleChain = () => {
       }
       return account;
     } catch (e) {
-      if (
-        e?.data?.error === 'actNotFound' ||
-        /account not found/i.test(e?.message ?? '')
-      ) {
+      if (isNoSuchAccount(e)) {
         return null;
       }
       throw e;
@@ -292,16 +294,11 @@ export const RippleChain = () => {
     getBalance: async ({address}) => {
       try {
         await rippleProvider.connect();
-        const balances = await rippleProvider.getBalances(address);
-        if (!balances[0]?.value) {
-          return '0';
-        }
-        return new BigNumber(balances[0].value)
-          .multipliedBy(new BigNumber(1000000))
-          .toString();
+        // In drops. No account: nobody has paid to this address yet.
+        return (await getAccount(address))?.Balance ?? '0';
       } catch (e) {
         console.error('error in get balance from ripple', e);
-        return '0';
+        throw e;
       }
     },
     // The part of the balance the account cannot send, in XRP.
@@ -387,10 +384,13 @@ export const RippleChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
+        if (isNoSuchAccount(e)) {
+          return [];
+        }
         console.error(`error getting transactions for ripple ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {
@@ -533,7 +533,7 @@ export const RippleChain = () => {
           const landed = await findValidatedTransaction(pending.hash);
           if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
             pendingPayments.delete(key, pending);
-            throw alreadySentError();
+            throw alreadySentError(pending.hash);
           }
           // It failed on the ledger, or it is past its last ledger by the
           // node and by the clock: it can never be included any more.

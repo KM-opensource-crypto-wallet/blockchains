@@ -2,6 +2,7 @@ import {hexlify, keccak256, toUtf8Bytes} from 'ethers';
 import {
   getPersonalSignBytes,
   reviewEvmSignMessage,
+  markHiddenCharacters,
 } from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
 const hexOf = text => hexlify(toUtf8Bytes(text));
@@ -10,6 +11,18 @@ describe('getPersonalSignBytes', () => {
   it('signs hex strings as raw bytes and anything else as UTF-8', () => {
     expect(getPersonalSignBytes('0x00ff')).toEqual(new Uint8Array([0, 255]));
     expect(getPersonalSignBytes('hi')).toEqual(toUtf8Bytes('hi'));
+  });
+});
+
+describe('markHiddenCharacters', () => {
+  it('names what nobody can see and leaves everything else', () => {
+    expect(markHiddenCharacters('pay\u202e 12\u200b34')).toBe(
+      'pay[U+202E] 12[U+200B]34',
+    );
+    for (const text of ['two\nlines', 'سلام می‌کنم', '👨‍👩‍👧 1️⃣', '']) {
+      expect(markHiddenCharacters(text)).toBe(text);
+    }
+    expect(markHiddenCharacters(undefined)).toBeUndefined();
   });
 });
 

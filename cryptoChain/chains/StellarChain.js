@@ -14,6 +14,10 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
 import {getAmountAfterFee} from 'dok-wallet-blockchain-networks/helper/availableAmount';
+import {
+  groupOwnTransfers,
+  sumOwnTransfers,
+} from 'dok-wallet-blockchain-networks/helper/ownTransfers';
 import {feeAboveShownError} from 'dok-wallet-blockchain-networks/helper/shownFee';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
@@ -69,11 +73,13 @@ const readFeeOffer = async server => {
 };
 
 // The account, or null when Horizon itself says that there is none.
+const isNoSuchAccount = e =>
+  e?.name === 'NotFoundError' || e?.response?.status === 404;
 const loadAccountOrNull = async (server, address) => {
   try {
     return await server.loadAccount(address);
   } catch (e) {
-    if (e?.name === 'NotFoundError' || e?.response?.status === 404) {
+    if (isNoSuchAccount(e)) {
       return null;
     }
     throw e;
@@ -144,6 +150,105 @@ const refuseStellarTakeover = transaction => {
   }
 };
 
+const toStroops = amount =>
+  new BigNumber(amount).multipliedBy(10000000).toFixed();
+
+// The most operations Horizon gives at once; a transaction has at most 100.
+const LIST_ROWS = 200;
+
+// These do not say their amount: it is in what they did to the account.
+const isWithoutAmount = ({type, transaction_successful}) =>
+  transaction_successful &&
+  (type === 'account_merge' || type === 'claim_claimable_balance');
+
+const EFFECT_PAGES = 5;
+
+const operationIdOf = effect => `${BigInt(effect.id.split('-')[0])}`;
+
+// Horizon's effects as {id of the operation: XLM it moved for this address}.
+const readXlmEffects = (effects, address) =>
+  Object.fromEntries(
+    effects
+      .filter(
+        ({type, account, asset_type}) =>
+          ['account_credited', 'account_debited'].includes(type) &&
+          account === address &&
+          asset_type === 'native',
+      )
+      .map(effect => [operationIdOf(effect), effect.amount]),
+  );
+
+// The XLM an operation moves for this address, as [{from, to, amount}]; other
+// assets of Stellar are left out. A payment that is changed on the way can cost
+// XLM and pay out something else, or the other way round.
+const readXlmPayment = (operation, address, xlmEffects) => {
+  const {from, to} = operation;
+  switch (operation.type) {
+    case 'account_merge':
+    case 'claim_claimable_balance': {
+      const amount = xlmEffects[operation.id];
+      return amount
+        ? [
+            {
+              from: operation.into ? operation.source_account : null,
+              to: operation.into ?? operation.claimant,
+              amount,
+            },
+          ]
+        : [];
+    }
+    // Put aside for others; it is theirs only once they claim it.
+    case 'create_claimable_balance':
+      return operation.asset === 'native' &&
+        operation.source_account === address
+        ? [
+            {
+              from: address,
+              to:
+                operation.claimants?.find(
+                  ({destination}) => destination !== address,
+                )?.destination ?? null,
+              amount: operation.amount,
+            },
+          ]
+        : [];
+    case 'create_account':
+      return [
+        {
+          from: operation.funder || operation.source_account,
+          to: operation.account,
+          amount: operation.starting_balance,
+        },
+      ];
+    case 'payment':
+      return operation.asset_type === 'native'
+        ? [{from, to, amount: operation.amount}]
+        : [];
+    case 'path_payment_strict_send':
+    case 'path_payment_strict_receive':
+      return [
+        operation.asset_type === 'native' &&
+          to === address && {
+            from: from === address ? null : from,
+            to,
+            amount: operation.amount,
+          },
+        operation.source_asset_type === 'native' &&
+          from === address && {
+            from,
+            to: to === address ? null : to,
+            amount: operation.source_amount,
+          },
+      ].filter(Boolean);
+    case 'invoke_host_function':
+      return (operation.asset_balance_changes ?? []).filter(
+        change => change.asset_type === 'native',
+      );
+    default:
+      return [];
+  }
+};
+
 export const StellarChain = () => {
   let stellarProvider;
   try {
@@ -152,6 +257,32 @@ export const StellarChain = () => {
     console.error(`error creating StellarChain ${e}`);
     throw e;
   }
+  // An operation has several effects, so one answer can end before the last of
+  // `operations`. Without an answer only these payments are missing.
+  const loadXlmEffects = async (operations, address, narrow) => {
+    const missing = new Set(
+      operations.filter(isWithoutAmount).map(({id}) => id),
+    );
+    const effects = [];
+    let next = () => narrow(stellarProvider.effects()).limit(LIST_ROWS).call();
+    try {
+      for (let page = 0; missing.size && page < EFFECT_PAGES; page++) {
+        const answer = await next();
+        const ids = answer.records.map(operationIdOf);
+        effects.push(...answer.records);
+        if (ids.length < LIST_ROWS) {
+          break;
+        }
+        // The last one can go on in the next answer.
+        const last = ids[ids.length - 1];
+        ids.filter(id => id !== last).forEach(id => missing.delete(id));
+        next = answer.next;
+      }
+    } catch (e) {
+      console.warn('Could not read the Stellar effects', e?.message);
+    }
+    return readXlmEffects(effects, address);
+  };
   return {
     isValidAddress: ({address}) => {
       return StrKey.isValidEd25519PublicKey(address);
@@ -264,9 +395,8 @@ export const StellarChain = () => {
     },
     getBalance: async ({address}) => {
       try {
-        const account = await stellarProvider.loadAccount(address);
-        const balances = account.balances;
-        const nativeBalance = balances.find(
+        const account = await loadAccountOrNull(stellarProvider, address);
+        const nativeBalance = account?.balances.find(
           item => item.asset_type === 'native',
         )?.balance;
         if (!nativeBalance) {
@@ -277,7 +407,7 @@ export const StellarChain = () => {
           .toString();
       } catch (e) {
         console.error('error in get balance from stellar', e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFeeForToken: async ({toAddress, contractAddress, symbol}) => {
@@ -355,59 +485,47 @@ export const StellarChain = () => {
     },
     getTransactions: async ({address}) => {
       try {
-        const transaction = await stellarProvider
-          .transactions()
+        // Only what concerns this account, however many others the same
+        // transaction pays, with the transaction each belongs to.
+        const {records} = await stellarProvider
+          .operations()
           .forAccount(address)
-          .limit(20)
+          .includeFailed(true)
+          .join('transactions')
           .order('desc')
+          .limit(LIST_ROWS)
           .call();
-        const records = transaction?.records;
-        const allTransactionsOperations = records.map(item =>
-          stellarProvider.operations().forTransaction(item.id).call(),
+        const xlmEffects = await loadXlmEffects(records, address, effects =>
+          effects.forAccount(address).order('desc'),
         );
-        const allOperations = await Promise.all(allTransactionsOperations);
-        if (Array.isArray(records)) {
-          return records.map((item, index) => {
-            const foundOperation = allOperations[index].records.find(
-              operation => {
-                const sender = operation?.from || operation?.source_account;
-                const receiver = operation?.to || operation?.account;
-                const type = operation?.type;
-                return (
-                  (type === 'create_account' || type === 'payment') &&
-                  (address === sender || address === receiver)
-                );
-              },
-            );
-            const sender =
-              foundOperation?.from || foundOperation?.source_account;
-            const receiver = foundOperation?.to || foundOperation?.account;
-            const amount =
-              foundOperation?.amount || foundOperation?.starting_balance || '0';
-            const txHash = item?.id;
-            return {
-              amount: new BigNumber(amount)
-                .multipliedBy(new BigNumber(10000000))
-                .toString(),
-              link: txHash,
-              url: getExplorerTxUrl('stellar', txHash),
-              status: item?.successful ? 'SUCCESS' : 'FAIL',
-              date: item?.created_at, //new Date(transaction.raw_data.timestamp),
-              from: sender,
-              to: receiver,
-              totalCourse: '0$',
-              transactionType: 'regular',
-              blockNumber: item?.ledger_attr,
-            };
-          });
-        }
-        return [];
+        return groupOwnTransfers(records, {
+          address,
+          keyOf: operation => operation.transaction_hash,
+          partsOf: operation => readXlmPayment(operation, address, xlmEffects),
+          cutAt: records[LIST_ROWS - 1],
+        })
+          .slice(0, 20)
+          .map(({item, from, to, amount}) => ({
+            amount: toStroops(amount),
+            link: item.transaction_hash,
+            url: getExplorerTxUrl('stellar', item.transaction_hash),
+            status: item.transaction_successful ? 'SUCCESS' : 'FAIL',
+            date: item.created_at,
+            from,
+            to,
+            totalCourse: '0$',
+            transactionType: 'regular',
+            blockNumber: item.transaction_attr?.ledger_attr,
+          }));
       } catch (e) {
+        if (isNoSuchAccount(e)) {
+          return [];
+        }
         console.error(`error getting transactions for stellar ${e}`);
-        return [];
+        throw e;
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
         const [item, latestLedgerResp] = await Promise.all([
           stellarProvider.transactions().transaction(txHash).call(),
@@ -418,18 +536,21 @@ export const StellarChain = () => {
             .call()
             .catch(() => null),
         ]);
-        const operations = await stellarProvider
+        const {records} = await stellarProvider
           .operations()
           .forTransaction(item.id)
+          // The most a transaction can have; without it only ten come.
+          .limit(100)
           .call();
-        const foundOperation = operations.records.find(operation => {
-          const type = operation?.type;
-          return type === 'create_account' || type === 'payment';
-        });
-        const sender = foundOperation?.from || foundOperation?.source_account;
-        const receiver = foundOperation?.to || foundOperation?.account;
-        const amount =
-          foundOperation?.amount || foundOperation?.starting_balance || '0';
+        const xlmEffects = await loadXlmEffects(records, address, effects =>
+          effects.forTransaction(item.id),
+        );
+        const payment = sumOwnTransfers(
+          records.flatMap(operation =>
+            readXlmPayment(operation, address, xlmEffects),
+          ),
+          address,
+        );
         const blockNumber = item?.ledger_attr ?? null;
         const latestLedger = latestLedgerResp?.records?.[0]?.sequence ?? null;
         const confirmations =
@@ -438,15 +559,14 @@ export const StellarChain = () => {
             : null;
         return {
           data: {
-            amount: new BigNumber(amount)
-              .multipliedBy(new BigNumber(10000000))
-              .toString(),
+            isStatusOnly: !payment,
+            amount: toStroops(payment?.amount ?? '0'),
             link: txHash,
             url: getExplorerTxUrl('stellar', txHash),
             status: item?.successful ? 'SUCCESS' : 'FAIL',
             date: item?.created_at,
-            from: sender,
-            to: receiver,
+            from: payment?.from ?? null,
+            to: payment?.to ?? null,
             totalCourse: '0$',
             blockNumber,
             confirmations,
@@ -468,7 +588,7 @@ export const StellarChain = () => {
           const landed = await findSubmittedTransaction(pending.hash);
           if (landed?.successful) {
             pendingPayments.delete(key, pending);
-            throw alreadySentError();
+            throw alreadySentError(pending.hash);
           }
           if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
             // It failed on the ledger, or its time bound is well past and the

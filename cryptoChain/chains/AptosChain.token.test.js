@@ -246,6 +246,47 @@ describe('AptosChain tokens', () => {
     expect(signedCall().maxGas).toBe(200000);
   });
 
+  describe('estimateWalletConnectFee', () => {
+    const request = {
+      function: '0x1::aptos_account::transfer',
+      typeArguments: [],
+      functionArguments: [TO, '1'],
+    };
+    const feeOf = signTypeData =>
+      AptosChain().estimateWalletConnectFee({
+        method: 'aptos_signAndSubmitTransaction',
+        signTypeData,
+        account: FROM,
+      });
+
+    it('gives what the test run used', async () => {
+      await expect(feeOf(request)).resolves.toEqual({feeUnits: '1200'});
+      // Asked for this account, without its key.
+      const simulation = mockRequests.find(({url}) =>
+        url.includes('/transactions/simulate'),
+      );
+      const {raw_txn} = SignedTransaction.deserialize(
+        new Deserializer(new Uint8Array(simulation.body)),
+      );
+      expect(raw_txn.sender.toString()).toBe(FROM);
+      expect(mockSubmitted).toBeUndefined();
+    });
+
+    it('gives none when the test run fails, or for a call that is refused', async () => {
+      mockSimulation = {success: false, vm_status: 'ABORTED 0x203ed'};
+      await expect(feeOf(request)).resolves.toBeNull();
+      mockSimulation = {};
+      mockRequests = [];
+      await expect(
+        feeOf({
+          function: '0x1::account::rotate_authentication_key_call',
+          arguments: [`0x${'cd'.repeat(32)}`],
+        }),
+      ).resolves.toBeNull();
+      expect(mockRequests).toEqual([]);
+    });
+  });
+
   it('shows the balance of both kinds', async () => {
     const balances = {[COIN]: 48, [ASSET]: 7};
     fetchRequest.mockImplementation(
@@ -257,4 +298,14 @@ describe('AptosChain tokens', () => {
     expect(await balance(ASSET)).toBe('7');
     expect(await balance(`${ASSET}::usdc::USDC`)).toBe('7');
   });
+});
+
+it('takes only a number for a balance', async () => {
+  const read = () => AptosChain().getBalance({address: FROM});
+  fetchRequest.mockResolvedValue(0);
+  await expect(read()).resolves.toBe('0');
+  for (const answer of ['<html></html>', {error: 'busy'}, null]) {
+    fetchRequest.mockResolvedValue(answer);
+    await expect(read()).rejects.toThrow('could not be read');
+  }
 });

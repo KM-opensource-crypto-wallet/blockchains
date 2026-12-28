@@ -5,6 +5,7 @@
  *   npx jest dok-wallet-blockchain-networks/helper/tezosTxReview.test.js
  */
 import {
+  getTezosRefusalReason,
   getTezosSendOperations,
   readTezosAmount,
   reviewTezosSend,
@@ -93,20 +94,49 @@ describe('reviewTezosSend', () => {
     }
   });
 
-  it('flags contract call data, which the wallet does not send', () => {
-    const r = reviewTezosSend({
+  // Without the call the contract would only keep the money.
+  it.each([
+    [{entrypoint: 'transfer', value: []}, 'transfer'],
+    [{entrypoint: 'deposit', value: {prim: 'Unit'}}, 'deposit'],
+    [{entrypoint: 'default', value: {string: 'x'}}, 'default'],
+    [{value: {prim: 'Unit', args: [{int: '1'}]}}, 'Could not be read'],
+    ['0x1234', 'Could not be read'],
+  ])('blocks a contract call (%j)', (parameters, name) => {
+    const request = {
       operations: [
-        transfer({
-          destination: CONTRACT,
-          amount: '0',
-          parameters: {entrypoint: 'transfer', value: []},
-        }),
+        transfer({destination: CONTRACT, amount: '5000000', parameters}),
       ],
-    });
-    expect(row(r, 'Sends')).toBe(`0 XTZ to ${CONTRACT}`);
-    expect(row(r, 'Contract call data')).toBe('Not sent by this wallet');
+    };
+    const r = reviewTezosSend(request);
+    expect(row(r, 'Sends')).toBe(`5 XTZ to ${CONTRACT}`);
+    expect(row(r, 'Contract call')).toBe(name);
     expect(r.level).toBe('danger');
-    expect(r.blocked).toBe(false);
+    expect(r.blocked).toBe(true);
+    expect(getTezosRefusalReason(request)).toMatch(/calls a contract/);
+  });
+
+  it('reads the empty call every transfer has as a plain transfer', () => {
+    for (const parameters of [
+      null,
+      {entrypoint: 'default', value: {prim: 'Unit'}},
+      {value: {prim: 'Unit', args: []}},
+    ]) {
+      const r = reviewTezosSend({operations: [transfer({parameters})]});
+      expect(r.blocked).toBe(false);
+      expect(r.level).toBe('none');
+    }
+  });
+
+  it('blocks a request for another account', () => {
+    const own = [{account: DEST, operations: [transfer({source: DEST})]}];
+    expect(reviewTezosSend(own, DEST).blocked).toBe(false);
+    for (const request of [
+      {account: CONTRACT, operations: [transfer()]},
+      {operations: [transfer(), transfer({source: CONTRACT})]},
+    ]) {
+      expect(reviewTezosSend(request, DEST).blocked).toBe(true);
+      expect(getTezosRefusalReason(request, DEST)).toMatch(/another Tezos/);
+    }
   });
 
   it('blocks any other kind of operation, as the signer refuses it', () => {
@@ -122,6 +152,7 @@ describe('reviewTezosSend', () => {
     for (const request of [undefined, {}, {operations: []}, 'x', [[]]]) {
       expect(getTezosSendOperations(request)).toEqual([]);
       expect(reviewTezosSend(request).level).toBe('danger');
+      expect(reviewTezosSend(request).blocked).toBe(true);
     }
     expect(
       reviewTezosSend({operations: [transfer({destination: undefined})]}).level,

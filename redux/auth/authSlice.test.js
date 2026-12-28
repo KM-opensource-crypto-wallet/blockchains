@@ -5,6 +5,8 @@ import {
   handleAttempts,
   logInSuccess,
   logOutSuccess,
+  resetAttempts,
+  setWipeDue,
   signUpSuccess,
   vaultLocked,
   vaultUnlocked,
@@ -12,43 +14,11 @@ import {
 import {
   getHasAccount,
   getIsVaultUnlocked,
+  getIsWipeDue,
 } from 'dok-wallet-blockchain-networks/redux/auth/authSelectors';
+import {AUTH_PERSIST_BLACKLIST} from 'dok-wallet-blockchain-networks/redux/storage/persistTransforms';
 
-// authSlice imports walletsSlice for resetWallet, which drags in every chain
-// implementation; keep those off the table exactly as walletSlice.test.js does.
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
-jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
-  getChain: jest.fn(),
-  getCoin: jest.fn(),
-  getHashString: jest.fn(),
-}));
-jest.mock('myWallet/wallet.service', () => ({
-  addCustomDeriveAddressToWallet: jest.fn(),
-  addDeriveAddresses: jest.fn(),
-  generateMnemonics: jest.fn(),
-}));
-jest.mock('dok-wallet-blockchain-networks/service/dokApi', () => ({
-  fetchCoinByChainAPI: jest.fn(),
-  fetchCurrenciesAPI: jest.fn(),
-  registerUserAPI: jest.fn(() => Promise.resolve()),
-  reportExchangeTransactionHash: jest.fn(),
-}));
-jest.mock('dok-wallet-blockchain-networks/service/coinMarketCap', () => ({
-  getPrice: jest.fn(() => Promise.resolve({})),
-}));
-// authSlice → schedulePaymentSlice → notifee (native). Only the names the
-// slice imports are needed; none run in these reducer-level tests.
-jest.mock('utils/scheduledPaymentNotifications', () => ({
-  SCHEDULED_PAYMENT_NOTIFICATION_TYPE: 'scheduledPayment',
-  MAX_PENDING_TRIGGER_NOTIFICATIONS: 50,
-  requestLocalNotificationPermission: jest.fn(),
-  collectPaymentsForReminders: jest.fn(() => []),
-  getReminderSlotUsage: jest.fn(() => ({})),
-  getPaymentIdsWithDisplayedReminders: jest.fn(async () => []),
-  cancelDisplayedRemindersForPayment: jest.fn(),
-  reconcileScheduledPaymentNotifications: jest.fn(),
-  createScheduledPaymentNotification: jest.fn(),
-}));
 
 const reduce = (state, action) => authSlice.reducer(state, action);
 const initial = authSlice.getInitialState();
@@ -111,11 +81,16 @@ describe('failed login attempts', () => {
   });
 
   const runAttempt = async auth => {
-    const dispatch = jest.fn(action =>
-      typeof action === 'function' ? Promise.resolve() : action,
+    const dispatch = jest.fn(action => action);
+    const {payload} = await handleAttempts()(
+      dispatch,
+      () => ({auth}),
+      undefined,
     );
-    await handleAttempts()(dispatch, () => ({auth}), undefined);
-    return dispatch.mock.calls.map(([action]) => action?.type).filter(Boolean);
+    return {
+      types: dispatch.mock.calls.map(([action]) => action?.type),
+      isWipeDue: !!payload?.isWipeDue,
+    };
   };
 
   it('counts every failure, whatever time it carries', () => {
@@ -132,27 +107,50 @@ describe('failed login attempts', () => {
     expect(next.attempts).toEqual([NOW - 30 * DAY, NOW + DAY, NOW]);
   });
 
-  it('wipes on the fifth wrong password in a row', async () => {
+  it('asks for the wipe on the fifth wrong password in a row', async () => {
     let auth = {...initial};
     for (let attempt = 1; attempt <= 4; attempt++) {
-      const types = await runAttempt(auth);
-      expect(types).not.toContain('wallets/resetWallet');
+      const {types, isWipeDue} = await runAttempt(auth);
+      expect(isWipeDue).toBe(false);
       expect(types).toContain('auth/recordFailureAttempts');
       auth = reduce(auth, authSlice.actions.recordFailureAttempts());
     }
-    expect(await runAttempt(auth)).toContain('wallets/resetWallet');
+    expect((await runAttempt(auth)).isWipeDue).toBe(true);
+  });
+
+  it('notes the wipe before anything else, and only the wipe ends it', async () => {
+    const auth = {...initial, attempts: [NOW, NOW, NOW, NOW]};
+    const {types} = await runAttempt(auth);
+    expect(types.filter(type => !type.startsWith('auth/handle'))[0]).toBe(
+      'auth/setWipeDue',
+    );
+    expect(getIsWipeDue({auth})).toBe(false);
+    const due = [setWipeDue(), resetAttempts(), logInSuccess()].reduce(
+      reduce,
+      auth,
+    );
+    expect(getIsWipeDue({auth: due})).toBe(true);
+    expect(AUTH_PERSIST_BLACKLIST).not.toContain('isWipeDue');
+  });
+
+  it('removes nothing itself and keeps the count', async () => {
+    const auth = {...initial, attempts: [NOW, NOW, NOW, NOW]};
+    const {types} = await runAttempt(auth);
+    expect(types.filter(type => !type.startsWith('auth/'))).toEqual([]);
+    expect(types).not.toContain('auth/resetAttempts');
+    expect(types).not.toContain('auth/logOutSuccess');
   });
 
   it('warns before the last attempt', async () => {
     const auth = {...initial, attempts: [NOW, NOW, NOW]};
-    expect(await runAttempt(auth)).toContain('auth/setLastAttempt');
+    expect((await runAttempt(auth)).types).toContain('auth/setLastAttempt');
   });
 
   it('moving the clock does not give more guesses', async () => {
     // Four failures long ago, or stamped in the future: still four failures.
     for (const stamp of [NOW - 30 * DAY, NOW + 30 * DAY]) {
       const auth = {...initial, attempts: [stamp, stamp, stamp, stamp]};
-      expect(await runAttempt(auth)).toContain('wallets/resetWallet');
+      expect((await runAttempt(auth)).isWipeDue).toBe(true);
     }
   });
 
@@ -161,6 +159,6 @@ describe('failed login attempts', () => {
     const signedIn = reduce(failed, logInSuccess());
     expect(signedIn.attempts).toEqual([]);
     expect(signedIn.lastAttempt).toBe(false);
-    expect(await runAttempt(signedIn)).not.toContain('wallets/resetWallet');
+    expect((await runAttempt(signedIn)).isWipeDue).toBe(false);
   });
 });

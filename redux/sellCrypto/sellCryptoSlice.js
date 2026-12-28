@@ -9,6 +9,7 @@ import {
   updateCurrentTransferData,
 } from '../currentTransfer/currentTransferSlice';
 import {validateBigNumberStr} from 'dok-wallet-blockchain-networks/helper';
+import {sanitizeSellCrypto} from 'dok-wallet-blockchain-networks/redux/storage/legacyRootMigration';
 import BigNumber from 'bignumber.js';
 
 const initialState = {
@@ -464,10 +465,10 @@ export const sellCryptoSlice = createSlice({
       state.transferDetails = payload;
     },
     setRequestDetails(state, {payload}) {
-      state.requestDetails = {
-        ...state.requestDetails,
-        ...payload,
-      };
+      // Without keys, in memory too: the live wallet and coin sign.
+      state.requestDetails = sanitizeSellCrypto({
+        requestDetails: {...state.requestDetails, ...payload},
+      }).requestDetails;
     },
   },
   extraReducers: builder => {

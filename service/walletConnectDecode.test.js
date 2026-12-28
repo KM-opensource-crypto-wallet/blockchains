@@ -4,6 +4,8 @@
  *
  *   npx jest dok-wallet-blockchain-networks/service/walletConnectDecode.test.js
  */
+import {Buffer} from 'buffer';
+import {Address, beginCell} from '@ton/core';
 import {
   fetchWalletConnectDecodedRequest,
   WALLET_CONNECT_DECODE_TIMEOUT_MS,
@@ -31,7 +33,34 @@ jest.mock('dok-wallet-blockchain-networks/service/Hedera', () => ({
 const DATA = {transactionPayload: {method: '0x0a03'}};
 const DECODED = {section: 'balances', method: 'transferKeepAlive', args: []};
 
+const mockTokensOfAccounts = jest.fn();
+jest.mock('dok-wallet-blockchain-networks/cryptoChain/chains/TonChain', () => ({
+  TonChain: jest.fn(() => ({
+    readTokensOfAccounts: (...args) => mockTokensOfAccounts(...args),
+  })),
+}));
+
 describe('fetchWalletConnectDecodedRequest', () => {
+  it('asks which token a TON request sends, only when it sends one', async () => {
+    const account = new Address(0, Buffer.alloc(32, 2)).toString();
+    const ask = payload =>
+      fetchWalletConnectDecodedRequest({
+        method: 'ton_sendMessage',
+        signTypeData: [{messages: [{address: account, amount: '1', payload}]}],
+      });
+    mockTokensOfAccounts.mockResolvedValue({[account]: 'EQ1'});
+    const payload = beginCell()
+      .storeUint(0x0f8a7ea5, 32)
+      .endCell()
+      .toBoc()
+      .toString('base64');
+    await expect(ask(payload)).resolves.toEqual({tokens: {[account]: 'EQ1'}});
+    expect(mockTokensOfAccounts).toHaveBeenCalledWith({accounts: [account]});
+    mockTokensOfAccounts.mockClear();
+    await expect(ask(undefined)).resolves.toBeNull();
+    expect(mockTokensOfAccounts).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     jest.clearAllMocks();
   });

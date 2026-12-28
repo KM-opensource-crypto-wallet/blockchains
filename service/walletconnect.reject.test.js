@@ -1,4 +1,5 @@
 import {
+  getConnectErrorMessage,
   initWalletConnect,
   rejectSessionRequest,
 } from 'dok-wallet-blockchain-networks/service/walletconnect';
@@ -49,6 +50,20 @@ beforeAll(async () => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+});
+
+describe('getConnectErrorMessage', () => {
+  it('says what the user can do', () => {
+    expect(
+      getConnectErrorMessage(new Error('WalletConnect is not initialised')),
+    ).toMatch(/still starting/);
+    expect(
+      getConnectErrorMessage(new Error('Pairing already exists: 7f6e')),
+    ).toMatch(/already used/);
+    for (const error of [new Error('Expired'), undefined, {}]) {
+      expect(getConnectErrorMessage(error)).toMatch(/new connection link/);
+    }
+  });
 });
 
 describe('rejectSessionRequest', () => {

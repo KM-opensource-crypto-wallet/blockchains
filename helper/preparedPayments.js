@@ -1,6 +1,5 @@
 /*
- * Prepared Lightning / Spark payments, kept per wallet connection, recipient
- * and amount.
+ * Prepared Lightning / Spark payments, kept per wallet, recipient and amount.
  *
  * A payment is prepared (priced) when its fee is estimated and sent later.
  * What is sent must be the payment prepared for exactly that wallet,
@@ -11,7 +10,8 @@
  * Each entry also carries the key the SDK uses to recognise a repeated
  * request, so sending the same payment again after an attempt that got no
  * answer cannot pay twice. The key stays the same until the payment is
- * forgotten (after it went through).
+ * forgotten (after it went through), also when the wallet's connection was
+ * closed meanwhile.
  */
 import {v4} from 'uuid';
 
@@ -35,11 +35,10 @@ export const isLightningRefusal = error =>
   );
 
 export const createPreparedPayments = (limit = 10) => {
-  // Keyed by the wallet's SDK connection object, so nothing here holds a
-  // recovery phrase and an entry goes away with its connection.
-  const byOwner = new WeakMap();
+  // By a hash of the wallet's phrase (`owner`), so nothing here holds it.
+  const byOwner = new Map();
   const entriesOf = (owner, create) => {
-    if (owner === null || typeof owner !== 'object') {
+    if (!owner) {
       return null;
     }
     let entries = byOwner.get(owner);
@@ -57,24 +56,33 @@ export const createPreparedPayments = (limit = 10) => {
         return;
       }
       const key = requestKeyOf(request, amount);
-      const {idempotencyKey = v4(), isMaybeSent = false} =
-        entries.get(key) ?? {};
+      const {idempotencyKey = v4(), openTries = 0} = entries.get(key) ?? {};
       entries.delete(key);
-      entries.set(key, {response, idempotencyKey, isMaybeSent});
+      entries.set(key, {response, idempotencyKey, openTries});
       if (entries.size > limit) {
         // One that may have been sent stays: without its key it would be paid
         // again. So does the one prepared now.
         const oldest = [...entries].find(
-          ([other, entry]) => other !== key && !entry.isMaybeSent,
+          ([other, entry]) => other !== key && !entry.openTries,
         );
         entries.delete(oldest?.[0]);
       }
     },
-    /** An attempt at this payment ended without an answer. */
-    markMaybeSent(owner, request, amount) {
+    /**
+     * This payment is being sent now: an open try (`openTries`), until it went
+     * through (`forget`) or was refused. One whose answer was lost stays open.
+     */
+    startTry(owner, request, amount) {
       const entry = entriesOf(owner, false)?.get(requestKeyOf(request, amount));
       if (entry) {
-        entry.isMaybeSent = true;
+        entry.openTries += 1;
+      }
+    },
+    /** This try was refused before anything was sent. */
+    endRefusedTry(owner, request, amount) {
+      const entry = entriesOf(owner, false)?.get(requestKeyOf(request, amount));
+      if (entry?.openTries) {
+        entry.openTries -= 1;
       }
     },
     /** The payment prepared for exactly these three, or undefined. */
@@ -83,6 +91,22 @@ export const createPreparedPayments = (limit = 10) => {
     },
     forget(owner, request, amount) {
       entriesOf(owner, false)?.delete(requestKeyOf(request, amount));
+    },
+    /**
+     * The connections are closed: what was priced with them goes. One with an
+     * open try keeps its key without the price, so that sending it again
+     * prepares it anew and is still the same payment.
+     */
+    forgetPrices() {
+      byOwner.forEach(entries =>
+        entries.forEach((entry, key) => {
+          if (entry.openTries) {
+            entries.set(key, {...entry, response: undefined});
+          } else {
+            entries.delete(key);
+          }
+        }),
+      );
     },
   };
 };

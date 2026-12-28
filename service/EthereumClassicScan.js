@@ -1,4 +1,5 @@
 import {EthereumClassicScanAPI} from '../config/EthereumClassicScan';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 export const EthereumClassicScan = {
   getTransactions: async ({address, contractAddress = null}) => {
@@ -9,7 +10,7 @@ export const EthereumClassicScan = {
         }`,
         contractAddress ? {params: {token: contractAddress}} : {},
       );
-      const items = Array.isArray(resp?.data?.items) ? resp?.data?.items : [];
+      const items = requireHistory(resp?.data?.items);
       const mapItems = contractAddress
         ? items.map(subItem => ({
             ...subItem,

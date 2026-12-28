@@ -18,6 +18,10 @@ import {
   notSentError,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  requireAmount,
+  requireHistory,
+} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // The dApp's origin, as a browser wallet reports `application`.
 const toOrigin = url => {
@@ -50,10 +54,9 @@ export const AptosChain = () => {
   const fetchAptosApi = path => fetchRequest(`${getRPCUrl('aptos')}${path}`);
 
   const fetchAptosBalance = async (address, asset) => {
-    const balance = await fetchAptosApi(
-      `/accounts/${address}/balance/${asset}`,
+    return requireAmount(
+      await fetchAptosApi(`/accounts/${address}/balance/${asset}`),
     );
-    return balance?.toString() || '0';
   };
 
   const getAccountFromPrivateKey = privateKey => {
@@ -143,10 +146,15 @@ export const AptosChain = () => {
           options,
         });
   };
-  // WalletConnect: a function id the review screen could not read, or one
-  // that hands the account to another key, is never signed.
-  const assertSignable = payload => {
-    const reason = getAptosRefusalReason(payload);
+  // WalletConnect: a function id the review screen could not read, one that
+  // hands the account to others, or a request for another account is never
+  // signed.
+  const assertSignable = (method, data, account) => {
+    const reason = getAptosRefusalReason(
+      method,
+      data,
+      account.accountAddress.toString(),
+    );
     if (reason) {
       throw new Error(`${reason} It was not signed.`);
     }
@@ -161,6 +169,8 @@ export const AptosChain = () => {
     });
     return response;
   };
+  // {transaction, testRun}: what the wallet signs for a site's payload, and
+  // the node's test run of it (null without one).
   const buildTransactionFromPayload = async ({account, payload}) => {
     const build = options =>
       aptosProvider().transaction.build.simple({
@@ -179,14 +189,18 @@ export const AptosChain = () => {
     );
     // Without a good test run the library's limit stays.
     if (!testRun?.success) {
-      return transaction;
+      return {transaction, testRun};
     }
     const {gas_unit_price, max_gas_amount} = transaction.rawTransaction;
     // Twice what the test run used, but never more than the library's limit.
     const maxGasAmount = Number(testRun.gas_used) * 2;
-    return maxGasAmount > 0 && maxGasAmount < Number(max_gas_amount)
-      ? build({maxGasAmount, gasUnitPrice: Number(gas_unit_price)})
-      : transaction;
+    return {
+      transaction:
+        maxGasAmount > 0 && maxGasAmount < Number(max_gas_amount)
+          ? await build({maxGasAmount, gasUnitPrice: Number(gas_unit_price)})
+          : transaction,
+      testRun,
+    };
   };
   const calculateFee = async ({transaction, privateKey}) => {
     const userTransactionResponse = await simulateTransaction(
@@ -288,15 +302,38 @@ export const AptosChain = () => {
         throw e;
       }
     },
+    // The fee of a site's transaction in octas, as {feeUnits}: what its test
+    // run used (the signer makes a new one). Null for a payload the wallet
+    // refuses to sign and without a good test run.
+    // No keys: the node skips the check of the sender's key.
+    estimateWalletConnectFee: async ({method, signTypeData, account}) => {
+      if (getAptosRefusalReason(method, signTypeData, account)) {
+        return null;
+      }
+      const payload = getAptosTxPayload(method, signTypeData);
+      const {transaction, testRun} = await buildTransactionFromPayload({
+        account: {accountAddress: account},
+        payload,
+      });
+      if (!testRun?.success) {
+        return null;
+      }
+      const price = BigInt(transaction.rawTransaction.gas_unit_price);
+      return {feeUnits: (BigInt(testRun.gas_used) * price).toString()};
+    },
     signRawTransaction: async ({payload, privateKey}) => {
       try {
         const txPayload = getAptosTxPayload(
           'aptos_signTransaction',
           payload?.transactionData,
         );
-        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
-        const transaction = await buildTransactionFromPayload({
+        assertSignable(
+          'aptos_signTransaction',
+          payload?.transactionData,
+          account,
+        );
+        const {transaction} = await buildTransactionFromPayload({
           account,
           payload: txPayload,
         });
@@ -322,9 +359,9 @@ export const AptosChain = () => {
           'aptos_signAndSubmitTransaction',
           signTypeData,
         );
-        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
-        const transaction = await buildTransactionFromPayload({
+        assertSignable('aptos_signAndSubmitTransaction', signTypeData, account);
+        const {transaction} = await buildTransactionFromPayload({
           account,
           payload: txPayload,
         });
@@ -343,7 +380,7 @@ export const AptosChain = () => {
         return await fetchAptosBalance(address, APT_COIN);
       } catch (e) {
         console.error('error in get balance from aptos', e);
-        return '0';
+        throw e;
       }
     },
     getTokenBalance: async ({address, contractAddress}) => {
@@ -356,7 +393,7 @@ export const AptosChain = () => {
           : balance;
       } catch (e) {
         console.error(`error getting token balance for aptos ${e}`);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({toAddress, amount, privateKey, fromAddress}) => {
@@ -417,11 +454,8 @@ export const AptosChain = () => {
         const transactions = await fetchAptosApi(
           `/accounts/${address}/transactions?limit=10`,
         );
-        if (!Array.isArray(transactions)) {
-          return [];
-        }
         const finalData = [];
-        transactions.forEach(item => {
+        requireHistory(transactions).forEach(item => {
           if (item?.type !== 'user_transaction') {
             return;
           }
@@ -458,7 +492,7 @@ export const AptosChain = () => {
         return finalData;
       } catch (e) {
         console.error(`error getting transactions for aptos ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {

@@ -36,7 +36,7 @@ const withTimeout = promise =>
     );
   });
 
-const chainFor = (editable, chainName) => {
+const chainFor = (editable, chainName, customRpcUrl) => {
   if (editable.kind === 'tronApprove') {
     const {
       TronChain,
@@ -46,12 +46,13 @@ const chainFor = (editable, chainName) => {
   const {
     EVMChain,
   } = require('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain');
-  return EVMChain(chainName);
+  return EVMChain(chainName, undefined, customRpcUrl);
 };
 
 /**
  * @param {{editable: {kind:string, token:string}|null, chainName:string,
- *   coins?: object[]}} input  `coins`: the signing wallet's coins.
+ *   coins?: object[], customRpcUrl?: string|null}} input
+ *   `coins`: the signing wallet's coins; `customRpcUrl`: its own node.
  * @returns {Promise<{fungible:false} | {fungible:true, known:boolean,
  *   decimals:number, symbol:string, balance:string|null}>}
  */
@@ -59,6 +60,7 @@ export const checkWalletConnectApprovalToken = async ({
   editable,
   chainName,
   coins,
+  customRpcUrl,
 }) => {
   if (!editable?.token || !chainName) {
     return NOT_FUNGIBLE;
@@ -82,7 +84,7 @@ export const checkWalletConnectApprovalToken = async ({
     };
   }
   try {
-    const chain = chainFor(editable, chainName);
+    const chain = chainFor(editable, chainName, customRpcUrl);
     const contractAddress = editable.token;
     const [contract, isNft] = await withTimeout(
       Promise.all([

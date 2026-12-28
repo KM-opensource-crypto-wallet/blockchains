@@ -143,6 +143,39 @@ describe('the coins of an order', () => {
     });
   });
 
+  it.each([
+    ['locked', {type: 'wallets/clearWalletSecrets'}],
+    [
+      'the paying wallet hidden',
+      {type: 'wallets/clearWalletKeys', payload: {clientIds: ['w1']}},
+    ],
+    [
+      'the paying wallet deleted',
+      {type: 'wallets/deleteWallet', payload: 'w1'},
+    ],
+  ])(
+    'do not come back once the form was closed (%s), also when another coin was picked since',
+    async (_, closing) => {
+      const {fn, answers} = byHand();
+      createExchange.mockImplementation(fn);
+      const store = makeStore();
+      const running = store.dispatch(calculateExchange());
+      await flush();
+      store.dispatch(closing);
+      const other = {clientId: 'w3', walletName: 'Other', coins: []};
+      store.dispatch(
+        setExchangeFields({selectedFromAsset: bnb, selectedFromWallet: other}),
+      );
+      answers[0](order);
+      await running;
+      const {exchange, currentTransfer} = store.getState();
+      expect(exchange.selectedFromWallet).toEqual(other);
+      expect(exchange.selectedFromAsset._id).toBe('bnb');
+      expect(exchange.success).toBeFalsy();
+      expect(currentTransfer.transferData.currentCoin).toBeUndefined();
+    },
+  );
+
   it('keep a balance that was read while it was made', async () => {
     const {exchange} = await makeOrder({
       selectedFromAsset: {...usdt, totalAmount: '77'},

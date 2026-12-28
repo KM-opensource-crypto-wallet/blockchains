@@ -37,6 +37,7 @@ import {
   broadcastStep,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // Normalized external message hash (TEP-467): the stable identifier a wallet
 // can compute at broadcast time and later resolve to the on-chain transaction
@@ -106,6 +107,12 @@ const isSameTonAddress = (first, second) => {
   }
 };
 
+// toncenter v3 writes a transaction hash in base64; the explorer and our own
+// lookup by hash take hex.
+const toHexHash = hash =>
+  // eslint-disable-next-line no-undef
+  hash ? Buffer.from(hash, 'base64').toString('hex') : undefined;
+
 // The screens compare a row's address with the wallet's as text, and the phone
 // writes the wallet's address in another form (UQ…) than the rows (EQ…).
 const withOwnSpelling = (address, ownAddress) =>
@@ -118,20 +125,25 @@ const isReturned = bounce => bounce?.type === 'ok';
 
 const srcOf = item => item?.inMessage?.info?.src;
 const nanoOf = info => info?.value?.coins ?? 0n;
+// A request of a site can pay several at once: the row shows the first one
+// and all the money that left.
+const sumNano = amounts =>
+  (amounts ?? [])
+    .reduce((sum, amount) => sum + BigInt(amount ?? 0), 0n)
+    .toString();
 
 // The payments of `transactions` (all of one account) that came back. The
 // bounce is written at the receiver; here it is a payment of its own, marked
 // as bounced, from the same address and never of more money. It belongs to the
 // latest message to that address before it that asked to come back. A request
-// of a site can send several messages at once: its row shows the first one, so
-// only that one counts for the row.
+// of a site can send several messages at once: its row shows all the money, so
+// it is returned only when every one of them came back.
 const findReturnedPayments = transactions => {
   const sent = transactions
     .filter(item => !srcOf(item))
     .flatMap(item =>
-      (item?.outMessages?.values?.() ?? []).map((message, index) => ({
+      (item?.outMessages?.values?.() ?? []).map(message => ({
         item,
-        index,
         info: message?.info,
       })),
     )
@@ -165,7 +177,14 @@ const findReturnedPayments = transactions => {
       }
     });
   return new Set(
-    [...cameBack].filter(({index}) => index === 0).map(({item}) => item),
+    transactions.filter(item => {
+      const messages = sent.filter(message => message.item === item);
+      return (
+        messages.length > 0 &&
+        messages.length === item.outMessages.values().length &&
+        messages.every(message => cameBack.has(message))
+      );
+    }),
   );
 };
 
@@ -283,6 +302,26 @@ const getNormalizedExtMessageHash = (walletAddress, transferBody) => {
     .toString('hex');
 };
 
+// The messages of a ton_sendMessage request, as the wallet sends them.
+const buildSiteMessages = (request, bounces = []) =>
+  request.messages.map((msg, index) =>
+    internal({
+      to: msg.address,
+      value: BigInt(msg.amount),
+      body: msg.payload ? Cell.fromBase64(msg.payload) : undefined,
+      init: msg.stateInit
+        ? loadStateInit(Cell.fromBase64(msg.stateInit).beginParse())
+        : undefined,
+      bounce: bounces[index] ?? false,
+    }),
+  );
+
+// The network's figure in nanotons for a payment, with a little room.
+const sumTonFees = fees => {
+  const {fwd_fee, in_fwd_fee, gas_fee, storage_fee} = fees.source_fees;
+  return fwd_fee + in_fwd_fee + gas_fee + storage_fee + 15000;
+};
+
 // TON Connect sendTransaction `valid_until` is a unix timestamp in seconds
 // ("reject if older"). It becomes the wallet contract's 32-bit valid_until,
 // so a value that cannot fit that field is treated as milliseconds, which
@@ -339,6 +378,27 @@ export const TonChain = () => {
         return false;
       }
     },
+    // Which token each of the token accounts holds: {[account]: token}. An
+    // account can claim any token, so it counts only when the token itself
+    // names it as the account of its owner; the others are left out.
+    readTokensOfAccounts: async ({accounts}) => {
+      const tokens = {};
+      await Promise.all(
+        accounts.map(async account => {
+          try {
+            const address = Address.parse(account);
+            const {owner, token} = await readJettonWallet(tonClient(), address);
+            const own = await getOwnJettonWallet(tonClient(), token, owner);
+            if (own.address.equals(address)) {
+              tokens[account] = token.toString();
+            }
+          } catch (e) {
+            console.warn('token of a TON account not available', e?.message);
+          }
+        }),
+      );
+      return tokens;
+    },
     isValidPrivateKey: async ({privateKey}) => {
       try {
         // eslint-disable-next-line no-undef
@@ -373,6 +433,37 @@ export const TonChain = () => {
         .endCell();
       const ton_getStateInit = stateInitCell.toBoc().toString('base64');
       return {ton_getPublicKey, ton_getStateInit};
+    },
+    // The network fee of a ton_sendMessage request in nanotons, as {feeUnits}.
+    // Null for a request without messages and for a wallet that never paid:
+    // its first payment sets its contract up, which can be estimated only with
+    // its key. No keys here.
+    estimateWalletConnectFee: async ({signTypeData, account}) => {
+      const request = Array.isArray(signTypeData)
+        ? signTypeData[0]
+        : signTypeData;
+      const address = Address.parse(account);
+      if (
+        !request?.messages?.length ||
+        !(await tonClient().isContractDeployed(address))
+      ) {
+        return null;
+      }
+      const {stack} = await tonClient().runMethod(address, 'seqno');
+      const transfer = WalletContractV4.create({
+        publicKey: ESTIMATE_SECRET_KEY.subarray(32),
+        workchain: 0,
+      }).createTransfer({
+        sendMode: SendMode.PAY_GAS_SEPARATELY,
+        secretKey: ESTIMATE_SECRET_KEY,
+        seqno: stack.readNumber(),
+        messages: buildSiteMessages(request),
+      });
+      const fees = await tonClient().estimateExternalMessageFee(address, {
+        body: transfer,
+        ignoreSignature: true,
+      });
+      return {feeUnits: String(sumTonFees(fees))};
     },
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
@@ -423,19 +514,7 @@ export const TonChain = () => {
         );
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
-        const messages = request.messages.map((msg, index) => {
-          const body = msg.payload ? Cell.fromBase64(msg.payload) : undefined;
-          const init = msg.stateInit
-            ? loadStateInit(Cell.fromBase64(msg.stateInit).beginParse())
-            : undefined;
-          return internal({
-            to: msg.address,
-            value: BigInt(msg.amount),
-            body,
-            init,
-            bounce: bounces[index],
-          });
-        });
+        const messages = buildSiteMessages(request, bounces);
         const transfer = walletContract.createTransfer({
           sendMode: SendMode.PAY_GAS_SEPARATELY,
           secretKey: keyPair.secretKey,
@@ -538,10 +617,10 @@ export const TonChain = () => {
     getBalance: async ({address}) => {
       try {
         const balance = await tonClient().getBalance(address);
-        return balance?.toString() || '0';
+        return balance.toString();
       } catch (e) {
         console.error('error in get balance from ton', e);
-        return '0';
+        throw e;
       }
     },
     getTokenBalance: async ({address, contractAddress}) => {
@@ -553,8 +632,16 @@ export const TonChain = () => {
         );
         return balance.toString();
       } catch (e) {
+        // An exit code is an answer: the wallet never had this token, so its
+        // account for it does not exist yet.
+        if (
+          /exit_code/.test(e?.message ?? '') ||
+          e?.message === JETTON_WALLET_MISMATCH_MESSAGE
+        ) {
+          return '0';
+        }
         console.error(`error getting token balance for ton ${e}`);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({toAddress, amount, privateKey, memo}) => {
@@ -587,13 +674,7 @@ export const TonChain = () => {
           wallet.address,
           {body: transfer, ignoreSignature: true},
         );
-        const sourceFees = fees?.source_fees;
-        const total =
-          sourceFees.fwd_fee +
-          sourceFees.in_fwd_fee +
-          sourceFees.gas_fee +
-          sourceFees.storage_fee +
-          15000;
+        const total = sumTonFees(fees);
         return {
           fee: parseBalance(total?.toString(), 9),
           transactionFee: parseBalance(total?.toString(), 9),
@@ -656,14 +737,7 @@ export const TonChain = () => {
           wallet.address,
           {body: transfer, ignoreSignature: true},
         );
-        const sourceFees = fees?.source_fees;
-        const total =
-          sourceFees.fwd_fee +
-          sourceFees.in_fwd_fee +
-          sourceFees.gas_fee +
-          sourceFees.storage_fee +
-          200000000 +
-          15000;
+        const total = sumTonFees(fees) + 200000000;
         return {
           fee: parseBalance(total?.toString(), 9),
           transactionFee: parseBalance(total?.toString(), 9),
@@ -691,11 +765,12 @@ export const TonChain = () => {
               to = item?.inMessage?.info.dest?.toString();
               amount = item?.inMessage?.info?.value?.coins?.toString() || '0';
             } else {
-              const outMessages = item.outMessages.values();
-              date = new Date(outMessages?.[0]?.info?.createdAt * 1000);
-              to = outMessages?.[0]?.info?.dest?.toString();
-              from = outMessages?.[0]?.info?.src?.toString();
-              amount = outMessages?.[0]?.info?.value?.coins?.toString() || '0';
+              const messages = item.outMessages.values().map(({info}) => info);
+              // A payment that never left the wallet has no message.
+              date = new Date((messages[0]?.createdAt ?? item.now) * 1000);
+              to = messages[0]?.dest?.toString();
+              from = messages[0]?.src?.toString();
+              amount = sumNano(messages.map(nanoOf));
             }
             const status = from && to ? 'SUCCESS' : 'FAILED';
             return {
@@ -714,10 +789,10 @@ export const TonChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error('error getting transactions for tonchain', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address, contractAddress}) => {
@@ -774,7 +849,7 @@ export const TonChain = () => {
             : undefined;
           amount = item?.in_msg?.value || '0';
         } else {
-          const outMsg = item?.out_msgs?.[0];
+          const [outMsg] = item?.out_msgs ?? [];
           date = new Date(item?.now * 1000);
           to = outMsg?.destination
             ? Address.parse(outMsg?.destination).toString()
@@ -782,13 +857,9 @@ export const TonChain = () => {
           from = outMsg?.source
             ? Address.parse(outMsg?.source).toString()
             : undefined;
-          amount = outMsg?.value || '0';
+          amount = sumNano(item?.out_msgs?.map(({value}) => value));
         }
-        // toncenter v3 returns the tx hash in base64; tonscan.org expects hex.
-        const txHashHex = item?.hash
-          ? // eslint-disable-next-line no-undef
-            Buffer.from(item.hash, 'base64').toString('hex')
-          : txHash;
+        const txHashHex = toHexHash(item?.hash) ?? txHash;
 
         return {
           data: {
@@ -816,30 +887,32 @@ export const TonChain = () => {
           address,
           contractAddress,
         });
-        const data = Array.isArray(res?.data) ? res?.data : [];
+        const data = requireHistory(res?.data);
         return data.map(transaction => {
-          const txHash = transaction?.transaction_hash;
+          const txHash = toHexHash(transaction?.transaction_hash);
           // `source` is who paid, `source_wallet` only their token account.
           const source = transaction?.source ?? transaction?.source_wallet;
           return {
             amount: transaction?.amount,
             link: txHash,
             url: getExplorerTxUrl('ton', txHash),
-            status: 'Unknown',
+            status: transaction?.transaction_aborted ? 'FAILED' : 'SUCCESS',
             date: new Date(transaction?.transaction_now * 1000), //new Date(transaction.raw_data.timestamp),
             from: source
               ? withOwnSpelling(Address.parse(source).toString(), address)
               : undefined,
-            to: withOwnSpelling(
-              Address.parse(transaction?.destination)?.toString(),
-              address,
-            ),
+            to: transaction?.destination
+              ? withOwnSpelling(
+                  Address.parse(transaction.destination).toString(),
+                  address,
+                )
+              : undefined,
             totalCourse: '0$',
           };
         });
       } catch (e) {
         console.error(`error getting getTokenTransactions for ton ${e}`);
-        return [];
+        throw e;
       }
     },
     send: async ({to, amount, privateKey, memo, isMax, transactionFee}) => {

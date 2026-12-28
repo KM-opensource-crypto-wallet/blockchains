@@ -284,15 +284,15 @@ const erc20TransferInterface = {
 // A batch sub-call transferring tokens carries native `value` 0; the real token
 // amount + recipient live inside the sub-call `data`. Sum the inner transfer
 // amounts whose target is the coin being viewed so token batches don't show 0.
-function decodeBatchTokenTransfer(input, contractAddress) {
+// `receiver`: only the payments to this one, when the batch has any.
+function decodeBatchTokenTransfer(input, contractAddress, receiver) {
   try {
     if (!contractAddress) {
       return null;
     }
     const calls = decodeBatchExecuteCalls(input);
     const target = contractAddress.toLowerCase();
-    let total = 0n;
-    let recipient = null;
+    const payments = [];
     for (const call of calls) {
       const to = call.to.toLowerCase();
       const {data} = call;
@@ -302,13 +302,20 @@ function decodeBatchTokenTransfer(input, contractAddress) {
         data.slice(0, 10).toLowerCase() === TRANSFER_SELECTOR
       ) {
         const inner = erc20TransferInterface.parseTransaction({data});
-        total += BigInt(inner.args[1]);
-        if (!recipient) {
-          recipient = inner.args[0];
-        }
+        payments.push({to: inner.args[0], amount: BigInt(inner.args[1])});
       }
     }
-    return recipient ? {amount: total.toString(), to: recipient} : null;
+    const own = payments.filter(
+      ({to}) => to.toLowerCase() === receiver?.toLowerCase(),
+    );
+    const shown = own.length ? own : payments;
+    return shown.length
+      ? {
+          amount: shown.reduce((sum, {amount}) => sum + amount, 0n).toString(),
+          to: shown[0].to,
+          receivers: [...new Set(shown.map(({to}) => to))],
+        }
+      : null;
   } catch (e) {
     return null;
   }
@@ -508,14 +515,17 @@ const isSimulateUnsupported = e => {
   );
 };
 
+// When the user was last told that their own node does not answer, per
+// network and node: every question makes a new EVMChain().
+const rpcErrorToastAt = new Map();
+const RPC_TOAST_COOLDOWN_MS = 15000;
+
 export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   const premiumRpcUrl = customRpcUrl ? '' : getPremiumRPCUrl(chain_name);
   const freeRpcUrls = customRpcUrl ? [] : getFreeRPCUrl(chain_name);
   let allRpcUrls = customRpcUrl
     ? [customRpcUrl]
     : [premiumRpcUrl, ...freeRpcUrls].filter(Boolean);
-  let lastRpcErrorToastAt = 0;
-  const RPC_TOAST_COOLDOWN_MS = 15000;
   const chainId = CHAIN_ID[chain_name];
   const localErc20ABI =
     chain_name === 'binance_smart_chain' ? bep20Abi : erc20Abi;
@@ -539,6 +549,45 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     });
   }
 
+  const encodeBatchCalls = calls => {
+    batchExecuteInterface ??= new ethers.Interface(contractABI);
+    return batchExecuteInterface.encodeFunctionData('execute', [calls]);
+  };
+
+  // What a rollup's L1 fee of a batch is worked out from: its call data and
+  // the authorization that goes with it (address, r and s; the rest is a few
+  // bytes).
+  const getBatchL1Data = calls =>
+    ethers.concat([
+      encodeBatchCalls(calls),
+      BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name],
+      L1_FEE_PLACEHOLDER_SIGNATURE_R,
+      L1_FEE_PLACEHOLDER_SIGNATURE_S,
+    ]);
+
+  // The L1 fee of a site's transaction, in wei as text; 0 off the rollups. The
+  // number of the transaction and its fee fields take a few bytes only.
+  const getSiteL1Fee = async (
+    evmProvider,
+    {to, amount, data, gasLimit, nonce, feeData},
+  ) => {
+    if (!isLayer2Chain(chain_name)) {
+      return '0';
+    }
+    const gasFee = feeData?.maxFeePerGas ?? feeData?.gasPrice ?? 1n;
+    const fee = await getL1Fee({
+      to,
+      amount: amount ?? 0n,
+      data,
+      estimateGas: gasLimit,
+      gasFee,
+      maxPriorityFeePerGas: feeData?.maxPriorityFeePerGas ?? gasFee,
+      evmProvider,
+      nonce: nonce ?? 1000,
+    });
+    return fee.toString();
+  };
+
   // Gas for execute(calls) sent by `from`, estimated without the user signing
   // anything. A signed authorization sent to the RPC here could be submitted
   // by anyone once the account's nonce reaches it, delegating the account
@@ -559,11 +608,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       nonce: 0,
       chainId,
     });
-    batchExecuteInterface ??= new ethers.Interface(contractABI);
     const request = {
       from,
       to: from,
-      data: batchExecuteInterface.encodeFunctionData('execute', [calls]),
+      data: encodeBatchCalls(calls),
     };
     const overrides = {
       [from]: {code: EIP7702_DELEGATION_PREFIX + batchContract.slice(2)},
@@ -873,14 +921,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // What a receiver got of a token in this transaction, by the token's own
   // Transfer events: a token that takes a fee moves less than the call asks
   // for. Null when there is no such event.
-  const getReceivedAmount = (receipt, contractAddress, receiver) => {
+  const getReceivedAmount = (receipt, contractAddress, receivers) => {
+    const ends = receivers.map(receiver => receiver?.slice(-40).toLowerCase());
     const events = (receipt?.logs ?? []).filter(
       log =>
         log?.address?.toLowerCase() === contractAddress.toLowerCase() &&
         log.topics?.length === 3 &&
         log.topics[0] === TRANSFER_EVENT &&
-        log.topics[2]?.slice(-40).toLowerCase() ===
-          receiver?.slice(-40).toLowerCase(),
+        ends.includes(log.topics[2]?.slice(-40).toLowerCase()),
     );
     try {
       return events.length
@@ -946,22 +994,25 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     return new JsonRpcProvider(fetchRequest, chainId, {staticNetwork: true});
   };
 
-  const safeGetTransactionData = async txHash => {
-    const isLastIndex = allRpcUrls.length - 1;
-    for (let i = 0; i < allRpcUrls.length; i++) {
+  // `isUnread`: no node gave an answer, which is not "unknown".
+  const readTransaction = async txHash => {
+    let isUnread = true;
+    for (const url of allRpcUrls) {
       try {
-        const retryEvmProvider = createRpcProvider(allRpcUrls[i]);
-        const resp = await retryEvmProvider.getTransaction(txHash);
-        if (resp || i === isLastIndex) {
-          return resp;
+        const tx = await createRpcProvider(url).getTransaction(txHash);
+        isUnread = false;
+        if (tx) {
+          return {tx, isUnread};
         }
       } catch (e) {
-        if (i === isLastIndex) {
-          return null;
-        }
+        // The next one is asked.
       }
     }
+    return {tx: null, isUnread};
   };
+
+  const safeGetTransactionData = async txHash =>
+    (await readTransaction(txHash)).tx;
 
   const safeGetTransactionStatus = async txHash => {
     const isLastIndex = allRpcUrls.length - 1;
@@ -983,11 +1034,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // The saved payments as rows: `waiting`, and `done` for those a node has a
   // receipt of (`doneHashes`). `unknown` are those no node has, which get no
   // row: one whose answer was lost may never have arrived anywhere.
+  // `unreadHashes` are those no node gave an answer for.
   const fetchPendingTransactions = async ({pendingTransactions}) => {
     const waiting = [];
     const done = [];
     const doneHashes = [];
     const unknown = [];
+    let unreadHashes = [];
     const tempPendingTransactions = Array.isArray(pendingTransactions)
       ? pendingTransactions
       : [];
@@ -1007,11 +1060,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       });
       const transactionDataArray = tempPendingTransactions;
       const fetchTransactionsData = transactionDataArray.map(item =>
-        safeGetTransactionData(item?.hash),
+        readTransaction(item?.hash),
       );
 
       if (fetchTransactionsData.length) {
-        let transactionResp = await Promise.all(fetchTransactionsData);
+        const answers = await Promise.all(fetchTransactionsData);
+        unreadHashes = transactionDataArray
+          .filter((_, i) => answers[i].isUnread)
+          .map(({hash}) => hash);
+        let transactionResp = answers.map(({tx}) => tx);
         transactionDataArray.forEach((saved, i) => {
           if (!transactionResp[i] && isPendingPaymentRecord(saved?.sent)) {
             unknown.push({txHash: saved.hash, nonce: saved.sent.nonce});
@@ -1096,7 +1153,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         }
       }
     }
-    return {waiting, done, doneHashes, unknown};
+    return {waiting, done, doneHashes, unknown, unreadHashes};
   };
 
   const getPendingTransactions = async ({pendingTransactions, key}) => {
@@ -1109,14 +1166,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     const removePending = hash => {
       store.dispatch(removePendingTransactions({key, value: hash}));
     };
-    const {waiting, done, doneHashes, unknown} = await fetchPendingTransactions(
-      {pendingTransactions},
-    );
+    const {waiting, done, doneHashes, unknown, unreadHashes} =
+      await fetchPendingTransactions({pendingTransactions});
     return {
       pendingTransactionsData: waiting,
       // What is shown while the history cannot be read: without them it would
       // look as if nothing was sent.
       savedPayments: [...waiting, ...done],
+      unreadHashes,
       doneHashes,
       // Those of `unknown` that this history settles.
       getSettledUnknown: (history, options) =>
@@ -1143,16 +1200,18 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         }
         if (i === allRpcUrls.length - 1) {
           const now = Date.now();
+          const node = `${chain_name} ${customRpcUrl}`;
           if (
             customRpcUrl &&
-            now - lastRpcErrorToastAt > RPC_TOAST_COOLDOWN_MS
+            now - (rpcErrorToastAt.get(node) ?? 0) > RPC_TOAST_COOLDOWN_MS
           ) {
-            lastRpcErrorToastAt = now;
+            rpcErrorToastAt.set(node, now);
             showToast({
               type: 'rpcError',
               props: {
                 chain_name,
                 hasCustomRpc: !!customRpcUrl,
+                customRpcUrl,
               },
               visibilityTime: 8000,
               autoHide: true,
@@ -1436,7 +1495,6 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     erc20TokenContract,
     twiceFee,
     additionalL1FeePercentage,
-    ignoreLayer2,
     isFetchNonce,
     existingNonce,
     ignoreFetchingNonce,
@@ -1463,7 +1521,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     } else if (existingNonce != null) {
       currentNonce = existingNonce;
     }
-    if (isLayer2Chain(chain_name) && !ignoreLayer2) {
+    if (isLayer2Chain(chain_name)) {
       level1Fees = await getL1Fee({
         to: toAddress,
         estimateGas,
@@ -1857,12 +1915,13 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           console.error('error in get balance from ether', e);
           throw e;
         }
-      }, 0),
+      }),
     // Signs nothing with the user's key: see estimateBatchGas.
     getEstimateFeeForBatchTransaction: async ({
       calls,
       privateKey,
       feesType,
+      additionalL1FeePercentage,
       isFetchNonce,
       existingNonce,
     }) => {
@@ -1896,7 +1955,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             evmProvider,
             feesType,
             estimateGas,
-            ignoreLayer2: true,
+            toAddress: wallet.address,
+            data: isLayer2Chain(chain_name) ? getBatchL1Data(calls) : undefined,
+            additionalL1FeePercentage,
             isFetchNonce,
             existingNonce: currentNonce,
             ignoreFetchingNonce: true,
@@ -2048,6 +2109,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             fromAddress,
             toAddress: finalToAddress,
             value,
+            data: swapData.data,
             feesType,
             additionalL1FeePercentage,
             isFetchNonce,
@@ -2146,32 +2208,47 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           throw new Error(reason);
         }
       }),
-    getTokenBalance: async ({address, contractAddress}) =>
-      retryFunc(async evmProvider => {
-        try {
-          const contract = new ethers.Contract(
-            contractAddress,
-            localErc20ABI,
-            evmProvider,
-          );
-          if (contract) {
+    getTokenBalance: async ({address, contractAddress}) => {
+      // An address without this token's code answers too: with nothing, or a
+      // refused call. Only when all nodes say so is there no balance. ethers
+      // also reports an answer that belongs to no request as BAD_DATA: there
+      // `value` is that answer, not the bytes the call returned.
+      let isNoToken = true;
+      try {
+        return await retryFunc(async evmProvider => {
+          try {
+            const contract = new ethers.Contract(
+              contractAddress,
+              localErc20ABI,
+              evmProvider,
+            );
             const balance = await contract.balanceOf(address);
             return balance.toString();
+          } catch (e) {
+            console.error(`error getting token balance for ether ${e}`);
+            isNoToken =
+              isNoToken &&
+              ((e?.code === 'BAD_DATA' && typeof e?.value === 'string') ||
+                isCallReverted(e));
+            throw e;
           }
+        });
+      } catch (e) {
+        if (isNoToken) {
           return '0';
-        } catch (e) {
-          console.error(`error getting token balance for ether ${e}`);
-          throw e;
         }
-      }, '0'),
+        throw e;
+      }
+    },
     getTransactions: async ({address, pendingTransactions, key}) => {
-      let savedPayments = [];
+      let savedPayments;
+      let unreadHashes;
       try {
         const pending = await getPendingTransactions({
           pendingTransactions,
           key,
         });
-        savedPayments = pending.savedPayments;
+        ({savedPayments, unreadHashes} = pending);
         let tempPendingTransactions = pending.pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           chain_name,
@@ -2240,15 +2317,25 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             ...tempPendingTransactions,
             ...transactionsData,
           ];
-          return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
+          return finalTransactions.sort(
+            (a, b) => new Date(b.date) - new Date(a.date),
+          );
+        }
+        // The explorer gave no list. The caller keeps the history it knows and
+        // adds the payments saved here.
+        if (EvmServices[chain_name] || unreadHashes.length) {
+          throw new Error('The history could not be read');
         }
         return savedPayments;
       } catch (e) {
         console.error(`error getting transactions for ether ${e}`);
-        return savedPayments;
+        throw Object.assign(new Error('The history could not be read'), {
+          savedPayments,
+          unreadHashes,
+        });
       }
     },
-    getTransaction: async ({txHash, contractAddress}) => {
+    getTransaction: async ({txHash, contractAddress, address}) => {
       try {
         const [tx, receipt] = await Promise.all([
           safeGetTransactionData(txHash),
@@ -2311,7 +2398,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         // sub-calls; the native batch total (decodeBatchTotalAmount) would be 0.
         const batchTokenTransfer =
           isBatchTx && contractAddress
-            ? decodeBatchTokenTransfer(tx.data, contractAddress)
+            ? decodeBatchTokenTransfer(
+                tx.data,
+                contractAddress,
+                // The page of somebody the batch paid.
+                address?.toLowerCase() === fromAddr ? undefined : address,
+              )
             : null;
         if (
           contractAddress &&
@@ -2330,13 +2422,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           };
         }
         const txAmount = batchTokenTransfer
-          ? batchTokenTransfer.amount
-          : erc20Transfer
           ? getReceivedAmount(
               receipt,
               contractAddress,
+              batchTokenTransfer.receivers,
+            ) ?? batchTokenTransfer.amount
+          : erc20Transfer
+          ? getReceivedAmount(receipt, contractAddress, [
               erc20Transfer.toAddress,
-            ) ?? erc20Transfer.value
+            ]) ?? erc20Transfer.value
           : isBatchTx
           ? decodeBatchTotalAmount(tx.data)
           : tx.value.toString();
@@ -2457,13 +2551,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       pendingTransactions,
       key,
     }) => {
-      let savedPayments = [];
+      let savedPayments;
+      let unreadHashes;
       try {
         const pending = await getPendingTransactions({
           pendingTransactions,
           key,
         });
-        savedPayments = pending.savedPayments;
+        ({savedPayments, unreadHashes} = pending);
         let tempPendingTransactions = pending.pendingTransactionsData;
         const transactions = await EvmServices[chain_name]?.getTransactions({
           address,
@@ -2539,12 +2634,22 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             ...tempPendingTransactions,
             ...transactionsData,
           ];
-          return finalTransactions.sort((a, b) => new Date(b) - new Date(a));
+          return finalTransactions.sort(
+            (a, b) => new Date(b.date) - new Date(a.date),
+          );
+        }
+        // The explorer gave no list. The caller keeps the history it knows and
+        // adds the payments saved here.
+        if (EvmServices[chain_name] || unreadHashes.length) {
+          throw new Error('The history could not be read');
         }
         return savedPayments;
       } catch (e) {
         console.error(`error getting token transactions for ether ${e}`);
-        return savedPayments;
+        throw Object.assign(new Error('The history could not be read'), {
+          savedPayments,
+          unreadHashes,
+        });
       }
     },
     // WalletConnect eth_signTransaction / eth_sendTransaction. The payload's
@@ -2633,8 +2738,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       }, null),
     // Read-only figures behind the request screen's network fee
     // (helper/evmNetworkFee): the node's gas estimate (always, so a site
-    // limit below it shows), its fee data and the sender's balance. Each a
-    // decimal string or null; null when no node gave fee data.
+    // limit below it shows), its fee data, the sender's balance and what a
+    // rollup charges on top for the bytes. Each a decimal string or null; null
+    // when no node gave fee data.
     estimateWalletConnectFee: async ({tx}) =>
       retryFunc(async evmProvider => {
         const request = toEthersTransactionRequest(tx);
@@ -2650,8 +2756,17 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const balance = request.from
           ? await evmProvider.getBalance(request.from).catch(() => null)
           : null;
+        const l1FeeWei = await getSiteL1Fee(evmProvider, {
+          to: request.to,
+          amount: request.value,
+          data: request.data,
+          gasLimit: request.gasLimit ?? gasNeeded ?? 21000n,
+          nonce: request.nonce,
+          feeData,
+        });
         const text = value => (value == null ? null : value.toString());
         return {
+          l1FeeWei,
           gasNeeded: text(gasNeeded),
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),
@@ -2679,9 +2794,16 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         const balance = await evmProvider
           .getBalance(batch.from)
           .catch(() => null);
+        const l1FeeWei = await getSiteL1Fee(evmProvider, {
+          to: batch.from,
+          data: isLayer2Chain(chain_name) ? getBatchL1Data(calls) : undefined,
+          gasLimit: gas,
+          feeData,
+        });
         const text = value => (value == null ? null : value.toString());
         const gasLimit = text(gas + extraEstimate);
         return {
+          l1FeeWei,
           gasNeeded: text(gas),
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),
@@ -3331,7 +3453,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             return {isDelegated: false, contractAddress: null};
           } catch (e) {
             console.error('Error checking delegation', e);
-            return {isDelegated: false, contractAddress: null, error: true};
+            throw e;
           }
         },
         // `error` tells "could not read" apart from "not delegated".
@@ -3925,7 +4047,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         };
       } catch (error) {
         console.error('Error in approve transaction', error);
-        throw new Error(error);
+        // As it is: it says whether the approval may have been sent.
+        throw error;
       }
     },
     getEstimateFeForAllowanceApprove: async ({

@@ -22,11 +22,18 @@ import {fetchCurrenciesAPI} from 'dok-wallet-blockchain-networks/service/dokApi'
 import {createWalletForChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {
   addLastCoinScanData,
+  clearLastCoinScanData,
   setWalletChainExistingCoin,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {getCoinSnapshot} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {selectIsSyncing} from 'dok-wallet-blockchain-networks/redux/coinSync/coinSyncSelectors';
 import {toChainExistingEntry} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
+import {
+  clearsKeysOfAllWallets,
+  clearsKeysOfSomeWallets,
+  getClearedWalletIds,
+  getUnaddedScanWalletId,
+} from 'dok-wallet-blockchain-networks/redux/wallets/keyCopies';
 import BigNumber from 'bignumber.js';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 
@@ -40,6 +47,10 @@ const initialState = {
   // Progress tracking
   totalCoins: 0,
   scannedCoins: 0,
+  // Those no server gave an answer for.
+  uncheckedCoins: 0,
+  // Stopped by the user, who was told that it counts as today's scan.
+  isCancelled: false,
 
   // Current coin being scanned (for display)
   currentSyncingCoin: null,
@@ -103,8 +114,8 @@ export const syncAllCoins = createAsyncThunk(
       return thunkAPI.rejectWithValue('Wallet not found');
     }
 
-    // Every successful exit must record the scan timestamp so the 24-hour
-    // cooldown arms even when a scan finds nothing new to check.
+    // Every exit that checked all coins must record the scan timestamp so the
+    // 24-hour cooldown arms even when a scan finds nothing new to check.
     const finishScanSuccess = () => {
       thunkAPI.dispatch(addLastCoinScanData({clientId: targetWalletClientId}));
       return {success: true};
@@ -134,10 +145,10 @@ export const syncAllCoins = createAsyncThunk(
     if (isScanAborted()) {
       return {success: false, cancelled: true};
     }
-    const allCoins = Array.isArray(resp?.data?.data) ? resp.data.data : [];
-
-    if (allCoins.length === 0) {
-      return finishScanSuccess();
+    const allCoins = resp?.data?.data;
+    // The server always has coins: without them nothing was checked.
+    if (!allCoins?.length) {
+      throw new Error('The coin list could not be loaded');
     }
 
     // Step 2: Filter out coins already in wallet
@@ -286,6 +297,9 @@ export const syncAllCoins = createAsyncThunk(
           break;
         }
 
+        if (result?.isBalanceUnread) {
+          thunkAPI.dispatch(addUncheckedCoin());
+        }
         if (
           new BigNumber(result?.totalBalance || 0).isGreaterThan(
             new BigNumber(0),
@@ -305,6 +319,9 @@ export const syncAllCoins = createAsyncThunk(
         }
       } catch (e) {
         console.error('error in sync coin', e);
+        if (!isScanAborted()) {
+          thunkAPI.dispatch(addUncheckedCoin());
+        }
       }
     }
 
@@ -312,6 +329,10 @@ export const syncAllCoins = createAsyncThunk(
       return {success: false, cancelled: true};
     }
 
+    // Some networks gave no answer: the user can scan again at once.
+    if (thunkAPI.getState().coinSync.uncheckedCoins) {
+      return {success: true};
+    }
     return finishScanSuccess();
   },
   {
@@ -356,6 +377,20 @@ export const cancelSyncWithCooldown = () => (dispatch, getState) => {
   dispatch(cancelSync());
 };
 
+/**
+ * Before the found coins go (a lock, because they hold keys, the scan page of
+ * another wallet, the closed banner): coins that were found and not added yet
+ * do not count as today's scan. Returns whether there were any.
+ */
+export const forgetUnaddedScan = () => (dispatch, getState) => {
+  const clientId = getUnaddedScanWalletId(getState());
+  if (!clientId) {
+    return false;
+  }
+  dispatch(clearLastCoinScanData({clientId}));
+  return true;
+};
+
 export const coinSyncSlice = createSlice({
   name: 'coinSync',
   initialState,
@@ -373,6 +408,8 @@ export const coinSyncSlice = createSlice({
         // Keep partial results so the user can still add the coins that
         // were already found; 'completed' shows the selection UI.
         state.status = 'completed';
+        state.isCancelled = true;
+        state.uncheckedCoins = 0;
       } else {
         // Nothing found - full reset so no stale data leaks into
         // another wallet's scan screen.
@@ -397,6 +434,9 @@ export const coinSyncSlice = createSlice({
     setCurrentSyncingCoin: (state, action) => {
       state.currentSyncingCoin = action.payload;
     },
+    addUncheckedCoin: state => {
+      state.uncheckedCoins += 1;
+    },
     addCoinWithBalance: (state, action) => {
       state.coinsWithBalance.push(action.payload);
     },
@@ -418,11 +458,11 @@ export const coinSyncSlice = createSlice({
       });
     },
     // Persistent per-wallet dismissal lives on the wallet object
-    // (wallets slice, dismissCoinSyncBanner) - this only resets a finished
-    // scan's status so the banner stops showing the result.
+    // (wallets slice, dismissCoinSyncBanner) - this only removes a finished
+    // scan so the banner stops showing the result.
     dismissBanner: state => {
       if (state.status === 'completed' || state.status === 'error') {
-        state.status = 'idle';
+        Object.assign(state, initialState);
       }
     },
   },
@@ -437,6 +477,8 @@ export const coinSyncSlice = createSlice({
         state.coinsWithBalance = [];
         state.totalCoins = 0;
         state.scannedCoins = 0;
+        state.uncheckedCoins = 0;
+        state.isCancelled = false;
         state.currentSyncingCoin = null;
         state.syncingWalletName = null;
         state.activeRequestId = action.meta.requestId;
@@ -463,7 +505,14 @@ export const coinSyncSlice = createSlice({
         state.status = 'error';
         state.error = action.error.message;
         state.currentSyncingCoin = null;
-      });
+      })
+      // The found coins hold keys. Without its request id a running scan stops.
+      .addMatcher(clearsKeysOfAllWallets, () => initialState)
+      .addMatcher(clearsKeysOfSomeWallets, (state, action) =>
+        getClearedWalletIds(action).includes(state.syncingWalletClientId)
+          ? initialState
+          : state,
+      );
   },
 });
 
@@ -477,6 +526,7 @@ export const {
   setScannedCoins,
   setCurrentSyncingCoin,
   addCoinWithBalance,
+  addUncheckedCoin,
   toggleCoinSelection,
   selectAllCoins,
   deselectAllCoins,

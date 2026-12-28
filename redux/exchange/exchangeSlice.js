@@ -1,5 +1,6 @@
 import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
 import {captureError} from 'services/logger';
+import {approvalErrorToast} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {getExchange} from 'dok-wallet-blockchain-networks/redux/exchange/exchangeSelectors';
 import {
   calculateEstimateFee,
@@ -39,6 +40,11 @@ import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {refreshCurrentCoin} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {findPayingWallet} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {
+  clearsKeysOfAllWallets,
+  clearsKeysOfSomeWallets,
+  getClearedWalletIds,
+} from 'dok-wallet-blockchain-networks/redux/wallets/keyCopies';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {ethers} from 'ethers';
 import bs58 from 'bs58';
@@ -116,6 +122,17 @@ const initialState = {
   // True while the selected from-asset's live balance is being fetched.
   fromBalanceLoading: false,
 };
+
+// An empty form: no copy of a wallet or coin (and no key) is left.
+// `closedCount` tells an order that was on its way that the form was closed.
+const emptyForm = state => ({
+  ...initialState,
+  providerMinimums: state.providerMinimums,
+  closedCount: (state.closedCount || 0) + 1,
+});
+
+const isOptionOf = (option, walletIds) =>
+  walletIds.includes(option?.options?.walletDetails?.clientId);
 
 // Client-side freshness for the per-pair minimums (the backend additionally
 // caches CEX minimums in Redis for an hour).
@@ -581,6 +598,15 @@ export const calculateExchange = createAsyncThunk(
         walletClientId: selectedFromWallet?.clientId,
       };
       const resp = await createExchange(payload);
+      if (
+        getExchange(thunkAPI.getState()).closedCount !==
+        getExchange(currentState).closedCount
+      ) {
+        // Locked, or a wallet of the swap hidden or deleted, while the order
+        // was made: its copies must not come back, also when another coin was
+        // picked since.
+        throw new Error('The swap was closed. Please start it again.');
+      }
       if (resp?.status === 201 || resp?.status === 200) {
         const data = resp?.data;
         // A swap memo the provider gives must pay out to this address, and
@@ -990,11 +1016,7 @@ export const approveSwapAllowance = createAsyncThunk(
     } catch (error) {
       captureError(error, {tags: {area: 'exchange', op: 'approve_allowance'}});
       dispatch(setExchangeFields({approveLoading: false}));
-      showToast({
-        type: 'errorToast',
-        title: 'Approval failed',
-        message: error?.message,
-      });
+      showToast(approvalErrorToast(error));
       return thunkAPI.rejectWithValue(error?.message);
     }
   },
@@ -1180,11 +1202,7 @@ export const approveExchangePermit2 = createAsyncThunk(
     } catch (error) {
       captureError(error, {tags: {area: 'exchange', op: 'approve_permit2'}});
       dispatch(setExchangeFields({permitApproveLoading: false}));
-      showToast({
-        type: 'errorToast',
-        title: 'Permit approval failed',
-        message: error?.message,
-      });
+      showToast(approvalErrorToast(error, 'Permit approval failed'));
       return thunkAPI.rejectWithValue(error?.message);
     }
   },
@@ -1329,6 +1347,26 @@ export const exchangeSlice = createSlice({
         }
         state.isQuoteFetching = false;
         state.quoteError = action.error?.message || 'Failed to fetch quotes';
+      })
+      .addMatcher(clearsKeysOfAllWallets, emptyForm)
+      .addMatcher(clearsKeysOfSomeWallets, (state, action) => {
+        const ids = getClearedWalletIds(action);
+        const isOut = option => isOptionOf(option, ids);
+        const paysOutTo = state.possibleToCoins.find(
+          option => option?.value === state.selectedToAsset?.address,
+        );
+        if (
+          ids.includes(state.selectedFromWallet?.clientId) ||
+          isOut(paysOutTo)
+        ) {
+          return emptyForm(state);
+        }
+        state.possibleFromCoin = state.possibleFromCoin.filter(
+          option => !isOut(option),
+        );
+        state.possibleToCoins = state.possibleToCoins.filter(
+          option => !isOut(option),
+        );
       });
   },
 });

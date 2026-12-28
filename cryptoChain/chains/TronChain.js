@@ -43,6 +43,10 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 import {feeAboveShownError} from 'dok-wallet-blockchain-networks/helper/shownFee';
 import {toTokenTransferFee} from 'dok-wallet-blockchain-networks/helper/tokenTransferFee';
+import {
+  requireAmount,
+  requireHistory,
+} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // A node's answers that do not say it turned the transaction down: an error
 // of its own, or too few neighbours when it wanted to pass it on.
@@ -888,6 +892,7 @@ export const TronChain = () => {
           stakedBandwidth:
             (resources?.NetLimit || 0) - (resources?.NetUsed || 0),
           bandwidthPriceSun: params.transactionFee,
+          memoFeeSun: transaction.raw_data.data ? params.memoFee : 0,
           balanceSun: account?.balance || 0,
         };
         if (isCall) {
@@ -1021,14 +1026,18 @@ export const TronChain = () => {
       retryFunc(async tronWeb => {
         try {
           const json = await getAccount({tronWeb, address, fresh: true});
-          const bal = json?.balance || 0;
-
-          return bal?.toString() || '0';
+          // The node answers {} for an address that is not on the chain, and
+          // leaves the balance out when it is 0.
+          const isAnswer =
+            json &&
+            typeof json === 'object' &&
+            (json.address || 'balance' in json || !Object.keys(json).length);
+          return requireAmount(isAnswer ? json.balance ?? 0 : null);
         } catch (e) {
           console.error('error in get balance from tron', e);
           throw e;
         }
-      }, '0'),
+      }),
     getStakingBalance: async ({address}) =>
       retryFunc(async tronWeb => {
         try {
@@ -1475,20 +1484,37 @@ export const TronChain = () => {
           const balance = await contract.balanceOf(address).call();
           return balance.toString();
         } catch (e) {
+          // No such token on the network: nobody can hold it.
+          if (/Smart contract is not exist/i.test(e?.message ?? e)) {
+            return '0';
+          }
           console.error(`error getting token balance tron ${e}`);
           throw e;
         }
-      }, '0'),
+      }),
     getTransactions: async ({address}) =>
       retryFunc(async tronWeb => {
         try {
           const resp = await tronWeb.fullNode.request(
             `v1/accounts/${address}/transactions`,
-            {limit: 20},
+            // More than the history shows: some rows are taken out of it.
+            {limit: 50},
             'get',
           );
+          // Anyone can make a TRC-10 token and send it here: it is no TRX, and
+          // a row of it would look like a payment of this coin.
+          const isShown = ({raw_data}) => {
+            const {type, parameter} = raw_data?.contract?.[0] ?? {};
+            return (
+              type &&
+              (type !== 'TransferAssetContract' ||
+                tronWeb.address.fromHex(parameter.value.owner_address) ===
+                  address)
+            );
+          };
+          const rows = requireHistory(resp?.data).filter(isShown).slice(0, 20);
           return await Promise.all(
-            resp?.data?.map(async transaction => {
+            rows.map(async transaction => {
               const contract = transaction.raw_data.contract[0];
               const contractType = contract?.type;
               const raw = contract.parameter.value;
@@ -1546,8 +1572,10 @@ export const TronChain = () => {
                 transactionType = 'smartContract';
                 to = fromAddress;
               } else {
-                amount = raw?.amount?.toString();
-                transactionType = 'regular';
+                // As with a TRC-20: the amount of a TRC-10 is not in TRX.
+                const isToken = contractType === 'TransferAssetContract';
+                amount = isToken ? '' : raw?.amount?.toString();
+                transactionType = isToken ? 'smartContract' : 'regular';
                 to = raw.to_address
                   ? tronWeb.address.fromHex(raw.to_address)
                   : fromAddress;
@@ -1572,7 +1600,7 @@ export const TronChain = () => {
           console.error(`error getting transactions ${e}`);
           throw e;
         }
-      }, []),
+      }),
     // `coinContract`: the TRC-20 whose page asks; none for the TRX page. A
     // token's page reads only a transfer call to that token's own contract,
     // and the TRX page only TRX amounts; anything else gives no data.
@@ -1651,14 +1679,12 @@ export const TronChain = () => {
               transactionType = 'smartContract';
             } else {
               // A TRC-10 transfer's amount is in that token's units, not TRX.
-              amount =
-                contractType === 'TransferAssetContract'
-                  ? ''
-                  : raw?.amount?.toString();
+              const isToken = contractType === 'TransferAssetContract';
+              amount = isToken ? '' : raw?.amount?.toString();
               toAddress = raw.to_address
                 ? tronWeb.address.fromHex(raw.to_address)
                 : undefined;
-              transactionType = 'regular';
+              transactionType = isToken ? 'smartContract' : 'regular';
             }
             if (coinContract && !isCoinTokenTransfer) {
               return {data: null};
@@ -1849,11 +1875,16 @@ export const TronChain = () => {
         try {
           const res = await tronWeb.fullNode.request(
             `v1/accounts/${address}/transactions/trc20`,
-            {limit: 20, contract_address: contractAddress},
+            {limit: 50, contract_address: contractAddress},
             'get',
           );
-          const data = res?.data;
-          return data.map(transaction => {
+          // An approval moves nothing, and transfers of 0 can be made in the
+          // name of any address: they only put a look-alike address into the
+          // history, for the user to copy.
+          const data = requireHistory(res?.data).filter(
+            ({type, value}) => type !== 'Approval' && !/^0*$/.test(value ?? ''),
+          );
+          return data.slice(0, 20).map(transaction => {
             const raw = transaction.value;
             const fromAddress = transaction?.from;
             return {
@@ -1871,7 +1902,7 @@ export const TronChain = () => {
           console.error(`error getting getTokenTransactions ${e}`);
           throw e;
         }
-      }, []),
+      }),
     send: async ({to, from, amount, memo, privateKey}) => {
       const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
       // Build via read-retry; nothing broadcast yet, so replays are harmless.
@@ -2475,8 +2506,11 @@ export const TronChain = () => {
     signMessage: async ({signTypeData, privateKey}) =>
       retryFunc(async tronWeb => {
         try {
-          const payload = signTypeData;
-          const signature = tronWeb.trx.signMessageV2(payload, privateKey);
+          // A list of bytes would be signed too, but never shown as text.
+          if (typeof signTypeData !== 'string') {
+            throw new Error('Invalid tron_signMessage: message must be text');
+          }
+          const signature = tronWeb.trx.signMessageV2(signTypeData, privateKey);
           return {signature};
         } catch (e) {
           console.error('Error in sign tron message', e);

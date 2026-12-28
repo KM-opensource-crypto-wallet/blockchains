@@ -1,14 +1,16 @@
 /*
- * Review of a non-EVM WalletConnect sign-message request (pure, never
- * throws): {digestSized, readable}, the shape of reviewEvmSignMessage, so the
- * review screen shows the same "unreadable code" warning and acknowledgement.
- * Decodes the bytes each chain actually signs: Solana base58, Polkadot hex or
- * text (without the <Bytes> wrapper), a Tezos Micheline string or raw hex
- * payload, and the Aptos and XRP message texts.
+ * Non-EVM WalletConnect sign-message requests (pure, never throws). One reader
+ * per method (`TEXT`), the same as the signer's, for the request screen, its
+ * warnings, the sign-in check (helper/signInReview) and the check of the
+ * params: Solana base58, Polkadot hex or text (without the <Bytes> wrapper), a
+ * Tezos Micheline string or raw hex payload, and the plain texts of the others.
  */
 import bs58 from 'bs58';
-import {getBytes, isHexString, toUtf8Bytes, toUtf8String} from 'ethers';
-import {isPrintable} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
+import {getBytes, isHexString, toUtf8String} from 'ethers';
+import {
+  isPrintable,
+  isReadableText,
+} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 const withHexPrefix = value =>
@@ -23,8 +25,6 @@ const readableText = bytes => {
     return null;
   }
 };
-
-const isReadableBytes = bytes => readableText(bytes) !== null;
 
 const unwrapPolkadotBytes = text =>
   text.startsWith('<Bytes>') && text.endsWith('</Bytes>')
@@ -53,42 +53,71 @@ export const decodeTezosSignMessage = data => {
   }
 };
 
-const readable = {
-  solana_signMessage: message => isReadableBytes(bs58.decode(message)),
-  polkadot_signMessage: data => {
-    const message = data?.message ?? data;
-    const bytes = isHexString(message)
-      ? getBytes(message)
-      : toUtf8Bytes(message);
-    const text = toUtf8String(bytes);
-    return isPrintable(unwrapPolkadotBytes(text));
-  },
-  xrpl_signMessage: message =>
-    typeof message === 'string' && isPrintable(message),
-  tezos_sign: data => decodeTezosSignMessage(data) !== null,
-  // AptosChain.signMessage signs both the message and the nonce (normalised
-  // the same way here), so both must be readable.
-  aptos_signMessage: data => {
-    const input = typeof data === 'string' ? {message: data} : data || {};
-    const nonce = input.nonce == null ? '' : String(input.nonce);
-    return (
-      typeof input.message === 'string' &&
-      isPrintable(input.message) &&
-      (nonce === '' || isPrintable(nonce))
-    );
-  },
+// The message as the request carries it, where the signer takes it from.
+const MESSAGE = {
+  solana_signMessage: data => data,
+  polkadot_signMessage: data => data?.message ?? data,
+  tron_signMessage: data => data,
+  xrpl_signMessage: data => data,
+  stellar_signMessage: data => data,
+  hedera_signMessage: data => data?.message,
+  aptos_signMessage: data => (typeof data === 'string' ? data : data?.message),
+  tezos_sign: data => firstOf(data)?.payload ?? firstOf(data),
+  signMessage: data => firstOf(data)?.message ?? firstOf(data),
 };
 
-export const reviewNonEvmSignMessage = (method, signTypeData) => {
-  const check = readable[method];
-  if (!check) {
+// The text these messages stand for; the others are signed as they are.
+const TEXT = {
+  solana_signMessage: message => toUtf8String(getBytes(bs58.decode(message))),
+  polkadot_signMessage: message =>
+    unwrapPolkadotBytes(isHexString(message) ? toUtf8String(message) : message),
+  tezos_sign: decodeTezosSignMessage,
+};
+
+const hasOwn = (object, key) =>
+  Object.prototype.hasOwnProperty.call(object, key);
+
+/** Whether the message of a sign-message request is not a text at all. */
+export const isSignMessageNotText = (method, signTypeData) =>
+  hasOwn(MESSAGE, method) && typeof MESSAGE[method](signTypeData) !== 'string';
+
+/**
+ * The text a non-EVM sign-message request signs, or null when it is not text
+ * or the method is not one of them.
+ */
+export const readSignMessageText = (method, signTypeData) => {
+  if (!hasOwn(MESSAGE, method)) {
     return null;
   }
-  let isReadable = false;
   try {
-    isReadable = check(signTypeData) === true;
+    const message = MESSAGE[method](signTypeData);
+    if (typeof message !== 'string') {
+      return null;
+    }
+    return hasOwn(TEXT, method) ? TEXT[method](message) : message;
   } catch (e) {
-    isReadable = false;
+    return null;
   }
-  return {digestSized: false, readable: isReadable};
+};
+
+/**
+ * {digestSized, readable}, the shape of reviewEvmSignMessage, so the request
+ * screen shows the same "unreadable code" warning and tick; null for a method
+ * that is not a sign-message request (ton_signData has a review of its own).
+ */
+export const reviewNonEvmSignMessage = (method, signTypeData) => {
+  if (!hasOwn(MESSAGE, method)) {
+    return null;
+  }
+  const text = readSignMessageText(method, signTypeData);
+  let readable = text !== null && isReadableText(text);
+  if (
+    readable &&
+    method === 'aptos_signMessage' &&
+    signTypeData?.nonce != null
+  ) {
+    // Signed too (AptosChain.signMessage).
+    readable = isPrintable(String(signTypeData.nonce));
+  }
+  return {digestSized: false, readable};
 };

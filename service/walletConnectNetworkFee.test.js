@@ -10,6 +10,7 @@ const mockEvm = {
 };
 const mockSolana = {estimateWalletConnectFee: jest.fn()};
 const mockBitcoin = {estimateWalletConnectFee: jest.fn()};
+const mockShown = jest.fn();
 
 jest.mock(
   'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain',
@@ -32,6 +33,24 @@ jest.mock(
     BitcoinChain: jest.fn(() => mockBitcoin),
   }),
 );
+const mockShownChain = name => () => ({
+  estimateWalletConnectFee: params => mockShown(name, params),
+});
+jest.mock(
+  'dok-wallet-blockchain-networks/cryptoChain/chains/AptosChain',
+  () => ({AptosChain: mockShownChain('aptos')}),
+);
+jest.mock(
+  'dok-wallet-blockchain-networks/cryptoChain/chains/PolkadotChain',
+  () => ({PolkadotChain: mockShownChain('polkadot')}),
+);
+jest.mock(
+  'dok-wallet-blockchain-networks/cryptoChain/chains/TezosChain',
+  () => ({TezosChain: mockShownChain('tezos')}),
+);
+jest.mock('dok-wallet-blockchain-networks/cryptoChain/chains/TonChain', () => ({
+  TonChain: mockShownChain('ton'),
+}));
 jest.mock('services/logger', () => ({logger: {info: jest.fn()}}));
 
 const {
@@ -116,7 +135,7 @@ describe('fetchWalletConnectNetworkFee', () => {
       const {
         EVMChain,
       } = require('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain');
-      expect(EVMChain).toHaveBeenCalledWith('base');
+      expect(EVMChain).toHaveBeenCalledWith('base', undefined, undefined);
       expect(mockEvm.estimateWalletConnectFee).toHaveBeenCalledWith({
         tx: evmTx,
       });
@@ -124,6 +143,38 @@ describe('fetchWalletConnectNetworkFee', () => {
       expect(logger.info).toHaveBeenCalledWith(
         'walletconnect.network_fee',
         expect.objectContaining({chain: 'base', problem: 'gas_limit'}),
+      );
+    });
+
+    it("asks the wallet's own node when it has one", async () => {
+      mockEvm.estimateWalletConnectFee.mockResolvedValue(figures);
+      const {
+        EVMChain,
+      } = require('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain');
+      await fetchWalletConnectNetworkFee({
+        requestId: 7,
+        method: 'eth_sendTransaction',
+        chainName: 'base',
+        evmTx,
+        customRpcUrl: 'https://my-node.test',
+      });
+      expect(EVMChain).toHaveBeenLastCalledWith(
+        'base',
+        undefined,
+        'https://my-node.test',
+      );
+      mockEvm.estimateWalletConnectBatchFee.mockResolvedValue(figures);
+      await fetchWalletConnectNetworkFee({
+        requestId: 7,
+        method: 'wallet_sendCalls',
+        chainName: 'base',
+        evmBatch: {calls: []},
+        customRpcUrl: 'https://my-node.test',
+      });
+      expect(EVMChain).toHaveBeenLastCalledWith(
+        'base',
+        undefined,
+        'https://my-node.test',
       );
     });
 
@@ -145,6 +196,53 @@ describe('fetchWalletConnectNetworkFee', () => {
           evmTx: null,
         }),
       ).resolves.toEqual({requestId: 7, state: 'unavailable', fee: null});
+    });
+  });
+
+  describe('the networks whose fee is only shown', () => {
+    const fetchShown = (method, account = 'account1') =>
+      fetchWalletConnectNetworkFee({
+        requestId: 7,
+        method,
+        chainName: method.split('_')[0],
+        transaction: {some: 'request'},
+        account,
+      });
+
+    it.each([
+      ['aptos_signTransaction', 'aptos'],
+      ['aptos_signAndSubmitTransaction', 'aptos'],
+      ['polkadot_signTransaction', 'polkadot'],
+      ['tezos_send', 'tezos'],
+      ['ton_sendMessage', 'ton'],
+    ])('reads the fee of %s', async (method, chain) => {
+      mockShown.mockResolvedValue({feeUnits: '12'});
+      await expect(fetchShown(method)).resolves.toEqual({
+        requestId: 7,
+        state: 'ready',
+        fee: {feeUnits: '12'},
+      });
+      expect(mockShown).toHaveBeenCalledWith(chain, {
+        method,
+        signTypeData: {some: 'request'},
+        account: 'account1',
+      });
+    });
+
+    it('says so when there is none', async () => {
+      mockShown.mockResolvedValue(null);
+      await expect(fetchShown('tezos_send')).resolves.toMatchObject({
+        state: 'unavailable',
+      });
+      mockShown.mockRejectedValue(new Error('no answer'));
+      await expect(fetchShown('tezos_send')).resolves.toMatchObject({
+        state: 'failed',
+      });
+      mockShown.mockClear();
+      await expect(fetchShown('tezos_send', null)).resolves.toMatchObject({
+        state: 'unavailable',
+      });
+      expect(mockShown).not.toHaveBeenCalled();
     });
   });
 

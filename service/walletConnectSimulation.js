@@ -1,6 +1,7 @@
 /*
  * Preview of a WalletConnect request for the request screen: the request is
- * run on our own nodes (read-only, no keys, nothing signed) and the signing
+ * run on our own nodes, or the wallet's own one when it has set it
+ * (`customRpcUrl`, EVM; read-only, no keys, nothing signed) and the signing
  * account's balance changes are read from the answer. Display only: it never
  * changes what is signed or how risky the request is. This is the one place a
  * paid simulation service would plug in.
@@ -56,6 +57,7 @@ const simulate = async ({
   evmBatch,
   signTypeData,
   account,
+  customRpcUrl,
 }) => {
   const isEvmTx = EVM_TX_METHODS.includes(method) && !!evmTx;
   const isEvmBatch = method === 'wallet_sendCalls' && !!evmBatch;
@@ -63,7 +65,7 @@ const simulate = async ({
     const {
       EVMChain,
     } = require('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain');
-    const chain = EVMChain(chainName);
+    const chain = EVMChain(chainName, undefined, customRpcUrl);
     const from = isEvmTx ? evmTx.from : evmBatch.from;
     const calls = isEvmTx ? [evmTx] : evmBatch.calls || [];
     const answer = await chain.simulateWalletConnectCalls({
@@ -211,6 +213,7 @@ export const fetchWalletConnectSimulation = async ({
   signTypeData,
   account,
   knownContracts = [],
+  customRpcUrl,
 }) => {
   const unavailable = {
     requestId,
@@ -233,6 +236,7 @@ export const fetchWalletConnectSimulation = async ({
         evmBatch,
         signTypeData,
         account,
+        customRpcUrl,
       });
       if (!outcome) {
         return unavailable;

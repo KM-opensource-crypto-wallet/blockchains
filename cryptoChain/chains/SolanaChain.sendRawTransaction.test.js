@@ -22,6 +22,7 @@ import {
 } from '@solana/web3.js';
 import bs58 from 'bs58';
 import nacl from 'tweetnacl';
+import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {SolanaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -452,11 +453,15 @@ describe('SolanaChain swap checks', () => {
 
     // A provider's transaction takes the tokens from the usual account only.
     it.each([
-      [1400000, /^The swap was stopped: only 1400000 of this token/],
-      [2000000, /^expired$/],
+      [
+        1400000,
+        /^The swap was stopped: only 1400000 of this token/,
+        /^The swap was stopped: only \[AMOUNT\] of this token \D*$/,
+      ],
+      [2000000, /^expired$/, /^expired$/],
     ])(
       'says why the test run failed with %d in the usual account',
-      async (inUsual, reason) => {
+      async (inUsual, reason, inReport) => {
         simulate.mockResolvedValue({value: {err: {InstructionError: [0, 1]}}});
         jest
           .spyOn(Connection.prototype, 'getParsedTokenAccountsByOwner')
@@ -474,14 +479,16 @@ describe('SolanaChain swap checks', () => {
               },
             })),
           });
-        await expect(
-          SolanaChain().swap({
+        const {message} = await SolanaChain()
+          .swap({
             swapData: providerTx([sendFrom(ownAccount, 2000000)]),
             from: fromAddress,
             privateKey,
             ...tokenSwap,
-          }),
-        ).rejects.toThrow(reason);
+          })
+          .catch(e => e);
+        expect(message).toMatch(reason);
+        expect(hideAmounts(message)).toMatch(inReport);
       },
     );
 
@@ -703,12 +710,12 @@ describe('SolanaChain swap checks', () => {
     });
     it.each([
       [
-        'hands a stake account to another address',
+        'lets another address stake from a stake account',
         StakeProgram.authorize({
           stakePubkey: stakeAccount,
           authorizedPubkey: wallet.publicKey,
           newAuthorizedPubkey: recipient,
-          stakeAuthorizationType: StakeAuthorizationLayout.Withdrawer,
+          stakeAuthorizationType: StakeAuthorizationLayout.Staker,
         }).instructions,
         /the Stake program/,
       ],
@@ -753,6 +760,25 @@ describe('SolanaChain swap checks', () => {
         new RegExp(
           `The swap was stopped: it has an instruction for ${program.source}`,
         ),
+      );
+    });
+
+    it('refuses a swap that hands a stake account to another address', async () => {
+      await expect(
+        SolanaChain().getEstimateSwapFee({
+          swapData: providerTx(
+            StakeProgram.authorize({
+              stakePubkey: stakeAccount,
+              authorizedPubkey: wallet.publicKey,
+              newAuthorizedPubkey: recipient,
+              stakeAuthorizationType: StakeAuthorizationLayout.Withdrawer,
+            }).instructions,
+          ),
+          fromAddress: wallet.publicKey.toBase58(),
+          amount: '1',
+        }),
+      ).rejects.toThrow(
+        /The swap was stopped: this request lets another address withdraw/,
       );
     });
   });

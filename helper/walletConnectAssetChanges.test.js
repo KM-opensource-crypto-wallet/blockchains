@@ -305,6 +305,48 @@ describe('parseEvmSimulation', () => {
 });
 
 describe('parseEvmSimulation, a log it cannot read', () => {
+  // CryptoKitties and other early collections: nothing is indexed.
+  it.each([
+    [
+      'an NFT leaves the account in the form of an early collection',
+      {
+        topics: [TRANSFER_TOPIC],
+        data: `0x${word(BSC_SENDER.slice(2).toLowerCase()).slice(2)}${word(
+          BSC_RECEIVER,
+        ).slice(2)}${word('0c350').slice(2)}`,
+      },
+    ],
+    [
+      'only one address is indexed',
+      {
+        topics: [TRANSFER_TOPIC, word(BSC_SENDER.slice(2).toLowerCase())],
+        data: `0x${word(BSC_RECEIVER).slice(2)}${word('01').slice(2)}`,
+      },
+    ],
+  ])('is unreadable when %s', (_, log) => {
+    const result = JSON.parse(JSON.stringify(bscUsdt.answer.result));
+    result[0].calls[0].logs.push({
+      address: '0x06012c8cf97bead5deae237070f9587f8e7a266d',
+      ...log,
+    });
+    expect(parseEvmSimulation(result, {account: BSC_SENDER}).status).toBe(
+      'unreadable',
+    );
+  });
+
+  it('passes over such an event about other accounts', () => {
+    const result = JSON.parse(JSON.stringify(bscUsdt.answer.result));
+    const before = parseEvmSimulation(result, {account: BSC_SENDER});
+    result[0].calls[0].logs.push({
+      address: '0x06012c8cf97bead5deae237070f9587f8e7a266d',
+      topics: [TRANSFER_TOPIC],
+      data: `0x${word('01').slice(2)}${word('02').slice(2)}${word('03').slice(
+        2,
+      )}`,
+    });
+    expect(parseEvmSimulation(result, {account: BSC_SENDER})).toEqual(before);
+  });
+
   it('is unreadable, never the real transfer dropped as "nothing moved"', () => {
     // Any contract the call touches can emit a TransferBatch with junk data.
     const result = JSON.parse(JSON.stringify(bscUsdt.answer.result));

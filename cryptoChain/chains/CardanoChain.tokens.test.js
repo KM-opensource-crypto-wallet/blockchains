@@ -57,6 +57,9 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
 
 const {core} = jest.requireActual('@meshsdk/core');
 const {
+  hideAmounts,
+} = require('dok-wallet-blockchain-networks/helper/hideAmounts');
+const {
   CardanoChain,
 } = require('dok-wallet-blockchain-networks/cryptoChain/chains/CardanoChain');
 const {
@@ -264,6 +267,20 @@ describe('CardanoChain payments with tokens', () => {
       message: expect.stringMatching(/^The tokens on this address need/),
     });
     expect(mockSigned).toHaveLength(0);
+  });
+
+  it('says what is there when the ADA is too little', async () => {
+    mockUtxos = [utxo('a', 0, 1500000)];
+    const {message} = await CardanoChain()
+      .getEstimateFee({fromAddress: FROM, toAddress: TO, amount: '3'})
+      .catch(e => e);
+    expect(message).toMatch(
+      /^Insufficient funds\. Available: 1500000 Lovelace, Required: 3\d{6} Lovelace/,
+    );
+    // An error report keeps the reason, not the amounts.
+    expect(hideAmounts(message)).toBe(
+      'Insufficient funds. Available: [AMOUNT] Lovelace, Required: [AMOUNT] Lovelace (including fee)',
+    );
   });
 
   it('sends the whole ADA-only balance without a change output', async () => {

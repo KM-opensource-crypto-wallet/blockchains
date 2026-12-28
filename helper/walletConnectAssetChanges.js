@@ -45,6 +45,7 @@ const TOPIC = {
   withdrawal:
     '7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65',
 };
+const MOVE_TOPICS = [TOPIC.transfer, TOPIC.transferSingle, TOPIC.transferBatch];
 // eth_simulateV1 with traceTransfers reports coin transfers as ERC-20 style
 // Transfer logs from this address.
 const EVM_NATIVE_LOG_ADDRESS = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
@@ -195,6 +196,15 @@ const readTokenLogs = ({logs, native, account, types, tally}) => {
       if (paired && holder === account) {
         tally.add(fungible, isDeposit ? amount : -amount);
       }
+    } else if (
+      account &&
+      MOVE_TOPICS.includes(signature) &&
+      [...args, log.data].some(part => part.includes(account))
+    ) {
+      // A movement written in another form that names the account (old
+      // collections such as CryptoKitties put everything into the data): what
+      // moved cannot be told, so it is never passed over.
+      throw new Error('A token event in an unknown form');
     }
   }
 };

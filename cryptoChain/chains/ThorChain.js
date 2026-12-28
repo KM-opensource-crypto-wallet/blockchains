@@ -31,7 +31,7 @@ export const ThorChain = () => {
         return resp?.data.toString();
       } catch (e) {
         console.error('error in get balance from ThorChain', e);
-        return '0';
+        throw e;
       }
     },
 
@@ -99,13 +99,12 @@ export const ThorChain = () => {
           address,
         );
         return transactions.map(item => {
-          const bnValue = BigInt(item?.amount);
           const txHash = item?.txhash;
           return {
-            amount: bnValue.toString(),
+            amount: item?.amount,
             link: txHash,
             url: getExplorerTxUrl('thorchain', txHash),
-            status: 'SUCCESS',
+            status: item?.status || 'PENDING',
             date: item?.timestamp, //new Date(transaction.raw_data.timestamp),
             from: item?.from,
             to: item?.to,
@@ -117,16 +116,20 @@ export const ThorChain = () => {
         });
       } catch (e) {
         console.error('error getting transactions for ThorChain', e);
-        return [];
+        throw e;
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
-        const transaction = await ThorChainService.getThorTransaction(txHash);
+        const transaction = await ThorChainService.getThorTransaction(
+          txHash,
+          address,
+        );
         if (transaction) {
           return {
             data: {
-              amount: transaction.amount?.toString() || '0',
+              isStatusOnly: !transaction.isOwn,
+              amount: transaction.amount,
               link: txHash,
               url: getExplorerTxUrl('thorchain', txHash),
               status: transaction?.status || 'PENDING',

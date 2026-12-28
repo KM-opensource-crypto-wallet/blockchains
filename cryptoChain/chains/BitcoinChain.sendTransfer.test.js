@@ -14,6 +14,7 @@ import {
   fetchBitcoinTransactionDetails,
   fetchBitcoinUTXO,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
+import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {buildAddressByChain} from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -351,9 +352,13 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
 
   it('refuses before sending when the BTC does not cover amount and fee', async () => {
     setCoins({[walletAddress]: [60100]});
-    await expect(
-      sendTransfer({recipientAddress: recipient, amount: '60000'}),
-    ).rejects.toThrow(/not enough BTC/i);
+    const error = await sendTransfer({
+      recipientAddress: recipient,
+      amount: '60000',
+    }).catch(e => e);
+    expect(error.message).toMatch(/^Not enough BTC: .* has 0\.000601 BTC\.$/);
+    // An error report keeps the reason, not the amounts.
+    expect(hideAmounts(error.message)).toMatch(/^Not enough BTC: \D*$/);
     expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
   });
 
@@ -483,6 +488,14 @@ describe('getAccountAddresses and signMessage with the wallet’s other addresse
 
   it('signs with the connected address when none is named', () => {
     expect(call('signMessage', {message: 'hi'}).address).toBe(walletAddress);
+  });
+
+  it('refuses a message that is not text', () => {
+    for (const message of [[72, 105], {text: 'hi'}, 7]) {
+      expect(() => call('signMessage', {message})).toThrow(
+        /message must be text/,
+      );
+    }
   });
 
   it('refuses to sign for an address that is not the wallet’s', () => {

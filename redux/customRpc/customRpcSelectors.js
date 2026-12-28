@@ -17,6 +17,24 @@ export const selectCustomRpcUrlByChainAndWallet =
     return state.customRpc?.customRpcList?.[key]?.customRpcUrl || null;
   };
 
+/**
+ * Ids of the listed wallets that use exactly this server. The error message
+ * of a server concerns only these: another wallet can have its own for the
+ * same network.
+ */
+export const getWalletsOfCustomRpc = (
+  customRpcList,
+  wallets,
+  {chain_name, customRpcUrl},
+) =>
+  (wallets || [])
+    .map(wallet => wallet?.clientId)
+    .filter(
+      id =>
+        !!customRpcUrl &&
+        getCustomRPCWithData(customRpcList, chain_name, id) === customRpcUrl,
+    );
+
 export const getCustomRPCWithData = (
   customRpcList,
   chain_name,

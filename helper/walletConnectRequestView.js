@@ -5,9 +5,9 @@
  *
  *   RequestView = {title, assets, details: {first, more}, calls, warning,
  *                  needsAcknowledgement, blocked, raw, canEditFees,
- *                  networkFee}
- *   networkFee (Tron, an EVM transaction or wallet_sendCalls batch, Solana or
- *     Bitcoin, else null):
+ *                  networkFee, nativeRate}
+ *   networkFee (Tron, an EVM transaction or wallet_sendCalls batch, Solana,
+ *     Bitcoin, Aptos, Polkadot, Tezos or TON, else null):
  *     {state, native, note, problem} from `input.networkFee`
  *     (service/walletConnectNetworkFee); an EVM fee is priced here
  *     (helper/evmNetworkFee) with the saved Advanced settings
@@ -37,16 +37,20 @@
  * request's review and is never a simulation.
  */
 import BigNumber from 'bignumber.js';
+import {markHiddenCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
   readTronAmount,
   readTronCallData,
   toTronAddress,
 } from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {isUnlimitedAmount} from 'dok-wallet-blockchain-networks/helper/unlimitedAmount';
 import {trc10Id} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {UNDECODABLE_CALLDATA_WARNING} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 import {
   AMOUNT_OR_TOKEN_ID,
+  evmFeeRows,
+  BATCH_PERMISSION_NOTE,
   HIGH_GAS_LIMIT,
 } from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {getWalletConnectVerifyStatus} from 'dok-wallet-blockchain-networks/helper/walletConnectVerify';
@@ -129,6 +133,8 @@ const SIGN_ONLY_TX_METHODS = [
   'solana_signTransaction',
   'solana_signAllTransactions',
   'tron_signTransaction',
+  'polkadot_signTransaction',
+  'aptos_signTransaction',
 ];
 const NATIVE_DECIMALS = {eip155: 18, solana: 9, tron: 6, bip122: 8};
 const ADDRESS_SHAPE = {
@@ -138,11 +144,10 @@ const ADDRESS_SHAPE = {
   bip122:
     /^(?:(?:bc|tb)1[02-9ac-hj-np-z]{11,87}|[123mn][1-9A-HJ-NP-Za-km-z]{25,34})$/,
 };
-const UNLIMITED = 2n ** 128n;
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
 const NFT_TYPES = ['erc721', 'erc1155', 'trc721', 'trc1155'];
 // Always shown in full, also when the text happens to look like an address.
-const MEMO_LABELS = /^Memo/;
+const MEMO_LABELS = /(^|: |\d )(Memo|Comment)/;
 const DATE_LABELS = /valid until|expires|order period/i;
 const TRC20_TRANSFER = 'a9059cbb';
 
@@ -228,7 +233,9 @@ const createChainContext = ({
     name: liveNative.name || nativeCoin?.name || '',
     icon: liveNative.icon || nativeCoin?.icon || null,
     decimals: Number.isInteger(nativeDecimals) ? nativeDecimals : null,
-    rate: liveNative.currencyRate ?? nativeCoin?.currencyRate ?? null,
+    // Never the rate saved with the session: it is as old as the session, and
+    // can be in another currency.
+    rate: chainCoins.find(coin => coin.type === 'coin')?.currencyRate ?? null,
     balance: liveNative.totalAmount ?? null,
     verified: true,
   };
@@ -623,7 +630,7 @@ const tokenRow = (contract, chain) => {
 // the number it names, which for an NFT is often a very large ID.
 const amountRow = (raw, info, isTransfer = false) => {
   const amount = toBigInt(raw);
-  if (amount === null || (!isTransfer && amount >= UNLIMITED)) {
+  if (amount === null || (!isTransfer && isUnlimitedAmount(amount))) {
     return {
       key: 'amount',
       label: 'Amount',
@@ -688,6 +695,25 @@ const arg = (args, ...names) => {
   return undefined;
 };
 
+// The review with the gas limit, nonce and gas price the user saved under
+// Advanced: those are signed, not the site's.
+const withSavedFee = (review, saved) => {
+  if (!saved || !review.risk) {
+    return review;
+  }
+  const siteLabels = evmFeeRows(review.tx).map(row => row.label);
+  return {
+    ...review,
+    risk: {
+      ...review.risk,
+      rows: [
+        ...review.risk.rows.filter(row => !siteLabels.includes(row.label)),
+        ...evmFeeRows(applyWalletConnectFeeOverrides(review.tx, saved), saved),
+      ],
+    },
+  };
+};
+
 // Details of one EVM call: the rows that say what it does, the review rows it
 // replaced, and the token or coin whose balance is worth showing.
 const evmCallDetails = ({tx, decoded, risk}, chain) => {
@@ -696,7 +722,19 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
   const consumed = new Set();
   let balanceOf = null;
   const kind = risk?.kind;
-  if (
+  if (risk?.grant) {
+    const {token, spender, amount, isMore, expires} = risk.grant;
+    const info = chain.tokenInfo(token);
+    const label = isMore ? 'Added amount' : 'Amount';
+    rows.push(addressRow('spender', 'Spender', spender));
+    rows.push(tokenRow(token, chain));
+    rows.push({...tokenAmountRow(amount, info), label});
+    if (expires) {
+      rows.push(genericRow({label: 'Valid until', value: expires}, 0, chain));
+    }
+    consumed.add('Spender').add('Token').add(label).add('Valid until');
+    balanceOf = info;
+  } else if (
     (kind === 'approve' || kind === 'revoke') &&
     decoded?.method === 'approve'
   ) {
@@ -886,17 +924,23 @@ const reviewRowsDetails = (input, chain) => {
     }
     // A token amount in its smallest unit: whole units for our own tokens.
     const asset = row.asset ? chain.tokenInfo(row.asset.contract) : null;
-    return asset?.verified
-      ? {
-          ...amountRow(row.asset.amount, asset),
-          key: `row-${index}`,
-          label: row.label,
-        }
-      : genericRow(row, index, chain);
+    if (!asset?.verified) {
+      return genericRow(row, index, chain);
+    }
+    const shown = {
+      // Always the exact number: a review names no asset for "Unlimited".
+      ...amountRow(row.asset.amount, asset, true),
+      key: `row-${index}`,
+      label: row.label,
+    };
+    return row.asset.suffix
+      ? {...shown, kind: 'text', value: `${shown.value}${row.asset.suffix}`}
+      : shown;
   });
   // A Bitcoin payment spends the coin itself.
   return {
-    rows,
+    rows: rows.filter((_, index) => !reviewRows[index].isDetail),
+    more: rows.filter((_, index) => reviewRows[index].isDetail),
     balanceOf: input.method === 'sendTransfer' ? chain.native : info,
   };
 };
@@ -1003,6 +1047,14 @@ const SAT_DECIMALS = 8;
 const RUNS_OUT_OF_TRX =
   'On Tron a transaction that runs out of TRX fails and still burns the TRX it used.';
 export const TRON_FEE_UNKNOWN_REASON = `The network fee could not be worked out. ${RUNS_OUT_OF_TRX} Check this wallet has enough TRX.`;
+export const BITCOIN_FEE_UNKNOWN_REASON =
+  'The network fee could not be worked out. This payment would be sent with a fee you have not seen. To see the fee first, reject it and let the site ask again.';
+// A payment whose fee is unknown: Tron charges a failed one too, and the
+// Bitcoin signer sets the fee itself.
+const FEE_UNKNOWN_REASONS = {
+  tron: TRON_FEE_UNKNOWN_REASON,
+  bitcoin: BITCOIN_FEE_UNKNOWN_REASON,
+};
 const trx = sun =>
   new BigNumber(String(sun ?? 0)).shiftedBy(-TRX_DECIMALS).toFixed();
 // An amount of the chain's coin: six significant digits below 1, else eight
@@ -1029,6 +1081,16 @@ const isSignOnly = ({method, signTypeData}) => {
   return !data?.broadcast;
 };
 
+// Networks whose fee is only shown: they refuse a transaction that cannot pay
+// it, so nothing is lost by one.
+const SHOWN_FEES = {
+  aptos_signTransaction: {chain: 'aptos', decimals: 8},
+  aptos_signAndSubmitTransaction: {chain: 'aptos', decimals: 8},
+  polkadot_signTransaction: {chain: 'polkadot', decimals: 10},
+  tezos_send: {chain: 'tezos', decimals: 6},
+  ton_sendMessage: {chain: 'ton', decimals: 9},
+};
+
 const feeChainOf = method => {
   if (TRON_TX_METHODS.includes(method)) {
     return 'tron';
@@ -1039,7 +1101,7 @@ const feeChainOf = method => {
   if (SOLANA_TX_METHODS.includes(method)) {
     return 'solana';
   }
-  return method === 'sendTransfer' ? 'bitcoin' : null;
+  return method === 'sendTransfer' ? 'bitcoin' : SHOWN_FEES[method]?.chain;
 };
 
 // The service's answer for this request, or undefined while it is missing.
@@ -1096,8 +1158,9 @@ const SHOWN_SHORTFALL = {
  * limit / on Tron, the fee limit is too low). When the wallet cannot pay for
  * a request it only signs, `needsAcknowledgement` (the "I understand" tick)
  * instead: nothing is charged unless the site sends it. A fee that could not
- * be worked out blocks nothing; on Tron it adds a `warning`. `input` is the view's input (method, requestId,
- * networkFee; evmReview and customFee for EVM).
+ * be worked out blocks nothing; on Tron and Bitcoin it adds a `warning`.
+ * `input` is the view's input (method, requestId, networkFee; evmReview and
+ * customFee for EVM).
  */
 export const getWalletConnectNetworkFeeGate = input => {
   const chain = feeChainOf(input.method);
@@ -1112,7 +1175,9 @@ export const getWalletConnectNetworkFeeGate = input => {
     return {
       pending: false,
       blocked: false,
-      ...(chain === 'tron' && {warning: TRON_FEE_UNKNOWN_REASON}),
+      ...(FEE_UNKNOWN_REASONS[chain] && {
+        warning: FEE_UNKNOWN_REASONS[chain],
+      }),
     };
   }
   const problem =
@@ -1170,6 +1235,8 @@ const tronFeeView = answer => {
     note = `Includes ${trx(
       fee.activationSun,
     )} TRX to activate the receiver's account`;
+  } else if (fee.memoSun) {
+    note = `Includes ${trx(fee.memoSun)} TRX for the memo`;
   } else if (fee.feeLimitSun) {
     note = `Fee limit ${trx(fee.feeLimitSun)} TRX`;
   }
@@ -1243,6 +1310,13 @@ const bitcoinFeeView = ({fee}) =>
     fee.problem || null,
   );
 
+const shownFeeView = (method, {fee}) =>
+  view(
+    'ready',
+    coinAmount(fee.feeUnits, SHOWN_FEES[method].decimals),
+    'Estimate',
+  );
+
 const FEE_VIEWS = {
   tron: tronFeeView,
   solana: solanaFeeView,
@@ -1267,7 +1341,9 @@ const readNetworkFeeView = input => {
   if (answer.state !== 'ready' || !answer.fee) {
     return view(answer.state, null, 'Could not be worked out');
   }
-  return FEE_VIEWS[chain](answer);
+  return SHOWN_FEES[input.method]
+    ? shownFeeView(input.method, answer)
+    : FEE_VIEWS[chain](answer);
 };
 
 const networkFeeView = input => {
@@ -1375,9 +1451,11 @@ const solanaFeeWarning = answer =>
       }
     : null;
 
-const bitcoinFeeWarning = answer =>
-  answer.state === 'ready' &&
-  answer.fee?.problem === BITCOIN_FEE_PROBLEMS.BALANCE
+const bitcoinFeeWarning = (answer, feeView) => {
+  if (feeView.state !== 'ready') {
+    return {level: 'warn', reason: BITCOIN_FEE_UNKNOWN_REASON};
+  }
+  return answer.fee.problem === BITCOIN_FEE_PROBLEMS.BALANCE
     ? {
         level: 'danger',
         reason: `Not enough BTC: this payment needs ${coinAmount(
@@ -1390,6 +1468,7 @@ const bitcoinFeeWarning = answer =>
         )} BTC.`,
       }
     : null;
+};
 
 const readNetworkFeeWarning = input => {
   const feeView = networkFeeView(input);
@@ -1405,12 +1484,12 @@ const readNetworkFeeWarning = input => {
     return tronFeeWarning(answer, feeView);
   }
   if (chain === 'bitcoin') {
-    return bitcoinFeeWarning(answer);
+    return bitcoinFeeWarning(answer, feeView);
   }
   if (chain === 'evm') {
     return evmFeeWarning(input, answer, input.nativeCoin?.chain_symbol || '');
   }
-  return solanaFeeWarning(answer);
+  return chain === 'solana' ? solanaFeeWarning(answer) : null;
 };
 
 const networkFeeWarning = input => {
@@ -1486,11 +1565,30 @@ const rawOf = ({evmReview, batchReview, signTypeData, transactionData}) => {
   return safeJson(transactionData?.params ?? null);
 };
 
+// A row is one line. A line break in a text of the site stays visible as a
+// mark: on the phone the lines after it would look like rows of the wallet.
+// So do characters nobody can see.
+const markLineBreaks = value =>
+  typeof value === 'string'
+    ? markHiddenCharacters(value.replace(/\r\n|[\r\n\u2028\u2029]/g, ' ⏎ '))
+    : value;
+const onOneLine = ({first, more, ...rest}) => {
+  const clean = rows =>
+    rows?.map(row => ({
+      ...row,
+      label: markLineBreaks(row.label),
+      value: markLineBreaks(row.value),
+    }));
+  return {...rest, first: clean(first), more: clean(more)};
+};
+
 export const buildWalletConnectRequestView = input => {
   const chain = createChainContext(input);
   const {method, evmReview, batchReview, nativeCoin, signerName} = input;
   const site = siteRow(input.peer, input.transactionData?.verifyContext);
   const assets = buildAssets(input, chain);
+  const evmDetails = () =>
+    evmCallDetails(withSavedFee(evmReview, input.customFee?.overrides), chain);
   const fromAddress =
     evmReview?.tx?.from || batchReview?.batch?.from || nativeCoin?.address;
   const tail = balanceOf =>
@@ -1513,10 +1611,10 @@ export const buildWalletConnectRequestView = input => {
   let calls = [];
   if (evmReview?.tx && evmReview.calls) {
     calls = callViews(evmReview.calls);
-    const call = evmCallDetails(evmReview, chain);
+    const call = evmDetails();
     details = {first: [site, ...tail(null)], more: call.more};
   } else if (evmReview?.tx) {
-    const call = evmCallDetails(evmReview, chain);
+    const call = evmDetails();
     details = {
       first: [site, ...call.rows, ...tail(call.balanceOf)],
       more: call.more,
@@ -1524,14 +1622,23 @@ export const buildWalletConnectRequestView = input => {
   } else if (method === 'wallet_sendCalls') {
     calls = callViews(batchReview?.calls);
     details = {
-      first: [site, ...tail(null)],
+      first: [
+        site,
+        ...tail(null),
+        {
+          key: 'permission',
+          label: 'Also changes',
+          kind: 'text',
+          value: BATCH_PERMISSION_NOTE,
+        },
+      ],
       more: [methodRow(method)],
     };
   } else {
     const review = reviewRowsDetails(input, chain);
     details = {
       first: [site, ...review.rows, ...tail(review.balanceOf)],
-      more: [methodRow(method)],
+      more: [...review.more, methodRow(method)],
     };
   }
 
@@ -1556,8 +1663,8 @@ export const buildWalletConnectRequestView = input => {
   return {
     title: titleOf(input),
     assets,
-    details,
-    calls,
+    details: onOneLine(details),
+    calls: calls.map(entry => ({...entry, details: onOneLine(entry.details)})),
     warning: buildWarning(input, assets),
     needsAcknowledgement: !!input.gate?.needsAcknowledgement,
     blocked: !!input.gate?.blocked,
@@ -1565,5 +1672,7 @@ export const buildWalletConnectRequestView = input => {
     canEditFees:
       EVM_TX_METHODS.includes(method) && !!evmReview?.tx && !evmReview.error,
     networkFee: networkFeeView(input),
+    // Today's price of the network's coin, null without one.
+    nativeRate: chain.native.rate,
   };
 };

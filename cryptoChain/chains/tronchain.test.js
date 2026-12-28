@@ -166,16 +166,32 @@ describe('TronChain', () => {
       );
     });
 
-    // retryFunc falls back to its default rather than surfacing the error,
-    // so a dead provider set reads as a zero balance, not a crash.
-    it('falls back to 0 when every provider fails', async () => {
+    // 0 would look as if the money was gone: the caller keeps the last balance.
+    it('fails when every provider fails', async () => {
       tronWeb.trx.getUnconfirmedAccount.mockRejectedValue(
         new Error('node down'),
       );
-      await expect(instance.getBalance({address: 'address'})).resolves.toEqual(
+      await expect(instance.getBalance({address: 'address'})).rejects.toThrow(
+        'node down',
+      );
+    });
+
+    it('is 0 for an address the network does not know', async () => {
+      tronWeb.trx.getUnconfirmedAccount.mockResolvedValue({});
+      await expect(instance.getBalance({address: 'address'})).resolves.toBe(
         '0',
       );
     });
+
+    it.each(['<html></html>', {Error: 'busy'}, null])(
+      'fails when the answer is no account: %j',
+      async answer => {
+        tronWeb.trx.getUnconfirmedAccount.mockResolvedValue(answer);
+        await expect(instance.getBalance({address: 'address'})).rejects.toThrow(
+          'could not be read',
+        );
+      },
+    );
 
     it('falls through to the next provider when the first one fails', async () => {
       // Two providers: a premium one first, then the trongrid fallback.
@@ -204,7 +220,21 @@ describe('TronChain', () => {
       ).resolves.toEqual('5000000');
     });
 
-    it('falls back to 0 when the contract call fails', async () => {
+    it('is 0 for a token the network does not have', async () => {
+      tronWeb.contract.mockImplementation(() => ({
+        balanceOf: () => ({
+          call: jest.fn().mockRejectedValue('Smart contract is not exist.'),
+        }),
+      }));
+      await expect(
+        instance.getTokenBalance({
+          address: 'address',
+          contractAddress: 'noSuchToken',
+        }),
+      ).resolves.toBe('0');
+    });
+
+    it('fails when the contract call fails', async () => {
       tronWeb.contract.mockImplementation(() => ({
         balanceOf: () => ({
           call: jest.fn().mockRejectedValue(new Error('reverted')),
@@ -215,7 +245,7 @@ describe('TronChain', () => {
           address: 'address',
           contractAddress: 'contractAddressNotOwned',
         }),
-      ).resolves.toEqual('0');
+      ).rejects.toThrow('reverted');
     });
   });
 
@@ -419,7 +449,10 @@ describe('TronChain', () => {
             },
           },
         };
-        for (const contracts of [[other], [contract, other]]) {
+        for (const [contracts, reason] of [
+          [[other], /another Tron account/],
+          [[contract, other], /only sign the first one/],
+        ]) {
           const error = await instance[method]({
             payload: {
               transactionData: {...transfer, raw_data: {contract: contracts}},
@@ -429,9 +462,7 @@ describe('TronChain', () => {
             () => null,
             e => e,
           );
-          expect(String(error?.message ?? error)).toMatch(
-            /another Tron account/,
-          );
+          expect(String(error?.message ?? error)).toMatch(reason);
         }
         expect(tronWeb.trx.sign).not.toHaveBeenCalled();
       },
@@ -1693,6 +1724,23 @@ describe('isNftContract', () => {
           'wallet/getcontract',
         ]),
       );
+    });
+
+    it('adds what the chain takes for a memo, outside the fee limit', async () => {
+      const {chain} = useChain({balance: 20000000});
+      const withMemo = {
+        ...approve,
+        raw_data: {...approve.raw_data, data: '68656c6c6f'},
+      };
+      const plain = await chain.estimateWalletConnectFee({
+        transaction: approve,
+      });
+      const fee = await chain.estimateWalletConnectFee({transaction: withMemo});
+      expect(plain.memoSun).toBe(0);
+      expect(fee.memoSun).toBe(1000000);
+      expect(fee.feeSun).toBe(plain.feeSun + 1000000);
+      expect(fee.totalSun).toBe(plain.totalSun + 1000000);
+      expect(fee.problem).toBeNull();
     });
 
     it('lets the contract creator pay its share from its energy', async () => {

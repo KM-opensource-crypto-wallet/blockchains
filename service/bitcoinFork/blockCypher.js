@@ -2,6 +2,7 @@ import {BlockCypherAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/
 import BigNumber from 'bignumber.js';
 import {collectCoinDetails, isOutputOfCoin} from './coinDetails';
 import {readWalletTransfer} from './walletTransfer';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const toParties = (list, valueField) =>
   (Array.isArray(list) ? list : []).map(item => ({
@@ -28,7 +29,10 @@ export const BlockCypher = {
     const resp = await BlockCypherAPI.get(
       `/v1/${chain}/main/addrs/${address}/full?limit=20`,
     );
-    const txs = Array?.isArray(resp?.data?.txs) ? resp?.data?.txs : [];
+    // An address that was never used can come without the list.
+    const txs = requireHistory(
+      resp?.data?.txs ?? (resp?.data?.final_n_tx === 0 ? [] : null),
+    );
     return txs.map(item => ({
       hash: item?.hash,
       status: !!item?.confirmed,

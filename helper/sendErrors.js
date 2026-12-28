@@ -44,11 +44,12 @@ export const ALREADY_SENT_MESSAGE =
  * An earlier attempt at the same payment (same sender, receiver, amount and
  * memo), whose answer was lost, is on the ledger. Nothing new is signed: the
  * press may be a retry of it. The chain forgets that attempt, so the next
- * press makes a new payment.
+ * press makes a new payment. `sentHash`: the id of the earlier one.
  */
-export const alreadySentError = () =>
+export const alreadySentError = sentHash =>
   Object.assign(new Error(ALREADY_SENT_MESSAGE), {
     userTitle: ALREADY_SENT_TITLE,
+    sentHash,
   });
 
 /**
@@ -69,6 +70,21 @@ export const markMaybeSent = (error, txHash) => {
 };
 
 export const isMaybeSent = error => error?.maybeSent === true;
+
+/** What to show for an approval that did not complete. */
+export const approvalErrorToast = (error, failedTitle = 'Approval failed') =>
+  isMaybeSent(error)
+    ? {
+        type: 'warningToast',
+        title: 'Approval not confirmed',
+        message:
+          'We could not confirm this approval. It may have been sent: check your history before you try again.',
+      }
+    : {
+        type: 'errorToast',
+        title: error?.userTitle || failedTitle,
+        message: error?.message || 'Something went wrong',
+      };
 
 /**
  * Runs a chain's broadcast step. Anything it throws may have reached the

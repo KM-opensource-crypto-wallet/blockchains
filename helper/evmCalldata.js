@@ -13,10 +13,22 @@ import batchAbi from 'dok-wallet-blockchain-networks/abis/contractABI.json';
 export const UNDECODABLE_CALLDATA_WARNING =
   'This call could not be decoded. Review the full calldata below before approving.';
 
+// Ways to let someone spend tokens that are not in the token standards.
+const MORE_ALLOWANCE_ABI = [
+  'function increaseAllowance(address spender, uint256 addedValue)',
+  'function increaseApproval(address _spender, uint256 _addedValue)',
+];
+const PERMIT2_ABI = [
+  'function approve(address token, address spender, uint160 amount, uint48 expiration)',
+];
+export const PERMIT2_STANDARD = 'Permit2';
+
 const KNOWN_INTERFACES = [
   {standard: 'ERC-20', abi: erc20Abi},
   {standard: 'ERC-721', abi: erc721Abi},
   {standard: 'ERC-1155', abi: erc1155Abi},
+  {standard: 'ERC-20', abi: MORE_ALLOWANCE_ABI},
+  {standard: PERMIT2_STANDARD, abi: PERMIT2_ABI},
 ];
 let interfaces;
 let batchInterface;
@@ -53,24 +65,24 @@ export const decodeEvmCalldata = data => {
     iface: new ethers.Interface(abi),
   }));
   for (const {standard, iface} of interfaces) {
-    let parsed;
     try {
-      parsed = iface.parseTransaction({data});
+      const parsed = iface.parseTransaction({data});
+      if (parsed) {
+        const args = {};
+        // ethers reports a value it cannot read only here.
+        parsed.fragment.inputs.forEach((input, index) => {
+          args[input.name || `arg${index}`] = stringifyArg(parsed.args[index]);
+        });
+        return {
+          kind: 'decoded',
+          standard,
+          method: parsed.name,
+          signature: parsed.signature,
+          args,
+        };
+      }
     } catch (e) {
-      parsed = null;
-    }
-    if (parsed) {
-      const args = {};
-      parsed.fragment.inputs.forEach((input, index) => {
-        args[input.name || `arg${index}`] = stringifyArg(parsed.args[index]);
-      });
-      return {
-        kind: 'decoded',
-        standard,
-        method: parsed.name,
-        signature: parsed.signature,
-        args,
-      };
+      // Not a call of this standard that can be read.
     }
   }
   return {kind: 'unknown', selector, data};

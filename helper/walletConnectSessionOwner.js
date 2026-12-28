@@ -1,3 +1,4 @@
+import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
 import {findWalletConnectOwner} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 
 // Same text as the signer's own wrong-account refusal (walletsSlice).
@@ -15,6 +16,15 @@ export const isRequestFromStoredSession = (state, sessionId, topic) =>
   !!topic &&
   findWalletConnectOwner(state, sessionId)?.session?.[sessionId]?.topic ===
     topic;
+
+// The own node the session's wallet has set for this network, or null: the
+// questions behind the request screen go where the payment itself goes.
+export const selectWalletConnectCustomRpcUrl =
+  (sessionId, chainName) => state =>
+    selectCustomRpcUrlByChainAndWallet(
+      chainName,
+      findWalletConnectOwner(state, sessionId)?.clientId,
+    )(state);
 
 export const selectIsRequestFromStoredSession = (sessionId, topic) => state =>
   isRequestFromStoredSession(state, sessionId, topic);

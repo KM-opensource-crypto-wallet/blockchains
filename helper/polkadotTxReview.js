@@ -4,15 +4,18 @@
  * read with the chain's metadata, so the screen first shows it as unreadable
  * (danger) and then, when PolkadotChain.describeWalletConnectCall could decode
  * it over the wallet's own connection, shows the call. Plain balance
- * transfers are summarised; every other call stays danger. A tip is graded in
- * the chain's own unit: above 0.1 (or above the amount sent) warns, above 1
- * is danger.
+ * transfers are summarised, also each one inside a batch; every other call
+ * stays danger and is shown with the calls inside it. A call that gives
+ * another account rights over this one is refused, wherever it is
+ * (getPolkadotRefusalReason, the signer asks it too). A tip is graded in the
+ * chain's own unit: above 0.1 (or above the amount sent) warns, above 1 is
+ * danger.
  *   decoded: undefined / null – not decoded;
  *            {otherNetwork: true} – the payload is for another network;
  *            {unreadable: true} – its call is not exactly one call of this
  *            network (the signer refuses it);
  *            {section, method, args: string[], argNames: string[],
- *             decimals, symbol}
+ *             calls: the calls inside it, decimals, symbol, feeAsset}
  */
 
 const LEVEL_RANK = {none: 0, warn: 1, danger: 2};
@@ -22,6 +25,28 @@ const TRANSFER_METHODS = [
   'transferKeepAlive',
   'transferAllowDeath',
 ];
+
+// A batch only runs the calls inside it.
+const BATCH_CALLS = ['utility.batch', 'utility.batchAll', 'utility.forceBatch'];
+const MAX_CALLS = 20;
+// The other account can then act for this one, as a second key would.
+const RIGHTS_CALLS = [
+  'proxy.addProxy',
+  'polkadotXcm.addAuthorizedAlias',
+  'xcmPallet.addAuthorizedAlias',
+  'recovery.createRecovery',
+  'recovery.setRecovered',
+];
+
+// Calls that act for another account: what is inside is about that one.
+const OTHER_ACCOUNT_CALLS = [
+  'multisig.asMulti',
+  'multisig.asMultiThreshold1',
+  'proxy.proxy',
+  'proxy.proxyAnnounced',
+];
+
+const nameOf = call => `${call?.section}.${call?.method}`;
 
 const clip = text =>
   text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}…` : text;
@@ -55,6 +80,10 @@ export const readPolkadotTip = payload => {
     : null;
 };
 
+/** Whether the site names a token for the fee ("0x" and "0x00" mean none). */
+export const namesFeeAsset = payload =>
+  ![undefined, null, '', '0x', '0x00'].includes(payload?.assetId);
+
 const toBigIntOrNull = value => {
   try {
     return value === undefined || value === null || value === ''
@@ -80,6 +109,151 @@ const formatUnits = (amount, decimals, symbol) => {
     .padStart(places, '0')
     .replace(/0+$/, '');
   return `${amount / base}${fraction ? `.${fraction}` : ''} ${symbol}`;
+};
+
+// The calls in a decoded argument: one, a list of them, or an optional one.
+const findCalls = value => {
+  if (value?.section && value.method && Array.isArray(value.args)) {
+    return [value];
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap(findCalls);
+  }
+  return value?.isSome ? findCalls(value.unwrap()) : [];
+};
+
+// polkadotXcm.execute runs a program (XCM) on this network for the signer. It
+// can hold calls as bytes (Transact), also in the programs it runs afterwards;
+// what it sends to other networks is not looked at. Gives the calls as hex.
+const XCM_EXECUTE = ['polkadotXcm.execute', 'xcmPallet.execute'];
+const PROGRAMS_RUN_HERE = [
+  'setErrorHandler',
+  'setAppendix',
+  'executeWithOrigin',
+];
+const findTransacts = instructions =>
+  (Array.isArray(instructions) ? instructions : []).flatMap(instruction =>
+    Object.entries(
+      instruction && typeof instruction === 'object' ? instruction : {},
+    ).flatMap(([name, body]) => {
+      if (name === 'transact') {
+        return [body?.call?.encoded];
+      }
+      return PROGRAMS_RUN_HERE.includes(name)
+        ? findTransacts(body?.xcm ?? body)
+        : [];
+    }),
+  );
+const readTransacts = (call, value) =>
+  XCM_EXECUTE.includes(nameOf(call))
+    ? Object.values(value.toJSON?.() ?? {})
+        .flatMap(findTransacts)
+        .flatMap(encoded => {
+          try {
+            return [value.registry.createType('Call', encoded)];
+          } catch (e) {
+            return [];
+          }
+        })
+    : [];
+
+/** A call decoded with the chain's metadata, as the review reads it. */
+export const describePolkadotCall = call => {
+  const calls = [];
+  const args = call.args.map(value => {
+    const inside = findCalls(value).map(describePolkadotCall);
+    calls.push(
+      ...inside,
+      ...readTransacts(call, value).map(describePolkadotCall),
+    );
+    return inside.length ? `${inside.length} (see below)` : value.toString();
+  });
+  return {
+    section: call.section,
+    method: call.method,
+    args,
+    argNames: call.meta.args.map(meta => meta.name.toString()),
+    ...(calls.length ? {calls} : {}),
+  };
+};
+
+/**
+ * Why a call (describePolkadotCall) must not be signed, or null: it, or a call
+ * inside it, lets another account act for this one.
+ */
+export const getPolkadotRefusalReason = (
+  call,
+  account = 'your Polkadot account',
+) => {
+  if (RIGHTS_CALLS.includes(nameOf(call))) {
+    return `This request (${nameOf(
+      call,
+    )}) gives another account rights over ${account}, so it cannot be signed.`;
+  }
+  const inner = OTHER_ACCOUNT_CALLS.includes(nameOf(call))
+    ? 'the Polkadot account it acts for'
+    : account;
+  for (const inside of call?.calls ?? []) {
+    const reason = getPolkadotRefusalReason(inside, inner);
+    if (reason) {
+      return reason;
+    }
+  }
+  return null;
+};
+
+// The rows and warnings of one call and of those inside it; the warnings also
+// of the calls that are no longer shown. Returns the amount it sends when it
+// is a plain transfer.
+const describeCall = (call, context) => {
+  const {raise, decimals, symbol, label, counter} = context;
+  counter.shown += 1;
+  const rows = counter.shown > MAX_CALLS ? [] : context.rows;
+  const args = Array.isArray(call.args) ? call.args.map(String) : [];
+  rows.push({label: label('Call'), value: nameOf(call)});
+  const amount = toBigIntOrNull(args[1]);
+  if (
+    call.section === 'balances' &&
+    TRANSFER_METHODS.includes(call.method) &&
+    args.length === 2 &&
+    amount !== null
+  ) {
+    rows.push({
+      label: label('Sends'),
+      value: `${formatUnits(amount, decimals, symbol)} to ${args[0]}`,
+    });
+    return amount;
+  }
+  if (call.section === 'balances' && call.method === 'transferAll') {
+    rows.push({
+      label: label('Sends'),
+      value: `your whole balance to ${args[0]}`,
+    });
+    raise('danger', `This sends everything in your account to ${args[0]}.`);
+    return null;
+  }
+  const names = Array.isArray(call.argNames) ? call.argNames : [];
+  args.forEach((value, index) =>
+    rows.push({
+      label: label(
+        names[index] ? String(names[index]) : `Argument ${index + 1}`,
+      ),
+      value: clip(value),
+    }),
+  );
+  (call.calls ?? []).forEach((inside, index) =>
+    describeCall(inside, {
+      ...context,
+      label: name => label(`Call ${index + 1}: ${name}`),
+    }),
+  );
+  if (!BATCH_CALLS.includes(nameOf(call))) {
+    raise(
+      'danger',
+      'This transaction calls a function the wallet cannot check. Only continue if you trust this site.',
+    );
+  }
+  return null;
 };
 
 export const reviewPolkadotTransaction = (signTypeData, decoded) => {
@@ -124,6 +298,36 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
         );
       }
     }
+    // Known from the signed bytes once these were read (`nonce`).
+    const feeAsset =
+      decoded?.feeAsset ??
+      (decoded?.nonce === undefined && namesFeeAsset(payload)
+        ? payload.assetId
+        : null);
+    if (feeAsset !== null) {
+      result.rows.push({
+        label: 'Fee paid in',
+        value: clip(
+          typeof feeAsset === 'string' ? feeAsset : JSON.stringify(feeAsset),
+        ),
+      });
+      raise(
+        'warn',
+        'The network fee is paid with another token than the coin of this network, and the wallet cannot tell how much of it.',
+      );
+    }
+    if (decoded?.nonce !== undefined) {
+      result.rows.push(
+        {label: 'Nonce', value: String(decoded.nonce), isDetail: true},
+        {
+          label: 'Valid until',
+          value: decoded.validBlocks
+            ? `${decoded.validBlocks} blocks after it was made`
+            : 'No end: the site can send it at any time',
+          isDetail: true,
+        },
+      );
+    }
     if (decoded?.otherNetwork) {
       result.rows.push({label: 'Call data', value: clip(payload.method)});
       raise(
@@ -149,49 +353,32 @@ export const reviewPolkadotTransaction = (signTypeData, decoded) => {
       );
       return result;
     }
-    const args = Array.isArray(decoded.args) ? decoded.args.map(String) : [];
-    const call = `${decoded.section}.${decoded.method}`;
-    result.rows.push({label: 'Call', value: call});
-    const amount = toBigIntOrNull(args[1]);
-    if (
-      decoded.section === 'balances' &&
-      TRANSFER_METHODS.includes(decoded.method) &&
-      args.length === 2 &&
-      amount !== null
-    ) {
-      result.rows.push({
-        label: 'Sends',
-        value: `${formatUnits(amount, decoded.decimals, decoded.symbol)} to ${
-          args[0]
-        }`,
-      });
-      if (tip > amount) {
-        raise(
-          'warn',
-          `The tip of this transaction (${shownTip}) is more than the amount it sends.`,
-        );
-      }
-      return result;
+    const counter = {shown: 0};
+    const amount = describeCall(decoded, {
+      rows: result.rows,
+      raise,
+      decimals: decoded.decimals,
+      symbol: decoded.symbol,
+      label: name => name,
+      counter,
+    });
+    if (counter.shown > MAX_CALLS) {
+      raise(
+        'danger',
+        `This transaction holds more than ${MAX_CALLS} calls, and not all of them are shown here.`,
+      );
     }
-    if (decoded.section === 'balances' && decoded.method === 'transferAll') {
-      result.rows.push({
-        label: 'Sends',
-        value: `your whole balance to ${args[0]}`,
-      });
-      raise('danger', `This sends everything in your account to ${args[0]}.`);
-      return result;
+    if (amount !== null && tip > amount) {
+      raise(
+        'warn',
+        `The tip of this transaction (${shownTip}) is more than the amount it sends.`,
+      );
     }
-    const names = Array.isArray(decoded.argNames) ? decoded.argNames : [];
-    args.forEach((value, index) =>
-      result.rows.push({
-        label: names[index] ? String(names[index]) : `Argument ${index + 1}`,
-        value: clip(value),
-      }),
-    );
-    raise(
-      'danger',
-      'This transaction calls a function the wallet cannot check. Only continue if you trust this site.',
-    );
+    const refusal = getPolkadotRefusalReason(decoded);
+    if (refusal) {
+      result.blocked = true;
+      raise('danger', refusal);
+    }
   } catch (e) {
     raise('danger', 'This Polkadot transaction could not be read.');
   }

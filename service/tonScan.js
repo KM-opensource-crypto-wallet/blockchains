@@ -2,17 +2,13 @@ import {TonScanAPI} from '../config/tonScan';
 
 export const TonScan = {
   getTokenTransactions: async ({address, contractAddress}) => {
-    try {
-      const resp = await TonScanAPI.get('/api/v3/jetton/transfers', {
-        params: {
-          address: address,
-          jetton_master: contractAddress,
-        },
-      });
-      return {status: resp?.status, data: resp?.data?.jetton_transfers};
-    } catch (e) {
-      console.error('Error in getAllValidators for tron', e);
-    }
+    const resp = await TonScanAPI.get('/api/v3/jetton/transfers', {
+      params: {
+        address: address,
+        jetton_master: contractAddress,
+      },
+    });
+    return {status: resp?.status, data: resp?.data?.jetton_transfers};
   },
   // The decimals of a token: written in its contract, or in the file the
   // contract links to, which the index has read. 9 is the TEP-64 default.
@@ -73,8 +69,8 @@ export const TonScan = {
     }
   },
   // Whether the money of this payment came back: the same account got a
-  // bounced message in the same trace, from the first receiver. That is the
-  // one the page shows; a request of a site can pay several.
+  // bounced message in the same trace from its receiver. A request of a site
+  // can pay several; the page shows all the money, so each must have.
   hasReturned: async ({transaction}) => {
     try {
       const resp = await TonScanAPI.get('/api/v3/transactions', {
@@ -86,14 +82,26 @@ export const TonScan = {
         },
         timeout: 8000,
       });
-      const receiver = transaction.out_msgs?.[0]?.destination;
-      return !!resp?.data?.transactions?.some(
-        item =>
-          !!item?.trace_id &&
-          item.trace_id === transaction.trace_id &&
-          item.in_msg?.bounced === true &&
-          !!receiver &&
-          item.in_msg.source === receiver,
+      const senders = (resp?.data?.transactions ?? [])
+        .filter(
+          item =>
+            !!item?.trace_id &&
+            item.trace_id === transaction.trace_id &&
+            item.in_msg?.bounced === true,
+        )
+        .map(item => item.in_msg.source);
+      const receivers = (transaction.out_msgs ?? []).map(
+        message => message?.destination,
+      );
+      return (
+        receivers.length > 0 &&
+        receivers.every(receiver => {
+          const index = receiver ? senders.indexOf(receiver) : -1;
+          if (index !== -1) {
+            senders.splice(index, 1);
+          }
+          return index !== -1;
+        })
       );
     } catch (e) {
       console.error('Error in hasReturned for ton', e);

@@ -70,6 +70,7 @@ import {
   fetchBitcoinFeeRate,
   isAddressUsageScanAvailable,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
+import {requireAmount} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const varuint = require('varuint-bitcoin');
 
@@ -388,6 +389,9 @@ export const BitcoinChain = () => {
       try {
         const data = firstOf(signTypeData);
         const message = data?.message ?? data;
+        if (typeof message !== 'string') {
+          throw new Error('Invalid signMessage: message must be text');
+        }
         const account = openBitcoinAccount({
           privateKey,
           chain_name,
@@ -767,12 +771,10 @@ export const BitcoinChain = () => {
           const resp = await fetchBitcoinBalances({
             derive_addresses: newDeriveAddresses,
           });
-          return resp?.data
-            ? {
-                ...keepOwnAddresses(resp.data, newDeriveAddresses),
-                isLegacyScanDone: legacyResolved,
-              }
-            : resp?.data;
+          return {
+            ...keepOwnAddresses(requireBalances(resp), newDeriveAddresses),
+            isLegacyScanDone: legacyResolved,
+          };
         } else {
           const ownItems = [
             {
@@ -783,13 +785,11 @@ export const BitcoinChain = () => {
           const resp = await fetchBitcoinBalances({
             derive_addresses: ownItems,
           });
-          return resp?.data
-            ? keepOwnAddresses(resp.data, ownItems)
-            : resp?.data;
+          return keepOwnAddresses(requireBalances(resp), ownItems);
         }
       } catch (e) {
         console.error('error in get balance from bitcoin', e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({
@@ -867,7 +867,7 @@ export const BitcoinChain = () => {
         return allUtxos;
       } catch (e) {
         console.error(`error getting UTXOs for bitcoin ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransactions: async ({address, deriveAddresses}) => {
@@ -895,10 +895,10 @@ export const BitcoinChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error(`error getting transactions for bitcoin ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address, deriveAddresses}) => {
@@ -1368,6 +1368,11 @@ const buildUTXO = async ({
     };
   }
   return createdTx.toHex();
+};
+
+const requireBalances = resp => {
+  requireAmount(resp?.data?.totalBalance);
+  return resp.data;
 };
 
 // The saved address list (and with it the change address) must come only

@@ -27,6 +27,7 @@ import {
   getAssociatedTokenAddressSync,
   getExtraAccountMetaAddress,
 } from '@solana/spl-token';
+import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import bs58 from 'bs58';
 import {
   prepareTokenTransferMessage,
@@ -292,6 +293,27 @@ describe('Solana token payments', () => {
       ).resolves.toBe('0');
     });
 
+    it('is 0 for a token the network does not have, an error without an answer', async () => {
+      const read = () =>
+        SolanaChain().getTokenBalance({
+          address: wallet.publicKey.toBase58(),
+          contractAddress: MINT.toBase58(),
+        });
+      const node = jest.spyOn(
+        Connection.prototype,
+        'getParsedTokenAccountsByOwner',
+      );
+      node.mockRejectedValue(
+        new Error(
+          'failed to get token accounts owned by account X: Invalid param: could not find mint',
+        ),
+      );
+      await expect(read()).resolves.toBe('0');
+      node.mockRejectedValue(new Error('429'));
+      await expect(read()).rejects.toThrow('429');
+      node.mockRestore();
+    });
+
     it('pays from the usual account when it covers the amount', async () => {
       walletAccounts = [
         held(otherAccount(21), 9000000),
@@ -326,8 +348,13 @@ describe('Solana token payments', () => {
       walletAccounts = Array.from({length: 8}, (_, i) =>
         held(otherAccount(30 + i), 200000),
       );
-      await expect(prepare()).rejects.toThrow(
+      const {message} = await prepare().catch(e => e);
+      expect(message).toMatch(
         /^The tokens are spread over 8 accounts.*You can send up to 1200000 now\.$/,
+      );
+      // An error report keeps the reason, not the amount.
+      expect(hideAmounts(message)).toMatch(
+        /You can send up to \[AMOUNT\] now\.$/,
       );
     });
 

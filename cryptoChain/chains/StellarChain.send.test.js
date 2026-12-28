@@ -148,6 +148,7 @@ describe('StellarChain.send', () => {
       .send(args)
       .catch(e => e);
     expect(error).toMatchObject(alreadySent);
+    expect(error.sentHash).toMatch(/^[0-9a-f]{64}$/);
     expect(error.maybeSent).toBeUndefined();
     expect(axios.post).toHaveBeenCalledTimes(1);
   });

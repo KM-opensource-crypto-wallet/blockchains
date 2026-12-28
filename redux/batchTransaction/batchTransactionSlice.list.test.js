@@ -19,6 +19,8 @@ import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 let mockWalletId;
 let mockCoins;
 jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
+  BALANCES_UNKNOWN_MESSAGE:
+    'The balances could not be read. Check your connection and open the batch again.',
   fetchBatchTransactionBalances: jest.fn(),
   getNativeCoin: jest.fn(),
 }));
