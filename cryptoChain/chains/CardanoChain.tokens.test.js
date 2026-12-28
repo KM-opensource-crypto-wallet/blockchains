@@ -57,8 +57,14 @@ jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcSession', () => ({
 
 const {core} = jest.requireActual('@meshsdk/core');
 const {
+  hideAmounts,
+} = require('dok-wallet-blockchain-networks/helper/hideAmounts');
+const {
   CardanoChain,
 } = require('dok-wallet-blockchain-networks/cryptoChain/chains/CardanoChain');
+const {
+  getSwapMaxAmount,
+} = require('dok-wallet-blockchain-networks/helper/exchangeHelpers');
 
 const utxo = (hashChar, index, lovelace, tokens = []) => ({
   input: {txHash: hashChar.repeat(64), outputIndex: index},
@@ -263,6 +269,20 @@ describe('CardanoChain payments with tokens', () => {
     expect(mockSigned).toHaveLength(0);
   });
 
+  it('says what is there when the ADA is too little', async () => {
+    mockUtxos = [utxo('a', 0, 1500000)];
+    const {message} = await CardanoChain()
+      .getEstimateFee({fromAddress: FROM, toAddress: TO, amount: '3'})
+      .catch(e => e);
+    expect(message).toMatch(
+      /^Insufficient funds\. Available: 1500000 Lovelace, Required: 3\d{6} Lovelace/,
+    );
+    // An error report keeps the reason, not the amounts.
+    expect(hideAmounts(message)).toBe(
+      'Insufficient funds. Available: [AMOUNT] Lovelace, Required: [AMOUNT] Lovelace (including fee)',
+    );
+  });
+
   it('sends the whole ADA-only balance without a change output', async () => {
     mockUtxos = [utxo('a', 0, 5000000)];
     const chain = CardanoChain();
@@ -282,6 +302,32 @@ describe('CardanoChain payments with tokens', () => {
     const tx = decode(mockSigned[0]);
     expect(tx.outputs).toHaveLength(1);
     expectBalanced(tx);
+  });
+});
+
+// The rest must be nothing or enough for a change output.
+it('MAX of a swap leaves enough for the change', async () => {
+  mockUtxos = [utxo('a', 0, 100000000)];
+  const asset = {
+    type: 'coin',
+    chain_name: 'cardano',
+    totalAmount: '100',
+    decimal: 6,
+  };
+  const {fee} = await CardanoChain().getEstimateFee({
+    fromAddress: FROM,
+    toAddress: FROM,
+    amount: getSwapMaxAmount({asset}),
+    sendsAll: true,
+  });
+  const order = {
+    fromAddress: FROM,
+    toAddress: TO,
+    amount: getSwapMaxAmount({asset, fee}),
+  };
+  expect(Number(order.amount)).toBeGreaterThan(98);
+  await expect(CardanoChain().getEstimateFee(order)).resolves.toMatchObject({
+    fee: expect.any(String),
   });
 });
 

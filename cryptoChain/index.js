@@ -160,6 +160,7 @@ const resolveWallet = async ({phrase, walletData, coin, customRpcUrl}) => {
     wallet = await chain.createWalletByPrivateKey({
       chain_name: chainName,
       privateKey: walletData?.privateKey,
+      knownAddress: walletData?.knownAddress,
     });
   } else if (walletData?.privateKey && walletData?.address) {
     wallet = {
@@ -229,6 +230,10 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
           coin?.isLegacyScanDone || walletData?.isLegacyFree
         ),
       }),
+    // What the network keeps in the account (XRP, Stellar); undefined on the
+    // other chains.
+    getMinimumBalance: async () =>
+      await chain?.getMinimumBalance?.({address: wallet.address}),
     getStakingBalance: async () =>
       await chain.getStakingBalance({
         address: wallet.address,
@@ -321,7 +326,6 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
     getEstimateFee: async payload =>
       await chain.getEstimateFee({
         ...payload,
-        minimumBalance: coin?.minimumBalance,
         privateKey: wallet.privateKey,
         chain_name: coin?.chain_name,
         deriveAddresses: effectiveDeriveAddresses,
@@ -591,6 +595,7 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
       }),
     getTransaction: async payload =>
       await chain?.getTransaction({
+        address: wallet.address,
         txHash: payload.txHash,
         contractAddress: token?.contractAddress,
       }),

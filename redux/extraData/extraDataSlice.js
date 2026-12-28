@@ -1,4 +1,5 @@
 import {createSlice} from '@reduxjs/toolkit';
+import {clearsKeysOfAllWallets} from 'dok-wallet-blockchain-networks/redux/wallets/keyCopies';
 
 const initialState = {
   phrase: '',
@@ -43,6 +44,14 @@ export const extraDataSlice = createSlice({
     setWcUri(state, {payload}) {
       state.wcUri = payload;
     },
+  },
+  extraReducers: builder => {
+    // A phrase or key typed for an import goes when all keys leave memory.
+    builder.addMatcher(clearsKeysOfAllWallets, state => {
+      state.phrase = '';
+      state.privateKey = null;
+      state.chain_name = null;
+    });
   },
 });
 

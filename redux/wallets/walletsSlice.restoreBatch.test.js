@@ -98,6 +98,28 @@ describe('createWalletsBatch', () => {
     expect(getCoin).not.toHaveBeenCalled();
   });
 
+  it('drops the rates of the backup: its currency can be another one', async () => {
+    const {newWallets} = await run([
+      {
+        clientId: 'w5',
+        walletName: 'Euro',
+        coins: [
+          {
+            symbol: 'ETH',
+            totalAmount: '2',
+            totalCourse: '6000.00',
+            currencyRate: 3000,
+          },
+        ],
+      },
+    ]);
+    expect(newWallets[0].coins[0]).toMatchObject({
+      totalAmount: '2',
+      totalCourse: '0',
+      currencyRate: 0,
+    });
+  });
+
   it('reports a wallet without a phrase or key from such a backup as failed', async () => {
     const {newWallets, failedWallets} = await run([
       backupWallet('w3', {fromLegacyBackup: true, phrase: undefined}),

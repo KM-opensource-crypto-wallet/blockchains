@@ -22,13 +22,12 @@ jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
   getNativeCoin: jest.fn(),
 }));
-jest.mock('services/logger', () => ({captureError: jest.fn()}), {
-  virtual: true,
-});
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('services/logger', () => ({captureError: jest.fn()}));
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 import {Buffer} from 'buffer';
 import {Address} from '@ton/core';
+import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {
   createExchange,
   getExchangeQuote,
@@ -94,6 +93,21 @@ describe('calculateExchange swap memo', () => {
     const {result, update} = await run(memoFor(OWN));
     expect(result.error).toBeUndefined();
     expect(update.memo).toBe(memoFor(OWN));
+  });
+
+  it('stops a swap whose memo asks for another coin', async () => {
+    const {result, update} = await run(memoFor(OWN), {
+      to: {
+        chain_name: 'ethereum',
+        symbol: 'USDT',
+        address: OWN,
+        contractAddress: OTHER,
+      },
+    });
+    expect(result.payload).toBe(
+      'The swap was stopped: its memo asks for another coin than USDT. Choose another provider.',
+    );
+    expect(update).toBeUndefined();
   });
 
   it('stops a swap whose memo pays out elsewhere', async () => {
@@ -175,6 +189,10 @@ describe('calculateExchange amount', () => {
     const {result, update} = await pay(amount, '0.01');
     expect(result.payload).toBe(
       `The swap was stopped: the provider asks for ${amount} BTC instead of 0.01 BTC. Choose another provider or enter that amount.`,
+    );
+    // An error report keeps the reason, not the amounts.
+    expect(hideAmounts(result.payload)).toContain(
+      'asks for [AMOUNT] BTC instead of [AMOUNT] BTC.',
     );
     expect(update).toBeUndefined();
   });

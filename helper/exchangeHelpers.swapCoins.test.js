@@ -57,6 +57,10 @@ describe('swap coin picker', () => {
     ['a space at the end', 'usdt '],
     ['a no-break space', '\u00a0USDT'],
     ['wide letters', '\uff35\uff33\uff24\uff34'],
+    ['a Cyrillic letter', 'USD\u0422'],
+    ['a small Cyrillic letter', 'usd\u0442'],
+    ['a Greek letter', 'USD\u03a4'],
+    ['the letter of the Tether sign', 'USD\u20ae'],
   ])('shows the contracts when a symbol differs only by %s', (_, symbol) => {
     const options = buildSwapCoinOptions([
       wallet('a', [token(), {...fake, symbol}]),
@@ -64,6 +68,24 @@ describe('swap coin picker', () => {
     expect(options).toHaveLength(2);
     expect(options[0].options.contract_label).toContain('0xdAC1');
     expect(options[1].options.contract_label).toContain('0x9999');
+  });
+
+  // Other letters can look alike too: that row at least shows its contract.
+  it('shows the contract of any symbol with unusual letters', () => {
+    const [option] = buildSwapCoinOptions([
+      wallet('a', [{...fake, symbol: 'USD\u13a2'}]),
+    ]);
+    expect(option.options.contract_label).toContain('0x9999');
+  });
+
+  it('keeps coins of different letters apart', () => {
+    const options = buildSwapCoinOptions([
+      wallet('a', [token(), token({contractAddress: FAKE, symbol: 'USDC'})]),
+    ]);
+    expect(options.map(item => item.options.contract_label)).toEqual([
+      undefined,
+      undefined,
+    ]);
   });
 
   it('lists a token of several wallets once, without a contract label', () => {

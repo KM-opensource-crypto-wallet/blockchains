@@ -1,4 +1,5 @@
 import {
+  getConnectErrorMessage,
   initWalletConnect,
   rejectSessionRequest,
 } from 'dok-wallet-blockchain-networks/service/walletconnect';
@@ -34,7 +35,7 @@ jest.mock(
 jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
   removeWalletConnectSession: jest.fn(),
 }));
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('utils/logger', () => ({logWalletConnectEvent: jest.fn()}), {
   virtual: true,
 });
@@ -49,6 +50,20 @@ beforeAll(async () => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+});
+
+describe('getConnectErrorMessage', () => {
+  it('says what the user can do', () => {
+    expect(
+      getConnectErrorMessage(new Error('WalletConnect is not initialised')),
+    ).toMatch(/still starting/);
+    expect(
+      getConnectErrorMessage(new Error('Pairing already exists: 7f6e')),
+    ).toMatch(/already used/);
+    for (const error of [new Error('Expired'), undefined, {}]) {
+      expect(getConnectErrorMessage(error)).toMatch(/new connection link/);
+    }
+  });
 });
 
 describe('rejectSessionRequest', () => {

@@ -4,7 +4,10 @@
  *   npx jest dok-wallet-blockchain-networks/redux/exchange/exchangeSlice.late.test.js
  */
 import {configureStore} from '@reduxjs/toolkit';
-import {createExchange} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {
+  createExchange,
+  getExchangeQuote,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {
@@ -12,6 +15,7 @@ import {
   exchangeSlice,
   fetchExchangeAllowance,
   fetchExchangeApproveEstimationFee,
+  fetchExchangeQuotes,
   setExchangeFields,
   updateExchangeApproveFees,
 } from 'dok-wallet-blockchain-networks/redux/exchange/exchangeSlice';
@@ -36,7 +40,7 @@ jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
   getNativeCoin: jest.fn(),
 }));
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 const A = n => `0x${String(n).repeat(40)}`;
 const usdt = {
@@ -139,11 +143,65 @@ describe('the coins of an order', () => {
     });
   });
 
+  it.each([
+    ['locked', {type: 'wallets/clearWalletSecrets'}],
+    [
+      'the paying wallet hidden',
+      {type: 'wallets/clearWalletKeys', payload: {clientIds: ['w1']}},
+    ],
+    [
+      'the paying wallet deleted',
+      {type: 'wallets/deleteWallet', payload: 'w1'},
+    ],
+  ])(
+    'do not come back once the form was closed (%s), also when another coin was picked since',
+    async (_, closing) => {
+      const {fn, answers} = byHand();
+      createExchange.mockImplementation(fn);
+      const store = makeStore();
+      const running = store.dispatch(calculateExchange());
+      await flush();
+      store.dispatch(closing);
+      const other = {clientId: 'w3', walletName: 'Other', coins: []};
+      store.dispatch(
+        setExchangeFields({selectedFromAsset: bnb, selectedFromWallet: other}),
+      );
+      answers[0](order);
+      await running;
+      const {exchange, currentTransfer} = store.getState();
+      expect(exchange.selectedFromWallet).toEqual(other);
+      expect(exchange.selectedFromAsset._id).toBe('bnb');
+      expect(exchange.success).toBeFalsy();
+      expect(currentTransfer.transferData.currentCoin).toBeUndefined();
+    },
+  );
+
   it('keep a balance that was read while it was made', async () => {
     const {exchange} = await makeOrder({
       selectedFromAsset: {...usdt, totalAmount: '77'},
     });
     expect(exchange.selectedFromAsset.totalAmount).toBe('77');
+  });
+});
+
+// A slippage changed at the last moment asks for new offers.
+it('offers that come after the order change nothing in it', async () => {
+  const offer = (providerName, toAmount) => ({providerName, toAmount});
+  createExchange.mockResolvedValue({
+    status: 200,
+    data: {swapData, amount: '1', amountTo: '0.5'},
+  });
+  const {fn, answers} = byHand();
+  getExchangeQuote.mockImplementation(fn);
+  const store = makeStore({selectedExchangeChain: offer('mine', '0.5')});
+  const asked = store.dispatch(fetchExchangeQuotes({amount: '1'}));
+  await store.dispatch(calculateExchange());
+  answers[0]({data: [offer('mine', '0.4'), offer('other', '0.9')]});
+  await asked;
+  expect(store.getState().exchange).toMatchObject({
+    selectedExchangeChain: {providerName: 'mine'},
+    amountTo: '0.5',
+    isQuoteFetching: false,
   });
 });
 

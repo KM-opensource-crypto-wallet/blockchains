@@ -5,11 +5,16 @@
  *   npx jest dok-wallet-blockchain-networks/redux/staking/stakingSlice.late.test.js
  */
 import {
+  executeApprove,
   fetchStakingAllowance,
   fetchStakingApproveEstimationFee,
+  fetchValidatorByChain,
   stakingSlice,
   updateApproveFees,
 } from 'dok-wallet-blockchain-networks/redux/staking/stakingSlice';
+import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {showToast} from 'utils/toast';
+import {isSameVotes} from 'dok-wallet-blockchain-networks/redux/staking/stakingSelectors';
 
 jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
   getChain: jest.fn(),
@@ -20,7 +25,7 @@ jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/stakingProvider', () => ({
   EvmStakingProvider: {},
 }));
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 const run = (...actions) =>
   actions.reduce(
@@ -102,5 +107,60 @@ describe('approval for staking', () => {
       gasFee: '7000000000',
       transactionFee: '0.00035',
     });
+  });
+});
+
+// An empty page would say that this network has no validators.
+it.each([
+  ['nothing', undefined, 1, false],
+  ['an empty list', [], 1, false],
+  ['only the own votes', [{validatorAddress: 'a'}], 1, true],
+  ['validators', [{validatorAddress: 'a'}], 0, false],
+])(
+  'says when the node gives %s',
+  async (_, validators, toasts, isIncomplete) => {
+    showToast.mockClear();
+    getChain.mockReturnValue({
+      getStakingValidators: async () => ({
+        validators,
+        selectedVotes: {},
+        isIncomplete,
+      }),
+    });
+    await fetchValidatorByChain({chain_name: 'tron'})(
+      () => {},
+      () => ({
+        staking: stakingSlice.getInitialState(),
+        wallets: {allWallets: [], currentWalletClientId: 'w1'},
+        customRpc: {},
+      }),
+      undefined,
+    );
+    expect(showToast).toHaveBeenCalledTimes(toasts);
+  },
+);
+
+it('compares votes without their order and without empty ones', () => {
+  expect(isSameVotes({T1: 3, T2: 5}, {T2: '5', T1: 3, T3: 0})).toBe(true);
+  expect(isSameVotes(null, {T1: 0})).toBe(true);
+  expect(isSameVotes({T1: 3}, {T1: 4})).toBe(false);
+  expect(isSameVotes({T1: 3}, {T2: 3})).toBe(false);
+});
+
+it('says why an approval was not sent', async () => {
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+  getChain.mockReturnValue({});
+  await executeApprove({})(
+    jest.fn(),
+    () => ({
+      staking: stakingSlice.getInitialState(),
+      wallets: {allWallets: [], currentWalletIndex: 0},
+    }),
+    undefined,
+  );
+  expect(showToast.mock.lastCall[0]).toMatchObject({
+    type: 'errorToast',
+    title: 'Approval failed',
+    message: 'No private key available',
   });
 });

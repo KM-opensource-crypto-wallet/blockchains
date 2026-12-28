@@ -15,7 +15,13 @@ import {Buffer} from 'buffer';
 import {
   broadcastStep,
   isMaybeSent,
+  notSentError,
+  TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  requireAmount,
+  requireHistory,
+} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // The dApp's origin, as a browser wallet reports `application`.
 const toOrigin = url => {
@@ -48,10 +54,9 @@ export const AptosChain = () => {
   const fetchAptosApi = path => fetchRequest(`${getRPCUrl('aptos')}${path}`);
 
   const fetchAptosBalance = async (address, asset) => {
-    const balance = await fetchAptosApi(
-      `/accounts/${address}/balance/${asset}`,
+    return requireAmount(
+      await fetchAptosApi(`/accounts/${address}/balance/${asset}`),
     );
-    return balance?.toString() || '0';
   };
 
   const getAccountFromPrivateKey = privateKey => {
@@ -78,50 +83,130 @@ export const AptosChain = () => {
     );
   };
 
+  // Null when the node says that there is no such account or resource.
+  const fetchResource = async (address, type) => {
+    try {
+      const resource = await fetchAptosApi(
+        `/accounts/${address}/resource/${encodeURIComponent(type)}`,
+      );
+      return resource?.data;
+    } catch (e) {
+      if (e?.response?.status === 404) {
+        return null;
+      }
+      throw e;
+    }
+  };
+
+  // Aptos has two kinds of tokens: a coin named by its type
+  // (address::module::Name), and the newer fungible asset named by its address
+  // only (native USDC and USDT). Gives {coinType} or {assetAddress}, after
+  // comparing the decimals on the network with the ones the wallet shows the
+  // amount with.
+  const readToken = async (contractAddress, decimals) => {
+    const [address, isCoinType] = contractAddress.split('::');
+    const coin = isCoinType
+      ? await fetchResource(address, `0x1::coin::CoinInfo<${contractAddress}>`)
+      : null;
+    const info =
+      coin ?? (await fetchResource(address, '0x1::fungible_asset::Metadata'));
+    if (!info || Number(info.decimals) !== Number(decimals)) {
+      throw notSentError(TOKEN_DECIMALS_CHANGED_MESSAGE);
+    }
+    return coin ? {coinType: contractAddress} : {assetAddress: address};
+  };
+
   const prepareTransaction = async ({
     fromAddress,
     toAddress,
     amount,
     gasPrice,
     coinType,
+    assetAddress,
     estimateGas,
   }) => {
-    return aptosProvider().transferCoinTransaction({
-      sender: fromAddress,
-      recipient: toAddress,
-      amount,
-      coinType,
-      options: {
-        gasUnitPrice: gasPrice,
-        maxGasAmount: estimateGas,
-      },
-    });
+    const options = {
+      gasUnitPrice: gasPrice,
+      maxGasAmount: estimateGas,
+    };
+    return assetAddress
+      ? aptosProvider().transferFungibleAsset({
+          // The library reads nothing but the address here.
+          sender: {accountAddress: fromAddress},
+          fungibleAssetMetadataAddress: assetAddress,
+          recipient: toAddress,
+          amount,
+          options,
+        })
+      : aptosProvider().transferCoinTransaction({
+          sender: fromAddress,
+          recipient: toAddress,
+          amount,
+          coinType,
+          options,
+        });
   };
-  // WalletConnect: a function id the review screen could not read, or one
-  // that hands the account to another key, is never signed.
-  const assertSignable = payload => {
-    const reason = getAptosRefusalReason(payload);
+  // WalletConnect: a function id the review screen could not read, one that
+  // hands the account to others, or a request for another account is never
+  // signed.
+  const assertSignable = (method, data, account) => {
+    const reason = getAptosRefusalReason(
+      method,
+      data,
+      account.accountAddress.toString(),
+    );
     if (reason) {
       throw new Error(`${reason} It was not signed.`);
     }
   };
-  const buildTransactionFromPayload = async ({sender, payload}) => {
-    return aptosProvider().transaction.build.simple({
-      sender,
-      data: {
-        function: payload?.function,
-        typeArguments: payload?.type_arguments ?? payload?.typeArguments ?? [],
-        functionArguments: payload?.arguments ?? payload?.functionArguments,
-      },
+  const simulateTransaction = async (account, transaction) => {
+    const [response] = await aptosProvider().transaction.simulate.simple({
+      signerPublicKey: account.publicKey,
+      transaction,
+      // As much gas as the account can pay for. The library's own limit takes
+      // 0.2 APT, and the node refuses an account that holds less.
+      options: {estimateMaxGasAmount: true},
     });
+    return response;
+  };
+  // {transaction, testRun}: what the wallet signs for a site's payload, and
+  // the node's test run of it (null without one).
+  const buildTransactionFromPayload = async ({account, payload}) => {
+    const build = options =>
+      aptosProvider().transaction.build.simple({
+        sender: account.accountAddress,
+        data: {
+          function: payload?.function,
+          typeArguments:
+            payload?.type_arguments ?? payload?.typeArguments ?? [],
+          functionArguments: payload?.arguments ?? payload?.functionArguments,
+        },
+        options,
+      });
+    const transaction = await build();
+    const testRun = await simulateTransaction(account, transaction).catch(
+      () => null,
+    );
+    // Without a good test run the library's limit stays.
+    if (!testRun?.success) {
+      return {transaction, testRun};
+    }
+    const {gas_unit_price, max_gas_amount} = transaction.rawTransaction;
+    // Twice what the test run used, but never more than the library's limit.
+    const maxGasAmount = Number(testRun.gas_used) * 2;
+    return {
+      transaction:
+        maxGasAmount > 0 && maxGasAmount < Number(max_gas_amount)
+          ? await build({maxGasAmount, gasUnitPrice: Number(gas_unit_price)})
+          : transaction,
+      testRun,
+    };
   };
   const calculateFee = async ({transaction, privateKey}) => {
-    const account = getAccountFromPrivateKey(privateKey);
-    const [userTransactionResponse] =
-      await aptosProvider().transaction.simulate.simple({
-        signerPublicKey: account.publicKey,
-        transaction,
-      });
+    const userTransactionResponse = await simulateTransaction(
+      getAccountFromPrivateKey(privateKey),
+      transaction,
+    );
     if (
       !userTransactionResponse?.success &&
       !userTransactionResponse?.vm_status?.includes('0x203ed')
@@ -217,16 +302,39 @@ export const AptosChain = () => {
         throw e;
       }
     },
+    // The fee of a site's transaction in octas, as {feeUnits}: what its test
+    // run used (the signer makes a new one). Null for a payload the wallet
+    // refuses to sign and without a good test run.
+    // No keys: the node skips the check of the sender's key.
+    estimateWalletConnectFee: async ({method, signTypeData, account}) => {
+      if (getAptosRefusalReason(method, signTypeData, account)) {
+        return null;
+      }
+      const payload = getAptosTxPayload(method, signTypeData);
+      const {transaction, testRun} = await buildTransactionFromPayload({
+        account: {accountAddress: account},
+        payload,
+      });
+      if (!testRun?.success) {
+        return null;
+      }
+      const price = BigInt(transaction.rawTransaction.gas_unit_price);
+      return {feeUnits: (BigInt(testRun.gas_used) * price).toString()};
+    },
     signRawTransaction: async ({payload, privateKey}) => {
       try {
         const txPayload = getAptosTxPayload(
           'aptos_signTransaction',
           payload?.transactionData,
         );
-        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
-        const transaction = await buildTransactionFromPayload({
-          sender: account.accountAddress,
+        assertSignable(
+          'aptos_signTransaction',
+          payload?.transactionData,
+          account,
+        );
+        const {transaction} = await buildTransactionFromPayload({
+          account,
           payload: txPayload,
         });
         const senderAuthenticator =
@@ -251,10 +359,10 @@ export const AptosChain = () => {
           'aptos_signAndSubmitTransaction',
           signTypeData,
         );
-        assertSignable(txPayload);
         const account = getAccountFromPrivateKey(privateKey);
-        const transaction = await buildTransactionFromPayload({
-          sender: account.accountAddress,
+        assertSignable('aptos_signAndSubmitTransaction', signTypeData, account);
+        const {transaction} = await buildTransactionFromPayload({
+          account,
           payload: txPayload,
         });
         const committedTransaction = await signAndSubmitPayment(
@@ -272,17 +380,20 @@ export const AptosChain = () => {
         return await fetchAptosBalance(address, APT_COIN);
       } catch (e) {
         console.error('error in get balance from aptos', e);
-        return '0';
+        throw e;
       }
     },
     getTokenBalance: async ({address, contractAddress}) => {
       try {
-        // Extract base address (before ::) for FA lookup
-        const faAddress = contractAddress.split('::')[0];
-        return await fetchAptosBalance(address, faAddress);
+        const balance = await fetchAptosBalance(address, contractAddress);
+        // A fungible asset can be saved like a coin, with a made-up name
+        // behind its address; the node knows it by the address only.
+        return balance === '0' && contractAddress.includes('::')
+          ? await fetchAptosBalance(address, contractAddress.split('::')[0])
+          : balance;
       } catch (e) {
         console.error(`error getting token balance for aptos ${e}`);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({toAddress, amount, privateKey, fromAddress}) => {
@@ -320,7 +431,7 @@ export const AptosChain = () => {
           fromAddress,
           toAddress,
           amount: convertToSmallAmount(amount, decimals),
-          coinType: contractAddress,
+          ...(await readToken(contractAddress, decimals)),
         });
 
         const {gasPrice, gasUsed} = await calculateFee({
@@ -343,11 +454,8 @@ export const AptosChain = () => {
         const transactions = await fetchAptosApi(
           `/accounts/${address}/transactions?limit=10`,
         );
-        if (!Array.isArray(transactions)) {
-          return [];
-        }
         const finalData = [];
-        transactions.forEach(item => {
+        requireHistory(transactions).forEach(item => {
           if (item?.type !== 'user_transaction') {
             return;
           }
@@ -384,7 +492,7 @@ export const AptosChain = () => {
         return finalData;
       } catch (e) {
         console.error(`error getting transactions for aptos ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {
@@ -397,9 +505,10 @@ export const AptosChain = () => {
           return null;
         }
         const payload = item?.payload;
-        const args = payload?.arguments || [];
-        const toAddress = args[0];
-        const amount = args[1];
+        // A fungible asset (native USDC, USDT) names the asset first.
+        const [toAddress, amount] = (payload?.arguments || []).slice(
+          payload?.function === '0x1::primary_fungible_store::transfer' ? 1 : 0,
+        );
         if (!amount) {
           return null;
         }
@@ -460,7 +569,7 @@ export const AptosChain = () => {
         return committedTransaction?.hash;
       } catch (e) {
         console.error('Error in send aptos transaction', e);
-        if (isMaybeSent(e)) {
+        if (isMaybeSent(e) || e?.userTitle) {
           throw e;
         }
       }
@@ -481,7 +590,7 @@ export const AptosChain = () => {
           fromAddress: from,
           toAddress: to,
           amount: convertToSmallAmount(amount, decimal),
-          coinType: contractAddress,
+          ...(await readToken(contractAddress, decimal)),
           gasPrice: gasFee,
           estimateGas,
         });
@@ -492,7 +601,7 @@ export const AptosChain = () => {
         return committedTransaction?.hash;
       } catch (e) {
         console.error('Error in send aptos token transaction', e);
-        if (isMaybeSent(e)) {
+        if (isMaybeSent(e) || e?.userTitle) {
           throw e;
         }
       }

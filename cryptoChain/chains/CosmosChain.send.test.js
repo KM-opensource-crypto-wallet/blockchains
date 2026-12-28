@@ -151,6 +151,7 @@ describe('CosmosChain send', () => {
       userTitle: 'Already sent',
       message:
         'This payment is already in your history. Press Send again to make another one.',
+      sentHash: earlier,
     });
     expect(error.maybeSent).toBeUndefined();
     expect(fetchRequest).toHaveBeenCalledWith(

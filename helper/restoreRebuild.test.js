@@ -36,7 +36,11 @@ const tampered = {
   clientId: 'w1',
   walletName: 'Main',
   phrase: PHRASE,
-  hideSettings: {isHidden: false},
+  hideSettings: {isHidden: true, secretCodeHash: 'h', secretCodeSalt: 's'},
+  isImported: false,
+  isBackedup: true,
+  isHiddenPlaceholder: true,
+  notOurs: 'value of the file',
   chain_existing_coin: {ethereum: {address: OTHER, privateKey: 'pk-other'}},
   // Connected sites: which site gets which address.
   session: {topic1: {name: 'Site'}},
@@ -88,17 +92,22 @@ describe('rebuildWalletFromSecret', () => {
     expect(JSON.stringify(wallet)).not.toContain('attacker');
   });
 
-  it('keeps the wallet fields and derives without the backup address material', async () => {
+  // Its hide settings would hide the wallet behind a code of the file's author.
+  it('takes only the name, the id and the phrase from the file', async () => {
     const {wallet} = await rebuildWalletFromSecret(tampered, deriveCoin);
-    expect(wallet).toMatchObject({
+    const {coins, ...fields} = wallet;
+    expect(coins).toHaveLength(2);
+    expect(fields).toEqual({
       clientId: 'w1',
       walletName: 'Main',
       phrase: PHRASE,
-      hideSettings: {isHidden: false},
+      isBackedup: true,
+      isImported: true,
     });
-    expect(wallet.chain_existing_coin).toBeUndefined();
-    expect(wallet.session).toBeUndefined();
-    expect(wallet.walletData).toBeUndefined();
+  });
+
+  it('derives without the backup address material', async () => {
+    await rebuildWalletFromSecret(tampered, deriveCoin);
     for (const [phrase, coin, walletData] of deriveCoin.mock.calls) {
       expect(phrase).toBe(PHRASE);
       expect(coin.address).toBeUndefined();

@@ -172,6 +172,57 @@ describe('TezosChain.send', () => {
     expect(walletTransfer).not.toHaveBeenCalled();
   });
 
+  describe('estimateWalletConnectFee', () => {
+    const ACCOUNT = 'tz1VSUr8wwNhLAzempoch5d6hLRiTh8Cjcjb';
+    const operation1 = {kind: 'transaction', destination: TO, amount: '2'};
+    const feeOf = operations =>
+      TezosChain().estimateWalletConnectFee({
+        signTypeData: {account: ACCOUNT, operations},
+        account: ACCOUNT,
+      });
+    let setProvider;
+    beforeEach(() => {
+      setProvider = jest
+        .spyOn(TezosToolkit.prototype, 'setProvider')
+        .mockImplementation(() => {});
+    });
+
+    it('gives the fee with the storage it burns, for the account that asks', async () => {
+      estimateNow({fee: 400, burn: 64250});
+      await expect(feeOf([operation1])).resolves.toEqual({feeUnits: '64650'});
+      expect(estimateTransfer.mock.calls[0][0]).toMatchObject({to: TO});
+      expect(getManagerKey).toHaveBeenCalledWith(ACCOUNT);
+      const [{signer}] = setProvider.mock.calls.at(-1);
+      await expect(signer.publicKeyHash()).resolves.toBe(ACCOUNT);
+      await expect(signer.sign('03')).rejects.toThrow('only estimates');
+    });
+
+    it('adds up the operations of one request', async () => {
+      const batch = jest.fn(async operations =>
+        operations.map(() => ({suggestedFeeMutez: 300, burnFeeMutez: 50})),
+      );
+      jest
+        .spyOn(TezosToolkit.prototype, 'estimate', 'get')
+        .mockReturnValue({batch});
+      await expect(feeOf([operation1, operation1])).resolves.toEqual({
+        feeUnits: '700',
+      });
+      expect(batch.mock.calls[0][0]).toHaveLength(2);
+    });
+
+    it('gives none for an account that never paid, or what the wallet refuses', async () => {
+      estimateNow({fee: 400});
+      getManagerKey.mockResolvedValue(null);
+      await expect(feeOf([operation1])).resolves.toBeNull();
+      getManagerKey.mockResolvedValue('edpkKey');
+      await expect(feeOf([])).resolves.toBeNull();
+      await expect(
+        feeOf([operation1, {kind: 'delegation', delegate: TO}]),
+      ).resolves.toBeNull();
+      expect(estimateTransfer).not.toHaveBeenCalled();
+    });
+  });
+
   // Taquito adds a reveal (334 mutez for tz1) in front of the first send of
   // an account whose key is not on chain; estimate.transfer leaves it out.
   describe('an account whose key is not on chain yet', () => {
@@ -189,13 +240,68 @@ describe('TezosChain.send', () => {
     it('counts the reveal in the fee shown', async () => {
       estimateTransfer.mockResolvedValue({
         suggestedFeeMutez: 400,
-        totalCost: 380,
+        burnFeeMutez: 0,
       });
       const estimate = () =>
         TezosChain().getEstimateFee({toAddress: TO, amount: '2', privateKey});
-      await expect(estimate()).resolves.toEqual({fee: 734});
+      await expect(estimate()).resolves.toEqual({fee: '734'});
       getManagerKey.mockResolvedValue({key: 'edpkKey'});
-      await expect(estimate()).resolves.toEqual({fee: 400});
+      await expect(estimate()).resolves.toEqual({fee: '400'});
+    });
+  });
+
+  // The least a node takes is 20 mutez below the fee the library suggests.
+  describe('Max', () => {
+    const estimateFor = amount => {
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 400,
+        minimalFeeMutez: 380,
+        burnFeeMutez: 69250,
+        totalCost: 69630,
+      });
+      return TezosChain().getEstimateFee({toAddress: TO, amount, privateKey});
+    };
+
+    it('shows the fee that is signed, for a new address too', async () => {
+      await expect(estimateFor('2')).resolves.toEqual({fee: '69650'});
+      await expect(send('0.06965')).resolves.toBe(operation);
+      expect(walletTransfer.mock.calls[0][0].fee).toBe(400);
+    });
+
+    it('signs the fee that was shown when the new estimate is a little higher', async () => {
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 402,
+        minimalFeeMutez: 382,
+        burnFeeMutez: 69250,
+      });
+      await send('0.06965');
+      expect(walletTransfer.mock.calls[0][0].fee).toBe(400);
+      // Below what a node takes: the new fee.
+      estimateTransfer.mockResolvedValue({
+        suggestedFeeMutez: 430,
+        minimalFeeMutez: 410,
+        burnFeeMutez: 69250,
+      });
+      await send('0.06965');
+      expect(walletTransfer.mock.calls[1][0].fee).toBe(430);
+    });
+
+    // A contract can want an exact amount.
+    it('asks with the amount itself, and with less when that fails', async () => {
+      const asked = () =>
+        estimateTransfer.mock.calls.map(([{amount}]) => amount);
+      await estimateFor('2.5');
+      expect(asked()).toEqual(['2.5']);
+      for (const [amount, less] of [
+        ['2.5', '1.5'],
+        ['0.9', '0.45'],
+        ['0.000001', '0.000001'],
+      ]) {
+        estimateTransfer.mockClear();
+        estimateTransfer.mockRejectedValueOnce(new Error('balance_too_low'));
+        await expect(estimateFor(amount)).resolves.toEqual({fee: '69650'});
+        expect(asked()).toEqual([amount, less]);
+      }
     });
   });
 
@@ -247,6 +353,28 @@ describe('TezosChain.send', () => {
         destination,
         amount: '1000000',
       });
+      it('sends nothing for a contract call or another account', async () => {
+        const sendIt = signTypeData =>
+          TezosChain().sendRawTransaction({signTypeData, privateKey});
+        await expect(
+          sendIt({
+            operations: [
+              {
+                ...operationOf(TO),
+                parameters: {entrypoint: 'deposit', value: {prim: 'Unit'}},
+              },
+            ],
+          }),
+        ).rejects.toThrow(/calls a contract/);
+        await expect(
+          sendIt({
+            account: 'tz1VSUr8wwNhLAzempoch5d6hLRiTh8Cjcjb',
+            operations: [operationOf(TO)],
+          }),
+        ).rejects.toThrow(/another Tezos account/);
+        expect(injectOperation).not.toHaveBeenCalled();
+      });
+
       const sendForSite = count =>
         TezosChain()
           .sendRawTransaction({

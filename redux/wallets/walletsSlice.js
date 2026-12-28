@@ -19,11 +19,15 @@ import {
 import {captureError, logger} from 'services/logger';
 import {
   clearSelectedUTXOs,
+  setCurrentTransferData,
   setCurrentTransferSubmitting,
   setPendingTransferSubmitting,
   setUpdateTransactionSubmitting,
 } from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
-import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
+import {
+  getPrice,
+  NO_PRICES,
+} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {
   keepRateOfCurrency,
   withoutRate,
@@ -58,6 +62,7 @@ import {
   getMasterClientId,
   isLastPublicWallet,
   isWalletHiddenAndLocked,
+  findWalletConnectOwner,
   selectAllCoinSymbol,
   selectAllWallets,
   selectCoinsForCurrentWallet,
@@ -151,6 +156,11 @@ import {
   validateWalletConnectApprovalAmount,
   withApprovalAmount,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectApprovalEdit';
+import {
+  loadStaking,
+  loadStakingBalance,
+} from 'dok-wallet-blockchain-networks/service/coinStaking';
+import {selectWalletConnectCustomRpcUrl} from 'dok-wallet-blockchain-networks/helper/walletConnectSessionOwner';
 import {checkWalletConnectApprovalToken} from 'dok-wallet-blockchain-networks/service/walletConnectApprovalToken';
 import {
   EVM_MESSAGE_SIGN_METHODS,
@@ -293,11 +303,34 @@ const CHANGED_MEANWHILE_FIELDS = [
   'listOfUnClaimedDeposits',
   'isDelegationAvailable',
 ];
+// What one read of the balance gives.
+const BALANCE_FIELDS = [
+  'totalAmount',
+  'totalCourse',
+  'totalBalance',
+  'totalBalanceCourse',
+  'stakingBalance',
+  'stakingCourse',
+  'energyBalance',
+  'bandwidthBalance',
+  'minimumBalance',
+  'isBalanceUnread',
+];
 // `asked`: the lists a refresh of one coin did ask for; its answer counts.
-const pickChangedMeanwhile = (started, stored, asked = []) => {
+const pickChangedMeanwhile = (started, stored, refreshed, asked = []) => {
   const fields = {};
   if (!started) {
     return fields;
+  }
+  // Without an answer a refresh has only the amounts from when it started.
+  if (
+    refreshed.isBalanceUnread &&
+    (started.totalAmount !== stored.totalAmount ||
+      started.totalBalance !== stored.totalBalance)
+  ) {
+    BALANCE_FIELDS.forEach(field => {
+      fields[field] = stored[field];
+    });
   }
   CHANGED_MEANWHILE_FIELDS.forEach(field => {
     if (started[field] !== stored[field] && !asked.includes(field)) {
@@ -308,12 +341,21 @@ const pickChangedMeanwhile = (started, stored, asked = []) => {
   if ('deriveAddresses' in fields) {
     fields.isLegacyScanDone = stored.isLegacyScanDone;
   }
+  // "The history could not be read" goes with the history.
+  if (
+    'transactions' in fields ||
+    (!asked.includes('transactions') &&
+      !!started.isHistoryUnread !== !!stored.isHistoryUnread)
+  ) {
+    fields.isHistoryUnread = stored.isHistoryUnread;
+  }
   return fields;
 };
 
 // For a coin that moved to another address: what it shows belongs to the old
 // one, until the next refresh.
 const NOTHING_LOADED = {
+  minimumBalance: '0',
   totalAmount: '0',
   totalCourse: '0',
   totalBalance: '0',
@@ -322,9 +364,37 @@ const NOTHING_LOADED = {
   stakingCourse: '0',
   energyBalance: '0',
   bandwidthBalance: '0',
+  isBalanceUnread: false,
+  isHistoryUnread: false,
+  isDelegationAvailable: false,
   transactions: [],
   staking: [],
   stakingInfo: [],
+};
+
+// The first address of a coin with its key; null when the key is not there.
+// Address and key must move together: before unlock the derive entries carry no
+// keys (stripped at rest), and the vault would later fill in the key of the
+// address used last. A Bitcoin address of a list made again from the account's
+// public key has no key of its own: it is worked out, as in
+// setSelectedDeriveAddress.
+const getDefaultAddress = coin => {
+  const first = coin?.deriveAddresses?.[0];
+  const privateKey =
+    first?.privateKey ||
+    derivePrivateKeyForPath({
+      chain_name: coin?.chain_name,
+      extendedPrivateKey: coin?.extendedPrivateKey,
+      derivePath: first?.derivePath,
+    });
+  if (!first?.address || !privateKey) {
+    return null;
+  }
+  return {
+    address: first.address,
+    privateKey,
+    ...(first.address !== coin.address && NOTHING_LOADED),
+  };
 };
 
 const refreshCoinsFromCatalog = (coins, catalog) => {
@@ -358,10 +428,17 @@ const getWalletByClientId = (state, clientId) =>
 const getCurrentWallet = state =>
   getWalletByClientId(state, state.currentWalletClientId);
 
+// The wallet a site was approved with; null when it is gone by now.
+const findApprovingWallet = (state, clientId) =>
+  clientId ? findWalletByClientId(state, clientId) : getCurrentWallet(state);
+
 // The wallet an answer belongs to: the one it was asked for, also when another
-// one is open by now. Null when it is gone, or hidden since: the answer still
-// carries its keys, which must not come back into memory.
+// one is open by now. Null when it is gone, hidden or locked since: the answer
+// still carries its keys, which must not come back into memory.
 const findAnsweredWallet = (state, clientId) => {
+  if (state.areKeysCleared) {
+    return null;
+  }
   const wallet = findWalletByClientId(
     state,
     clientId ?? state.currentWalletClientId,
@@ -438,6 +515,13 @@ const refreshCoinData = (
   }
 };
 
+// Web takes the keys out of memory when it locks. What would put keys there
+// after that is refused; it can be done again. Only a restore from the vault
+// runs while it is locked (`isVaultRestore`).
+const LOCKED_MEANWHILE_MESSAGE =
+  'The wallet was locked. Sign in and try again.';
+const isLocked = getState => getState().wallets.areKeysCleared;
+
 export const createWallet = createAsyncThunk(
   'wallets/createWallet',
   async (walletData, thunkAPI) => {
@@ -487,7 +571,9 @@ export const createWallet = createAsyncThunk(
         });
         if (!newCoin) {
           console.error('coin not found');
-          return thunkAPI.rejectWithValue('coin not found');
+          return thunkAPI.rejectWithValue(
+            'The data of this network could not be loaded. Check your connection and try again.',
+          );
         }
         const createdCoin = await createCoin(
           walletData,
@@ -501,7 +587,9 @@ export const createWallet = createAsyncThunk(
           coins = [createdCoin];
         } else {
           console.error('coin not created');
-          return thunkAPI.rejectWithValue('coin not created');
+          return thunkAPI.rejectWithValue(
+            'This key gives no address on this network. Check the key and the network and try again.',
+          );
         }
       } else {
         // Check if selectedCoins is provided (from SelectCoins screen)
@@ -582,6 +670,9 @@ export const createWallet = createAsyncThunk(
       }
       newStoreWallet.id = `${allWallets.length + 1}`;
     }
+    if (isLocked(thunkAPI.getState) && !walletData.isVaultRestore) {
+      return thunkAPI.rejectWithValue(LOCKED_MEANWHILE_MESSAGE);
+    }
     walletData.newStoreWallet = newStoreWallet;
     const masterClientId = getMasterClientId(currentState);
     logger.info('wallet.created', {
@@ -608,6 +699,10 @@ export const createWallet = createAsyncThunk(
       keepCurrentWallet: Boolean(walletData.keepCurrentWallet),
       isFromImportWallet,
       isImportWalletWithPrivateKey,
+      // Its phrase came from the vault: nobody typed it in.
+      isRebuilt: Boolean(
+        walletData.restoreClientId || walletData.isVaultRestore,
+      ),
       address,
       privateKey,
       chain_name,
@@ -627,6 +722,10 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
     let rebuilt = 0;
     let failed = 0;
     for (const [clientId, entry] of Object.entries(entries || {})) {
+      // The rest is found again at the next sign-in.
+      if (isLocked(thunkAPI.getState)) {
+        break;
+      }
       const item = restoreItemOfVaultEntry(entry);
       if (!item) {
         failed += 1;
@@ -646,6 +745,9 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
           .unwrap();
         rebuilt += 1;
       } catch (error) {
+        if (isLocked(thunkAPI.getState)) {
+          break;
+        }
         failed += 1;
         captureError(error, {tags: {area: 'vault', op: 'recover_wallet'}});
       }
@@ -705,6 +807,13 @@ export const revealHiddenWallet = createAsyncThunk(
     const listed = selectAllWallets(getState())?.find(
       item => item?.clientId === clientId,
     );
+    // Checking the code takes about a second.
+    const refuseIfLocked = () => {
+      if (isLocked(getState)) {
+        closeWallet(clientId);
+        throw new Error(LOCKED_MEANWHILE_MESSAGE);
+      }
+    };
     if (isWalletSealed(clientId) && listed?.isHiddenPlaceholder) {
       // Restored from the vault without its wallet data: rebuilt from its
       // own phrase or key, under its id. It stays a hidden wallet, revealed
@@ -712,6 +821,7 @@ export const revealHiddenWallet = createAsyncThunk(
       // replaced only once the rebuilt wallet exists (createWallet), so a
       // failed rebuild leaves it as it was.
       const entry = await openWallet(clientId, code);
+      refuseIfLocked();
       const item = restoreItemOfVaultEntry(entry);
       if (!item) {
         closeWallet(clientId);
@@ -734,7 +844,9 @@ export const revealHiddenWallet = createAsyncThunk(
     }
     if (isWalletSealed(clientId)) {
       const entry = await openWallet(clientId, code);
+      refuseIfLocked();
       dispatch(hydrateWalletSecrets({v: 1, wallets: {[clientId]: entry}}));
+      dispatch(resetCoinsToDefaultAddressForPrivacyMode({clientId}));
     } else {
       const wallet = selectAllWallets(getState())?.find(
         item => item?.clientId === clientId,
@@ -759,6 +871,7 @@ export const revealHiddenWallet = createAsyncThunk(
       if (entry && entryHasKeys(entry)) {
         await sealWallet(clientId, entry, code);
       }
+      refuseIfLocked();
     }
     dispatch(setWalletRevealed({clientId, isHidden: false}));
   },
@@ -826,9 +939,16 @@ export const createWalletsBatch = createAsyncThunk(
         clientId: walletData.clientId || v4(),
         updateTimestamp: Date.now(),
         coinsSortOption: walletData.coinsSortOption || 'default',
+        // Its rates can be of another currency than this app's.
+        ...(Array.isArray(walletData.coins) && {
+          coins: walletData.coins.map(withoutRate),
+        }),
       };
     });
 
+    if (isLocked(thunkAPI.getState)) {
+      throw new Error(LOCKED_MEANWHILE_MESSAGE);
+    }
     return {
       newWallets,
       failedWallets,
@@ -894,45 +1014,40 @@ export const addToken = createAsyncThunk(
     let deriveAddresses = [];
     let stakingBalance = 0;
     let stakingInfo = [];
-    let staking = [];
-    let finalStaking = [];
-    let parseStakingBalance = 0;
 
     // It takes long time
     if (tokenData?.chain_name === 'tron' && tokenData?.type === 'coin') {
-      const stakingBalanceInfo = (await nativeCoin.getStakingBalance?.()) || {};
-      stakingBalance = stakingBalanceInfo?.stakingBalance || 0;
-      energyBalance = stakingBalanceInfo?.energyBalance || 0;
-      bandwidthBalance = stakingBalanceInfo?.bandwidthBalance || 0;
+      ({stakingBalance, energyBalance, bandwidthBalance} =
+        await loadStakingBalance({nativeCoin, coin: tokenData}));
     }
     if (isStaking && tokenData?.type === 'coin') {
-      staking = (await nativeCoin.getStaking?.()) || [];
-      finalStaking = staking.map(item => {
-        const amount = item?.amount;
-        return {
-          ...item,
-          fiatAmount: calculatePrice(amount, tokenData?.decimal, currentPrice),
-          amount: parseBalance(amount, tokenData?.decimal),
-        };
-      });
-      parseStakingBalance = parseBalance(stakingBalance, tokenData?.decimal);
-      stakingInfo =
-        (await nativeCoin.getStakingInfo({
-          staking: finalStaking,
-          stakingBalance: parseStakingBalance,
-        })) || [];
+      ({stakingInfo} = await loadStaking({
+        nativeCoin,
+        coin: tokenData,
+        price: currentPrice,
+        stakingBalance: parseBalance(stakingBalance, tokenData?.decimal),
+      }));
     }
 
     let legacyScanDone = false;
-    if (isBitcoin) {
+    let isBalanceUnread = false;
+    try {
       const resp = (await nativeCoin.getBalance?.()) || 0;
-      balance = resp?.totalBalance || 0;
-      if (Array.isArray(resp?.deriveAddresses)) {
-        deriveAddresses = resp?.deriveAddresses;
+      if (isBitcoin) {
+        balance = resp?.totalBalance || 0;
+        if (Array.isArray(resp?.deriveAddresses)) {
+          deriveAddresses = resp?.deriveAddresses;
+        }
+        legacyScanDone = !!resp?.isLegacyScanDone;
+      } else {
+        balance = resp;
       }
-      legacyScanDone = !!resp?.isLegacyScanDone;
-    } else {
-      balance = (await nativeCoin.getBalance?.()) || 0;
+    } catch (e) {
+      // The coin is added all the same; the next refresh asks again.
+      isBalanceUnread = true;
+      if (isBitcoin && Array.isArray(nativeCoin.deriveAddresses)) {
+        deriveAddresses = nativeCoin.deriveAddresses;
+      }
     }
 
     const totalBalanceString = new BigNumber(stakingBalance)
@@ -949,6 +1064,9 @@ export const addToken = createAsyncThunk(
       totalCourse: calculatePrice(balance, tokenData?.decimal, currentPrice),
       currencyRate: currentPrice,
       isUnverifiedTicker,
+      isPriceUnread:
+        priceObj === NO_PRICES && !isUnverifiedTicker && !currentPrice,
+      isBalanceUnread,
       totalAmount: parseBalance(balance, tokenData?.decimal),
       appVersion: APP_VERSION,
       transactions: [],
@@ -990,6 +1108,20 @@ export const addToken = createAsyncThunk(
   },
 );
 
+// A coin that cannot be read stays as it is, and never holds up the others.
+const readCoinOrKeep = async (state, coin, ...options) => {
+  try {
+    return await getCoinSnapshot(state, coin, ...options);
+  } catch (e) {
+    const [, , , isHistoryAsked] = options;
+    return {
+      ...coin,
+      isBalanceUnread: true,
+      isHistoryUnread: isHistoryAsked || !!coin?.isHistoryUnread,
+    };
+  }
+};
+
 export const refreshCoins = createAsyncThunk(
   'wallets/refreshCoins',
   async (refreshData, thunkAPI) => {
@@ -1012,8 +1144,8 @@ export const refreshCoins = createAsyncThunk(
       const localCurrency = currentState.settings.localCurrency || 'USD';
       const priceObj = await getPrice(allSymbols, localCurrency);
       const resp = await Promise.all(
-        filterCoins.map(async coin => {
-          return await getCoinSnapshot(
+        filterCoins.map(coin =>
+          readCoinOrKeep(
             currentState,
             coin,
             currentWallet,
@@ -1021,8 +1153,8 @@ export const refreshCoins = createAsyncThunk(
             false,
             false,
             false,
-          );
-        }),
+          ),
+        ),
       );
       // A Hedera coin saved by an older build as `0.0.N` is migrated to its
       // EVM address on the next refresh; the backend keys coins by address,
@@ -1096,9 +1228,14 @@ export const refreshCurrentCoin = createAsyncThunk(
     const symbol = currentCoin?.symbol;
     const localCurrency = currentState.settings.localCurrency || 'USD';
     const priceObj = await getPrice(symbol, localCurrency);
-    const updatedCurrentCoin = await getCoinSnapshot(
+    // The swap form gives its own copy of the coin: that one does not know when
+    // the currency changed.
+    const {currencyRate} =
+      currentWallet?.coins?.find(item => item?._id === currentCoin._id) ||
+      currentCoin;
+    const updatedCurrentCoin = await readCoinOrKeep(
       currentState,
-      currentCoin,
+      {...currentCoin, currencyRate},
       currentWallet,
       priceObj,
       false,
@@ -1112,7 +1249,7 @@ export const refreshCurrentCoin = createAsyncThunk(
     let updatedNativeCoin;
     if (parentCoin) {
       const parentPriceObj = await getPrice(parentCoin?.symbol, localCurrency);
-      updatedNativeCoin = await getCoinSnapshot(
+      updatedNativeCoin = await readCoinOrKeep(
         currentState,
         parentCoin,
         currentWallet,
@@ -1143,7 +1280,9 @@ export const refreshCurrentCoin = createAsyncThunk(
       // To see what changed while this ran, except the lists it asked for.
       startedWith: {currentCoin, nativeCoin: parentCoin},
       askedFields: [
-        isFetchTransactions && 'transactions',
+        isFetchTransactions &&
+          !updatedCurrentCoin.isHistoryUnread &&
+          'transactions',
         isFetchUTXOs && 'UTXOs',
         isFetchStaking && 'staking',
         isFetchStaking && 'stakingInfo',
@@ -1181,11 +1320,14 @@ export const revokeDelegation = createAsyncThunk(
     if (!txResponse) {
       throw new Error('The network did not accept the transaction.');
     }
-    const result = await nativeCoin.waitForConfirmation({
-      transaction: txResponse,
-      retries: 10,
-      interval: 3000,
-    });
+    // The transaction is out: an answer that got lost is no failure.
+    const result = await waitForSent(() =>
+      nativeCoin.waitForConfirmation({
+        transaction: txResponse,
+        retries: 10,
+        interval: 3000,
+      }),
+    );
     if (result?.status === 'failed') {
       throw new Error('The transaction failed on the network.');
     }
@@ -1654,6 +1796,7 @@ export const walletConnect = createAsyncThunk(
       reviewedRequestId,
       feeOverrides,
       approvalAmount,
+      shownFeeSats,
     } = payload;
     const {
       getWalletConnect,
@@ -1837,6 +1980,10 @@ export const walletConnect = createAsyncThunk(
             editable,
             chainName: chain_name,
             coins: selectWalletConnectSignerCoins(pending?.sessionId)(state),
+            customRpcUrl: selectWalletConnectCustomRpcUrl(
+              pending?.sessionId,
+              chain_name,
+            )(state),
           });
           if (!token?.fungible) {
             refusedReason = 'token';
@@ -1965,23 +2112,27 @@ export const walletConnect = createAsyncThunk(
 
     try {
       const currentState = thunkAPI.getState();
-      const currentWallet = selectCurrentWallet(currentState);
+      // The wallet the session belongs to, whichever one is open on screen:
+      // its coin, its own node, its batch and its refreshed balance.
+      const pendingData = currentState?.walletConnect?.transactionRequestData;
+      const signerWallet =
+        (pendingData?.id === id && pendingData.topic === topic
+          ? findWalletConnectOwner(currentState, pendingData.sessionId)
+          : null) || selectCurrentWallet(currentState);
       // The session chain decides the coin. Never fall back to whatever coin
       // is selected on screen: that would sign for the wrong chain.
-      const currentCoin = chain_name
-        ? resolveWalletConnectCoin({
-            walletCoins: currentWallet?.coins,
-            chain_name,
-            walletAddress,
-          })
-        : selectCurrentCoin(currentState);
-      if (!currentCoin) {
+      const signerCoin = resolveWalletConnectCoin({
+        walletCoins: signerWallet?.coins,
+        chain_name,
+        walletAddress,
+      });
+      if (!signerCoin) {
         throw new Error(`No ${chain_name} coin in this wallet`);
       }
       const nativeCoin = await getNativeCoin(
         currentState,
-        currentCoin,
-        currentWallet,
+        signerCoin,
+        signerWallet,
       );
       if (!nativeCoin) {
         // Thrown, not returned: the catch answers the dApp and the finally
@@ -1999,15 +2150,17 @@ export const walletConnect = createAsyncThunk(
           ?.broadcast;
       const isSigningOnly =
         !isBroadcastPsbt &&
-        [
-          'signMessage',
-          'signRawTransaction',
-          'personalSign',
-          'signTypedData',
-          'signAllTransactions',
-          'signPsbt',
-          'getAccounts',
-        ].includes(wcMethod);
+        // Named "send" in the methods list, but the site sends it.
+        (method === 'polkadot_signTransaction' ||
+          [
+            'signMessage',
+            'signRawTransaction',
+            'personalSign',
+            'signTypedData',
+            'signAllTransactions',
+            'signPsbt',
+            'getAccounts',
+          ].includes(wcMethod));
 
       toastId = showToast({
         type: 'progressToast',
@@ -2132,6 +2285,7 @@ export const walletConnect = createAsyncThunk(
           signTypeData: editedTronTx ?? editedSignTypeData ?? signTypeData,
           privateKey: privateKey,
           ...(bitcoinAccount ? {bitcoinAccount} : {}),
+          ...(shownFeeSats != null ? {shownFeeSats} : {}),
         });
       }
 
@@ -2143,7 +2297,7 @@ export const walletConnect = createAsyncThunk(
             topic,
             chainId,
             id: tx,
-            walletClientId: currentWallet?.clientId,
+            walletClientId: signerWallet?.clientId,
           });
         }
         let resultDelivered = true;
@@ -2199,12 +2353,7 @@ export const walletConnect = createAsyncThunk(
           // own history lookup; other chains return protocol-specific objects.
           const txHash =
             typeof tx === 'string' && isEVMChain(chain_name) ? tx : null;
-          refreshCoinData(
-            thunkAPI,
-            currentCoin,
-            txHash,
-            currentWallet?.clientId,
-          );
+          refreshCoinData(thunkAPI, signerCoin, txHash, signerWallet?.clientId);
         }
       } else {
         // Otherwise the dApp's request is left unanswered forever — no
@@ -2323,15 +2472,59 @@ const reportSent = (txData, tx_hash) => {
   }
 };
 
+// A swap, a sale or the payment link of a site waits for one payment. When the
+// first press on its page got no answer and the next one finds that payment on
+// the ledger (`sentHash`), it is this payment: it goes on as sent, because
+// "Press Send again" would pay for the same order twice. Two swaps can have the
+// same deposit address, amount and memo: a payment counts only for the swap it
+// was made for (`swapOfLostPayment`).
+const swapOfLostPayment = new Map();
+const sendOnce = async (txData, transferData, send) => {
+  try {
+    return await send();
+  } catch (e) {
+    const isAwaited = transferData?.isOrder || txData?.isForSite;
+    const isOfOtherSwap =
+      swapOfLostPayment.has(e?.sentHash) &&
+      swapOfLostPayment.get(e.sentHash) !== transferData?.exchangeHistoryId;
+    if (
+      e?.sentHash &&
+      transferData?.isAnswerLost &&
+      isAwaited &&
+      !isOfOtherSwap
+    ) {
+      return e.sentHash;
+    }
+    throw e;
+  }
+};
+
+// Payments after which the coin has other stakes.
+const STAKING_CHANGES = [
+  'isCreateStaking',
+  'isWithdrawStaking',
+  'isDeactivateStaking',
+  'isStakingRewards',
+  'isCreateVote',
+];
+
 // The payment as the details page shows it until the network has it.
-const buildPendingTransaction = ({txData, currentCoin, tx_hash, amount}) => ({
+const buildPendingTransaction = ({
+  txData,
+  currentCoin,
+  tx_hash,
+  amount,
+  rewardSymbol,
+}) => ({
   amount,
   to: txData?.to,
   from: txData?.from || currentCoin?.address,
   status: 'PENDING',
   date: new Date().toISOString(),
   link: tx_hash,
-  totalCourse: txData?.totalCourse,
+  // A reward can be in another coin than the staked one (COMP for USDC); we
+  // have no rate for it.
+  ...(rewardSymbol ? {rewardSymbol} : {totalCourse: txData?.totalCourse}),
   url: getExplorerTxUrl(currentCoin?.chain_name, tx_hash),
   currentCoin: currentCoin,
   isBatchTransaction: txData?.isBatchTransaction || false,
@@ -2356,14 +2549,34 @@ const buildPendingTransaction = ({txData, currentCoin, tx_hash, amount}) => ({
   }),
 });
 
-// Opens the payment, or the swap it belongs to, from a message.
-const viewTransactionProps = ({txData, transferData, transaction}) => {
+// Everyone a payment went to, for the look-alike warning (EVM only, see
+// computeNextAddresses).
+const getReceivers = ({txData, transferData}) =>
+  [
+    {chain_name: txData?.currentCoin?.chain_name, address: txData?.to},
+    ...(txData?.isBatchTransaction ? txData?.transactionsData ?? [] : []).map(
+      item => ({
+        chain_name: item?.coinInfo?.chain_name,
+        address: item?.transferData?.toAddress,
+      }),
+    ),
+    txData?.isExchange ? transferData?.payoutReceiver : null,
+  ].filter(receiver => receiver?.address);
+
+// Opens the payment, or the swap it belongs to, from a message. The paying
+// wallet need not be the open one (a swap, a sale).
+const viewTransactionProps = ({
+  txData,
+  transferData,
+  transaction,
+  walletClientId,
+}) => {
   if (!txData?.isExchange) {
     return {
       onViewTransaction: () => {
         MainNavigation.navigate({
           name: 'TransactionDetails',
-          params: {transaction},
+          params: {transaction, walletClientId},
         });
       },
     };
@@ -2377,7 +2590,7 @@ const viewTransactionProps = ({txData, transferData, transaction}) => {
         onViewTransaction: () => {
           MainNavigation.navigate({
             name: 'ExchangeTransactionDetails',
-            params: {transactionId},
+            params: {transactionId, walletClientId},
           });
         },
       }
@@ -2401,6 +2614,8 @@ const savePendingPayment = (thunkAPI, currentCoin, tx_hash) => {
       value: {
         hash: tx_hash,
         date: new Date().toISOString(),
+        // Another token of this network can have the same symbol.
+        contractAddress: currentCoin?.contractAddress || null,
         ...(sent ? {sent} : {}),
       },
     }),
@@ -2412,6 +2627,20 @@ export const sendFunds = createAsyncThunk(
   async (txData, thunkAPI) => {
     let toastId;
     let transferData;
+    let payingWalletClientId;
+    // Fire-and-forget swap-history bookkeeping: reports the broadcast
+    // hash (and later the DEX outcome) against the backend record
+    // created by /create-exchange. Must never block or fail the send.
+    const reportExchangeHistory = payload => {
+      if (txData?.isExchange && transferData?.exchangeHistoryId) {
+        reportExchangeTransactionHash(transferData.exchangeHistoryId, {
+          walletClientId: payingWalletClientId,
+          ...payload,
+        }).catch(e =>
+          console.error('Failed to report exchange history', e?.message),
+        );
+      }
+    };
     try {
       //const {walletName, phrase} = walletData;
       const currentState = thunkAPI.getState();
@@ -2434,6 +2663,7 @@ export const sendFunds = createAsyncThunk(
               ),
               coin: currentCoin,
             };
+      payingWalletClientId = payingWallet?.clientId;
       const nativeCoin = await getNativeCoin(
         currentState,
         payingCoin,
@@ -2579,20 +2809,25 @@ export const sendFunds = createAsyncThunk(
             estimateGas: transferData?.estimateGas,
             nonce: txData?.nonce ?? transferData?.nonce,
             transactionFee: transferData?.transactionFee,
+            maxNetworkFee: transferData?.maxNetworkFee,
+            payout: transferData?.swapPayout,
           })
-        : await nativeCoin.send({
-            to: txData.to,
-            amount: txData.amount,
-            gasFee: transferData?.gasFee,
-            maxPriorityFeePerGas: transferData?.maxPriorityFeePerGas,
-            isMax: transferData?.isMax,
-            estimateGas: transferData?.estimateGas,
-            nonce: txData?.nonce ?? transferData?.nonce,
-            transactionFee: transferData?.transactionFee,
-            phrase,
-            memo: txData?.memo,
-            selectedUTXOs: transferData?.selectedUTXOs,
-          });
+        : await sendOnce(txData, transferData, () =>
+            nativeCoin.send({
+              to: txData.to,
+              amount: txData.amount,
+              gasFee: transferData?.gasFee,
+              maxPriorityFeePerGas: transferData?.maxPriorityFeePerGas,
+              isMax: transferData?.isMax,
+              estimateGas: transferData?.estimateGas,
+              nonce: txData?.nonce ?? transferData?.nonce,
+              transactionFee: transferData?.transactionFee,
+              maxNetworkFee: transferData?.maxNetworkFee,
+              phrase,
+              memo: txData?.memo,
+              selectedUTXOs: transferData?.selectedUTXOs,
+            }),
+          );
       let confirmTransaction;
 
       if (res) {
@@ -2628,19 +2863,6 @@ export const sendFunds = createAsyncThunk(
 
         let tx_hash = getHashString(res, currentCoin?.chain_name);
         reportSent(txData, tx_hash);
-        // Fire-and-forget swap-history bookkeeping: reports the broadcast
-        // hash (and later the DEX outcome) against the backend record
-        // created by /create-exchange. Must never block or fail the send.
-        const reportExchangeHistory = payload => {
-          if (txData?.isExchange && transferData?.exchangeHistoryId) {
-            reportExchangeTransactionHash(transferData.exchangeHistoryId, {
-              walletClientId: currentWallet?.clientId,
-              ...payload,
-            }).catch(e =>
-              console.error('Failed to report exchange history', e?.message),
-            );
-          }
-        };
         // Broadcast can yield a non-hash value (e.g. an array of mempool
         // candidates) — never report those; the confirmation report below
         // carries the receipt's hash instead.
@@ -2658,6 +2880,7 @@ export const sendFunds = createAsyncThunk(
           currentCoin,
           tx_hash,
           amount: sentAmount,
+          rewardSymbol: transferData?.rewardSymbol,
         });
         toastId = showToast({
           type: 'progressToast',
@@ -2672,6 +2895,7 @@ export const sendFunds = createAsyncThunk(
             txData,
             transferData,
             transaction: pendingTransaction,
+            walletClientId: payingWalletClientId,
           }),
         });
         savePendingPayment(thunkAPI, currentCoin, tx_hash);
@@ -2693,7 +2917,12 @@ export const sendFunds = createAsyncThunk(
         const confirmedHashPayload = isPlausibleTxHash(confirmedHash)
           ? {from_tx_hash: confirmedHash}
           : {};
+        const recordReceivers = () =>
+          getReceivers({txData, transferData}).forEach(receiver =>
+            thunkAPI.dispatch(recordSentAddress(receiver)),
+          );
         if (confirmTransaction === 'pending') {
+          recordReceivers();
           showToast({
             type: 'warningToast',
             title: 'Transaction pending',
@@ -2732,21 +2961,21 @@ export const sendFunds = createAsyncThunk(
               ...confirmedHashPayload,
             });
           }
-          if (txData?.to && isEVMChain(currentCoin?.chain_name)) {
-            thunkAPI.dispatch(
-              recordSentAddress({
-                chain_name: currentCoin?.chain_name,
-                address: txData?.to,
-              }),
-            );
-          }
+          recordReceivers();
+          // The coins of the swap came with this transaction only when it was
+          // to pay them out; otherwise the provider sends them later.
+          const isOnlyDeposit = txData?.isExchange && !transferData?.swapPayout;
           showToast({
             type: 'successToast',
-            title: txData?.isExchange
+            title: isOnlyDeposit
+              ? 'Deposit sent'
+              : txData?.isExchange
               ? 'Exchange Successful'
               : 'Transaction Successful',
             message: `Your transaction completed successfully. ${
-              txData?.isExchange
+              isOnlyDeposit
+                ? `You sent ${sentAmount} ${txData?.currentCoin?.symbol} to the swap provider. The swap is done when the provider has paid out.`
+                : txData?.isExchange
                 ? `You just exchanged: ${sentAmount} ${txData?.currentCoin?.symbol}`
                 : txData?.isBatchTransaction
                 ? 'Batch transactions are completed successfully.'
@@ -2754,6 +2983,12 @@ export const sendFunds = createAsyncThunk(
                 ? `Your staking : ${txData?.amount} ${txData?.currentCoin?.symbol} will be reflects in couple of minutes.`
                 : txData?.isCreateVote
                 ? 'Your Votes is submitted successfully'
+                : txData?.isStakingRewards
+                ? `You claimed: ${sentAmount} ${
+                    transferData?.rewardSymbol || txData?.currentCoin?.symbol
+                  }`
+                : txData?.isWithdrawStaking || txData?.isDeactivateStaking
+                ? `Your unstaking of ${sentAmount} ${txData?.currentCoin?.symbol} went through.`
                 : `You just sent: ${sentAmount} ${txData?.currentCoin?.symbol}`
             }`,
             toastId,
@@ -2761,6 +2996,7 @@ export const sendFunds = createAsyncThunk(
               txData,
               transferData,
               transaction: {...pendingTransaction, status: 'SUCCESS'},
+              walletClientId: payingWalletClientId,
             }),
           });
         }
@@ -2778,6 +3014,16 @@ export const sendFunds = createAsyncThunk(
         );
         if (liveCoin) {
           refreshCoinData(thunkAPI, liveCoin, tx_hash, liveWallet.clientId);
+          // The list of stakes is only loaded when it is asked for.
+          if (STAKING_CHANGES.some(field => txData?.[field])) {
+            thunkAPI.dispatch(
+              refreshCurrentCoin({
+                currentCoin: liveCoin,
+                walletClientId: liveWallet.clientId,
+                isFetchStaking: true,
+              }),
+            );
+          }
         } else {
           thunkAPI.dispatch(
             refreshCoins({walletClientId: liveWallet?.clientId}),
@@ -2790,7 +3036,8 @@ export const sendFunds = createAsyncThunk(
             : confirmTransaction?.status === 'failed' || isDropped
             ? 1
             : 3;
-        // Public chain data only: no addresses or amounts next to user.id.
+        // No addresses or amounts next to user.id, and no hash of a payment
+        // that worked: support needs only the failed ones.
         if (isDropped) {
           logger.warn('send.dropped', {
             ...describeSendForLogs(txData),
@@ -2800,7 +3047,7 @@ export const sendFunds = createAsyncThunk(
           logger.info('send.submitted', {
             ...describeSendForLogs(txData),
             status,
-            tx_hash,
+            ...(status === 1 ? {tx_hash} : {}),
           });
         }
         return {tx_hash, status};
@@ -2876,16 +3123,23 @@ export const sendFunds = createAsyncThunk(
                     currentCoin,
                     tx_hash,
                     amount: txData?.amount,
+                    rewardSymbol: transferData?.rewardSymbol,
                   }),
+                  walletClientId: payingWalletClientId,
                 }),
               }
             : {}),
         });
         if (tx_hash) {
+          if (!swapOfLostPayment.has(tx_hash)) {
+            swapOfLostPayment.set(tx_hash, transferData?.exchangeHistoryId);
+          }
           // The history then shows it as soon as a node knows it.
           savePendingPayment(thunkAPI, currentCoin, tx_hash);
+          reportExchangeHistory({from_tx_hash: tx_hash});
         }
         reportSent(txData, '');
+        thunkAPI.dispatch(setCurrentTransferData({isAnswerLost: true}));
       }
       if (isEVMChain(txData?.currentCoin?.chain_name)) {
         if (e?.userTitle && !maybeSent) {
@@ -3196,6 +3450,9 @@ const initialState = {
   // while refreshAllWalletsCoins is on the same wallet); only the latest may
   // write its coins. Transient: walletsPersistTransform resets it on rehydrate.
   refreshCoinsRequestIds: {},
+  // The app is locked and dropped every key from memory (web). Transient, as
+  // above.
+  areKeysCleared: false,
   // Goes up each time a currency change drops the rates of every wallet.
   ratesDroppedCount: 0,
 };
@@ -3234,7 +3491,12 @@ export const refreshAllWalletsCoins = createAsyncThunk(
           try {
             await thunkAPI
               .dispatch(refreshCoins({walletClientId: wallet.clientId}))
-              .unwrap();
+              .unwrap()
+              .then(({coinData}) => {
+                if (coinData.some(coin => coin?.isBalanceUnread)) {
+                  failed += 1;
+                }
+              });
           } catch (e) {
             // refreshCoins already logged and breadcrumbed the failure.
             failed += 1;
@@ -3719,11 +3981,13 @@ export const walletsSlice = createSlice({
         current(state).allWallets,
         payload,
       );
+      state.areKeysCleared = false;
     },
     // Zeroise-on-lock: drop every secret from the in-memory wallets (the vault
     // keeps them at rest). Inverse of hydrateWalletSecrets.
     clearWalletSecrets: state => {
       state.allWallets = stripAllWalletsSecrets(current(state).allWallets);
+      state.areKeysCleared = true;
     },
     updateWalletName: (state, action) => {
       const clientId = action?.payload?.clientId;
@@ -3802,15 +4066,26 @@ export const walletsSlice = createSlice({
         : [];
       currentWallet.coins = allCoins.filter(item => item?._id !== coinId);
     },
-    setWalletConnect(state, {payload}) {
-      const currentWallet = getCurrentWallet(state);
-      const previousSession = currentWallet?.session;
-      currentWallet.session = {...previousSession, ...payload};
+    // (sessions, walletClientId): the wallet the user approved the site with.
+    // Another one can be open by the time the site has answered. When it is
+    // gone, nothing is saved, and the session is disconnected as unknown.
+    setWalletConnect: {
+      prepare: (payload, walletClientId) => ({payload, meta: {walletClientId}}),
+      reducer(state, {payload, meta}) {
+        const wallet = findApprovingWallet(state, meta?.walletClientId);
+        if (wallet) {
+          wallet.session = {...wallet.session, ...payload};
+        }
+      },
     },
-    setWalletConnectWalletData(state, {payload}) {
-      const currentWallet = getCurrentWallet(state);
-      const previousSession = currentWallet?.walletData;
-      currentWallet.walletData = {...previousSession, ...payload};
+    setWalletConnectWalletData: {
+      prepare: (payload, walletClientId) => ({payload, meta: {walletClientId}}),
+      reducer(state, {payload, meta}) {
+        const wallet = findApprovingWallet(state, meta?.walletClientId);
+        if (wallet) {
+          wallet.walletData = {...wallet.walletData, ...payload};
+        }
+      },
     },
     // Clears what versions with the NFT screens saved.
     resetNfts(state) {
@@ -3904,6 +4179,10 @@ export const walletsSlice = createSlice({
             deriveAddresses: healedDeriveAddresses,
             address: isFoundWallet?.address,
             privateKey: privateKey || undefined,
+            // A Bitcoin coin shows all its addresses together.
+            ...(item.address !== address &&
+              !isBitcoinChain(chain_name) &&
+              NOTHING_LOADED),
           };
         }
         return item;
@@ -4047,7 +4326,15 @@ export const walletsSlice = createSlice({
       const currentWallet = getCurrentWallet(state);
       const rearrangeCoins = payload?.rearrangeCoins;
       if (Array.isArray(rearrangeCoins)) {
-        currentWallet.coins = rearrangeCoins;
+        // Only the order is taken over: the list of a screen can lack coins (a
+        // search) or hold older amounts.
+        const places = new Map(
+          rearrangeCoins.map((coin, index) => [coin?._id, index]),
+        );
+        const placeOf = coin => places.get(coin?._id) ?? places.size;
+        currentWallet.coins = [...(currentWallet.coins ?? [])].sort(
+          (first, second) => placeOf(first) - placeOf(second),
+        );
       } else {
         console.log('rearrangeCoins is not valid array');
       }
@@ -4330,30 +4617,23 @@ export const walletsSlice = createSlice({
     reassignCurrentWalletIfHidden: state => {
       reassignCurrentWalletIfHiddenState(state);
     },
+    // `clientId`: only this wallet (one just opened with its code; at sign-in
+    // its keys were still sealed).
     resetCoinsToDefaultAddressForPrivacyMode: (state, {payload}) => {
+      const onlyWallet = payload?.clientId;
       const allWallets = Array.isArray(state.allWallets)
         ? [...state.allWallets]
         : [];
       const newWallet = [];
       for (let i = 0; i < allWallets.length; i++) {
         const currentWallet = allWallets[i] || {};
-        if (currentWallet?.privacyMode) {
+        if (
+          currentWallet?.privacyMode &&
+          (!onlyWallet || currentWallet.clientId === onlyWallet)
+        ) {
           currentWallet.coins = currentWallet.coins.map(item => {
-            const first = item?.deriveAddresses?.[0];
-            // Address and key must move together. Before unlock the derive
-            // entries carry no keys (stripped at rest); re-pointing the address
-            // then would pair the default address with whatever key the vault
-            // fills in later. Leave the coin alone and let the post-unlock
-            // dispatch (unlockFlow) do the reset with the keys in place.
-            if (!first?.address || !first?.privateKey) {
-              return item;
-            }
-            return {
-              ...item,
-              address: first.address,
-              privateKey: first.privateKey,
-              ...(first.address !== item.address && NOTHING_LOADED),
-            };
+            const defaultAddress = getDefaultAddress(item);
+            return defaultAddress ? {...item, ...defaultAddress} : item;
           });
           currentWallet.chain_existing_coin = extractChainExistingCoins(
             currentWallet.chain_existing_coin,
@@ -4384,20 +4664,9 @@ export const walletsSlice = createSlice({
             item?.deriveAddresses?.filter(
               (subItem, index) => !index || !!subItem?.isCustom,
             ) || [];
-          const first = item?.deriveAddresses?.[0];
-          // Same rule as resetCoinsToDefaultAddressForPrivacyMode: only move
-          // the address when its key is present, so the pair stays consistent.
-          const defaultAddress =
-            first?.address && first?.privateKey
-              ? {
-                  address: first.address,
-                  privateKey: first.privateKey,
-                  ...(first.address !== item.address && NOTHING_LOADED),
-                }
-              : {};
           return {
             ...item,
-            ...defaultAddress,
+            ...getDefaultAddress(item),
             deriveAddresses:
               customDeriveAddresses?.length > 1 ? customDeriveAddresses : null,
           };
@@ -4525,6 +4794,13 @@ export const walletsSlice = createSlice({
       }
       wallet.lastCoinsScanTimestamp = new Date().toISOString();
     },
+    // The scan's result was lost: it may be made again today.
+    clearLastCoinScanData: (state, {payload}) => {
+      const wallet = findWalletByClientId(state, payload?.clientId);
+      if (wallet) {
+        wallet.lastCoinsScanTimestamp = null;
+      }
+    },
     dismissCoinSyncBanner: (state, action) => {
       const clientId = action?.payload?.clientId;
       if (!clientId) {
@@ -4542,6 +4818,11 @@ export const walletsSlice = createSlice({
     },
   },
   extraReducers: builder => {
+    // Also without hydrateWalletSecrets: a new account, or one restored from
+    // this device.
+    builder.addCase('auth/vaultUnlocked', state => {
+      state.areKeysCleared = false;
+    });
     // Every rate is in the old currency now; the next refresh of a wallet
     // brings the new ones.
     builder.addCase(setLocalCurrency, state => {
@@ -4584,8 +4865,9 @@ export const walletsSlice = createSlice({
         return;
       }
       const currentWallet = findWalletByClientId(state, clientId);
-      // Hidden since the refresh started: these coins still carry its keys.
-      if (currentWallet?.hideSettings?.isHidden) {
+      // Hidden or locked since the refresh started: these coins still carry its
+      // keys.
+      if (currentWallet?.hideSettings?.isHidden || state.areKeysCleared) {
         return;
       }
       if (Array.isArray(coinData) && currentWallet) {
@@ -4612,7 +4894,7 @@ export const walletsSlice = createSlice({
               ? stored
               : {
                   ...keepCatalogFields(refreshed, stored),
-                  ...pickChangedMeanwhile(started, stored),
+                  ...pickChangedMeanwhile(started, stored, refreshed),
                 };
           });
         currentWallet.coins = coins;
@@ -4683,6 +4965,7 @@ export const walletsSlice = createSlice({
             ...pickChangedMeanwhile(
               payload.startedWith?.currentCoin,
               allCoins[foundIndex],
+              updatedCurrentCoin,
               payload.askedFields,
             ),
           };
@@ -4703,6 +4986,7 @@ export const walletsSlice = createSlice({
             ...pickChangedMeanwhile(
               payload.startedWith?.nativeCoin,
               allCoins[foundNativeCoinIndex],
+              updatedNativeCoin,
             ),
           };
         }
@@ -4806,7 +5090,10 @@ export const walletsSlice = createSlice({
       const isImportWalletWithPrivateKey =
         payload?.isImportWalletWithPrivateKey;
       newStoreWallet.updateTimestamp = Date.now();
-      newStoreWallet.isBackedup = isFromImportWallet;
+      // A private key has no phrase to confirm.
+      newStoreWallet.isBackedup =
+        isFromImportWallet &&
+        (!payload?.isRebuilt || !!isImportWalletWithPrivateKey);
       newStoreWallet.isImported = isFromImportWallet;
       newStoreWallet.isImportWalletWithPrivateKey =
         isImportWalletWithPrivateKey;
@@ -5038,6 +5325,7 @@ export const {
   removeUnClaimedLightningBTC,
   addCoinsToWallet,
   addLastCoinScanData,
+  clearLastCoinScanData,
   dismissCoinSyncBanner,
 } = walletsSlice.actions;
 // export default walletsSlice.reducer;

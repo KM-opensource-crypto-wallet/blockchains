@@ -11,4 +11,6 @@ export const getLastUpdateCheckTimestamp = state =>
 export const getAttempts = state => state.auth.attempts;
 export const getMaxAttempt = state => state.auth.maxAttempt;
 export const getLastAttempt = state => state.auth.lastAttempt;
+// Too many wrong passwords: no sign-in any more, only the wipe.
+export const getIsWipeDue = state => state.auth.isWipeDue === true;
 export const getIsVaultUnlocked = state => Boolean(state.auth.isVaultUnlocked);

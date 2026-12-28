@@ -8,6 +8,7 @@ import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
 import {ensureEccInit} from 'dok-wallet-blockchain-networks/service/bitcoinEcc';
 import {isSameBitcoinAddress} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
+import {memoRow} from 'dok-wallet-blockchain-networks/helper/memoRow';
 
 const MAINNET_GENESIS = '000000000019d6689c085ae165831e93';
 const SIGHASH_SINGLE = 0x03;
@@ -88,6 +89,17 @@ const addressOf = (script, network) => {
   } catch (e) {
     return `script ${Buffer.from(script).toString('hex')}`;
   }
+};
+
+// The text of an OP_RETURN output with one piece of data, or null. A swap
+// reads from it whom to pay.
+const outputMemo = script => {
+  const parts = bitcoin.script.decompile(script);
+  return parts?.length === 2 &&
+    parts[0] === bitcoin.opcodes.OP_RETURN &&
+    typeof parts[1] !== 'number'
+    ? memoRow(parts[1])
+    : null;
 };
 
 const inputScript = (psbt, index) => {
@@ -462,10 +474,14 @@ export const reviewPsbt = (
     if (!fixed.has(i)) {
       note = ' (can be changed after you sign)';
     }
-    return {
-      label: `Output ${i + 1}`,
-      value: `${address}: ${formatBtc(output.value)} BTC${note}`,
-    };
+    const amount = `${formatBtc(output.value)} BTC${note}`;
+    const memo = outputMemo(output.script);
+    return memo
+      ? {
+          label: `Output ${i + 1} ${memo.label}`,
+          value: `${memo.value}: ${amount}`,
+        }
+      : {label: `Output ${i + 1}`, value: `${address}: ${amount}`};
   });
   const fee = reviewFee(psbt, indexes, fixed, ownsScript);
   rows.push(fee.row, ...(fee.extraRow ? [fee.extraRow] : []), {

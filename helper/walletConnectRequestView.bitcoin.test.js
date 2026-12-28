@@ -9,6 +9,7 @@ import ecc from '@bitcoinerlab/secp256k1';
 import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
 import {
+  BITCOIN_FEE_UNKNOWN_REASON,
   buildWalletConnectRequestView,
   getWalletConnectNetworkFeeGate,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectRequestView';
@@ -155,6 +156,29 @@ describe('sendTransfer', () => {
     expect(gate(networkFee)).toEqual({pending: false, blocked: true});
     expect(gate(feeAnswer())).toEqual({pending: false, blocked: false});
     expect(gate(undefined)).toEqual({pending: true, blocked: false});
+  });
+
+  it('warns before a payment whose fee could not be worked out', () => {
+    for (const state of ['failed', 'unavailable']) {
+      const networkFee = {requestId: 7, state, fee: null};
+      const view = sendView({}, networkFee);
+      expect(view.networkFee.native).toBeNull();
+      expect(view.warning).toEqual({
+        level: 'warn',
+        reasons: [BITCOIN_FEE_UNKNOWN_REASON],
+      });
+      expect(
+        getWalletConnectNetworkFeeGate({
+          requestId: 7,
+          method: 'sendTransfer',
+          networkFee,
+        }),
+      ).toEqual({
+        pending: false,
+        blocked: false,
+        warning: BITCOIN_FEE_UNKNOWN_REASON,
+      });
+    }
   });
 
   it('has no Assets card for a request it cannot send', () => {

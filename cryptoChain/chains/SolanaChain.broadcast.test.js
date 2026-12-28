@@ -16,6 +16,7 @@ import {
   Keypair,
   PublicKey,
   SendTransactionError,
+  SystemInstruction,
   VersionedTransaction,
 } from '@solana/web3.js';
 import bs58 from 'bs58';
@@ -186,6 +187,30 @@ describe('SolanaChain broadcast pipeline', () => {
     expect(signingBlockhashes()).toHaveLength(1);
     expect(decode(first).message.recentBlockhash).toBe(signingBlockhashes()[0]);
     expect(signature).toBe(signatureOf(first));
+  });
+
+  // A send without a fee (its estimate was lost) must still send the amount
+  // the user confirmed, never less.
+  it('never cuts the amount of a payment', async () => {
+    sendRawTransaction.mockResolvedValue('accepted');
+    await SolanaChain().send({
+      to: recipient.toBase58(),
+      from: wallet.publicKey.toBase58(),
+      amount: '0.001',
+      privateKey,
+    });
+    const {message} = decode(sentPayloads()[0]);
+    const lamports = message.compiledInstructions.map(
+      ix =>
+        SystemInstruction.decodeTransfer({
+          programId: message.staticAccountKeys[ix.programIdIndex],
+          keys: ix.accountKeyIndexes.map(index => ({
+            pubkey: message.staticAccountKeys[index],
+          })),
+          data: Buffer.from(ix.data),
+        }).lamports,
+    );
+    expect(lamports).toEqual([1000000n]);
   });
 
   it('treats "already been processed" as success', async () => {

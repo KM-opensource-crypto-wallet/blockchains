@@ -11,7 +11,7 @@ jest.mock('../../service/dokApi', () => ({
 }));
 jest.mock('../wallets/walletsSelector', () => ({
   getMasterClientId: state => state.wallets.masterClientId,
-  selectAllWallets: () => [],
+  selectAllWallets: state => state.wallets.allWallets ?? [],
   isWalletHiddenAndLocked: () => false,
 }));
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
@@ -25,6 +25,8 @@ import {
   deleteAlertThunk,
   deleteAlertsForUserThunk,
   ensureAlertOwner,
+  fetchSubscriptionsThunk,
+  findCoinOfAlert,
   notificationAlertsSlice,
   updateAlertThunk,
 } from './notificationAlertsSlice';
@@ -220,5 +222,154 @@ describe('alert owner id', () => {
     expect(
       api.deleteSubscriptionsBulk.mock.calls.map(([arg]) => arg.userId),
     ).toEqual([ownerOf(store).alertOwnerId, INSTALL_ID]);
+  });
+});
+
+describe('list of the alerts', () => {
+  const NATIVE = '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359';
+  const BRIDGED = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174';
+  const usdc = (_id, contractAddress) => ({
+    _id,
+    symbol: 'USDC',
+    chain_name: 'polygon',
+    contractAddress,
+  });
+  const allWallets = [
+    {clientId: 'w', coins: [usdc('bridged', BRIDGED), usdc('native', NATIVE)]},
+  ];
+  const sub = (_id, coin = {}) => ({
+    _id,
+    walletId: 'w',
+    coin: {symbol: 'USDC', chain_name: 'polygon', ...coin},
+    direction: 'both',
+  });
+  const storeWith = notificationAlerts =>
+    configureStore({
+      reducer: {
+        wallets: (state = {masterClientId: INSTALL_ID, allWallets}) => state,
+        notificationAlerts: notificationAlertsSlice.reducer,
+      },
+      preloadedState: {
+        notificationAlerts: {
+          ...notificationAlertsSlice.getInitialState(),
+          alertOwnerId: 'owner',
+          isAlertOwnerReady: true,
+          notificationAlerts,
+        },
+      },
+    });
+  const idsOf = store => ownerOf(store).notificationAlerts.map(a => a.id);
+
+  it('finds the coin by its contract, in any case', async () => {
+    api.getSubscriptionsByUser.mockResolvedValue({
+      data: [
+        sub('a', {contractAddress: NATIVE.toLowerCase()}),
+        sub('b', {contractAddress: BRIDGED}),
+        sub('old'),
+      ],
+    });
+    const store = storeWith([]);
+    await store.dispatch(fetchSubscriptionsThunk());
+    expect(ownerOf(store).notificationAlerts.map(a => a.coinId)).toEqual([
+      'native',
+      'bridged',
+      'bridged',
+    ]);
+  });
+
+  it.each([
+    ['a page of a proxy', '<html>busy</html>'],
+    ['an error', {error: 'busy'}],
+    ['nothing', undefined],
+  ])('keeps the list when the answer is %s', async (_, answer) => {
+    api.getSubscriptionsByUser.mockResolvedValue(answer);
+    const store = storeWith([{id: 'a', backendId: 'a'}]);
+    const result = await store.dispatch(fetchSubscriptionsThunk());
+    expect(result.payload).toBe('The alerts could not be read');
+    expect(idsOf(store)).toEqual(['a']);
+  });
+
+  it('gives an alert for the coin of the network never to a token', async () => {
+    const coins = [
+      {_id: 'fake', symbol: 'ETH', chain_name: 'ethereum', type: 'token'},
+      {_id: 'eth', symbol: 'ETH', chain_name: 'ethereum', type: 'coin'},
+    ];
+    const alert = {
+      coinId: null,
+      coinSymbol: 'ETH',
+      chainName: 'ethereum',
+      coinType: 'coin',
+    };
+    expect(findCoinOfAlert({coins}, alert)._id).toBe('eth');
+    expect(findCoinOfAlert({coins}, {...alert, coinId: 'fake'})._id).toBe(
+      'fake',
+    );
+    expect(findCoinOfAlert({coins: []}, alert)).toBeUndefined();
+    expect(findCoinOfAlert(undefined, alert)).toBeUndefined();
+  });
+
+  it('lists an alert once that was saved twice before', async () => {
+    api.getSubscriptionsByUser.mockResolvedValue({data: [sub('a')]});
+    const store = storeWith([
+      {id: '1', backendId: 'a'},
+      {id: '2', backendId: 'a'},
+      {id: 'local', backendId: null},
+      {id: 'local2', backendId: null},
+    ]);
+    await store.dispatch(fetchSubscriptionsThunk());
+    expect(idsOf(store)).toEqual(['1', 'local', 'local2']);
+  });
+
+  it('keeps an alert made while the list was on its way', async () => {
+    useBackend();
+    let answer;
+    api.getSubscriptionsByUser.mockReturnValue(
+      new Promise(resolve => (answer = resolve)),
+    );
+    const store = storeWith([
+      {id: 'gone', backendId: 'gone'},
+      {id: 'local', backendId: null},
+    ]);
+    const loading = store.dispatch(fetchSubscriptionsThunk());
+    await store.dispatch(
+      createCustomAlert({payload: {id: 'new'}, oneSignalPlayerId: 'p'}),
+    );
+    answer({data: []});
+    await loading;
+    expect(idsOf(store)).toEqual(['local', 'new']);
+  });
+
+  it('lists an alert once when both answers bring it', async () => {
+    useBackend();
+    let created;
+    api.createSubscription.mockReturnValue(
+      new Promise(resolve => (created = resolve)),
+    );
+    api.getSubscriptionsByUser.mockResolvedValue({data: [sub('created')]});
+    const store = storeWith([]);
+    const creating = store.dispatch(
+      createCustomAlert({payload: {id: 'new'}, oneSignalPlayerId: 'p'}),
+    );
+    await store.dispatch(fetchSubscriptionsThunk());
+    created({data: {_id: 'created'}});
+    await creating;
+    expect(ownerOf(store).notificationAlerts).toHaveLength(1);
+    expect(ownerOf(store).notificationAlerts[0].backendId).toBe('created');
+  });
+
+  it('does not show a change the server refused', async () => {
+    const store = storeWith([{id: 'a', backendId: 'a', minAmount: '1'}]);
+    api.updateSubscription.mockRejectedValue({
+      message: 'Request failed with status code 404',
+      response: {data: {message: 'Subscription not found'}},
+    });
+    const change = {payload: {id: 'a', backendId: 'a', minAmount: '5'}};
+    const refused = await store.dispatch(updateAlertThunk(change));
+    expect(refused.payload).toBe('Subscription not found');
+    expect(ownerOf(store).notificationAlerts[0].minAmount).toBe('1');
+
+    api.updateSubscription.mockResolvedValue({data: {}});
+    await store.dispatch(updateAlertThunk(change));
+    expect(ownerOf(store).notificationAlerts[0].minAmount).toBe('5');
   });
 });

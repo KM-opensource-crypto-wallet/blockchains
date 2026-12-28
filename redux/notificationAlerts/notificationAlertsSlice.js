@@ -14,6 +14,39 @@ import {
 } from '../wallets/walletsSelector';
 import {toDirection} from 'dok-wallet-blockchain-networks/helper';
 
+const errorMessage = (err, fallback) =>
+  err?.response?.data?.message || err?.message || fallback;
+
+// Two coins of one network can share a symbol: the contract tells them apart,
+// and the network's own coin has none. Alerts of older versions can lack it.
+const findAlertCoin = (
+  wallet,
+  {chain_name, symbol, contractAddress, isNative} = {},
+) => {
+  const contractOf = value => value?.toLowerCase?.() || '';
+  return wallet?.coins?.find(
+    coin =>
+      coin.chain_name === chain_name &&
+      coin.symbol === symbol &&
+      (contractAddress
+        ? contractOf(coin.contractAddress) === contractOf(contractAddress)
+        : !isNative || coin.type === 'coin'),
+  );
+};
+
+/**
+ * The coin of a saved alert. Its id is missing when the coin was not in the
+ * wallet as the alert was read, and it can be there now.
+ */
+export const findCoinOfAlert = (wallet, alert) =>
+  (alert?.coinId && wallet?.coins?.find(coin => coin._id === alert.coinId)) ||
+  findAlertCoin(wallet, {
+    chain_name: alert?.chainName,
+    symbol: alert?.coinSymbol,
+    contractAddress: alert?.contractAddress,
+    isNative: alert?.coinType === 'coin',
+  });
+
 /*
  * Who owns the alerts on the backend. It used to be the install id
  * (masterClientId), which older versions showed as the Support ID. Now it is
@@ -131,32 +164,38 @@ export const createCustomAlert = createAsyncThunk(
       );
       return {...payload, backendId: result?.data?._id ?? null};
     } catch (err) {
-      const message =
-        err?.response?.data?.message ||
-        err?.message ||
-        'Failed to create alert';
-      return rejectWithValue(message);
+      return rejectWithValue(errorMessage(err, 'Failed to create alert'));
     }
   },
 );
 
 /**
- * Update a subscription on the backend and in local state.
+ * Update a subscription on the backend and in local state. Rejects when the
+ * backend did not take it, so nothing is shown that is not true there.
  */
 export const updateAlertThunk = createAsyncThunk(
   'notificationAlerts/updateAlert',
   async ({payload, oneSignalPlayerId}, thunkAPI) => {
     if (payload.backendId) {
-      await writeAlert(thunkAPI, userId =>
-        updateSubscription(payload.backendId, {
-          // The owner's id: the backend needs it to change where an alert is
-          // delivered.
-          userId,
-          direction: toDirection(payload.notifyOnReceive, payload.notifyOnSend),
-          minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
-          ...(oneSignalPlayerId ? {oneSignalPlayerId} : {}),
-        }),
-      ).catch(err => console.error('updateAlertThunk error:', err?.message));
+      try {
+        await writeAlert(thunkAPI, userId =>
+          updateSubscription(payload.backendId, {
+            // The owner's id: the backend needs it to change where an alert is
+            // delivered.
+            userId,
+            direction: toDirection(
+              payload.notifyOnReceive,
+              payload.notifyOnSend,
+            ),
+            minAmount: payload.minAmount ? parseFloat(payload.minAmount) : null,
+            ...(oneSignalPlayerId ? {oneSignalPlayerId} : {}),
+          }),
+        );
+      } catch (err) {
+        return thunkAPI.rejectWithValue(
+          errorMessage(err, 'Failed to update alert'),
+        );
+      }
     }
     return payload;
   },
@@ -171,15 +210,20 @@ export const fetchSubscriptionsThunk = createAsyncThunk(
     const {getState, rejectWithValue} = thunkAPI;
     try {
       const userId = await resolveAlertUserId(thunkAPI);
-      const state = getState();
-      const result = await getSubscriptionsByUser(userId);
-      const subs = Array.isArray(result?.data) ? result.data : [];
-
-      const localAlerts = state.notificationAlerts?.notificationAlerts ?? [];
+      // The alerts the phone had when it asked. Read before the request: one
+      // that is deleted meanwhile must not come back with the answer.
+      const localAlerts =
+        getState().notificationAlerts?.notificationAlerts ?? [];
       const localBackendIds = new Set(
         localAlerts.map(a => a.backendId).filter(Boolean),
       );
-      const wallets = selectAllWallets(state);
+      const result = await getSubscriptionsByUser(userId);
+      if (!Array.isArray(result?.data)) {
+        throw new Error('The alerts could not be read');
+      }
+      const subs = result.data;
+      // Read after it: a wallet can be hidden or deleted meanwhile.
+      const wallets = selectAllWallets(getState());
 
       const missingAlerts = subs
         .filter(sub => !localBackendIds.has(sub._id))
@@ -191,11 +235,7 @@ export const fetchSubscriptionsThunk = createAsyncThunk(
           if (!wallet || isWalletHiddenAndLocked(wallet)) {
             return acc;
           }
-          const coin = wallet.coins?.find(
-            c =>
-              c.chain_name === sub.coin?.chain_name &&
-              c.symbol === sub.coin?.symbol,
-          );
+          const coin = findAlertCoin(wallet, sub.coin);
           acc.push({
             id: sub._id,
             backendId: sub._id,
@@ -219,7 +259,7 @@ export const fetchSubscriptionsThunk = createAsyncThunk(
           return acc;
         }, []);
 
-      return {subs, missingAlerts};
+      return {subs, missingAlerts, askedWith: [...localBackendIds]};
     } catch (err) {
       return rejectWithValue(err?.message);
     }
@@ -242,11 +282,7 @@ export const deleteAlertThunk = createAsyncThunk(
           userId: await resolveAlertUserId(thunkAPI),
         });
       } catch (err) {
-        const message =
-          err?.response?.data?.message ||
-          err?.message ||
-          'Failed to delete alert';
-        return rejectWithValue(message);
+        return rejectWithValue(errorMessage(err, 'Failed to delete alert'));
       }
     }
     return item;
@@ -272,11 +308,7 @@ export const deleteAlertsForWalletThunk = createAsyncThunk(
         deletedCount: result?.data?.deletedCount ?? 0,
       };
     } catch (err) {
-      const message =
-        err?.response?.data?.message ||
-        err?.message ||
-        'Failed to delete alerts';
-      return rejectWithValue(message);
+      return rejectWithValue(errorMessage(err, 'Failed to delete alerts'));
     }
   },
 );
@@ -326,11 +358,7 @@ export const deleteAlertsForUserThunk = createAsyncThunk(
         ),
       };
     } catch (err) {
-      const message =
-        err?.response?.data?.message ||
-        err?.message ||
-        'Failed to delete alerts';
-      return rejectWithValue(message);
+      return rejectWithValue(errorMessage(err, 'Failed to delete alerts'));
     }
   },
 );
@@ -370,6 +398,10 @@ export const notificationAlertsSlice = createSlice({
   extraReducers: builder => {
     builder
       .addCase(createCustomAlert.fulfilled, (state, {payload}) => {
+        // A list asked for meanwhile can have brought it already.
+        state.notificationAlerts = state.notificationAlerts.filter(
+          alert => !payload.backendId || alert.backendId !== payload.backendId,
+        );
         state.notificationAlerts.push(payload);
       })
       .addCase(updateAlertThunk.fulfilled, (state, {payload}) => {
@@ -394,12 +426,23 @@ export const notificationAlertsSlice = createSlice({
         state.notificationAlerts = [];
       })
       .addCase(fetchSubscriptionsThunk.fulfilled, (state, {payload}) => {
-        const {subs, missingAlerts} = payload;
-        const backendIds = new Set(subs.map(sub => sub._id));
-        state.notificationAlerts = state.notificationAlerts.filter(
-          alert => !alert.backendId || backendIds.has(alert.backendId),
-        );
-        state.notificationAlerts.push(...missingAlerts);
+        const {subs, missingAlerts, askedWith} = payload;
+        // One made after the question cannot be in the answer: it stays.
+        const gone = new Set(askedWith);
+        subs.forEach(sub => gone.delete(sub._id));
+        // One row per alert: older versions could save one twice.
+        const listed = new Set();
+        state.notificationAlerts = [
+          ...state.notificationAlerts,
+          ...missingAlerts,
+        ].filter(({backendId}) => {
+          if (!backendId) {
+            return true;
+          }
+          const isShown = !gone.has(backendId) && !listed.has(backendId);
+          listed.add(backendId);
+          return isShown;
+        });
       });
   },
 });

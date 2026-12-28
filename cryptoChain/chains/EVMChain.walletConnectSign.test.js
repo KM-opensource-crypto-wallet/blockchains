@@ -417,6 +417,8 @@ describe('EVMChain WalletConnect signers', () => {
         maxFeePerGas: '62000000000',
         maxPriorityFeePerGas: '2000000000',
         balanceWei: String(10n ** 18n),
+        // Only a rollup charges for the bytes.
+        l1FeeWei: '0',
       });
       // Estimated even though the site gave a limit: a lower limit fails.
       expect(providers[PROXY_URL].estimateGas).toHaveBeenCalledWith({

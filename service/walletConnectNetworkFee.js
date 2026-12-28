@@ -24,10 +24,17 @@
  *                              (BitcoinChain.estimateWalletConnectFee,
  *                              helper/bitcoinNetworkFee) over
  *                              `bitcoinAddresses`, the account's addresses;
+ *                            Aptos, Polkadot, Tezos, TON: {feeUnits} in the
+ *                              coin's smallest unit
+ *                              (estimateWalletConnectFee of the chain), only
+ *                              shown: these networks refuse a transaction
+ *                              that cannot pay;
  *          'none'        – the method has no fee to read here (a PSBT's is in
  *                          its review);
  *          'unavailable' – the transaction is of a kind it cannot price;
  *          'failed'      – the nodes failed or did not answer within 8 s.
+ * `customRpcUrl`: the wallet's own node for an EVM network, asked instead of
+ * ours.
  * Never throws.
  */
 import {logger} from 'services/logger';
@@ -45,12 +52,25 @@ const SOLANA_METHODS = [
   'solana_signAndSendTransaction',
   'solana_signAllTransactions',
 ];
+// The networks whose fee is only shown.
+const SHOWN_FEE_CHAINS = {
+  aptos_signTransaction: () =>
+    require('dok-wallet-blockchain-networks/cryptoChain/chains/AptosChain').AptosChain(),
+  aptos_signAndSubmitTransaction: () =>
+    require('dok-wallet-blockchain-networks/cryptoChain/chains/AptosChain').AptosChain(),
+  polkadot_signTransaction: () =>
+    require('dok-wallet-blockchain-networks/cryptoChain/chains/PolkadotChain').PolkadotChain(),
+  tezos_send: () =>
+    require('dok-wallet-blockchain-networks/cryptoChain/chains/TezosChain').TezosChain(),
+  ton_sendMessage: () =>
+    require('dok-wallet-blockchain-networks/cryptoChain/chains/TonChain').TonChain(),
+};
 
-const evmChainOf = chainName => {
+const evmChainOf = (chainName, customRpcUrl) => {
   const {
     EVMChain,
   } = require('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain');
-  return EVMChain(chainName);
+  return EVMChain(chainName, undefined, customRpcUrl);
 };
 
 // Resolves the fee, null when the request cannot be priced; throws when the
@@ -63,6 +83,7 @@ const readerFor = ({
   evmBatch,
   account,
   bitcoinAddresses,
+  customRpcUrl,
 }) => {
   if (TRON_METHODS.includes(method)) {
     return {
@@ -81,7 +102,9 @@ const readerFor = ({
         if (!evmTx || !chainName) {
           return undefined;
         }
-        return evmChainOf(chainName).estimateWalletConnectFee({tx: evmTx});
+        return evmChainOf(chainName, customRpcUrl).estimateWalletConnectFee({
+          tx: evmTx,
+        });
       },
       failedWhenNull: true,
     };
@@ -92,9 +115,10 @@ const readerFor = ({
         if (!evmBatch || !chainName) {
           return undefined;
         }
-        return evmChainOf(chainName).estimateWalletConnectBatchFee({
-          batch: evmBatch,
-        });
+        return evmChainOf(
+          chainName,
+          customRpcUrl,
+        ).estimateWalletConnectBatchFee({batch: evmBatch});
       },
       failedWhenNull: true,
     };
@@ -137,6 +161,19 @@ const readerFor = ({
       failedWhenNull: false,
     };
   }
+  if (SHOWN_FEE_CHAINS[method]) {
+    return {
+      read: () =>
+        account
+          ? SHOWN_FEE_CHAINS[method]().estimateWalletConnectFee({
+              method,
+              signTypeData: transaction,
+              account,
+            })
+          : undefined,
+      failedWhenNull: false,
+    };
+  }
   return null;
 };
 
@@ -163,6 +200,7 @@ export const fetchWalletConnectNetworkFee = async ({
   evmBatch,
   account,
   bitcoinAddresses,
+  customRpcUrl,
 }) => {
   const reader = readerFor({
     method,
@@ -172,6 +210,7 @@ export const fetchWalletConnectNetworkFee = async ({
     evmBatch,
     account,
     bitcoinAddresses,
+    customRpcUrl,
   });
   if (!reader) {
     return {requestId, state: 'none', fee: null};

@@ -97,6 +97,15 @@ export const isSettledBy = (pending, item, {address, isToken = false}) => {
 };
 
 /**
+ * True unless the saved payment is of another token with the same symbol: the
+ * lists are kept by network, symbol and address. Payments saved before the
+ * contract was saved too (`contractAddress` missing) count as of this coin.
+ */
+export const isPendingPaymentOfCoin = (saved, coin) =>
+  saved?.contractAddress === undefined ||
+  lower(saved.contractAddress || '') === lower(coin?.contractAddress || '');
+
+/**
  * The saved record of the pending transaction with this hash, from the
  * stored pending lists ({[key]: [{hash, date, sent}]}), or null.
  */

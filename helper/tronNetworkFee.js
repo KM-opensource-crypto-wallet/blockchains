@@ -18,6 +18,9 @@
  * plus, unless staked bandwidth covers it, the account-creation fee (0.1 TRX)
  * instead; free bandwidth cannot create an account.
  *
+ * Memo: a transaction with a text in it (raw_data.data) pays the chain's memo
+ * fee (1 TRX) on top, outside the fee limit.
+ *
  * A transaction the account cannot pay is not refused by the network: it
  * runs until the TRX is gone and burns it. So any problem here blocks it.
  */
@@ -70,7 +73,7 @@ const required = value =>
  * The fee of one transaction of a TRON_FEE_TYPES type, or null when a number
  * it needs is missing.
  *
- *   Fee = {feeSun, totalSun, balanceSun, feeLimitSun, activationSun,
+ *   Fee = {feeSun, totalSun, balanceSun, feeLimitSun, activationSun, memoSun,
  *          energy: {needed, byContract, byStake, burned, priceSun},
  *          bandwidth: {bytes, burnedSun}, problem}
  *   problem: null | TRON_FEE_PROBLEMS.*
@@ -137,7 +140,8 @@ export const computeTronNetworkFee = input => {
       price > 0 && callerShare > Math.floor(count(input.feeLimitSun) / price);
   }
 
-  const feeSun = energyBurnedSun + bandwidthBurnedSun + activationSun;
+  const memoSun = count(input.memoFeeSun);
+  const feeSun = energyBurnedSun + bandwidthBurnedSun + activationSun + memoSun;
   const totalSun = feeSun + count(input.sendsSun);
   const balanceSun = count(input.balanceSun);
   return {
@@ -146,6 +150,7 @@ export const computeTronNetworkFee = input => {
     balanceSun,
     feeLimitSun: isCall ? count(input.feeLimitSun) : null,
     activationSun,
+    memoSun,
     energy,
     bandwidth: {bytes, burnedSun: bandwidthBurnedSun},
     problem: overFeeLimit

@@ -844,6 +844,149 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
   });
 });
 
+// The user opened another wallet: the request still belongs to the session's.
+describe('walletConnect thunk: the wallet the session belongs to', () => {
+  const OTHER = '0x3333333333333333333333333333333333333333';
+  const open = {
+    ...wallet,
+    clientId: 'open',
+    coins: [{...coin, _id: 'eth-open', address: OTHER}],
+    selectedCoin: 'eth-open',
+  };
+  const owner = {...wallet, clientId: 'owner', walletData: {session1: []}};
+  const batchParams0 = {
+    chainId: '0x1',
+    from: FROM,
+    calls: [{to: TO, value: '0x5', data: '0x'}],
+  };
+  const approve = async ({
+    pending = {},
+    allWallets = [open, owner],
+    payload = {},
+  } = {}) => {
+    const {tx, digest} = reviewed();
+    const store = configureMockStore([thunk])({
+      ...makeState(pendingRequest({sessionId: 'session1', ...pending})),
+      wallets: {allWallets, currentWalletClientId: 'open'},
+      customRpc: {
+        customRpcList: {
+          ethereum_owner: {customRpcUrl: 'https://owner-node.test'},
+          ethereum_open: {customRpcUrl: 'https://open-node.test'},
+        },
+      },
+    });
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          ...payload,
+        }),
+      ),
+    );
+    return store.getActions();
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getWalletConnect.mockReturnValue(connector);
+    getCoin.mockResolvedValue({
+      chain: executor,
+      waitForConfirmation: jest.fn(async () => ({status: 1})),
+    });
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it('signs with its coin and its own node, and refreshes it', async () => {
+    const actions = await approve();
+    expect(executor.sendRawTransaction).toHaveBeenCalledTimes(1);
+    const [phrase, signerCoin, , , customRpcUrl] = getCoin.mock.calls[0];
+    expect(phrase).toBe('x');
+    expect(signerCoin).toMatchObject({_id: 'eth', address: FROM});
+    expect(customRpcUrl).toBe('https://owner-node.test');
+    const refresh = actions.find(
+      ({type}) => type === 'wallets/refreshCoins/pending',
+    );
+    expect(refresh.meta.arg).toEqual({walletClientId: 'owner'});
+  });
+
+  it('records its batch for that wallet', async () => {
+    const digest = reviewWalletSendCalls(batchParams0, {
+      chainId: CHAIN,
+    }).digest;
+    await approve({
+      pending: {method: 'wallet_sendCalls', params: [batchParams0]},
+      payload: {
+        method: 'wallet_sendCalls',
+        transactionData: {batchCalls: []},
+        reviewedTxDigest: digest,
+      },
+    });
+    expect(recordIssuedBatch).toHaveBeenCalledWith(
+      expect.objectContaining({walletClientId: 'owner'}),
+    );
+  });
+
+  it('answers with an error when that wallet has no coin of the network', async () => {
+    await approve({allWallets: [open, {...owner, coins: []}]});
+    expect(executor.sendRawTransaction).not.toHaveBeenCalled();
+    expect(getCoin).not.toHaveBeenCalled();
+    expect(errorReply()).toMatchObject({code: expect.any(Number)});
+  });
+
+  it('is the open wallet when no wallet holds the session', async () => {
+    await approve({
+      allWallets: [
+        {...open, coins: [coin]},
+        {...owner, walletData: {}},
+      ],
+    });
+    expect(getCoin.mock.calls[0][4]).toBe('https://open-node.test');
+  });
+});
+
+describe('saving a connection', () => {
+  const {setWalletConnect, setWalletConnectWalletData} = walletsSlice.actions;
+  const stateOf = () => ({
+    allWallets: [
+      {clientId: 'a', session: {old: {topic: '1'}}, walletData: {old: []}},
+      {clientId: 'b'},
+    ],
+    currentWalletClientId: 'b',
+  });
+  const save = (state, clientId) =>
+    [
+      setWalletConnect({new: {topic: '2'}}, clientId),
+      setWalletConnectWalletData({new: [{address: 'x'}]}, clientId),
+    ].reduce(walletsSlice.reducer, state);
+
+  it('goes to the wallet the user approved it with, not to the open one', () => {
+    const {allWallets} = save(stateOf(), 'a');
+    expect(allWallets[0]).toEqual({
+      clientId: 'a',
+      session: {old: {topic: '1'}, new: {topic: '2'}},
+      walletData: {old: [], new: [{address: 'x'}]},
+    });
+    expect(allWallets[1]).toEqual({clientId: 'b'});
+  });
+
+  it('is not saved when that wallet is gone', () => {
+    expect(save(stateOf(), 'deleted')).toEqual(stateOf());
+  });
+
+  it('goes to the open wallet when none is named', () => {
+    expect(save(stateOf()).allWallets[1]).toEqual({
+      clientId: 'b',
+      session: {new: {topic: '2'}},
+      walletData: {new: [{address: 'x'}]},
+    });
+  });
+});
+
 describe('walletConnect thunk: Bitcoin account of the session', () => {
   const BTC_CHAIN = 'bip122:000000000019d6689c085ae165831e93';
   const entry = (address, balance) => ({
@@ -869,14 +1012,17 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
   const owner = {
     clientId: 'client2',
     phrase: 'y',
-    coins: [bitcoinCoin('own0', [entry('own1', '5')])],
+    coins: [
+      bitcoinCoin('own0', [entry('own1', '5')]),
+      {_id: 'dot', chain_name: 'polkadot', type: 'coin', address: 'dot0'},
+    ],
     walletData: {session1: []},
   };
   const btcExecutor = {
     sendRawTransaction: jest.fn(async () => ({txid: 'tx1'})),
     signPsbt: jest.fn(async () => ({psbt: 'signed'})),
   };
-  const approve = async (method, params, pending = {}) => {
+  const approve = async (method, params, pending = {}, payload = {}) => {
     const store = configureMockStore([thunk])({
       ...makeState(
         pendingRequest({
@@ -899,6 +1045,7 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
           walletAddress: 'own0',
           privateKey: 'wif-own0',
           reviewedRequestId: REQUEST_ID,
+          ...payload,
         }),
       ),
     );
@@ -933,6 +1080,15 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
     });
   });
 
+  it('gives the signer the fee that was on the screen', async () => {
+    const params = {recipientAddress: 'bc1q', amount: '1500'};
+    await approve('sendTransfer', params, {}, {shownFeeSats: '2327'});
+    await approve('sendTransfer', params);
+    const [[withFee], [withoutFee]] = btcExecutor.sendRawTransaction.mock.calls;
+    expect(withFee.shownFeeSats).toBe('2327');
+    expect(withoutFee).not.toHaveProperty('shownFeeSats');
+  });
+
   it('leaves the signer with the connected address when the request is no longer the pending one', async () => {
     await approve(
       'sendTransfer',
@@ -951,6 +1107,18 @@ describe('walletConnect thunk: Bitcoin account of the session', () => {
     };
     await expect(titleOf(true)).resolves.toBe('Sending transaction');
     await expect(titleOf(false)).resolves.toBe('Signing request');
+  });
+
+  it('says "Signing" for a Polkadot payload, which the site sends itself', async () => {
+    showToast.mockClear();
+    const chainId = 'polkadot:91b171bb158e2d3848fa23a9f1c25182';
+    await approve(
+      'polkadot_signTransaction',
+      {transactionPayload: {}},
+      {chainId},
+      {chainId, chain_name: 'polkadot', walletAddress: 'dot0'},
+    );
+    expect(showToast.mock.calls[0][0].title).toBe('Signing request');
   });
 
   it('passes no Bitcoin account on other chains', async () => {
@@ -1126,6 +1294,18 @@ describe('revokeDelegation', () => {
       .unwrap();
     expect(result).toEqual({status: 'confirmed'});
     expect(getCoin.mock.calls[0][1]).toBe(baseCoin);
+  });
+
+  it('counts a lost answer after sending as pending, not as failed', async () => {
+    getCoin.mockResolvedValue({
+      revokeDelegation: jest.fn(async () => ({hash: '0x' + '01'.repeat(32)})),
+      waitForConfirmation: jest.fn(async () => {
+        throw new Error('timeout of 30000ms exceeded');
+      }),
+    });
+    await expect(
+      storeWithCoins().dispatch(revokeDelegation()).unwrap(),
+    ).resolves.toEqual({status: 'pending'});
   });
 
   it('rejects when the transaction failed on the network', async () => {
@@ -1616,6 +1796,7 @@ describe('walletConnect thunk: approval amount', () => {
       }),
       chainName: 'ethereum',
       coins: signer.coins,
+      customRpcUrl: null,
     });
   });
 

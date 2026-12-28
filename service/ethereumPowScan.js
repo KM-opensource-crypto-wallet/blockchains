@@ -1,5 +1,6 @@
 import {EthereumPowScanAPI} from '../config/EthereumPowScan';
 import {convertToSmallAmount} from '../helper';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 export const EthereumPowScan = {
   getTransactions: async ({
@@ -21,9 +22,10 @@ export const EthereumPowScan = {
           },
         },
       );
-      const items = Array.isArray(resp?.data?.data?.[0]?.transactionList)
-        ? resp?.data?.data?.[0]?.transactionList
-        : [];
+      const items = requireHistory(
+        resp?.data?.data?.[0]?.transactionList ??
+          (String(resp?.data?.code) === '0' ? [] : null),
+      );
       const mapItems = items.map(subItem => ({
         ...subItem,
         hash: subItem.txId,
@@ -33,7 +35,7 @@ export const EthereumPowScan = {
         to: subItem?.to,
         value: convertToSmallAmount(
           subItem?.amount,
-          decimals || 18,
+          decimals ?? 18,
         )?.toString(),
         contractAddress: subItem?.tokenContractAddress,
       }));

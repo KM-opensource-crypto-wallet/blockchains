@@ -11,7 +11,7 @@ import {
   getPremiumRPCUrl,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
   EvmServices: {},
 }));
@@ -109,6 +109,9 @@ describe('EVMChain swap checks', () => {
         },
       ],
     },
+  ];
+  const takesOnlyTheCoin = () => [
+    {calls: [{status: '0x1', logs: [transferLog(NATIVE_LOG, 10n ** 18n)]}]},
   ];
   const simulated = send =>
     send.mock.calls
@@ -322,6 +325,79 @@ describe('EVMChain swap checks', () => {
   });
 
   // Before the next cases: one of them switches the test off for this node.
+  // What the swap screen shows must also arrive, at the address it names.
+  describe('what the swap pays out', () => {
+    const USDT = '0xdac17f958d2ee523a2206206994597c13d831ec7';
+    const CUSTOM = '0x7777777777777777777777777777777777777777';
+    const paysOut = (to, units) => {
+      const log = transferLog(USDT, units);
+      log.topics = [TRANSFER_TOPIC, topicOf(coinSwap.to), topicOf(to)];
+      return () => [
+        {
+          calls: [
+            {status: '0x1', logs: [transferLog(NATIVE_LOG, 10n ** 18n), log]},
+          ],
+        },
+      ];
+    };
+    const swapTo = async (address, simulate) => {
+      const send = rpc(simulate);
+      const error = await EVMChain('ethereum')
+        .swap({
+          swapData: coinSwap,
+          from: WALLET,
+          amount: '1',
+          privateKey: `0x${'01'.repeat(32)}`,
+          gasFee: 30000000000n,
+          maxPriorityFeePerGas: 1000000000n,
+          nonce: 1,
+          payout: {
+            address,
+            symbol: 'USDT',
+            amount: '2000',
+            slippage: 1,
+            contractAddress: USDT,
+            decimal: 6,
+          },
+        })
+        .catch(e => e);
+      expect(send).not.toHaveBeenCalledWith(
+        'eth_sendRawTransaction',
+        expect.anything(),
+      );
+      return String(error?.message);
+    };
+
+    it.each([
+      ['another address', WALLET, paysOut(CUSTOM, 2000000000)],
+      ['nobody', WALLET, takesOnlyTheCoin],
+      [
+        'the wallet, not the address the user chose',
+        CUSTOM,
+        paysOut(WALLET, 2000000000),
+      ],
+    ])('is refused when it goes to %s', async (_, address, simulate) => {
+      const message = await swapTo(address, simulate);
+      expect(message).toBe(
+        `The swap was stopped: the USDT would not arrive at ${address}. Choose another provider.`,
+      );
+    });
+
+    it('is refused when it is far less than shown', async () => {
+      const message = await swapTo(WALLET, paysOut(WALLET, 5000000));
+      expect(message).toMatch(/only 5 of the 2000 USDT shown would arrive/);
+    });
+
+    it.each([
+      ['the wallet', WALLET],
+      ['the address the user chose', CUSTOM],
+    ])('is sent when it arrives at %s', async (_, address) => {
+      const message = await swapTo(address, paysOut(address, 1985000000));
+      // It gets as far as signing, which the key made up here cannot do.
+      expect(message).toMatch(/from mismatch/);
+    });
+  });
+
   it('logs a swap that no node could test, and only such a swap', async () => {
     const {logger} = require('services/logger');
     const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});

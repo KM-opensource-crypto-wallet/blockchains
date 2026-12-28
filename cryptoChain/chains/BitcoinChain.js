@@ -42,7 +42,20 @@ import {
   BITCOIN_TRANSFER_ERRORS,
   readBitcoinTransfer,
 } from 'dok-wallet-blockchain-networks/helper/bitcoinTransfer';
-import {computeBitcoinTransferFee} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
+import {
+  computeBitcoinTransferFee,
+  getPaymentSize,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
+import {
+  refuseFeeAboveShown,
+  SITE_FEE_ABOVE_SHOWN_MESSAGE,
+} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {
+  pickCoins,
+  pickCoinsForEstimate,
+  splitChange,
+  sumCoins,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
 import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
 import {isMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
@@ -57,20 +70,42 @@ import {
   fetchBitcoinFeeRate,
   isAddressUsageScanAvailable,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
+import {requireAmount} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const varuint = require('varuint-bitcoin');
 
 // BIP-137 header flag base (+ recovery id): 39-42 native segwit P2WPKH,
-// 35-38 P2SH-P2WPKH, 31-34 compressed P2PKH (ECPair keys here are always
-// compressed). BIP-137 has no taproot flag; taproot messages use BIP-322.
+// 35-38 P2SH-P2WPKH, 31-34 P2PKH, 27-30 P2PKH of an old key (WIF 5…), whose
+// address is made of the uncompressed public key. BIP-137 has no taproot flag;
+// taproot messages use BIP-322.
 const BIP137_FLAG_BASE = {
   bitcoin: 39,
   bitcoin_segwit: 35,
   bitcoin_legacy: 31,
 };
-const getBip137FlagBase = chain_name => BIP137_FLAG_BASE[chain_name] ?? 39;
+const UNCOMPRESSED_FLAG_BASE = 27;
+const getBip137FlagBase = (chain_name, keyPair) =>
+  keyPair.compressed
+    ? BIP137_FLAG_BASE[chain_name] ?? 39
+    : UNCOMPRESSED_FLAG_BASE;
+
+const OLD_KEY_CHAINS = ['bitcoin_legacy', 'bitcoin_taproot'];
+export const OLD_BITCOIN_KEY_MESSAGE =
+  'This is an old Bitcoin key. Its money is on an address that starts with 1: choose the network "Bitcoin Legacy" and import it again.';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
+
+const readWif = privateKey => {
+  try {
+    ensureEccInit();
+    return ECPairFactory(ecc).fromWIF(
+      privateKey,
+      config.BITCOIN_NETWORK_STRING,
+    );
+  } catch (e) {
+    return null;
+  }
+};
 
 const isTaprootChain = chain_name => chain_name === 'bitcoin_taproot';
 
@@ -285,10 +320,10 @@ const openBitcoinAccount = ({privateKey, chain_name, bitcoinAccount}) => {
 // multiplier of the Send screen (buildUTXO).
 const WALLET_CONNECT_FEE_MULTIPLIER = 1.65;
 const DEFAULT_FEE_RATE = 20;
-
-// Sorting weight so UTXOs order by (chainIndex, addressIndex); no chain ever
-// holds this many addresses (bitcoinHdAddress caps chains at 500).
-const MAX_UTXO_SORT_INDEX = 1000000;
+// How far the fee of a sendTransfer may be above the one on the screen when it
+// is signed: a tenth, and never less than a few hundred satoshis.
+const SHOWN_FEE_MARGIN = 0.1;
+const MIN_SHOWN_FEE_MARGIN_SATS = 546;
 
 // A Bitcoin address never contains ':'. The address library also reads
 // prefixed Bitcoin Cash addresses ("bitcoincash:q…") and would build a
@@ -310,18 +345,23 @@ export const BitcoinChain = () => {
         return false;
       }
     },
-    isValidPrivateKey: ({privateKey}) => {
-      try {
-        ensureEccInit();
-        const ECPair = ECPairFactory(ecc);
-        const keyPair = ECPair.fromWIF(
-          privateKey,
-          config.BITCOIN_NETWORK_STRING,
-        );
-        return !!keyPair?.publicKey;
-      } catch (e) {
-        return false;
-      }
+    // An old key (WIF 5…) cannot spend from bc1q… and 3… addresses. A bc1p…
+    // address is made of the same half of either form of its public key.
+    isValidPrivateKey: ({privateKey, chain_name}) => {
+      const keyPair = readWif(privateKey);
+      return (
+        !!keyPair?.publicKey &&
+        (keyPair.compressed || OLD_KEY_CHAINS.includes(chain_name))
+      );
+    },
+    // Why a key that is right in itself does not fit this address type.
+    getPrivateKeyProblem: ({privateKey, chain_name}) => {
+      const keyPair = readWif(privateKey);
+      return keyPair &&
+        !keyPair.compressed &&
+        !OLD_KEY_CHAINS.includes(chain_name)
+        ? OLD_BITCOIN_KEY_MESSAGE
+        : null;
     },
     getAccounts: ({privateKey, chain_name, bitcoinAccount}) => {
       try {
@@ -349,6 +389,9 @@ export const BitcoinChain = () => {
       try {
         const data = firstOf(signTypeData);
         const message = data?.message ?? data;
+        if (typeof message !== 'string') {
+          throw new Error('Invalid signMessage: message must be text');
+        }
         const account = openBitcoinAccount({
           privateKey,
           chain_name,
@@ -390,7 +433,7 @@ export const BitcoinChain = () => {
           hash,
           keyPair.privateKey,
         );
-        const flagBase = getBip137FlagBase(chain_name);
+        const flagBase = getBip137FlagBase(chain_name, keyPair);
         const flag = flagBase + recoveryId;
         // eslint-disable-next-line no-undef
         const compactSig = Buffer.concat([
@@ -537,6 +580,7 @@ export const BitcoinChain = () => {
       privateKey,
       chain_name,
       bitcoinAccount,
+      shownFeeSats,
     }) => {
       try {
         const chain = BitcoinChain();
@@ -567,6 +611,19 @@ export const BitcoinChain = () => {
               fee.availableSats,
             )} BTC.`,
           );
+        }
+        // Rate and coins may have moved since the screen. When it could not
+        // work the fee out it said so, and there is nothing to compare.
+        if (shownFeeSats != null) {
+          refuseFeeAboveShown({
+            fee: fee.feeSats,
+            shown: shownFeeSats,
+            margin: Math.max(
+              Number(shownFeeSats) * SHOWN_FEE_MARGIN,
+              MIN_SHOWN_FEE_MARGIN_SATS,
+            ),
+            message: SITE_FEE_ABOVE_SHOWN_MESSAGE,
+          });
         }
         const spending = [
           ...new Set(fee.selected.map(utxo => utxo.address)),
@@ -600,6 +657,7 @@ export const BitcoinChain = () => {
           })),
           memo: transfer.memo,
           changeAddress: account.address,
+          spendAllSelected: true,
         });
         if (!txid) {
           throw new Error('Bitcoin transaction broadcast failed');
@@ -713,12 +771,10 @@ export const BitcoinChain = () => {
           const resp = await fetchBitcoinBalances({
             derive_addresses: newDeriveAddresses,
           });
-          return resp?.data
-            ? {
-                ...keepOwnAddresses(resp.data, newDeriveAddresses),
-                isLegacyScanDone: legacyResolved,
-              }
-            : resp?.data;
+          return {
+            ...keepOwnAddresses(requireBalances(resp), newDeriveAddresses),
+            isLegacyScanDone: legacyResolved,
+          };
         } else {
           const ownItems = [
             {
@@ -729,13 +785,11 @@ export const BitcoinChain = () => {
           const resp = await fetchBitcoinBalances({
             derive_addresses: ownItems,
           });
-          return resp?.data
-            ? keepOwnAddresses(resp.data, ownItems)
-            : resp?.data;
+          return keepOwnAddresses(requireBalances(resp), ownItems);
         }
       } catch (e) {
         console.error('error in get balance from bitcoin', e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({
@@ -751,6 +805,7 @@ export const BitcoinChain = () => {
       estimateGas: virtualSize,
       feesType,
       selectedUTXOs,
+      sendsAll,
       memo,
     }) => {
       try {
@@ -769,6 +824,7 @@ export const BitcoinChain = () => {
           virtualSize,
           feesType,
           selectedUTXOs,
+          sendsAll,
           memo,
         });
       } catch (e) {
@@ -811,7 +867,7 @@ export const BitcoinChain = () => {
         return allUtxos;
       } catch (e) {
         console.error(`error getting UTXOs for bitcoin ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransactions: async ({address, deriveAddresses}) => {
@@ -839,10 +895,10 @@ export const BitcoinChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error(`error getting transactions for bitcoin ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address, deriveAddresses}) => {
@@ -887,6 +943,7 @@ export const BitcoinChain = () => {
       selectedUTXOs,
       memo,
       changeAddress,
+      spendAllSelected,
     }) => {
       try {
         const amountToSend = new BigNumber(amount);
@@ -904,6 +961,7 @@ export const BitcoinChain = () => {
           selectedUTXOs,
           memo,
           changeAddress,
+          spendAllSelected,
         });
         if (built) {
           return await broadcastBitcoinTransaction({
@@ -988,6 +1046,57 @@ export const BitcoinChain = () => {
   };
 };
 
+// The coins on these addresses, with the path and key of their address.
+const fetchCoins = async derive_addresses => {
+  if (!derive_addresses.length) {
+    return [];
+  }
+  const {data: utxos} = await fetchBitcoinUTXO({derive_addresses});
+  return (Array.isArray(utxos) ? utxos : []).flatMap(item => {
+    const owner = derive_addresses.find(
+      subItem => item?.address === subItem.address,
+    );
+    return owner
+      ? [
+          {
+            txid: item.transaction_hash,
+            value: item.value,
+            fromAddress: item.address,
+            vout: item.index,
+            derivePath: owner.derivePath,
+            privateKey: owner.privateKey,
+          },
+        ]
+      : [];
+  });
+};
+
+// The wallet's coins for a payment of `needed`: only the picked ones when the
+// user picked some, else those of the addresses with a balance. The saved
+// balances can be old, so the other addresses are asked when these coins are
+// not enough.
+const findCoins = async ({addresses, selectedUTXOs, needed}) => {
+  if (Array.isArray(selectedUTXOs) && selectedUTXOs.length) {
+    const picked = await fetchCoins(
+      addresses.filter(item =>
+        selectedUTXOs.some(utxo => utxo.fromAddress === item.address),
+      ),
+    );
+    return picked.filter(coin =>
+      selectedUTXOs.some(
+        utxo => utxo.vout === coin.vout && utxo.txid === coin.txid,
+      ),
+    );
+  }
+  const [funded, others] = [true, false].map(hasBalance =>
+    addresses.filter(item => Number(item?.balance) > 0 === hasBalance),
+  );
+  const coins = await fetchCoins(funded);
+  return sumCoins(coins) >= needed
+    ? coins
+    : [...coins, ...(await fetchCoins(others))];
+};
+
 const buildUTXO = async ({
   fromAddress,
   amount,
@@ -1003,10 +1112,14 @@ const buildUTXO = async ({
   virtualSize,
   feesType,
   selectedUTXOs,
+  sendsAll,
   memo,
   // WalletConnect only: one of the wallet's own addresses for the change.
   // Without it the change address is picked below, as for every other send.
   changeAddress: ownChangeAddress,
+  // WalletConnect only: the selected coins are what the request screen
+  // counted with, so all of them are spent.
+  spendAllSelected,
 }) => {
   ensureEccInit();
   // memo is a hex-encoded OP_RETURN payload (exchange providers like LI.FI
@@ -1023,46 +1136,28 @@ const buildUTXO = async ({
       throw new Error('Invalid bitcoin memo: expected hex of at most 80 bytes');
     }
   }
-  let amountWithFees = new BigNumber(amount);
   let vSize = virtualSize;
   let createdTx;
   let fees;
-
-  const filterUTXOsBySelection = (arr = [], vout = 'vout', txid = 'txid') => {
-    if (!Array.isArray(arr) || arr.length === 0) {
-      return [];
-    }
-    if (!Array.isArray(selectedUTXOs) || selectedUTXOs.length === 0) {
-      return arr;
-    }
-    return arr.filter(item =>
-      selectedUTXOs.some(
-        UTXO => UTXO.vout === item?.[vout] && UTXO.txid === item?.[txid],
-      ),
-    );
-  };
-
-  const deriveAddressesFromSelectedUTXOs = (arr = []) => {
-    if (!Array.isArray(arr) || arr.length === 0) {
-      return [];
-    }
-    if (!Array.isArray(selectedUTXOs) || selectedUTXOs.length === 0) {
-      return arr;
-    }
-    return arr.filter(item =>
-      selectedUTXOs.some(items => items.fromAddress === item.address),
-    );
-  };
+  let estimate;
+  const feeRate = isGenerateFee
+    ? validateNumber(await fetchBitcoinFeeRate()) || DEFAULT_FEE_RATE
+    : null;
+  const normal = feeMultiplier?.normal || 1.4;
+  const recommended = feeMultiplier?.recommended || 1.65;
+  const multiplier = feesType === 'normal' ? normal : recommended;
+  const totalFeeRate = Math.round(feeRate * multiplier);
 
   if (!vSize) {
     if (fee) {
       const feeBn = convertToSmallAmount(fee, 8);
       fees = new BigNumber(feeBn ? feeBn?.toString() : 10000);
-      amountWithFees = amountWithFees.plus(fees);
     }
+    const amountSats = BigInt(new BigNumber(amount).toFixed(0));
+    const needed = amountSats + BigInt(fees?.toFixed(0) ?? 0);
     const allDeriveAddress =
       Array.isArray(deriveAddresses) && deriveAddresses.length > 1
-        ? deriveAddressesFromSelectedUTXOs(deriveAddresses)
+        ? deriveAddresses
         : [
             {
               derivePath: getDeriveAddressByChain(chain_name),
@@ -1071,57 +1166,58 @@ const buildUTXO = async ({
               privateKey,
             },
           ];
-    // const sortedDeriveAddresses = allDeriveAddress.sort((a, b) =>
-    //   new BigNumber(b.balance).gt(new BigNumber(a.balance)),
-    // );
-
-    const usedDerivedAddress = [];
-    let totalAmount = new BigNumber(0);
-    for (let item of allDeriveAddress) {
-      totalAmount = totalAmount.plus(new BigNumber(item.balance));
-      usedDerivedAddress.push(item);
-      if (totalAmount.gte(amountWithFees)) {
-        break;
-      }
+    const coins = await findCoins({
+      addresses: allDeriveAddress,
+      selectedUTXOs,
+      needed,
+    });
+    if (!isPlainBitcoinAddress(toAddress)) {
+      throw new Error('The recipient is not a Bitcoin address');
     }
-    const {data: utxos} = await fetchBitcoinUTXO({
-      derive_addresses: usedDerivedAddress,
-    });
-
-    const allUtxos = filterUTXOsBySelection(
-      utxos,
-      'index',
-      'transaction_hash',
-    ).map(item => {
-      const foundDerivation = usedDerivedAddress.find(
-        subItem => item.address === subItem.address,
-      );
-      return {
-        txid: item.transaction_hash,
-        value: item.value,
-        fromAddress: item.address,
-        vout: item.index,
-        derivePath: foundDerivation.derivePath,
-        privateKey: foundDerivation.privateKey,
-      };
-    });
-
-    // Only use the required utxos (receive chain first, then by index)
-    const sortRank = derivePath => {
-      const {chainIndex, addressIndex} = parsePathTail(derivePath);
-      return chainIndex * MAX_UTXO_SORT_INDEX + addressIndex;
-    };
-    const finalUtxos = allUtxos.sort(
-      (a, b) => sortRank(a.derivePath) - sortRank(b.derivePath),
-    );
-    const [usedUTXOs, sum] = finalUtxos.reduce(
-      ([utxoAcc, total], utxo) =>
-        total.lte(amountWithFees)
-          ? [[...utxoAcc, utxo], total.plus(utxo.value)]
-          : [utxoAcc, total],
-      [[], new BigNumber(0)],
-    );
     const customNetwork = getNetworkByChainName(chain_name);
+    const memoScript = memo
+      ? // eslint-disable-next-line no-undef
+        bitcoin.payments.embed({data: [Buffer.from(memo, 'hex')]}).output
+      : null;
+    if (isGenerateFee && sumCoins(coins) >= needed) {
+      const toScript = address =>
+        bitcoin.address.toOutputScript(address, customNetwork);
+      const outputs = [toScript(toAddress), memoScript].filter(Boolean);
+      // Every address of a wallet is of one type.
+      const withChange = [...outputs, toScript(fromAddress)];
+      const isUncompressed = readWif(privateKey)?.compressed === false;
+      estimate = pickCoinsForEstimate({
+        coins,
+        amount: amountSats,
+        feeRate: totalFeeRate,
+        chain_name,
+        sizeOf: (inputCount, hasChange) =>
+          getPaymentSize({
+            chain_name,
+            isUncompressed,
+            inputCount,
+            outputs: hasChange ? withChange : outputs,
+          }),
+        sendsAll,
+        isPicked: !!selectedUTXOs?.length,
+      });
+    }
+    const usedUTXOs =
+      estimate?.picked ?? (spendAllSelected ? coins : pickCoins(coins, needed));
+    const rest = sumCoins(usedUTXOs) - needed;
+    if (!usedUTXOs.length || (!estimate && rest < 0n)) {
+      throw Object.assign(
+        new Error(
+          'The coins of this wallet are not enough for this amount and its network fee. Nothing was sent. Refresh your balance and check the amount.',
+        ),
+        {userTitle: 'Transaction not sent'},
+      );
+    }
+    // An estimate leaves the fee out of its transaction: only the size counts.
+    const {change, extraFee} = estimate ?? splitChange(rest, chain_name);
+    const usedDerivedAddress = allDeriveAddress.filter(item =>
+      usedUTXOs.some(coin => coin.fromAddress === item.address),
+    );
     const tx = new bitcoin.Psbt({network: customNetwork});
     const resp = await fetchBitcoinTransactionDetails({
       transaction_data: usedUTXOs,
@@ -1196,24 +1292,15 @@ const buildUTXO = async ({
       });
     });
 
-    const change = sum.minus(amountWithFees);
-    if (!isPlainBitcoinAddress(toAddress)) {
-      throw new Error('The recipient is not a Bitcoin address');
-    }
     // Add outputs
     tx.addOutput({
       address: toAddress,
-      value: Number(amount),
+      value: Number(estimate?.paid ?? amount),
     });
-    if (memo) {
-      tx.addOutput({
-        // eslint-disable-next-line no-undef
-        script: bitcoin.payments.embed({data: [Buffer.from(memo, 'hex')]})
-          .output,
-        value: 0,
-      });
+    if (memoScript) {
+      tx.addOutput({script: memoScript, value: 0});
     }
-    if (change.gt(0)) {
+    if (change > 0n) {
       const changeAddress =
         ownChangeAddress ||
         (await getChangeAddress(
@@ -1224,7 +1311,7 @@ const buildUTXO = async ({
         ));
       tx.addOutput({
         address: changeAddress,
-        value: change.toNumber(),
+        value: Number(change),
       });
     }
 
@@ -1243,8 +1330,9 @@ const buildUTXO = async ({
       throw new Error('Error in validation of bitcoin transaction');
     }
     tx.finalizeAllInputs();
-    // What it pays is fixed by its inputs and outputs: never more than shown.
-    if (fees && fees.lt(tx.getFee())) {
+    // What it pays is fixed by its inputs and outputs: never more than shown,
+    // except for a rest too small to come back.
+    if (fees && fees.plus(extraFee.toString()).lt(tx.getFee())) {
       throw Object.assign(
         new Error(
           'This Bitcoin transaction would pay a higher fee than shown, so it was not sent.',
@@ -1255,14 +1343,10 @@ const buildUTXO = async ({
     createdTx = tx.extractTransaction();
   }
   if (isGenerateFee) {
-    vSize = vSize || createdTx.virtualSize();
-    const feeRate = await fetchBitcoinFeeRate();
-    const feeRateNumber = validateNumber(feeRate) || 20;
-    const normal = feeMultiplier?.normal || 1.4;
-    const recommended = feeMultiplier?.recommended || 1.65;
-
-    const recommendPrice = Math.round(recommended * feeRateNumber);
-    const normalPrice = Math.round(normal * feeRateNumber);
+    // A signature can come out a byte longer next time.
+    vSize = vSize || Math.max(createdTx.virtualSize(), estimate.size);
+    const recommendPrice = Math.round(recommended * feeRate);
+    const normalPrice = Math.round(normal * feeRate);
     const feesOptions = [
       {
         title: 'Recommended',
@@ -1273,17 +1357,22 @@ const buildUTXO = async ({
         gasPrice: normalPrice,
       },
     ];
-    const multiplier =
-      feesType === 'normal' ? normal || 1.4 : recommended || 1.65;
-    const totalFeeRate = Math.round(feeRateNumber * multiplier);
     const totalFees = Math.round(totalFeeRate * vSize);
     return {
       fee: parseBalance(totalFees, 8),
       estimateGas: vSize,
       feesOptions,
+      ...(estimate?.spendable != null && {
+        spendableBalance: parseBalance(estimate.spendable.toString(), 8),
+      }),
     };
   }
   return createdTx.toHex();
+};
+
+const requireBalances = resp => {
+  requireAmount(resp?.data?.totalBalance);
+  return resp.data;
 };
 
 // The saved address list (and with it the change address) must come only

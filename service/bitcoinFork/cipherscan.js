@@ -1,4 +1,8 @@
 import {CipherscanAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/cipherscan';
+import {
+  requireAmount,
+  requireHistory,
+} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const toParsedTransaction = (tx, walletAddress) => {
   const isOutgoing = Number(tx?.inputValue) > 0 || Number(tx?.netChange) < 0;
@@ -110,17 +114,14 @@ const fetchAllTransactions = async address => {
 export const Cipherscan = {
   getBalance: async ({address}) => {
     const resp = await CipherscanAPI.get(`/address/${address}`);
-    return String(resp?.data?.balance ?? 0);
+    return requireAmount(resp?.data?.balance);
   },
 
   getTransactions: async ({address}) => {
     const resp = await CipherscanAPI.get(`/address/${address}`, {
       params: {limit: 25},
     });
-    const transactions = Array.isArray(resp?.data?.transactions)
-      ? resp.data.transactions
-      : [];
-    return transactions
+    return requireHistory(resp?.data?.transactions)
       .map(tx => toParsedTransaction(tx, address))
       .sort(
         (a, b) => (b.timestamp?.getTime() || 0) - (a.timestamp?.getTime() || 0),

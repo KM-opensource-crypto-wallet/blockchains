@@ -7,6 +7,7 @@
  */
 import BigNumber from 'bignumber.js';
 import {LotusClient, MnemonicWalletProvider} from 'filecoin.js';
+import {HDNodeWallet} from 'ethers';
 import {FilecoinChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/FilecoinChain';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -185,5 +186,44 @@ describe('waiting for a payment that is out', () => {
     ['the answer has no exit code', {Receipt: {}}, 'pending'],
   ])('says so when %s', async (_, receipt, expected) => {
     expect(await waitWith(receipt)).toEqual(expected);
+  });
+});
+
+// Such a wallet has no phrase to sign with.
+describe('a wallet made from a private key', () => {
+  const key = HDNodeWallet.fromPhrase(
+    PHRASE,
+    undefined,
+    "m/44'/461'/0'/0/0",
+  ).privateKey.slice(2);
+  const sendWithKey = async (privateKey, sender = from) => {
+    pushed = [];
+    mockNodes = {A: node('A'), B: node('B')};
+    return FilecoinChain('filecoin')
+      .send({
+        to: TO,
+        from: sender,
+        amount: '10',
+        privateKey,
+        estimateGas: {nonce: 5, ...GAS},
+      })
+      .catch(e => e);
+  };
+
+  it('signs the same payment as the phrase of that account', async () => {
+    mockNodes = {A: node('A'), B: node('B')};
+    await send(5);
+    const [byPhrase] = pushed;
+    for (const written of [key, `0x${key}`]) {
+      expect(await sendWithKey(written)).toBe('cid-5');
+      expect(pushed).toEqual([byPhrase]);
+    }
+  });
+
+  it('signs nothing with the key of another address', async () => {
+    expect(await sendWithKey('11'.repeat(32))).toMatchObject({
+      userTitle: 'Transaction not sent',
+    });
+    expect(pushed).toEqual([]);
   });
 });

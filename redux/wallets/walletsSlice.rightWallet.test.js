@@ -34,6 +34,9 @@ jest.mock('utils/scheduledPaymentNotifications', () => ({
   reconcileScheduledPaymentNotifications: jest.fn(),
 }));
 
+import {BIP32Factory} from 'bip32';
+import {mnemonicToSeedSync} from 'bip39';
+import * as ecc from '@bitcoinerlab/secp256k1';
 import {configureStore} from '@reduxjs/toolkit';
 import {
   addCoinGroup,
@@ -42,9 +45,12 @@ import {
   addEVMAndTronDeriveAddresses,
   addOrToggleCoinInWallet,
   addToken,
+  clearWalletSecrets,
   deleteWallet,
   fetchTransactionByHash,
+  hydrateWalletSecrets,
   rearrangeWallet,
+  refreshCoins,
   refreshCurrentCoin,
   removeEVMDeriveAddresses,
   resetCoinsToDefaultAddressForPrivacyMode,
@@ -53,6 +59,7 @@ import {
   syncCoinsWithServer,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {vaultUnlocked} from 'dok-wallet-blockchain-networks/redux/auth/authSlice';
 import {settingsSlice} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {fetchCurrenciesAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
@@ -60,7 +67,10 @@ import {
   addCustomDeriveAddressToWallet,
   addDeriveAddresses,
 } from 'myWallet/wallet.service';
+import {getNetworkByChainName} from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
 import {showToast} from 'utils/toast';
+
+const bip32 = BIP32Factory(ecc);
 
 const ETH = {
   _id: 'eth',
@@ -385,6 +395,39 @@ describe('while the coin on screen is refreshed', () => {
   });
 });
 
+describe('locked while an answer was on its way', () => {
+  const PUBLIC = JSON.stringify;
+  it('a refreshed coin brings no key back', async () => {
+    const store = makeStore();
+    const one = store.dispatch(refreshCurrentCoin({}));
+    const all = store.dispatch(refreshCoins());
+    store.dispatch(clearWalletSecrets());
+    const locked = store.getState().wallets.allWallets;
+    go();
+    expect((await one).type).toBe(refreshCurrentCoin.fulfilled.type);
+    expect((await all).type).toBe(refreshCoins.fulfilled.type);
+    expect(PUBLIC(store.getState().wallets.allWallets)).toBe(PUBLIC(locked));
+  });
+
+  it.each([
+    ['the sign-in', hydrateWalletSecrets({v: 1, wallets: {}})],
+    ['a new or restored account', vaultUnlocked()],
+  ])(
+    'nor does a coin that was being added; after %s they work again',
+    async (_, signIn) => {
+      const store = makeStore([walletOf('A', [], {coins: []}), walletOf('B')]);
+      const adding = store.dispatch(addOrToggleCoinInWallet(ETH));
+      store.dispatch(clearWalletSecrets());
+      go();
+      await adding;
+      expect(walletIn(store, 'A').coins).toEqual([]);
+      store.dispatch(signIn);
+      await store.dispatch(addOrToggleCoinInWallet(ETH));
+      expect(walletIn(store, 'A').coins).toHaveLength(1);
+    },
+  );
+});
+
 describe('extra addresses', () => {
   const FIRST = {address: '0xA', privateKey: 'key of A', derivePath: 'm/0'};
   const SECOND = {address: '0xA2', privateKey: 'key 2', derivePath: 'm/1'};
@@ -486,6 +529,78 @@ it('privacy mode shows no balance of the address it leaves', () => {
   });
   // It was on that address already.
   expect(usdt).toMatchObject({address: '0xA', totalAmount: '5'});
+});
+
+// The list was made again from the account's public key, so its addresses have
+// no keys of their own (BIP-84 test vector).
+describe('a Bitcoin address without a key of its own', () => {
+  const XPRV = bip32
+    .fromSeed(
+      mnemonicToSeedSync(`${'abandon '.repeat(11)}about`),
+      getNetworkByChainName('bitcoin'),
+    )
+    .derivePath("m/84'/0'/0'")
+    .toBase58();
+  const FIRST = {
+    address: 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu',
+    derivePath: "m/84'/0'/0'/0/0",
+  };
+  const FIRST_KEY = 'KyZpNDKnfs94vbrwhJneDi77V6jF64PWPF8x5cdJb8ifgg2DUc9d';
+  const USED = {
+    address: 'bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g',
+    derivePath: "m/84'/0'/0'/0/1",
+    privateKey: 'key 2',
+  };
+  const btc = {
+    ...own('A', ETH, {
+      ...USED,
+      _id: 'btc',
+      symbol: 'BTC',
+      chain_name: 'bitcoin',
+      totalAmount: '7',
+      deriveAddresses: [FIRST, USED],
+    }),
+    extendedPrivateKey: XPRV,
+  };
+  const reset = (coin, action) => {
+    const store = makeStore([
+      walletOf('A', [], {privacyMode: true, coins: [coin]}),
+    ]);
+    store.dispatch(action);
+    return walletIn(store, 'A').coins[0];
+  };
+
+  it.each([
+    ['privacy mode', resetCoinsToDefaultAddressForPrivacyMode()],
+    ['extra addresses off', removeEVMDeriveAddresses({clientId: 'A'})],
+  ])('%s goes back to the first address with its key', (_, action) => {
+    expect(reset(btc, action)).toMatchObject({
+      address: FIRST.address,
+      privateKey: FIRST_KEY,
+      totalAmount: '0',
+    });
+  });
+
+  it('stays on its address while the keys are not there', () => {
+    const locked = {...btc, extendedPrivateKey: undefined};
+    expect(
+      reset(locked, resetCoinsToDefaultAddressForPrivacyMode()),
+    ).toMatchObject({address: USED.address, privateKey: 'key 2'});
+  });
+});
+
+it('privacy mode can be asked for one wallet only', () => {
+  const FIRST = {address: '0x1', privateKey: 'key 1'};
+  const SECOND = {address: '0x2', privateKey: 'key 2'};
+  const wallet = id =>
+    walletOf(id, [], {
+      privacyMode: true,
+      coins: [own(id, ETH, {...SECOND, deriveAddresses: [FIRST, SECOND]})],
+    });
+  const store = makeStore([wallet('A'), wallet('B')]);
+  store.dispatch(resetCoinsToDefaultAddressForPrivacyMode({clientId: 'B'}));
+  expect(walletIn(store, 'A').coins[0].address).toBe('0x2');
+  expect(walletIn(store, 'B').coins[0]).toMatchObject(FIRST);
 });
 
 describe('deleting a wallet', () => {

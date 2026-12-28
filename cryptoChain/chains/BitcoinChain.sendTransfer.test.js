@@ -14,6 +14,7 @@ import {
   fetchBitcoinTransactionDetails,
   fetchBitcoinUTXO,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
+import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {buildAddressByChain} from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -309,6 +310,36 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
     });
   });
 
+  // 141 bytes at 10 sat/vB × 1.65, rounded.
+  describe('with the fee the screen showed', () => {
+    const params = {recipientAddress: recipient, amount: '20000'};
+    const feeOf = tx =>
+      100000 - tx.outs.reduce((sum, out) => sum + out.value, 0);
+
+    beforeEach(() => setCoins({[walletAddress]: [100000]}));
+
+    it('sends when the fee is still about the same', async () => {
+      await sendTransfer(params, {shownFeeSats: '2100'});
+      expect(feeOf(sentTx())).toBeGreaterThan(2100);
+    });
+
+    it('signs nothing when it is now clearly higher', async () => {
+      fetchBitcoinFeeRate.mockResolvedValue(40);
+      await expect(
+        sendTransfer(params, {shownFeeSats: '2400'}),
+      ).rejects.toMatchObject({
+        userTitle: 'Network fee changed',
+        message: expect.stringMatching(/Nothing was sent/),
+      });
+      expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
+    });
+
+    it('sends when the screen could not show a fee', async () => {
+      await sendTransfer(params);
+      expect(broadcastBitcoinTransaction).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('says that it may have been sent when the answer was lost', async () => {
     setCoins({[walletAddress]: [100000]});
     broadcastBitcoinTransaction.mockRejectedValueOnce(
@@ -321,9 +352,13 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
 
   it('refuses before sending when the BTC does not cover amount and fee', async () => {
     setCoins({[walletAddress]: [60100]});
-    await expect(
-      sendTransfer({recipientAddress: recipient, amount: '60000'}),
-    ).rejects.toThrow(/not enough BTC/i);
+    const error = await sendTransfer({
+      recipientAddress: recipient,
+      amount: '60000',
+    }).catch(e => e);
+    expect(error.message).toMatch(/^Not enough BTC: .* has 0\.000601 BTC\.$/);
+    // An error report keeps the reason, not the amounts.
+    expect(hideAmounts(error.message)).toMatch(/^Not enough BTC: \D*$/);
     expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
   });
 
@@ -453,6 +488,14 @@ describe('getAccountAddresses and signMessage with the wallet’s other addresse
 
   it('signs with the connected address when none is named', () => {
     expect(call('signMessage', {message: 'hi'}).address).toBe(walletAddress);
+  });
+
+  it('refuses a message that is not text', () => {
+    for (const message of [[72, 105], {text: 'hi'}, 7]) {
+      expect(() => call('signMessage', {message})).toThrow(
+        /message must be text/,
+      );
+    }
   });
 
   it('refuses to sign for an address that is not the wallet’s', () => {

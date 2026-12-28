@@ -13,6 +13,12 @@ import {
   isValidStringWithValue,
 } from 'dok-wallet-blockchain-networks/helper';
 import {getStellarTakeoverReason} from 'dok-wallet-blockchain-networks/helper/stellarTxReview';
+import {getAmountAfterFee} from 'dok-wallet-blockchain-networks/helper/availableAmount';
+import {
+  groupOwnTransfers,
+  sumOwnTransfers,
+} from 'dok-wallet-blockchain-networks/helper/ownTransfers';
+import {feeAboveShownError} from 'dok-wallet-blockchain-networks/helper/shownFee';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
@@ -54,6 +60,32 @@ const isHorizonRefusal = e =>
   e?.response?.status === 400 &&
   e.response.data?.extras?.result_codes?.transaction !== 'tx_bad_seq';
 
+// The most a payment offers for its operation, in stroops. The network takes
+// only what the ledger needs, so an offer above that costs nothing, and one
+// below it is refused while the network is busy. What 95 % of the payments of
+// the last ledgers were charged is enough; never more than 0.1 XLM.
+const MAX_FEE_OFFER_STROOPS = 1000000;
+const readFeeOffer = async server => {
+  const stats = await server.feeStats();
+  const base = Number(stats?.last_ledger_base_fee) || 100;
+  const charged = Number(stats?.fee_charged?.p95) || 0;
+  return Math.max(base, Math.min(charged, MAX_FEE_OFFER_STROOPS));
+};
+
+// The account, or null when Horizon itself says that there is none.
+const isNoSuchAccount = e =>
+  e?.name === 'NotFoundError' || e?.response?.status === 404;
+const loadAccountOrNull = async (server, address) => {
+  try {
+    return await server.loadAccount(address);
+  } catch (e) {
+    if (isNoSuchAccount(e)) {
+      return null;
+    }
+    throw e;
+  }
+};
+
 // SEP-29: an account that needs a memo on every payment (an exchange's shared
 // deposit account, for example) says so in its data entry
 // config.memo_required = "1" (base64 "MQ=="). A payment without a memo to it
@@ -61,18 +93,9 @@ const isHorizonRefusal = e =>
 // account Horizon does not know yet has no such entry; any other failure to
 // read the account is thrown.
 const MEMO_REQUIRED_VALUE = 'MQ==';
-const refuseMissingMemo = async (server, to, memo) => {
-  if (!to || isValidStringWithValue(memo)) {
+const refuseMissingMemo = (account, memo) => {
+  if (isValidStringWithValue(memo)) {
     return;
-  }
-  let account;
-  try {
-    account = await server.loadAccount(to);
-  } catch (e) {
-    if (e instanceof StellarSdk.NotFoundError || e?.response?.status === 404) {
-      return;
-    }
-    throw e;
   }
   if (account?.data_attr?.['config.memo_required'] === MEMO_REQUIRED_VALUE) {
     throw Object.assign(
@@ -84,12 +107,145 @@ const refuseMissingMemo = async (server, to, memo) => {
   }
 };
 
+// An account must keep two base reserves, and one more for each object it owns
+// or pays for (a trust line, an offer, a signer, …). What its open offers sell
+// cannot be sent either. In XLM.
+const USUAL_BASE_RESERVE = 0.5;
+const readBaseReserve = async server => {
+  const ledgers = await server
+    .ledgers()
+    .order('desc')
+    .limit(1)
+    .call()
+    .catch(() => null);
+  const stroops = Number(ledgers?.records?.[0]?.base_reserve_in_stroops);
+  return stroops > 0 ? stroops / 10000000 : USUAL_BASE_RESERVE;
+};
+const getNativeBalance = account =>
+  account?.balances?.find(item => item.asset_type === 'native');
+const getAccountMinimum = (account, baseReserve) =>
+  new BigNumber(2)
+    .plus(account?.subentry_count || 0)
+    .plus(account?.num_sponsoring || 0)
+    .minus(account?.num_sponsored || 0)
+    .multipliedBy(baseReserve)
+    .plus(getNativeBalance(account)?.selling_liabilities || 0);
+
+// The fee of a payment is a bid: the network takes at most this. So the one
+// the user confirmed is signed, never one that is asked again. In stroops.
+const readShownFee = transactionFee => {
+  const fee = new BigNumber(transactionFee).multipliedBy(10000000);
+  if (!fee.isInteger() || !fee.gt(0)) {
+    throw feeAboveShownError();
+  }
+  return fee.toFixed();
+};
+
 // WalletConnect: a transaction that changes who can sign for the account is
 // never signed.
 const refuseStellarTakeover = transaction => {
   const reason = getStellarTakeoverReason(transaction);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
+  }
+};
+
+const toStroops = amount =>
+  new BigNumber(amount).multipliedBy(10000000).toFixed();
+
+// The most operations Horizon gives at once; a transaction has at most 100.
+const LIST_ROWS = 200;
+
+// These do not say their amount: it is in what they did to the account.
+const isWithoutAmount = ({type, transaction_successful}) =>
+  transaction_successful &&
+  (type === 'account_merge' || type === 'claim_claimable_balance');
+
+const EFFECT_PAGES = 5;
+
+const operationIdOf = effect => `${BigInt(effect.id.split('-')[0])}`;
+
+// Horizon's effects as {id of the operation: XLM it moved for this address}.
+const readXlmEffects = (effects, address) =>
+  Object.fromEntries(
+    effects
+      .filter(
+        ({type, account, asset_type}) =>
+          ['account_credited', 'account_debited'].includes(type) &&
+          account === address &&
+          asset_type === 'native',
+      )
+      .map(effect => [operationIdOf(effect), effect.amount]),
+  );
+
+// The XLM an operation moves for this address, as [{from, to, amount}]; other
+// assets of Stellar are left out. A payment that is changed on the way can cost
+// XLM and pay out something else, or the other way round.
+const readXlmPayment = (operation, address, xlmEffects) => {
+  const {from, to} = operation;
+  switch (operation.type) {
+    case 'account_merge':
+    case 'claim_claimable_balance': {
+      const amount = xlmEffects[operation.id];
+      return amount
+        ? [
+            {
+              from: operation.into ? operation.source_account : null,
+              to: operation.into ?? operation.claimant,
+              amount,
+            },
+          ]
+        : [];
+    }
+    // Put aside for others; it is theirs only once they claim it.
+    case 'create_claimable_balance':
+      return operation.asset === 'native' &&
+        operation.source_account === address
+        ? [
+            {
+              from: address,
+              to:
+                operation.claimants?.find(
+                  ({destination}) => destination !== address,
+                )?.destination ?? null,
+              amount: operation.amount,
+            },
+          ]
+        : [];
+    case 'create_account':
+      return [
+        {
+          from: operation.funder || operation.source_account,
+          to: operation.account,
+          amount: operation.starting_balance,
+        },
+      ];
+    case 'payment':
+      return operation.asset_type === 'native'
+        ? [{from, to, amount: operation.amount}]
+        : [];
+    case 'path_payment_strict_send':
+    case 'path_payment_strict_receive':
+      return [
+        operation.asset_type === 'native' &&
+          to === address && {
+            from: from === address ? null : from,
+            to,
+            amount: operation.amount,
+          },
+        operation.source_asset_type === 'native' &&
+          from === address && {
+            from,
+            to: to === address ? null : to,
+            amount: operation.source_amount,
+          },
+      ].filter(Boolean);
+    case 'invoke_host_function':
+      return (operation.asset_balance_changes ?? []).filter(
+        change => change.asset_type === 'native',
+      );
+    default:
+      return [];
   }
 };
 
@@ -101,6 +257,32 @@ export const StellarChain = () => {
     console.error(`error creating StellarChain ${e}`);
     throw e;
   }
+  // An operation has several effects, so one answer can end before the last of
+  // `operations`. Without an answer only these payments are missing.
+  const loadXlmEffects = async (operations, address, narrow) => {
+    const missing = new Set(
+      operations.filter(isWithoutAmount).map(({id}) => id),
+    );
+    const effects = [];
+    let next = () => narrow(stellarProvider.effects()).limit(LIST_ROWS).call();
+    try {
+      for (let page = 0; missing.size && page < EFFECT_PAGES; page++) {
+        const answer = await next();
+        const ids = answer.records.map(operationIdOf);
+        effects.push(...answer.records);
+        if (ids.length < LIST_ROWS) {
+          break;
+        }
+        // The last one can go on in the next answer.
+        const last = ids[ids.length - 1];
+        ids.filter(id => id !== last).forEach(id => missing.delete(id));
+        next = answer.next;
+      }
+    } catch (e) {
+      console.warn('Could not read the Stellar effects', e?.message);
+    }
+    return readXlmEffects(effects, address);
+  };
   return {
     isValidAddress: ({address}) => {
       return StrKey.isValidEd25519PublicKey(address);
@@ -213,9 +395,8 @@ export const StellarChain = () => {
     },
     getBalance: async ({address}) => {
       try {
-        const account = await stellarProvider.loadAccount(address);
-        const balances = account.balances;
-        const nativeBalance = balances.find(
+        const account = await loadAccountOrNull(stellarProvider, address);
+        const nativeBalance = account?.balances.find(
           item => item.asset_type === 'native',
         )?.balance;
         if (!nativeBalance) {
@@ -226,13 +407,13 @@ export const StellarChain = () => {
           .toString();
       } catch (e) {
         console.error('error in get balance from stellar', e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFeeForToken: async ({toAddress, contractAddress, symbol}) => {
       try {
         const receiver = await stellarProvider.loadAccount(toAddress);
-        const fee = await stellarProvider.fetchBaseFee();
+        const fee = await readFeeOffer(stellarProvider);
         const balances = receiver.balances;
         const assetData = balances.find(
           item =>
@@ -252,12 +433,50 @@ export const StellarChain = () => {
         throw e;
       }
     },
-    getEstimateFee: async ({toAddress, memo} = {}) => {
+    // The part of the balance the account cannot send, in XLM.
+    getMinimumBalance: async ({address}) => {
+      const [account, baseReserve] = await Promise.all([
+        loadAccountOrNull(stellarProvider, address),
+        readBaseReserve(stellarProvider),
+      ]);
+      return account ? getAccountMinimum(account, baseReserve).toString() : '0';
+    },
+    getEstimateFee: async ({fromAddress, toAddress, amount, memo} = {}) => {
       try {
-        await refuseMissingMemo(stellarProvider, toAddress, memo);
-        const fee = await stellarProvider.fetchBaseFee();
+        const [fee, baseReserve, sender, receiver] = await Promise.all([
+          readFeeOffer(stellarProvider),
+          readBaseReserve(stellarProvider),
+          fromAddress ? loadAccountOrNull(stellarProvider, fromAddress) : null,
+          toAddress ? loadAccountOrNull(stellarProvider, toAddress) : null,
+        ]);
+        refuseMissingMemo(receiver, memo);
+        const feeInXlm = new BigNumber(fee).dividedBy(10000000);
+        const minimumBalance = getAccountMinimum(sender, baseReserve);
+        const spendable = sender
+          ? BigNumber.max(
+              new BigNumber(getNativeBalance(sender)?.balance || 0).minus(
+                minimumBalance,
+              ),
+              0,
+            )
+          : null;
+        const newAccountMinimum = new BigNumber(baseReserve).multipliedBy(2);
+        const sent = getAmountAfterFee({amount, spendable, fee: feeInXlm});
+        if (toAddress && !receiver && sent.lt(newAccountMinimum)) {
+          throw new Error(
+            `The receiving address is not active yet: the first payment to it must be at least ${newAccountMinimum} XLM.${
+              sent.lt(amount)
+                ? ` This account can send ${sent.toFixed()} XLM.`
+                : ''
+            }`,
+          );
+        }
         return {
-          fee: new BigNumber(fee).dividedBy(10000000).toString(),
+          fee: feeInXlm.toString(),
+          ...(sender && {
+            minimumBalance: minimumBalance.toString(),
+            spendableBalance: spendable.toFixed(),
+          }),
         };
       } catch (e) {
         console.error('Error in gas fee for stellar', e);
@@ -266,59 +485,47 @@ export const StellarChain = () => {
     },
     getTransactions: async ({address}) => {
       try {
-        const transaction = await stellarProvider
-          .transactions()
+        // Only what concerns this account, however many others the same
+        // transaction pays, with the transaction each belongs to.
+        const {records} = await stellarProvider
+          .operations()
           .forAccount(address)
-          .limit(20)
+          .includeFailed(true)
+          .join('transactions')
           .order('desc')
+          .limit(LIST_ROWS)
           .call();
-        const records = transaction?.records;
-        const allTransactionsOperations = records.map(item =>
-          stellarProvider.operations().forTransaction(item.id).call(),
+        const xlmEffects = await loadXlmEffects(records, address, effects =>
+          effects.forAccount(address).order('desc'),
         );
-        const allOperations = await Promise.all(allTransactionsOperations);
-        if (Array.isArray(records)) {
-          return records.map((item, index) => {
-            const foundOperation = allOperations[index].records.find(
-              operation => {
-                const sender = operation?.from || operation?.source_account;
-                const receiver = operation?.to || operation?.account;
-                const type = operation?.type;
-                return (
-                  (type === 'create_account' || type === 'payment') &&
-                  (address === sender || address === receiver)
-                );
-              },
-            );
-            const sender =
-              foundOperation?.from || foundOperation?.source_account;
-            const receiver = foundOperation?.to || foundOperation?.account;
-            const amount =
-              foundOperation?.amount || foundOperation?.starting_balance || '0';
-            const txHash = item?.id;
-            return {
-              amount: new BigNumber(amount)
-                .multipliedBy(new BigNumber(10000000))
-                .toString(),
-              link: txHash,
-              url: getExplorerTxUrl('stellar', txHash),
-              status: item?.successful ? 'SUCCESS' : 'FAIL',
-              date: item?.created_at, //new Date(transaction.raw_data.timestamp),
-              from: sender,
-              to: receiver,
-              totalCourse: '0$',
-              transactionType: 'regular',
-              blockNumber: item?.ledger_attr,
-            };
-          });
-        }
-        return [];
+        return groupOwnTransfers(records, {
+          address,
+          keyOf: operation => operation.transaction_hash,
+          partsOf: operation => readXlmPayment(operation, address, xlmEffects),
+          cutAt: records[LIST_ROWS - 1],
+        })
+          .slice(0, 20)
+          .map(({item, from, to, amount}) => ({
+            amount: toStroops(amount),
+            link: item.transaction_hash,
+            url: getExplorerTxUrl('stellar', item.transaction_hash),
+            status: item.transaction_successful ? 'SUCCESS' : 'FAIL',
+            date: item.created_at,
+            from,
+            to,
+            totalCourse: '0$',
+            transactionType: 'regular',
+            blockNumber: item.transaction_attr?.ledger_attr,
+          }));
       } catch (e) {
+        if (isNoSuchAccount(e)) {
+          return [];
+        }
         console.error(`error getting transactions for stellar ${e}`);
-        return [];
+        throw e;
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
         const [item, latestLedgerResp] = await Promise.all([
           stellarProvider.transactions().transaction(txHash).call(),
@@ -329,18 +536,21 @@ export const StellarChain = () => {
             .call()
             .catch(() => null),
         ]);
-        const operations = await stellarProvider
+        const {records} = await stellarProvider
           .operations()
           .forTransaction(item.id)
+          // The most a transaction can have; without it only ten come.
+          .limit(100)
           .call();
-        const foundOperation = operations.records.find(operation => {
-          const type = operation?.type;
-          return type === 'create_account' || type === 'payment';
-        });
-        const sender = foundOperation?.from || foundOperation?.source_account;
-        const receiver = foundOperation?.to || foundOperation?.account;
-        const amount =
-          foundOperation?.amount || foundOperation?.starting_balance || '0';
+        const xlmEffects = await loadXlmEffects(records, address, effects =>
+          effects.forTransaction(item.id),
+        );
+        const payment = sumOwnTransfers(
+          records.flatMap(operation =>
+            readXlmPayment(operation, address, xlmEffects),
+          ),
+          address,
+        );
         const blockNumber = item?.ledger_attr ?? null;
         const latestLedger = latestLedgerResp?.records?.[0]?.sequence ?? null;
         const confirmations =
@@ -349,15 +559,14 @@ export const StellarChain = () => {
             : null;
         return {
           data: {
-            amount: new BigNumber(amount)
-              .multipliedBy(new BigNumber(10000000))
-              .toString(),
+            isStatusOnly: !payment,
+            amount: toStroops(payment?.amount ?? '0'),
             link: txHash,
             url: getExplorerTxUrl('stellar', txHash),
             status: item?.successful ? 'SUCCESS' : 'FAIL',
             date: item?.created_at,
-            from: sender,
-            to: receiver,
+            from: payment?.from ?? null,
+            to: payment?.to ?? null,
             totalCourse: '0$',
             blockNumber,
             confirmations,
@@ -368,7 +577,7 @@ export const StellarChain = () => {
         return {data: null};
       }
     },
-    send: async ({to, from, amount, privateKey, memo}) => {
+    send: async ({to, from, amount, privateKey, memo, transactionFee}) => {
       const key = pendingPayments.keyOf([from, to, amount, memo]);
       // An earlier attempt at this payment that ended without an answer:
       // it may have landed, may still land, or can no longer land.
@@ -379,7 +588,7 @@ export const StellarChain = () => {
           const landed = await findSubmittedTransaction(pending.hash);
           if (landed?.successful) {
             pendingPayments.delete(key, pending);
-            throw alreadySentError();
+            throw alreadySentError(pending.hash);
           }
           if (landed || now > pending.maxTime + SEND_LOOKUP_MARGIN_SECONDS) {
             // It failed on the ledger, or its time bound is well past and the
@@ -391,18 +600,18 @@ export const StellarChain = () => {
         if (!pending) {
           // Checked for each payment that is signed; an earlier attempt is
           // looked up first, because it may have landed.
-          await refuseMissingMemo(stellarProvider, to, memo);
-          const fee = await stellarProvider.fetchBaseFee();
+          const receiver = await loadAccountOrNull(stellarProvider, to);
+          refuseMissingMemo(receiver, memo);
+          const fee = readShownFee(transactionFee);
           const sourceKeypair = StellarSdk.Keypair.fromSecret(privateKey);
           const sourceAccount = await stellarProvider.loadAccount(from);
-          const isExist = await StellarChain().checkUserExistOrNot(to);
           const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
             fee,
             networkPassphrase: config.STELLAR_NETWORK,
           })
             // Add a payment operation to the transaction
             .addOperation(
-              isExist
+              receiver
                 ? StellarSdk.Operation.payment({
                     destination: to,
                     asset: StellarSdk.Asset.native(),
@@ -472,18 +681,6 @@ export const StellarChain = () => {
 
     waitForConfirmation: async ({transaction}) => {
       return true;
-    },
-    checkUserExistOrNot: async address => {
-      try {
-        return await stellarProvider.loadAccount(address);
-      } catch (e) {
-        // Only Horizon's own 404 says that there is no such account.
-        if (e?.response?.status !== 404 && e?.name !== 'NotFoundError') {
-          throw e;
-        }
-        console.error('Error account not exist.So creating new account');
-        return false;
-      }
     },
   };
 };

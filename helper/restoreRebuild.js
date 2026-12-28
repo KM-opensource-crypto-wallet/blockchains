@@ -5,8 +5,10 @@
  * "v1" format) could have been changed by anyone able to write the user's
  * backup file: its recovery phrase may be the user's own while a coin's
  * address belongs to someone else, so deposits would go there. Such a
- * wallet keeps only its phrase or private key and its coin list; every
- * address and key is worked out again from that secret.
+ * wallet keeps only its phrase or private key, its name and its coin list;
+ * every address and key is worked out again from that secret, and nothing
+ * else of the file is used (its hide settings would let the file's author
+ * hide the wallet behind a code of their own).
  *
  * `deriveCoin(phrase, coinDefinition, walletData)` returns the coin as the
  * chain code builds it (cryptoChain getCoin); only its plain address and
@@ -45,17 +47,19 @@ export const rebuildWalletFromSecret = async (walletData, deriveCoin) => {
   if (!hasPhrase && !hasKey) {
     return {wallet: null, rebuiltCoins: 0, skippedCoins: coins.length};
   }
-  const base = {...walletData};
-  // Address material the backup brought along is never reused, nor its
-  // connected sites (which site gets which address); sites connect again.
-  delete base.chain_existing_coin;
-  delete base.selectedNft;
-  delete base.session;
-  delete base.walletData;
-  if (!hasPhrase) {
-    // Worked out again from the private key.
-    delete base.address;
-  }
+  const base = {
+    clientId: walletData.clientId,
+    walletName: walletData.walletName,
+    isBackedup: !!walletData.isBackedup,
+    isImported: true,
+    ...(hasPhrase
+      ? {phrase: walletData.phrase}
+      : {
+          privateKey: walletData.privateKey,
+          chain_name: walletData.chain_name,
+          isImportWalletWithPrivateKey: true,
+        }),
+  };
   const rebuilt = [];
   let skippedCoins = 0;
   for (const coin of coins) {
@@ -64,7 +68,12 @@ export const rebuildWalletFromSecret = async (walletData, deriveCoin) => {
       const derived = await deriveCoin(
         hasPhrase ? walletData.phrase : null,
         definition,
-        {...base, coins: []},
+        {
+          ...base,
+          coins: [],
+          // Only decides between the addresses the key itself gives.
+          ...(!hasPhrase && {knownAddress: walletData.address}),
+        },
       );
       if (!isSecret(derived?.address)) {
         skippedCoins += 1;

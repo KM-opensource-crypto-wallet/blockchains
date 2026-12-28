@@ -81,6 +81,16 @@ export const createWalletConnection = async options => {
   subscribeWalletConnectEvent();
 };
 
+// What the user can do when createWalletConnection failed.
+export const getConnectErrorMessage = error => {
+  if (error?.message?.includes('not initialised')) {
+    return 'WalletConnect is still starting. Try again in a moment.';
+  }
+  return error?.message?.includes('Pairing already exists')
+    ? 'This link was already used. Get a new one from the site.'
+    : 'Get a new connection link from the site and try again.';
+};
+
 // Every stored session as {sessionId, topic}, from all wallets.
 const storedSessionsOf = sessionMap =>
   Object.entries(sessionMap || {}).map(([sessionId, session]) => ({
@@ -604,10 +614,15 @@ export const subscribeWalletConnectEvent = () => {
           },
         });
       } else if (request?.method === 'wallet_getCapabilities') {
-        const chainIds = request?.params?.[1];
+        // Without a list the site asks for every network of the session.
+        const chainIds =
+          request?.params?.[1] ??
+          (requestSessionData?.namespaces?.eip155?.chains || []).map(
+            chain => `0x${Number(chain.split(':')[1]).toString(16)}`,
+          );
 
         const capabilities = {};
-        (chainIds || []).forEach(chainId => {
+        chainIds.forEach(chainId => {
           // EIP-5792 final: `atomic.status`, not the draft `atomicBatch`.
           // 'ready' (upgradeable via EIP-7702) never applies here. A chain we
           // cannot batch on gets no `atomic` key, which the spec reads as "no

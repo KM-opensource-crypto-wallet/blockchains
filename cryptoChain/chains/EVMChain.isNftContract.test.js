@@ -117,6 +117,14 @@ const FALSE = `0x${'0'.repeat(64)}`;
 const reverted = () =>
   Object.assign(new Error('execution reverted'), {code: 'CALL_EXCEPTION'});
 const offline = () => Object.assign(new Error('timeout'), {code: 'TIMEOUT'});
+// ethers writes this for a node that is busy, too.
+const busy = () =>
+  Object.assign(new Error('missing revert data (action="call")'), {
+    code: 'CALL_EXCEPTION',
+    data: null,
+    reason: null,
+    info: {error: {code: -32005, message: 'rate limit exceeded'}},
+  });
 
 describe('EVMChain.isNftContract', () => {
   beforeEach(() => {
@@ -150,8 +158,15 @@ describe('EVMChain.isNftContract', () => {
     ).resolves.toBe(false);
   });
 
-  it('asks the next node when one cannot be read', async () => {
-    providers[PROXY_URL].call.mockRejectedValue(offline());
+  it.each([
+    ['is offline', offline],
+    ['is busy', busy],
+  ])('asks the next node when one %s', async (_, error) => {
+    providers[PROXY_URL].call.mockRejectedValue(error());
+    providers[FREE_1].call.mockResolvedValue(TRUE);
+    await expect(
+      loadChain().isNftContract({contractAddress: TOKEN}),
+    ).resolves.toBe(true);
     providers[FREE_1].call.mockResolvedValue(FALSE);
     await expect(
       loadChain().isNftContract({contractAddress: TOKEN}),

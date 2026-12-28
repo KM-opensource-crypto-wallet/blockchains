@@ -97,7 +97,7 @@ jest.mock(
 jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
   removeWalletConnectSession: jest.fn(p => ({type: 'removeSession', p})),
 }));
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('utils/logger', () => ({logWalletConnectEvent: jest.fn()}), {
   virtual: true,
 });

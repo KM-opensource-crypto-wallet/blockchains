@@ -4,6 +4,7 @@
  *   npx jest dok-wallet-blockchain-networks/helper/polkadotMinimum.test.js
  */
 import {
+  getInvalidAddressMessage,
   leavesTooLittleDot,
   POLKADOT_MIN_BALANCE,
 } from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
@@ -33,7 +34,22 @@ describe('leavesTooLittleDot', () => {
     expect(leavesTooLittleDot({...payment, minimum: '1'})).toBe(true);
   });
 
+  // Staked DOT stays on the account, so nothing is lost with it.
+  it('counts what stays on the account besides', () => {
+    const payment = {balance: '4', amount: '3.995'};
+    expect(leavesTooLittleDot(payment)).toBe(true);
+    expect(leavesTooLittleDot({...payment, kept: '6'})).toBe(false);
+    expect(leavesTooLittleDot({...payment, kept: '0.001'})).toBe(true);
+    expect(leavesTooLittleDot({...payment, kept: undefined})).toBe(true);
+    expect(leavesTooLittleDot({...payment, kept: '0'})).toBe(true);
+  });
+
   it('is 0.01 DOT on Asset Hub', () => {
     expect(POLKADOT_MIN_BALANCE).toBe('0.01');
   });
+});
+
+it('says how a Polkadot address starts', () => {
+  expect(getInvalidAddressMessage('polkadot')).toMatch(/starts with 1$/);
+  expect(getInvalidAddressMessage('ethereum')).toBe('address is not valid');
 });

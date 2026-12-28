@@ -45,9 +45,13 @@ const TOPIC = {
   withdrawal:
     '7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65',
 };
+const MOVE_TOPICS = [TOPIC.transfer, TOPIC.transferSingle, TOPIC.transferBatch];
 // eth_simulateV1 with traceTransfers reports coin transfers as ERC-20 style
 // Transfer logs from this address.
 const EVM_NATIVE_LOG_ADDRESS = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+// Networks with EIP-7708 (Arc) write a real log for each coin transfer, from
+// this address. A node can report both: then only the first kind counts.
+const EVM_COIN_LOG_ADDRESS = 'fffffffffffffffffffffffffffffffffffffffe';
 const EVM_TYPES = {fungible: 'erc20', nft: 'erc721', multi: 'erc1155'};
 const TRON_TYPES = {fungible: 'trc20', nft: 'trc721', multi: 'trc1155'};
 const HEX = /^[0-9a-f]*$/;
@@ -192,6 +196,15 @@ const readTokenLogs = ({logs, native, account, types, tally}) => {
       if (paired && holder === account) {
         tally.add(fungible, isDeposit ? amount : -amount);
       }
+    } else if (
+      account &&
+      MOVE_TOPICS.includes(signature) &&
+      [...args, log.data].some(part => part.includes(account))
+    ) {
+      // A movement written in another form that names the account (old
+      // collections such as CryptoKitties put everything into the data): what
+      // moved cannot be told, so it is never passed over.
+      throw new Error('A token event in an unknown form');
     }
   }
 };
@@ -229,9 +242,14 @@ export const parseEvmSimulation = (result, {account} = {}) => {
           .filter(log => log.contract.length === 40);
         const native = [];
         const tokenLogs = [];
+        const coinLogAddress = logs.some(
+          log => log.contract === EVM_NATIVE_LOG_ADDRESS,
+        )
+          ? EVM_NATIVE_LOG_ADDRESS
+          : EVM_COIN_LOG_ADDRESS;
         for (const log of logs) {
           if (
-            log.contract === EVM_NATIVE_LOG_ADDRESS &&
+            log.contract === coinLogAddress &&
             log.topics[0] === TOPIC.transfer &&
             log.topics.length === 3
           ) {
@@ -249,7 +267,7 @@ export const parseEvmSimulation = (result, {account} = {}) => {
               move.to,
               move.amount,
             );
-          } else {
+          } else if (log.contract !== EVM_COIN_LOG_ADDRESS) {
             tokenLogs.push(log);
           }
         }

@@ -401,6 +401,7 @@ describe('EVMChain EIP-7702 authorizations', () => {
         maxFeePerGas: '30',
         maxPriorityFeePerGas: '2',
         balanceWei: '5',
+        l1FeeWei: '0',
         // Plus the chain's extra estimate gas, none on Ethereum.
         signer: {
           gasLimit: '93786',

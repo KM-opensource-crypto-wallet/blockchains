@@ -255,13 +255,14 @@ const reopenKey = async (clientId, stored) => {
  * At unlock, after loadSealedWallets: what goes back into memory.
  *  - a revealed wallet whose stored open key opens its sealed copy: its
  *    keys, and its key is open again;
- *  - a wallet whose hiding was removed: its plain keys; the sealed copy goes;
+ *  - a wallet whose hiding was removed (neither the saved list nor its plain
+ *    entry has a code any more): its plain keys; the sealed copy goes;
  *  - any other sealed wallet: only its code's check values. `relock` lists
  *    the ones shown as revealed: the caller hides them again.
  *  - `rehide` lists the ones the saved list shows as not hidden at all while
- *    the vault has only their sealed copy (another tab, or a lost save of
- *    the list, kept the list from before the hiding), with their code's
- *    check values: the caller hides them with those (setWalletHideSettings).
+ *    the vault has their code (another tab, or a lost save of the list, kept
+ *    the list from before the hiding), with the code's check values: the
+ *    caller hides them with those (setWalletHideSettings).
  * `payload` is not changed.
  */
 export const prepareHiddenWalletsForUnlock = async (payload, allWallets) => {
@@ -276,7 +277,10 @@ export const prepareHiddenWalletsForUnlock = async (payload, allWallets) => {
   for (const clientId of Object.keys(sealed)) {
     const wallet = byId.get(clientId);
     const plain = wallets[clientId];
-    if (wallet && !wallet.hideSettings && entryHasKeys(plain)) {
+    const hasCode = Boolean(
+      plain?.hideSettings?.secretCodeHash && plain.hideSettings.secretCodeSalt,
+    );
+    if (wallet && !wallet.hideSettings && entryHasKeys(plain) && !hasCode) {
       forgetWallet(clientId);
       continue;
     }
@@ -298,12 +302,7 @@ export const prepareHiddenWalletsForUnlock = async (payload, allWallets) => {
     if (revealed) {
       relock.push(clientId);
     }
-    if (
-      wallet &&
-      !wallet.hideSettings &&
-      plain?.hideSettings?.secretCodeHash &&
-      plain.hideSettings.secretCodeSalt
-    ) {
+    if (wallet && !wallet.hideSettings && hasCode) {
       rehide.push({clientId, ...plain.hideSettings});
     }
   }

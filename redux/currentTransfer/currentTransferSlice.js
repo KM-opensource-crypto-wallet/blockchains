@@ -1,4 +1,4 @@
-import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
+import {createAsyncThunk, createSlice, current} from '@reduxjs/toolkit';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {
   fetchBatchTransactionBalances,
@@ -12,7 +12,15 @@ import {
   selectUserCoins,
   getPendingTransactions,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {
+  clearsKeysOfAllWallets,
+  clearsKeysOfSomeWallets,
+} from 'dok-wallet-blockchain-networks/redux/wallets/keyCopies';
+import {stripCoinSecrets} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
+import {MIN_FEE_RATES} from 'dok-wallet-blockchain-networks/helper/feesOptions';
+import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availableAmount';
+import {getDustLimit} from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
 import {getPickedUtxos} from 'dok-wallet-blockchain-networks/helper/pickedUtxos';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import BigNumber from 'bignumber.js';
@@ -27,6 +35,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/cryptoProviders/cryptoProvidersSelectors';
 import {
   convertToSmallAmount,
+  isBitcoinTypeChain,
   isEVMChain,
   isSwapBlockingError,
   parseBalance,
@@ -80,10 +89,21 @@ const initialState = {
     selectedUTXOsValue: undefined,
     selectedUTXOs: undefined,
     nonce: undefined,
+    // The payment of an order (a swap by deposit address, a sale): it is sent
+    // with exactly this amount or not at all.
+    isOrder: false,
+    // A press on this confirm page ended without an answer of the network.
+    isAnswerLost: false,
+    // {balance, kept, symbol} an order of a coin is paid from (helper/orderFunds)
+    orderFunds: null,
     // Provider-quoted swap calldata. Only DEX aggregators return it; providers
     // that work by deposit address leave it null, and that difference is what
     // distinguishes a swap from a plain transfer throughout the transfer flow.
     swapData: null,
+    // What the swap must pay out, and where, when it does so in its own
+    // transaction (exchangeSlice getSwapPayout).
+    swapPayout: null,
+    payoutReceiver: null,
     // Backend ExchangeTransaction _id for this swap; the app reports the
     // broadcast tx hash against it after sendFunds.
     exchangeHistoryId: null,
@@ -123,18 +143,18 @@ const initialState = {
 // and goes back up to the typed amount when the fee falls, never above it.
 // Max (`sendsAll`, the form's whole available amount) is the balance as it
 // is now, less the coin's reserve, so it follows the fee and the balance both
-// ways. Other flows keep their amount unless it no longer fits.
+// ways. Staking keeps its amount unless it no longer fits; an order is never
+// lowered (helper/orderFunds).
+// `reserve` is what the balance still holds of that reserve.
 // Returns {amount, isMax}; `amount` is null when it stays as it is.
-const fitCoinAmount = ({transfer, balanceBN, feeBN}) => {
+const fitCoinAmount = ({transfer, balanceBN, feeBN, reserve}) => {
   const amountBN = new BigNumber(transfer?.amount);
   const maxAmountBN = balanceBN.minus(feeBN);
   if (transfer?.isSendFunds) {
     const typedBN = new BigNumber(transfer?.initialAmount);
     const hasTyped = typedBN.isFinite() && typedBN.gt(0);
     let capBN = hasTyped ? typedBN : amountBN;
-    const availableBN = balanceBN.minus(
-      new BigNumber(transfer?.currentCoin?.minimumBalance || 0),
-    );
+    const availableBN = balanceBN.minus(new BigNumber(reserve || 0));
     if (transfer?.sendsAll && availableBN.gt(capBN)) {
       capBN = availableBN;
     }
@@ -168,6 +188,7 @@ const getEstimateFailureReason = e => {
     return POLKADOT_RECEIVER_MESSAGE;
   }
   return isSwapBlockingError(message) ||
+    e?.userTitle ||
     message?.startsWith('The') ||
     message?.startsWith('Insufficient balance')
     ? message
@@ -215,13 +236,33 @@ const findPayer = (state, payload, transfer) => {
 // its accounts. null: no answer, then the screen goes by the shown one.
 const readBatchFeeBalance = async (nativeCoin, {address, chain_name}) => {
   try {
-    const balance = await nativeCoin.chain.getBalance({address, chain_name});
-    // A node answers with a text; the number 0 stands for "no node answered".
-    return typeof balance === 'string' ? parseBalance(balance, 18) : null;
+    return parseBalance(
+      await nativeCoin.chain.getBalance({address, chain_name}),
+      18,
+    );
   } catch (e) {
     console.error('Error in the balance of the batch account', e);
     return null;
   }
+};
+
+// What the server sets for the fees of a network.
+export const getFeeSettings = (state, chain_name) => {
+  const bitcoin = getBitcoinFeeMultiplier(state);
+  const multipliers = {
+    bitcoin,
+    bitcoin_legacy: bitcoin,
+    bitcoin_segwit: bitcoin,
+    bitcoin_taproot: bitcoin,
+    litecoin: getLitecoinFeeMultiplier(state),
+    dogecoin: getDogecoinFeeMultiplier(state),
+    bitcoin_cash: getBitcoinCashFeeMultiplier(state),
+    zcash: getZcashFeeMultiplier(state),
+  };
+  return {
+    feeMultiplier: multipliers[chain_name],
+    additionalL1FeePercentage: getAdditionalL1FeePercentage(state)[chain_name],
+  };
 };
 
 export const calculateEstimateFee = createAsyncThunk(
@@ -239,27 +280,13 @@ export const calculateEstimateFee = createAsyncThunk(
         transfer,
       );
       const chain_name = currentCoin?.chain_name;
-      const bitcoinFeeMultiplier = getBitcoinFeeMultiplier(currentState);
-      const litecoinFeeMultiplier = getLitecoinFeeMultiplier(currentState);
-      const dogecoinFeeMultiplier = getDogecoinFeeMultiplier(currentState);
-      const additionalL1FeePercentage =
-        getAdditionalL1FeePercentage(currentState);
-      const bitcoinCashFeeMultiplier =
-        getBitcoinCashFeeMultiplier(currentState);
-      const zcashFeeMultiplier = getZcashFeeMultiplier(currentState);
+      const {feeMultiplier, additionalL1FeePercentage} = getFeeSettings(
+        currentState,
+        chain_name,
+      );
 
       const isSwap = !!(payload?.isExchange && transfer?.swapData);
 
-      const multiplier = {
-        bitcoin: bitcoinFeeMultiplier,
-        bitcoin_legacy: bitcoinFeeMultiplier,
-        bitcoin_segwit: bitcoinFeeMultiplier,
-        bitcoin_taproot: bitcoinFeeMultiplier,
-        litecoin: litecoinFeeMultiplier,
-        dogecoin: dogecoinFeeMultiplier,
-        bitcoin_cash: bitcoinCashFeeMultiplier,
-        zcash: zcashFeeMultiplier,
-      };
       if (payload?.isBatchTransaction && transfer?.transactionsData) {
         await fetchBatchTransactionBalances(
           transfer?.transactionsData,
@@ -305,23 +332,33 @@ export const calculateEstimateFee = createAsyncThunk(
         respData = await nativeCoin?.getEstimateFeeForStakingRewards(payload);
       } else if (payload?.isBatchTransaction) {
         [respData, feeBalance] = await Promise.all([
-          nativeCoin.getEstimateFeeForBatchTransaction(payload),
+          nativeCoin.getEstimateFeeForBatchTransaction({
+            ...payload,
+            additionalL1FeePercentage,
+          }),
           readBatchFeeBalance(nativeCoin, currentCoin),
         ]);
       } else if (isSwap) {
         respData = await nativeCoin?.getEstimateSwapFee({
           ...payload,
           swapData: transfer?.swapData,
-          additionalL1FeePercentage: additionalL1FeePercentage[chain_name],
+          additionalL1FeePercentage,
         });
       } else {
         respData = await nativeCoin?.getEstimateFee({
           selectedUTXOs: transfer?.selectedUTXOs,
           // Max: everything goes, so nothing is left behind (Polkadot).
           sendsAll: !!transfer?.sendsAll,
+          typedAmount: transfer?.isSendFunds
+            ? transfer.initialAmount
+            : undefined,
           ...payload,
-          feeMultiplier: multiplier[chain_name],
-          additionalL1FeePercentage: additionalL1FeePercentage[chain_name],
+          // The size of the last try holds all that was left when that was too
+          // little to come back; at a higher rate an order would not fit then.
+          ...(transfer?.isOrder &&
+            isBitcoinTypeChain(chain_name) && {estimateGas: null}),
+          feeMultiplier,
+          additionalL1FeePercentage,
         });
       }
       if (!isCurrentEstimate(thunkAPI)) {
@@ -347,6 +384,13 @@ export const calculateEstimateFee = createAsyncThunk(
       const nonce = respData?.nonce;
       const feesOptions = respData?.feesOptions;
       const l1Fees = respData?.l1Fees || 0;
+      // What the payment can spend. A refresh that reuses the size of the
+      // payment (Bitcoin) does not read the coins again. For an order it does.
+      const spendableBalance =
+        respData?.spendableBalance ??
+        (payload?.estimateGas && !transfer?.isOrder
+          ? transfer?.spendableBalance
+          : null);
       const foundCoin = payingWallet?.coins?.find(
         item =>
           item?.isInWallet &&
@@ -384,18 +428,33 @@ export const calculateEstimateFee = createAsyncThunk(
           currencyRate,
           nonce,
           feeBalance,
+          spendableBalance,
         }),
       );
+      const isCoin = currentCoin?.type !== 'token';
       if (isSwap) {
         // A swap spends exactly what the provider encoded in swapData, so the
         // max-amount clamp must not rewrite it — that would desync the amount we
         // display from what the router actually pulls. isMax is still cleared
         // explicitly, because leaving a stale true behind would push
         // maxPriorityFeePerGas up to maxFeePerGas when the swap is signed.
-        dispatch(setCurrentTransferData({isMax: false}));
+        dispatch(
+          setCurrentTransferData({
+            isMax: false,
+            orderFunds: isCoin
+              ? {
+                  balance: spendableBalance ?? getAvailableAmount(currentCoin),
+                  kept: currentCoin?.minimumBalance,
+                  symbol: currentCoin?.symbol,
+                }
+              : null,
+          }),
+        );
       } else if (
         !payload.isWithdrawStaking &&
         !payload.isDeactivateStaking &&
+        // Rewards come in: the free balance is no limit for them.
+        !payload.isStakingRewards &&
         !payload.isCreateVote
       ) {
         // The transfer as it is now, not as it was when this estimate
@@ -410,25 +469,68 @@ export const calculateEstimateFee = createAsyncThunk(
         // (DOKWALLET-WALLET-WEB-1J).
         const balanceBN = new BigNumber(
           selectedUTXOsValue ||
-            respData?.spendableBalance ||
+            spendableBalance ||
             latest?.currentCoin?.totalAmount,
         );
+        const minimumBalance = respData?.minimumBalance;
+        // A chain that reads the reserve (XRP, Stellar) has taken it off its
+        // `spendableBalance`.
+        const reserve = minimumBalance
+          ? 0
+          : latest?.currentCoin?.minimumBalance;
+        const isOrder = !!latest?.isOrder;
         const fitted =
-          latest?.currentCoin?.type !== 'token'
-            ? fitCoinAmount({transfer: latest, balanceBN, feeBN: feeAmountBN})
+          latest?.currentCoin?.type !== 'token' && !isOrder
+            ? fitCoinAmount({
+                transfer: latest,
+                balanceBN,
+                feeBN: feeAmountBN,
+                reserve,
+              })
             : {amount: null, isMax: false};
+        if (
+          fitted.isMax &&
+          Number(minimumBalance) > 0 &&
+          fitted.amount.lte(0)
+        ) {
+          const symbol = latest?.currentCoin?.symbol;
+          throw new Error(
+            `The network keeps ${minimumBalance} ${symbol} in this account. You can send up to 0 ${symbol}.`,
+          );
+        }
         if (fitted.isMax && fitted.amount.lte(0)) {
           // The balance does not cover the fee, so there is nothing to
           // send: report it (the catch below shows "Low Balance") rather
           // than store a Max of zero or less.
           throw new Error('Insufficient balance to pay the network fee');
         }
+        // The amount the fee leaves can be too small as well.
+        const paidCoin = latest?.currentCoin;
+        if (isBitcoinTypeChain(paidCoin?.chain_name)) {
+          const smallest = parseBalance(
+            getDustLimit(paidCoin.chain_name).toString(),
+            paidCoin.decimal,
+          );
+          if (new BigNumber(fitted.amount ?? latest.amount).lt(smallest)) {
+            throw new Error(
+              `The smallest payment this wallet sends is ${smallest} ${paidCoin.symbol}.`,
+            );
+          }
+        }
         dispatch(
-          setCurrentTransferData(
-            fitted.amount
-              ? {amount: fitted.amount.toString(), isMax: fitted.isMax}
-              : {isMax: fitted.isMax},
-          ),
+          setCurrentTransferData({
+            isMax: fitted.isMax,
+            ...(fitted.amount && {amount: fitted.amount.toString()}),
+            ...(isOrder && {
+              orderFunds: isCoin
+                ? {
+                    balance: balanceBN.minus(reserve || 0).toFixed(),
+                    kept: minimumBalance ?? reserve,
+                    symbol: latest.currentCoin?.symbol,
+                  }
+                : null,
+            }),
+          }),
         );
       }
       dispatch(setCurrentTransferSuccess(true));
@@ -482,7 +584,7 @@ export const fetchTokenTransferFee = createAsyncThunk(
     const coin = transfer?.currentCoin;
     if (
       coin?.type !== 'token' ||
-      !isEVMChain(coin?.chain_name) ||
+      !(isEVMChain(coin?.chain_name) || coin?.chain_name === 'tron') ||
       transfer?.swapData ||
       transfer?.calls
     ) {
@@ -514,6 +616,9 @@ export const fetchTokenTransferFee = createAsyncThunk(
   },
 );
 
+const NETWORK_NOT_AVAILABLE_MESSAGE =
+  'This network could not be loaded. Please try again.';
+
 export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
   'currentTransfer/calculateEstimateFeeForPendingTransaction',
   async (payload, thunkAPI) => {
@@ -542,7 +647,8 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
         selectedWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading.
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
 
       const respData = await nativeCoin?.getEstimateFeeForPendingTransaction({
@@ -612,7 +718,8 @@ export const fetchTransactionData = createAsyncThunk(
         selectedWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading.
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
       // The app's own record of this payment, when it sent it and saved
       // one: it is what gets shown and re-signed, not the node's copy.
@@ -771,6 +878,7 @@ export const currentTransferSlice = createSlice({
       state.transferData.maxPriorityFeePerGas = payload?.maxPriorityFeePerGas;
       state.transferData.l1Fees = payload?.l1Fees;
       state.transferData.feeBalance = payload?.feeBalance ?? null;
+      state.transferData.spendableBalance = payload?.spendableBalance ?? null;
       if (payload?.nonce != null) {
         state.transferData.nonce = payload?.nonce;
       }
@@ -793,10 +901,11 @@ export const currentTransferSlice = createSlice({
       }
       dropRunningEstimate(state.transferData);
       const isEVM = payload?.convertedChainName === 'ethereum';
-      const gasPriceBN = new BigNumber(
+      const gasPriceBN = BigNumber.max(
         isEVM
           ? convertToSmallAmount(gasPrice?.toString(), 9)?.toString()
           : gasPrice?.toString(),
+        MIN_FEE_RATES[payload?.convertedChainName] ?? 0,
       );
       const estimateGasBN = new BigNumber(state.transferData.estimateGas);
       const l1FeesBn = new BigNumber(l1Fees || 0);
@@ -851,16 +960,21 @@ export const currentTransferSlice = createSlice({
       state.transferData.fiatEstimateFee = currencyBN
         .multipliedBy(transactionFeeEtherBN)
         .toFixed(2);
-      // Same reasoning as the clamp in calculateEstimateFee: a swap's spend is
-      // fixed inside swapData, so the amount must not be rewritten here.
-      if (state.transferData?.swapData) {
+      // Same reasoning as in calculateEstimateFee: a swap's spend is fixed
+      // inside swapData, and an order is paid with its amount or not at all,
+      // so the amount must not be rewritten here. The confirm screen compares
+      // both with the balance.
+      if (state.transferData?.swapData || state.transferData?.isOrder) {
         state.transferData.isMax = false;
         return;
       }
       const currentCoin = state.transferData.currentCoin;
       const selectedUTXOsValue = state.transferData?.selectedUTXOsValue;
       const balanceBN = new BigNumber(
-        selectedUTXOsValue || currentCoin.totalAmount || 0,
+        selectedUTXOsValue ||
+          state.transferData?.spendableBalance ||
+          currentCoin.totalAmount ||
+          0,
       );
       const fitted =
         currentCoin?.type !== 'token'
@@ -900,6 +1014,18 @@ export const currentTransferSlice = createSlice({
     resetUpdateTransactionData(state) {
       state.updateTransactionData = initialUpdateTransactionData;
     },
+  },
+  extraReducers: builder => {
+    builder
+      .addMatcher(clearsKeysOfAllWallets, () => initialState)
+      .addMatcher(clearsKeysOfSomeWallets, (state, {payload}) => {
+        // The rest stays: the payment may be on its way. One not sent yet is
+        // refused, because its wallet is hidden (findPayingWallet).
+        const coin = state.transferData.currentCoin;
+        if (coin?.address && payload?.addresses?.includes(coin.address)) {
+          state.transferData.currentCoin = stripCoinSecrets(current(coin));
+        }
+      });
   },
 });
 

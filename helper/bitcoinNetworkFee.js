@@ -39,12 +39,25 @@ const INPUT_SIZES = {
 const varintSize = count => (count < 0xfd ? 1 : 3);
 const outputSize = script => 8 + varintSize(script.length) + script.length;
 
-const virtualSize = ({input, inputCount, outputs}) => {
+// An old key (WIF 5…) writes its public key in 65 bytes instead of 33.
+const UNCOMPRESSED_EXTRA = 32;
+
+/**
+ * The size of a signed payment that spends `inputCount` coins of one address
+ * type, at most: signatures can be a byte shorter. `outputs`: their scripts.
+ */
+export const getPaymentSize = ({
+  chain_name,
+  isUncompressed,
+  inputCount,
+  outputs,
+}) => {
+  const input = INPUT_SIZES[chain_name];
   const base =
     8 + // version and lock time
     varintSize(inputCount) +
     varintSize(outputs.length) +
-    input.base * inputCount +
+    (input.base + (isUncompressed ? UNCOMPRESSED_EXTRA : 0)) * inputCount +
     outputs.reduce((sum, script) => sum + outputSize(script), 0);
   const witness = input.witness ? 2 + input.witness * inputCount : 0;
   return Math.ceil((base * 4 + witness) / 4);
@@ -71,8 +84,7 @@ export const computeBitcoinTransferFee = ({
   network,
 }) => {
   try {
-    const input = INPUT_SIZES[chain_name];
-    if (!Array.isArray(utxos) || !input || !(feeRate > 0)) {
+    if (!Array.isArray(utxos) || !INPUT_SIZES[chain_name] || !(feeRate > 0)) {
       return null;
     }
     ensureEccInit();
@@ -87,7 +99,11 @@ export const computeBitcoinTransferFee = ({
     ];
     const withChange = [...outputs, toScript(changeAddress)];
     const feeOf = (inputCount, scripts) => {
-      const vsize = virtualSize({input, inputCount, outputs: scripts});
+      const vsize = getPaymentSize({
+        chain_name,
+        inputCount,
+        outputs: scripts,
+      });
       return {vsize, fee: BigInt(Math.ceil(vsize * feeRate))};
     };
     const coins = inSpendingOrder(utxos);

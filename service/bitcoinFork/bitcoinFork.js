@@ -7,6 +7,7 @@ import {BlockDaemon} from './blockDaemon';
 import {BlockChair} from './blockChair';
 import {PremiumBlockChair} from './premiumBlockChair';
 import {Cipherscan} from './cipherscan';
+import {requireHistory} from '../../helper/requireHistory';
 
 const providerName = {
   ltc: [
@@ -45,26 +46,29 @@ const providers = {
 };
 
 export const BitcoinFork = {
+  // Balance and history throw when no server answered.
   getBalance: ({chain, address}) =>
     commonRetryFunc(
       providers[chain],
       async provider => {
-        return await provider.getBalance({chain, address});
+        const balance = await provider.getBalance({chain, address});
+        if (balance == null || !Number.isFinite(Number(balance))) {
+          throw new Error('The server did not answer with a balance');
+        }
+        return balance;
       },
-      '0',
+      undefined,
       providerName[chain],
     ),
   getTransactions: ({chain, address, derive_addresses}) =>
     commonRetryFunc(
       providers[chain],
       async provider => {
-        return await provider.getTransactions({
-          chain,
-          address,
-          derive_addresses,
-        });
+        return requireHistory(
+          await provider.getTransactions({chain, address, derive_addresses}),
+        );
       },
-      [],
+      undefined,
       providerName[chain],
     ),
   getUTXO: ({chain, address}) =>

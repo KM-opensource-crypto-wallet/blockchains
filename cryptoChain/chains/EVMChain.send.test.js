@@ -9,7 +9,7 @@
 import {ethers, JsonRpcProvider, Transaction} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
 
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
   EvmServices: {},
 }));
@@ -124,6 +124,27 @@ describe('EVMChain send', () => {
       Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
     );
     await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
+  });
+
+  it('marks an approval whose answer was lost as maybe sent', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    const error = await EVMChain('ethereum')
+      .approve({
+        from: FROM,
+        privateKey: KEY,
+        contractAddress: TOKEN,
+        spenderAddress: TO,
+        amountInWei: 5n,
+        allowance: 0n,
+        nonce: 4,
+        estimateGas: 50000n,
+      })
+      .catch(e => e);
+    expect(error).toMatchObject({maybeSent: true, message: 'timeout'});
+    expect(error.txHash).toBe(signedTx().hash);
   });
 
   it('does not mark a broadcast the node refused', async () => {
@@ -362,6 +383,24 @@ describe('EVMChain sendToken', () => {
     node({decimals: 6n});
     await sendToken();
     expect(transferAmount()).toBe(1500000n);
+  });
+
+  it('puts only an amount with the decimals of the token into a batch', async () => {
+    const createCall = decimals =>
+      EVMChain('ethereum').createTokenCall({
+        contractAddress: TOKEN,
+        toAddress: TO,
+        amount: '1.5',
+        decimals,
+      });
+    node({decimals: 6n});
+    const [target, value, data] = await createCall(6);
+    expect([target, value]).toEqual([TOKEN, '0']);
+    expect(BigInt(`0x${data.slice(-64)}`)).toBe(1500000n);
+    await expect(createCall(18)).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+    });
+    await expect(createCall(undefined)).rejects.toThrow(/different decimals/);
   });
 
   it.each([

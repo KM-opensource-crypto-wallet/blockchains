@@ -52,6 +52,7 @@ import {configureStore} from '@reduxjs/toolkit';
 import {
   addHiddenWalletPlaceholders,
   hideWalletWithCode,
+  clearWalletSecrets,
   refreshCoins,
   refreshCurrentCoin,
   rehideWalletsOnBackground,
@@ -67,6 +68,10 @@ import {
   resetHiddenWalletVault,
   sealWallet,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
+import {
+  extractVaultPayload,
+  stripWalletSecrets,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
 import {fetchCoinByChainAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {hashSecretCode} from 'utils/hideWallet';
 
@@ -146,6 +151,49 @@ describe('hidden wallet thunks', () => {
     );
   });
 
+  // At sign-in its keys were still sealed, so the reset could not be done then.
+  it('privacy mode goes back to the first address when it is revealed', async () => {
+    const keyOf = i => '0x' + String(i).repeat(64);
+    const addresses = [1, 2].map(i => ({
+      address: `0x${i}`,
+      privateKey: keyOf(i),
+      derivePath: `m/44'/60'/0'/0/${i - 1}`,
+    }));
+    const withPrivacy = {
+      clientId: 'b',
+      walletName: 'Savings',
+      phrase: 'p b',
+      privacyMode: true,
+      coins: [
+        {
+          _id: 'eth',
+          chain_name: 'ethereum',
+          symbol: 'ETH',
+          type: 'coin',
+          ...addresses[1],
+          deriveAddresses: addresses,
+        },
+      ],
+    };
+    const {wallets} = extractVaultPayload([withPrivacy]);
+    await sealWallet('b', wallets.b, 'code12');
+    closeWallet('b');
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+      {
+        ...stripWalletSecrets(withPrivacy),
+        hideSettings: await checkValues('code12'),
+      },
+    ]);
+    await store
+      .dispatch(revealHiddenWallet({clientId: 'b', code: 'code12'}))
+      .unwrap();
+    expect(store.getState().wallets.allWallets[1].coins[0]).toMatchObject({
+      address: '0x1',
+      privateKey: keyOf(1),
+    });
+  });
+
   it('a wallet hidden before sealing existed is sealed when revealed', async () => {
     const store = makeStore([
       {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
@@ -215,6 +263,100 @@ describe('hidden wallet thunks', () => {
     // Still sealed with its code, and its key open while revealed.
     expect(isWalletSealed('h')).toBe(true);
     expect(isWalletKeyOpen('h')).toBe(true);
+  });
+
+  // Web takes the keys out of memory when it locks. Checking a code takes about
+  // a second, so the lock can come in between.
+  describe('locked while the code is checked', () => {
+    const lock = store => {
+      store.dispatch(clearWalletSecrets());
+      resetHiddenWalletVault();
+    };
+
+    it('the keys of a sealed wallet stay out of memory', async () => {
+      const hideSettings = await checkValues('abcde');
+      await sealWallet('b', KEY_ENTRY, 'abcde');
+      closeWallet('b');
+      const store = makeStore([
+        {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+        {clientId: 'b', walletName: 'Savings', coins: [], hideSettings},
+      ]);
+      const revealed = store.dispatch(
+        revealHiddenWallet({clientId: 'b', code: 'abcde'}),
+      );
+      lock(store);
+      await expect(revealed.unwrap()).rejects.toMatchObject({
+        message: 'The wallet was locked. Sign in and try again.',
+      });
+      expect(JSON.stringify(store.getState().wallets)).not.toContain(HEX);
+      expect(store.getState().wallets.areKeysCleared).toBe(true);
+      expect(store.getState().wallets.allWallets[1].hideSettings.isHidden).toBe(
+        true,
+      );
+      expect(isWalletKeyOpen('b')).toBe(false);
+    });
+
+    it('also when it is rebuilt from its phrase or key', async () => {
+      const hideSettings = await checkValues('abcde');
+      await sealWallet('h', KEY_ENTRY, 'abcde');
+      closeWallet('h');
+      let answer;
+      fetchCoinByChainAPI.mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            answer = () =>
+              resolve({
+                _id: 'eth',
+                chain_name: 'ethereum',
+                symbol: 'ETH',
+                type: 'coin',
+              });
+          }),
+      );
+      const store = makeStore([
+        {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+      ]);
+      store.dispatch(
+        addHiddenWalletPlaceholders({wallets: [{clientId: 'h', hideSettings}]}),
+      );
+      const revealed = store.dispatch(
+        revealHiddenWallet({clientId: 'h', code: 'abcde'}),
+      );
+      while (!answer) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      lock(store);
+      answer();
+      await expect(revealed.unwrap()).rejects.toMatchObject({
+        message: 'The wallet was locked. Sign in and try again.',
+      });
+      expect(JSON.stringify(store.getState().wallets)).not.toContain(HEX);
+      expect(isWalletKeyOpen('h')).toBe(false);
+    });
+
+    it('a wallet hidden before sealing existed stays hidden', async () => {
+      const store = makeStore([
+        {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+        {
+          clientId: 'b',
+          walletName: 'Old',
+          privateKey: HEX,
+          coins: [],
+          hideSettings: await checkValues('abcde'),
+        },
+      ]);
+      const revealed = store.dispatch(
+        revealHiddenWallet({clientId: 'b', code: 'abcde'}),
+      );
+      lock(store);
+      await expect(revealed.unwrap()).rejects.toMatchObject({
+        message: 'The wallet was locked. Sign in and try again.',
+      });
+      expect(store.getState().wallets.allWallets[1].hideSettings.isHidden).toBe(
+        true,
+      );
+      expect(isWalletKeyOpen('b')).toBe(false);
+    });
   });
 
   it('a restored hidden wallet opened twice while it is rebuilt is listed once', async () => {

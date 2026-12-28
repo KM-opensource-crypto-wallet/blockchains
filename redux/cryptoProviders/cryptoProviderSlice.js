@@ -11,7 +11,12 @@ import {getSelectedCountry} from 'dok-wallet-blockchain-networks/redux/cryptoPro
 import {CHAIN_CONFIG} from 'dok-wallet-blockchain-networks/config/config';
 
 const initialState = {
+  // The providers of the country. They also decide whether the buy page is
+  // offered at all, so the offers for a coin are kept apart.
   providers: [],
+  // null: none asked for yet, the page lists the providers.
+  offers: null,
+  offersRequestId: null,
   sellCryptoProviders: [],
   tutorial_videos: [],
   shownOTC: false,
@@ -79,17 +84,27 @@ export const fetchSupportedBuyCryptoCurrency = createAsyncThunk(
 
 const internalBuyCryptoQoute = async (payload, thunkAPI) => {
   const dispatch = thunkAPI.dispatch;
+  // The form can have changed meanwhile (also while the debounce waited).
+  const isLatest = () =>
+    thunkAPI.getState().cryptoProvider?.offersRequestId === thunkAPI.requestId;
+  if (!isLatest()) {
+    return;
+  }
   try {
-    dispatch(setCryptoProviderLoading(true));
     const resp = await getBuyCryptoQuote(payload);
+    if (!isLatest()) {
+      return;
+    }
     const data = resp?.data;
     const providers = Array.isArray(data?.cryptoProviders)
       ? data?.cryptoProviders
       : [];
-    dispatch(setCryptoProviderData(providers));
+    dispatch(setBuyCryptoOffers(providers));
   } catch (e) {
     console.error('Error in getBuyQuote', e);
-    dispatch(setCryptoProviderError(e?.message));
+    if (isLatest()) {
+      dispatch(setCryptoProviderError(e?.message));
+    }
   }
 };
 
@@ -118,8 +133,8 @@ export const cryptoProviderSlice = createSlice({
     setFetchProvider(state, {payload}) {
       state.fetchProvider = payload;
     },
-    setCryptoProviderData(state, {payload}) {
-      state.providers = payload;
+    setBuyCryptoOffers(state, {payload}) {
+      state.offers = payload;
       state.loading = false;
       state.error = null;
     },
@@ -127,11 +142,30 @@ export const cryptoProviderSlice = createSlice({
       state.error = payload;
       state.loading = false;
     },
+    // The form is incomplete: no offer belongs to it. `isNew`: the page was
+    // opened again and lists the providers.
+    clearBuyCryptoOffers(state, {payload}) {
+      state.offers = payload?.isNew ? null : [];
+      state.offersRequestId = null;
+      state.loading = false;
+      state.error = null;
+    },
     setCountry(state, {payload}) {
       state.country = payload;
     },
   },
   extraReducers: builder => {
+    // Nothing of the coin, currency or amount before stays while an answer is
+    // on its way, or when it fails.
+    const startOffers = (state, {meta}) => {
+      state.offers = [];
+      state.offersRequestId = meta.requestId;
+      state.loading = true;
+      state.error = null;
+    };
+    builder
+      .addCase(fetchBuyCryptoQuote.pending, startOffers)
+      .addCase(debounceFetchBuyCryptoQuote.pending, startOffers);
     builder.addCase(
       fetchSupportedBuyCryptoCurrency.fulfilled,
       (state, {payload}) => {
@@ -189,7 +223,8 @@ export const cryptoProviderSlice = createSlice({
 
 export const {
   setCryptoProviderLoading,
-  setCryptoProviderData,
+  setBuyCryptoOffers,
+  clearBuyCryptoOffers,
   setCryptoProviderError,
   setCountry,
   setFetchProvider,

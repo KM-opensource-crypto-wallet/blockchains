@@ -5,6 +5,7 @@ import {
   currentTransferSlice,
   keepShownFees,
   setCurrentTransferCustomError,
+  setCurrentTransferData,
   setCurrentTransferSuccess,
   updateCurrentTransferData,
   updateFees,
@@ -14,6 +15,7 @@ import {
   PAYING_WALLET_MISSING_MESSAGE,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
+import {getOrderFundsProblem} from 'dok-wallet-blockchain-networks/helper/orderFunds';
 import {showToast} from 'utils/toast';
 
 // The chain estimate is the boundary under test: whatever getEstimateFee
@@ -113,6 +115,67 @@ describe('calculateEstimateFee: a balance that cannot cover the fee', () => {
       );
     },
   );
+});
+
+// Nodes refuse an output below their limit, and with it the whole payment.
+describe('calculateEstimateFee: a very small payment of a Bitcoin type', () => {
+  const estimate = async (
+    amount,
+    {chain_name = 'bitcoin', spendableBalance = '1'} = {},
+  ) => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest.fn(async () => ({
+        fee: '0.000002',
+        spendableBalance,
+      })),
+    });
+    const store = makeStore();
+    store.dispatch(
+      setCurrentTransferData({
+        currentCoin: {
+          ...trx,
+          chain_name,
+          symbol: 'BTC',
+          decimal: 8,
+          totalAmount: '1',
+        },
+        amount,
+        initialAmount: amount,
+      }),
+    );
+    await store.dispatch(calculateEstimateFee({toAddress: 'to', amount}));
+    return store.getState().currentTransfer.transferData;
+  };
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => console.error.mockRestore());
+
+  it.each([
+    ['typed too small', '0.00000545', 'bitcoin', '0.00000546'],
+    ['a Litecoin one', '0.0000054', 'litecoin', '0.0000546'],
+    ['a Dogecoin one', '0.000006', 'dogecoin', '0.01'],
+  ])('is stopped: %s', async (_, amount, chain_name, smallest) => {
+    const transfer = await estimate(amount, {chain_name});
+    expect(transfer.success).toBe(false);
+    expect(transfer.customError).toBe(
+      `The smallest payment this wallet sends is ${smallest} BTC.`,
+    );
+  });
+
+  it('is stopped when only the fee makes it too small', async () => {
+    await expect(
+      estimate('0.000007', {spendableBalance: '0.00000746'}),
+    ).resolves.toMatchObject({success: true, amount: '0.00000546'});
+    await expect(
+      estimate('0.000007', {spendableBalance: '0.00000745'}),
+    ).resolves.toMatchObject({success: false, amount: '0.000007'});
+  });
+
+  it('goes through at the limit', async () => {
+    await expect(estimate('0.00000546')).resolves.toMatchObject({
+      success: true,
+      amount: '0.00000546',
+    });
+  });
 });
 
 // A typed amount is the most a send may sign: the fee can lower it, never
@@ -216,6 +279,94 @@ describe('calculateEstimateFee: the typed amount is a ceiling', () => {
     expect(transfer.isMax).toBe(true);
   });
 
+  // Bitcoin reads the coins once; a refresh prices the same payment again.
+  it('keeps what the coins hold until they are read again', async () => {
+    const store = makeSendStore('0.99');
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest
+        .fn()
+        .mockResolvedValueOnce({
+          fee: '0.01',
+          estimateGas: 110,
+          spendableBalance: '0.9',
+        })
+        .mockResolvedValueOnce({fee: '0.02', estimateGas: 110})
+        .mockResolvedValueOnce({fee: '0.02', estimateGas: 110}),
+    });
+    const transfer = () => store.getState().currentTransfer.transferData;
+
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.99')));
+    expect(transfer().amount).toBe('0.89');
+    await store.dispatch(
+      calculateEstimateFee({...estimatePayload('0.89'), estimateGas: 110}),
+    );
+    expect(transfer().amount).toBe('0.88');
+    // A custom fee: 0.03 for the 110.
+    store.dispatch(
+      updateFees({
+        gasPrice: String(0.03e8 / 110),
+        convertedChainName: 'bitcoin',
+      }),
+    );
+    expect(Number(transfer().amount)).toBeCloseTo(0.87);
+    // Read anew, nothing said: the balance of the coin counts again.
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.87')));
+    expect(transfer().amount).toBe('0.98');
+  });
+
+  // An order reads its coins with every estimate. At a lower rate a small coin
+  // counts again: an old answer would keep Confirm off.
+  it('goes by the last read for an order', async () => {
+    const store = makeSendStore('0.99');
+    store.dispatch(setCurrentTransferData({isOrder: true, isSendFunds: false}));
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest
+        .fn()
+        .mockResolvedValueOnce({
+          fee: '0.01',
+          estimateGas: 110,
+          spendableBalance: '0.9',
+        })
+        .mockResolvedValueOnce({fee: '0.005', estimateGas: 110}),
+    });
+    const spendable = () =>
+      store.getState().currentTransfer.transferData.spendableBalance;
+
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.99')));
+    expect(spendable()).toBe('0.9');
+    await store.dispatch(
+      calculateEstimateFee({...estimatePayload('0.99'), estimateGas: 110}),
+    );
+    expect(spendable()).toBeNull();
+  });
+
+  it('tells the chain what was typed, also after it was lowered', async () => {
+    const getEstimateFee = jest.fn(async () => ({fee: '0.02'}));
+    getNativeCoin.mockResolvedValue({getEstimateFee});
+    const store = makeSendStore('1');
+    await store.dispatch(calculateEstimateFee(estimatePayload('1')));
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.98')));
+    expect(getEstimateFee).toHaveBeenLastCalledWith(
+      expect.objectContaining({amount: '0.98', typedAmount: '1'}),
+    );
+    store.dispatch(setCurrentTransferData({isOrder: true, isSendFunds: false}));
+    await store.dispatch(calculateEstimateFee(estimatePayload('0.98')));
+    expect(getEstimateFee.mock.lastCall[0].typedAmount).toBeUndefined();
+  });
+
+  // Zcash takes no payment below 5,000 per action; the signer pays that.
+  it('shows the lowest fee the network takes', () => {
+    const store = makeSendStore('0.5');
+    store.dispatch(updateFees({gasPrice: '1000', convertedChainName: 'zcash'}));
+    const {transactionFee, gasFee, estimateGas} =
+      store.getState().currentTransfer.transferData;
+    expect(gasFee).toBe(5000n);
+    expect(Number(transactionFee)).toBeCloseTo(
+      (5000 * Number(estimateGas)) / 1e8,
+      8,
+    );
+  });
+
   it('applies the same ceiling to a custom fee', () => {
     const store = makeSendStore('0.99');
 
@@ -234,6 +385,237 @@ describe('calculateEstimateFee: the typed amount is a ceiling', () => {
     transfer = store.getState().currentTransfer.transferData;
     expect(transfer.amount).toBe('0.99');
     expect(transfer.isMax).toBe(false);
+  });
+});
+
+// XRP and Stellar keep a part of the balance in the account. The chain reads it
+// with each estimate and has taken it off `spendableBalance`.
+describe('calculateEstimateFee: what the network keeps back', () => {
+  const xrp = {
+    _id: 'xrp',
+    chain_name: 'ripple',
+    chain_symbol: 'XRP',
+    symbol: 'XRP',
+    type: 'coin',
+    totalAmount: '20',
+  };
+  const estimate = async (transferData, answer) => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: jest.fn(async () => ({
+        fee: '0.00001',
+        minimumBalance: '1.2',
+        spendableBalance: '18.8',
+        ...answer,
+      })),
+    });
+    const store = makeSendStore('1');
+    store.dispatch(
+      updateCurrentTransferData({
+        currentCoin: xrp,
+        initialAmount: transferData.amount,
+        ...transferData,
+      }),
+    );
+    await store.dispatch(
+      calculateEstimateFee({...estimatePayload('1'), currentCoin: xrp}),
+    );
+    return store.getState().currentTransfer.transferData;
+  };
+
+  it.each([
+    ['', {}],
+    [', once, when the coin holds an older value too', {minimumBalance: '1.2'}],
+  ])('takes it off Max%s', async (_, extra) => {
+    const transfer = await estimate({
+      currentCoin: {...xrp, ...extra},
+      amount: '20',
+      sendsAll: true,
+      isSendFunds: true,
+    });
+    expect(transfer).toMatchObject({
+      amount: '18.79999',
+      isMax: true,
+      success: true,
+    });
+  });
+
+  it('leaves a typed amount that fits alone', async () => {
+    const transfer = await estimate({amount: '18', isSendFunds: true});
+    expect(transfer).toMatchObject({amount: '18', isMax: false, success: true});
+  });
+
+  it('says what stays when nothing can be sent', async () => {
+    const transfer = await estimate(
+      {amount: '1', isSendFunds: true},
+      {spendableBalance: '0'},
+    );
+    expect(transfer).toMatchObject({
+      success: false,
+      customError:
+        'The network keeps 1.2 XRP in this account. You can send up to 0 XRP.',
+    });
+  });
+
+  // The receiver of an order counts on its amount.
+  it('says how much is possible of an order it would have to lower', async () => {
+    const tooMuch = await estimate({amount: '19', isOrder: true});
+    expect(tooMuch.amount).toBe('19');
+    expect(getOrderFundsProblem(tooMuch, '19')).toBe(
+      'The network keeps 1.2 XRP in this account. You can send up to 18.79999 XRP.',
+    );
+    const fits = await estimate({amount: '18', isOrder: true});
+    expect(fits.amount).toBe('18');
+    expect(getOrderFundsProblem(fits, '18')).toBe('');
+  });
+
+  it('shows the reason a chain wrote for the user', async () => {
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: async () => {
+        throw Object.assign(new Error('A tag is needed.'), {
+          userTitle: 'This address needs a tag',
+        });
+      },
+    });
+    const store = makeSendStore('1');
+    await store.dispatch(calculateEstimateFee(estimatePayload('1')));
+    expect(store.getState().currentTransfer.transferData.customError).toBe(
+      'A tag is needed.',
+    );
+  });
+});
+
+// A provider waits for the amount of its order: a swap or a sale that does not
+// fit with the fee says so with the numbers, and is never paid with less. The
+// form stays, so that the user can take a lower fee.
+describe('calculateEstimateFee: the payment of an order', () => {
+  const swapData = {to: '0xrouter', data: '0x', value: '0x0'};
+  const estimate = async ({amount, coin = eth, fee = '0.02', ...transfer}) => {
+    const answer = jest.fn(async () => ({fee, estimateGas: '21000'}));
+    getNativeCoin.mockResolvedValue({
+      getEstimateFee: answer,
+      getEstimateSwapFee: answer,
+    });
+    const store = makeSendStore(amount);
+    store.dispatch(
+      updateCurrentTransferData({
+        currentCoin: coin,
+        amount,
+        isSendFunds: false,
+        isOrder: true,
+        ...transfer,
+      }),
+    );
+    await store.dispatch(
+      calculateEstimateFee({
+        ...estimatePayload(amount),
+        currentCoin: coin,
+        ...(transfer.swapData && {isExchange: true, selectedCoin: coin}),
+      }),
+    );
+    return store;
+  };
+  const transferOf = store => store.getState().currentTransfer.transferData;
+
+  it.each([
+    ['a deposit address', {}],
+    ['a built transaction', {swapData}],
+  ])('is not lowered by the fee (%s)', async (_, transfer) => {
+    const tooMuch = transferOf(await estimate({amount: '1', ...transfer}));
+    expect(tooMuch).toMatchObject({amount: '1', isMax: false, success: true});
+    expect(getOrderFundsProblem(tooMuch, '1')).toBe(
+      'The balance does not cover the 1 ETH and the network fee of 0.02 ETH. You can send up to 0.98 ETH.',
+    );
+    const fits = transferOf(await estimate({amount: '0.98', ...transfer}));
+    expect(fits).toMatchObject({amount: '0.98', isMax: false, success: true});
+    expect(getOrderFundsProblem(fits, '0.98')).toBe('');
+  });
+
+  it('of a token only needs the fee in the coin', async () => {
+    const usdt = {
+      ...eth,
+      _id: 'usdt',
+      symbol: 'USDT',
+      type: 'token',
+      contractAddress: '0xusdt',
+      totalAmount: '5',
+    };
+    const store = await estimate({amount: '5', coin: usdt});
+    expect(transferOf(store)).toMatchObject({amount: '5', success: true});
+    expect(getOrderFundsProblem(transferOf(store), '5')).toBe('');
+  });
+
+  // The size of the last try would hold all that was left then.
+  it('works out the size of a Bitcoin payment again', async () => {
+    const getEstimateFee = jest.fn(async () => ({
+      fee: '0.00001',
+      estimateGas: 132,
+    }));
+    getNativeCoin.mockResolvedValue({getEstimateFee});
+    const btc = {...eth, _id: 'btc', symbol: 'BTC', chain_name: 'bitcoin'};
+    const store = makeSendStore('0.9');
+    const ask = async isOrder => {
+      store.dispatch(
+        updateCurrentTransferData({currentCoin: btc, amount: '0.9', isOrder}),
+      );
+      await store.dispatch(
+        calculateEstimateFee({
+          ...estimatePayload('0.9'),
+          currentCoin: btc,
+          estimateGas: 132,
+        }),
+      );
+      return getEstimateFee.mock.calls.at(-1)[0].estimateGas;
+    };
+    expect(await ask(true)).toBeNull();
+    expect(await ask(false)).toBe(132);
+  });
+
+  it('keeps its amount when the user raises the fee', async () => {
+    const store = await estimate({amount: '0.98'});
+    store.dispatch(
+      updateFees({gasPrice: '2000', convertedChainName: 'ethereum'}),
+    );
+    expect(transferOf(store)).toMatchObject({
+      amount: '0.98',
+      transactionFee: '0.042',
+      isMax: false,
+    });
+    expect(getOrderFundsProblem(transferOf(store), '0.98')).toMatch(
+      /up to 0.958 ETH/,
+    );
+    // And back to a fee that fits.
+    store.dispatch(
+      updateFees({gasPrice: '100', convertedChainName: 'ethereum'}),
+    );
+    expect(getOrderFundsProblem(transferOf(store), '0.98')).toBe('');
+  });
+});
+
+// 12 TRX of rewards with 2 TRX free: they come in, so nothing limits them.
+it('calculateEstimateFee: rewards are not lowered to the free balance', async () => {
+  getNativeCoin.mockResolvedValue({
+    getEstimateFeeForStakingRewards: jest.fn(async () => ({fee: '0.3'})),
+  });
+  const store = makeSendStore('1');
+  const coin = {...trx, totalAmount: '2'};
+  store.dispatch(
+    updateCurrentTransferData({
+      currentCoin: coin,
+      amount: '12',
+      isSendFunds: false,
+    }),
+  );
+  await store.dispatch(
+    calculateEstimateFee({
+      ...estimatePayload('12'),
+      currentCoin: coin,
+      isStakingRewards: true,
+    }),
+  );
+  expect(store.getState().currentTransfer.transferData).toMatchObject({
+    amount: '12',
+    transactionFee: '0.3',
+    success: true,
   });
 });
 
@@ -607,13 +989,17 @@ describe('calculateEstimateFee: which coin and wallet the fee is for', () => {
       expect(feeBalance).toBe('0.003');
     });
 
-    it.each([
-      ['no node answered', async () => 0],
-      ['the request failed', async () => Promise.reject(new Error('offline'))],
-    ])('goes by the shown balance when %s', async (_, getBalance) => {
-      const {feeBalance, transfer} = await batch(getBalance);
+    it('goes by the shown balance when no node answered', async () => {
+      const {feeBalance, transfer} = await batch(async () => {
+        throw new Error('offline');
+      });
       expect(transfer.success).toBe(true);
       expect(feeBalance).toBe('7');
+    });
+
+    it('goes by 0 when the network says so', async () => {
+      const {feeBalance} = await batch(async () => '0');
+      expect(Number(feeBalance)).toBe(0);
     });
   });
 

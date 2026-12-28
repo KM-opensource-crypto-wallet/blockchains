@@ -73,7 +73,8 @@ describe('persistTransforms', () => {
       expect(transform.out('w1', 'refreshingWalletClientId')).toBeNull();
       expect(transform.out({w1: 'r'}, 'refreshCoinsRequestIds')).toEqual({});
       expect(transform.out('w1', 'currentWalletClientId')).toBe('w1');
-      expect(Object.keys(WALLETS_REFRESH_RESET)).toHaveLength(3);
+      expect(transform.out(true, 'areKeysCleared')).toBe(false);
+      expect(Object.keys(WALLETS_REFRESH_RESET)).toHaveLength(4);
     });
   });
 

@@ -145,6 +145,43 @@ describe('reviewWalletConnectRequest', () => {
     expect(bitcoinReview('getAccountAddresses', {}).rows).toHaveLength(2);
   });
 
+  describe('a text that signs in at another site', () => {
+    const signInText = [
+      'opensea.io wants you to sign in with your Ethereum account:',
+      '0x2222222222222222222222222222222222222222',
+      '',
+      'URI: https://opensea.io',
+      'Version: 1',
+      'Nonce: 8f3k2j4h',
+    ].join('\n');
+    const peerUrl = 'https://app.uniswap.org';
+
+    it('is danger for a method without a review of its own', () => {
+      expect(
+        reviewWalletConnectRequest({
+          method: 'personal_sign',
+          signTypeData: signInText,
+          peerUrl,
+        }).level,
+      ).toBe('danger');
+    });
+
+    it("is added to the method's own review", () => {
+      const reviewTonText = text =>
+        reviewWalletConnectRequest({
+          method: 'ton_signData',
+          signTypeData: [{type: 'text', text}],
+          peerUrl,
+        });
+      const signIn = reviewTonText(signInText);
+      expect(signIn.level).toBe('danger');
+      expect(signIn.reasons.join(' ')).toMatch(/signs you in at/);
+      expect(reviewTonText('Hello')?.reasons.join(' ') ?? '').not.toMatch(
+        /signs you in at/,
+      );
+    });
+  });
+
   it('turns a reviewer that throws into danger', () => {
     const review = reviewWalletConnectRequest({
       method: 'signPsbt',
