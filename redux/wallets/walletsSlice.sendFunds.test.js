@@ -28,6 +28,7 @@ import {showToast} from 'utils/toast';
 import {
   MAYBE_SENT_MESSAGE,
   MAYBE_SENT_TITLE,
+  NETWORK_NOT_AVAILABLE_MESSAGE,
   alreadySentError,
   markMaybeSent,
   notSentError,
@@ -1118,6 +1119,95 @@ describe('sendFunds never pays from another account', () => {
         title: 'Transaction not sent',
         message: BATCH_ACCOUNT_MISSING_MESSAGE,
       }),
+    );
+  });
+});
+
+// The network of the coin is not one this app knows: nothing can be sent. The
+// loading sign goes, and the user is told.
+describe('a coin whose network cannot be loaded', () => {
+  const lostCoin = {...ethCoin, _id: 'lost', chain_name: 'no_such_network'};
+  const storeWithLostCoin = () =>
+    configureMockStore([thunk])({
+      wallets: {
+        allWallets: [{...wallet, coins: [lostCoin], selectedCoin: 'lost'}],
+        currentWalletClientId: 'client1',
+      },
+      settings: {localCurrency: 'USD'},
+      currentTransfer: {transferData: {}},
+      customRpc: {},
+    });
+  const loadingOf = (store, name) =>
+    store
+      .getActions()
+      .filter(({type}) => type === `currentTransfer/${name}`)
+      .map(({payload}) => payload);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it.each([
+    ['a payment', {}],
+    ['a swap', {isExchange: true}],
+    ['a stake', {isCreateStaking: true}],
+  ])('ends the loading of %s and says nothing was sent', async (_, extra) => {
+    const store = storeWithLostCoin();
+    const onSent = jest.fn();
+    await store.dispatch(
+      sendFunds({
+        currentCoin: lostCoin,
+        currentWallet: wallet,
+        to: TO,
+        amount: '1',
+        onSent,
+        ...extra,
+      }),
+    );
+    expect(loadingOf(store, 'setCurrentTransferSubmitting')).toEqual([
+      true,
+      false,
+    ]);
+    expect(showToast.mock.calls).toEqual([
+      [
+        {
+          type: 'errorToast',
+          title: 'Transaction not sent',
+          message: NETWORK_NOT_AVAILABLE_MESSAGE,
+        },
+      ],
+    ]);
+    // Not a payment that was tried: no warning about a second one, and a
+    // scheduled payment stays due.
+    expect(failedRecorded(store)).toBe(false);
+    expect(onSent).not.toHaveBeenCalled();
+    expect(getCoin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Speed up', {}, 'setPendingTransferSubmitting', 'Speed up failed'],
+    [
+      'Cancel',
+      {isCancelTransaction: true},
+      'setPendingTransferSubmitting',
+      'Cancel failed',
+    ],
+    [
+      'Speed up on the update page',
+      {isFromUpdateScreen: true},
+      'setUpdateTransactionSubmitting',
+      'Speed up failed',
+    ],
+  ])('ends the loading of %s and says why', async (_, payload, flag, title) => {
+    const store = storeWithLostCoin();
+    await store.dispatch(sendPendingTransactions({nonce: 7, ...payload}));
+    expect(loadingOf(store, flag)).toEqual([true, false]);
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({title, message: NETWORK_NOT_AVAILABLE_MESSAGE}),
     );
   });
 });

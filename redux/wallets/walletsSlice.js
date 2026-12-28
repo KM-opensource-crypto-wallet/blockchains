@@ -100,6 +100,8 @@ import {
   isMaybeSent,
   MAYBE_SENT_MESSAGE,
   MAYBE_SENT_TITLE,
+  NETWORK_NOT_AVAILABLE_MESSAGE,
+  notSentError,
   waitForSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
@@ -2669,7 +2671,8 @@ export const sendFunds = createAsyncThunk(
         payingWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading and tells the user.
+        throw notSentError(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
       const phrase = payingWallet?.phrase;
       transferData = getTransferData(currentState);
@@ -3273,7 +3276,8 @@ export const sendPendingTransactions = createAsyncThunk(
         currentWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading and tells the user.
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
 
       const res = payload?.isCancelTransaction

@@ -80,6 +80,19 @@ describe('addBatchTransaction batch size', () => {
     });
   });
 
+  it('says so when the network of the coin cannot be loaded', async () => {
+    getNativeCoin.mockResolvedValue(null);
+
+    const action = await add([]);
+
+    expect(action.type).toBe(addBatchTransaction.rejected.type);
+    expect(showToast).toHaveBeenCalledWith({
+      type: 'errorToast',
+      title: 'Not added to batch',
+      message: 'This network could not be loaded. Please try again.',
+    });
+  });
+
   it('gives the reason a transfer was refused in the message', async () => {
     const reason =
       'The receiver is the address of the USDT token itself, not a wallet. Tokens sent there are lost.';

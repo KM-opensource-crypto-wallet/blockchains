@@ -23,6 +23,7 @@ import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availabl
 import {getDustLimit} from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
 import {getPickedUtxos} from 'dok-wallet-blockchain-networks/helper/pickedUtxos';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
+import {NETWORK_NOT_AVAILABLE_MESSAGE} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import BigNumber from 'bignumber.js';
 import {showToast} from 'utils/toast';
 import {
@@ -617,9 +618,6 @@ export const fetchTokenTransferFee = createAsyncThunk(
     }
   },
 );
-
-const NETWORK_NOT_AVAILABLE_MESSAGE =
-  'This network could not be loaded. Please try again.';
 
 export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
   'currentTransfer/calculateEstimateFeeForPendingTransaction',

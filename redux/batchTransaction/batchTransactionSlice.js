@@ -19,6 +19,7 @@ import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {getLocalCurrency} from 'dok-wallet-blockchain-networks/redux/settings/settingsSelectors';
 import structuredClone from '@ungap/structured-clone';
 import {BATCH_MAX_CALLS} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
+import {NETWORK_NOT_AVAILABLE_MESSAGE} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {getSwapCoinKey} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
 
 const initialState = {
@@ -301,7 +302,7 @@ export const addBatchTransaction = createAsyncThunk(
         currentWallet,
       );
       if (!nativeCoin) {
-        return null;
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
       const transferData = payload?.transferData;
       let calls;
@@ -546,10 +547,6 @@ export const batchTransactionSlice = createSlice({
         // Released in the same update that adds the transfer, so it is never
         // counted twice or not at all.
         delete state.addsInFlight?.[meta.requestId];
-        if (!payload) {
-          // No native coin: nothing was added.
-          return;
-        }
         const {wallet_id, chain_name, transaction} = payload;
         if (!state.transactions) {
           state.transactions = {};

@@ -15,6 +15,10 @@ export const MAYBE_SENT_TITLE = 'Payment not confirmed';
 export const MAYBE_SENT_MESSAGE =
   'We could not confirm this payment. It may have been sent: check your history before you try again.';
 
+/** The app does not know the network of the coin: nothing can be sent. */
+export const NETWORK_NOT_AVAILABLE_MESSAGE =
+  'This network could not be loaded. Please try again.';
+
 /** A token whose decimals on the network are not the ones the wallet shows. */
 export const TOKEN_DECIMALS_CHANGED_MESSAGE =
   'This token now reports different decimals from the ones the wallet shows, so the amount cannot be sent as shown. Nothing was sent.';
