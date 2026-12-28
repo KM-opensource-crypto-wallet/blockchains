@@ -108,6 +108,21 @@ describe('the order', () => {
     });
   });
 
+  it('takes the amount of the offer when the order names none', async () => {
+    for (const amountTo of [undefined, '0', '']) {
+      const {kept} = await order({
+        data: {amount: '0.01', amountTo, swapData: CALL},
+        exchange: {amountTo: '20'},
+      });
+      expect(kept.swapPayout.amount).toBe('20');
+    }
+  });
+
+  it('keeps the form it was made from', async () => {
+    const {kept} = await order({exchange: {amountTo: '20'}});
+    expect(kept.orderForm).toBeTruthy();
+  });
+
   it('keeps the address the user chose', async () => {
     const {kept} = await order({
       exchange: {customOption: 'Custom', customAddress: OTHER},

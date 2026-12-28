@@ -118,6 +118,14 @@ export const buildSwapCoinOptions = allWallets => {
   });
 };
 
+// The coin of the open wallet that the picked row of the sale form stands for.
+export const getCoinToSell = (option, wallet) =>
+  wallet?.coins?.find(
+    coin =>
+      coin?.isInWallet &&
+      getSwapCoinKey(coin) === getSwapCoinKey(option?.options),
+  );
+
 // The wallets that can take part in a swap of the picked option, and the one
 // selected at first: the current wallet when it has the asset switched on.
 // `chosen` ({walletClientId} or {address}): the wallet picked before. It stays

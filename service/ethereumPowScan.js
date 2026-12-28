@@ -26,7 +26,9 @@ export const EthereumPowScan = {
         resp?.data?.data?.[0]?.transactionList ??
           (String(resp?.data?.code) === '0' ? [] : null),
       );
-      const mapItems = items.map(subItem => ({
+      // One that waits for its block is not failed.
+      const mined = items.filter(subItem => subItem?.state !== 'pending');
+      const mapItems = mined.map(subItem => ({
         ...subItem,
         hash: subItem.txId,
         txreceipt_status: subItem.state === 'success' ? 1 : 0,

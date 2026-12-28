@@ -1,3 +1,5 @@
+import {isBitcoinChain} from 'dok-wallet-blockchain-networks/helper';
+
 // How a transaction can have ended. Some chains write FAIL (EVM, Hedera, XRP,
 // Stellar), the others FAILED.
 const SETTLED_STATUSES = new Set(['SUCCESS', 'FAILED', 'FAIL', 'RETURNED']);
@@ -5,6 +7,31 @@ const SETTLED_STATUSES = new Set(['SUCCESS', 'FAILED', 'FAIL', 'RETURNED']);
 /** Whether the outcome is final: nothing to ask for again, and not pending. */
 export const isSettledStatus = status =>
   SETTLED_STATUSES.has(String(status).toUpperCase());
+
+// The history of a Bitcoin coin holds all of its addresses, so each of them is
+// "mine" there, not only the one that is shown. Elsewhere another address of
+// the wallet has a history of its own.
+const isOwnAddress = (address, coin) => {
+  const others = isBitcoinChain(coin?.chain_name) ? coin.deriveAddresses : null;
+  return (
+    !!address &&
+    [coin?.address, ...(others ?? []).map(item => item?.address)].some(
+      own => own?.toUpperCase() === address.toUpperCase(),
+    )
+  );
+};
+
+/** Whether the payment came in. Lightning says it itself (`paymentType`). */
+export const isReceivedPayment = (transaction, coin) =>
+  transaction?.paymentType != null
+    ? transaction.paymentType === 1
+    : isOwnAddress(transaction?.to, coin);
+
+/** Whether the payment went out. */
+export const isSentPayment = (transaction, coin) =>
+  transaction?.paymentType != null
+    ? transaction.paymentType === 0
+    : isOwnAddress(transaction?.from, coin);
 
 /**
  * Whether "Hide transactions under 1 dollar" leaves this row out. Only when

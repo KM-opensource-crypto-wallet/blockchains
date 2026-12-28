@@ -1,5 +1,7 @@
 import {
   isHiddenAsSmall,
+  isReceivedPayment,
+  isSentPayment,
   isSettledStatus,
   withOnChainStatus,
 } from './transactionDetails';
@@ -89,5 +91,48 @@ describe('withOnChainStatus', () => {
   it('shows nothing when the page has no payment of its own', () => {
     expect(withOnChainStatus(null, STATUS)).toBeNull();
     expect(withOnChainStatus(undefined, STATUS)).toBeNull();
+  });
+});
+
+describe('sent or received', () => {
+  const directionOf = (transaction, coin) => [
+    isReceivedPayment(transaction, coin),
+    isSentPayment(transaction, coin),
+  ];
+  const RECEIVED = [true, false];
+  const SENT = [false, true];
+  const BTC = {
+    chain_name: 'bitcoin',
+    address: 'bc1qfirst',
+    deriveAddresses: [{address: 'bc1qfirst'}, {address: 'bc1qsecond'}],
+  };
+
+  it('counts every address of a Bitcoin coin', () => {
+    for (const own of ['bc1qfirst', 'bc1qsecond']) {
+      expect(directionOf({from: 'x', to: own}, BTC)).toEqual(RECEIVED);
+      expect(directionOf({from: own, to: 'x'}, BTC)).toEqual(SENT);
+    }
+  });
+
+  // There the other address has a history of its own.
+  it('goes by the shown address on other networks, in any case', () => {
+    const eth = {
+      chain_name: 'ethereum',
+      address: '0xAb',
+      deriveAddresses: [{address: '0xab'}, {address: '0xcd'}],
+    };
+    expect(directionOf({from: '0xab', to: '0xcd'}, eth)).toEqual(SENT);
+    expect(directionOf({from: '0xcd', to: '0xAB'}, eth)).toEqual(RECEIVED);
+  });
+
+  it('takes what Lightning says', () => {
+    const coin = {chain_name: 'bitcoin_lightning', address: 'spark1me'};
+    expect(directionOf({paymentType: 1}, coin)).toEqual(RECEIVED);
+    expect(directionOf({paymentType: 0}, coin)).toEqual(SENT);
+  });
+
+  it('is neither without an address', () => {
+    expect(directionOf({}, BTC)).toEqual([false, false]);
+    expect(directionOf(null, null)).toEqual([false, false]);
   });
 });

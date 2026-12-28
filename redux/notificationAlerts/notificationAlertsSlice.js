@@ -241,7 +241,9 @@ export const fetchSubscriptionsThunk = createAsyncThunk(
           if (!wallet || isWalletHiddenAndLocked(wallet)) {
             return acc;
           }
-          const coin = findAlertCoin(wallet, sub.coin);
+          // The server keeps `type`, not the `isNative` it was sent.
+          const isNative = sub.coin.type === 'coin';
+          const coin = findAlertCoin(wallet, {...sub.coin, isNative});
           acc.push({
             id: sub._id,
             backendId: sub._id,
@@ -254,7 +256,7 @@ export const fetchSubscriptionsThunk = createAsyncThunk(
             coinSymbol: sub.coin.symbol,
             chainName: sub.coin.chain_name,
             chainDisplayName: sub.coin.chain_display_name || '',
-            coinType: sub.coin.isNative ? 'coin' : 'token',
+            coinType: isNative ? 'coin' : 'token',
             coinDecimal: sub.coin.decimal ?? 18,
             contractAddress: sub.coin.contractAddress ?? null,
             wallet: sub.wallet,

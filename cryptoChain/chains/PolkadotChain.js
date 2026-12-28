@@ -541,8 +541,9 @@ export const PolkadotChain = () => {
           PolkadotScan.getLatestBlockNumber(),
         ]);
         const txData = transaction?.data;
-        // Not there yet: a payment just sent is known only after a while.
-        if (!txData) {
+        // Not there yet: a payment just sent is known only after a while, and
+        // then waits for its block (`pending`).
+        if (!txData || txData.pending) {
           return {data: null};
         }
         const blockNumber = txData.block_num ?? null;

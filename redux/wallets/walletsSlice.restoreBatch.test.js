@@ -120,6 +120,24 @@ describe('createWalletsBatch', () => {
     });
   });
 
+  // Two restores at the same time: deleting one of two would delete both.
+  it('adds a wallet that is in the list by now only once', () => {
+    const add = state =>
+      walletsSlice.reducer(state, {
+        type: createWalletsBatch.fulfilled.type,
+        payload: {newWallets: [backupWallet('w1')]},
+      });
+    const once = add({
+      ...walletsSlice.getInitialState(),
+      allWallets: [backupWallet('main')],
+    });
+    expect(once.allWallets.map(({clientId}) => clientId)).toEqual([
+      'main',
+      'w1',
+    ]);
+    expect(add(once).allWallets).toEqual(once.allWallets);
+  });
+
   it('reports a wallet without a phrase or key from such a backup as failed', async () => {
     const {newWallets, failedWallets} = await run([
       backupWallet('w3', {fromLegacyBackup: true, phrase: undefined}),

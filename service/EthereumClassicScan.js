@@ -10,7 +10,11 @@ export const EthereumClassicScan = {
         }`,
         contractAddress ? {params: {token: contractAddress}} : {},
       );
-      const items = requireHistory(resp?.data?.items);
+      // A transaction without a time is in no block yet. It would be listed as
+      // failed, and take the waiting payment saved here off the list.
+      const items = requireHistory(resp?.data?.items).filter(
+        subItem => subItem?.timestamp,
+      );
       const mapItems = contractAddress
         ? items.map(subItem => ({
             ...subItem,

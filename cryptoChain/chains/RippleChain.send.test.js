@@ -561,6 +561,24 @@ describe('RippleChain.send', () => {
     expect(asked('tx').api_version).toBe(2);
   });
 
+  // Not final before a validated ledger holds it, and then without `meta`.
+  it('has no outcome for a payment that is in no validated ledger yet', async () => {
+    mockLookup.mockResolvedValue({
+      result: {
+        tx_json: {
+          TransactionType: 'Payment',
+          Account: FROM,
+          Destination: TO,
+          DeliverMax: '5000000',
+        },
+        validated: false,
+      },
+    });
+    await expect(
+      RippleChain().getTransaction({txHash: 'A'}),
+    ).resolves.toMatchObject({data: null});
+  });
+
   describe('the amount in the history', () => {
     const PARTIAL_PAYMENT = 0x00020000;
     const TOKEN = {currency: 'USD', issuer: TO, value: '5'};

@@ -94,6 +94,14 @@ const trimBlank = text => {
   return text.slice(start, end);
 };
 
+// The network ends a memo at the first "|"; some providers write an id of their
+// own behind it. One with a ":" is not cut off: read by a node that does not
+// end there, it would be more fields.
+const memoFields = text => {
+  const [, fields] = /^([^|]*)\|[^:]*$/.exec(text) ?? [];
+  return trimBlank(fields ?? text).split(':');
+};
+
 const stripPrefix = address =>
   String(address ?? '')
     .trim()
@@ -230,7 +238,7 @@ export const NO_SWAP_MINIMUM_NOTE =
 
 /** Whether the memo asks for a swap and sets no minimum for it. */
 export const hasNoSwapMinimum = ({memo, isHex = false}) => {
-  const parts = trimBlank(memoText(memo, isHex) ?? '').split(':');
+  const parts = memoFields(trimBlank(memoText(memo, isHex) ?? ''));
   return (
     parts.length > 1 &&
     SWAP_ACTIONS.includes(trimBlank(parts[0]).toUpperCase()) &&
@@ -269,7 +277,7 @@ export const getSwapMemoProblem = ({
   if (!PRINTABLE.test(text)) {
     return `${STOPPED} its memo cannot be read. Choose another provider.`;
   }
-  const parts = text.split(':');
+  const parts = memoFields(text);
   if (!namesCoin(parts[1], coin)) {
     return `${STOPPED} its memo asks for another coin than ${coin?.symbol}. Choose another provider.`;
   }

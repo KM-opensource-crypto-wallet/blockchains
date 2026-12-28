@@ -1053,6 +1053,23 @@ describe('calculateEstimateFee: the reason of a failed try', () => {
     const transfer = await failWith('socket hang up', {}, 'The memo is wrong');
     expect(transfer).toMatchObject({success: false, customError: ''});
   });
+
+  it.each([
+    ['the network cannot be loaded', null],
+    ['the network names no fee', {getEstimateFee: async () => ({})}],
+  ])('is not the one of an earlier try when %s', async (_, nativeCoin) => {
+    getNativeCoin.mockResolvedValue(nativeCoin);
+    const store = makeStore();
+    store.dispatch(setCurrentTransferCustomError('The memo is wrong'));
+    await store.dispatch(
+      calculateEstimateFee({amount: '100', currentCoin: trx}),
+    );
+    expect(store.getState().currentTransfer.transferData).toMatchObject({
+      isLoading: false,
+      success: false,
+      customError: '',
+    });
+  });
 });
 
 // A fee the user chose was replaced by an answer asked for before it.

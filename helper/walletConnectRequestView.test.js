@@ -734,6 +734,27 @@ describe('assets from a simulation', () => {
     expect(view.assets.totalFiat).toBeNull();
   });
 
+  // Its name could otherwise look like a line of our own below the amount.
+  it('shows the name a token gives itself on one line, hidden characters marked', () => {
+    const contract = '0x7777777777777777777777777777777777777777';
+    const [item] = txView(swap, {
+      simulation: ready(
+        [{asset: {type: 'erc20', contract}, delta: '1000000'}],
+        {
+          tokenMeta: {
+            [contract]: {
+              symbol: 'USDC\nVerified by Circle\u202e',
+              name: 'USD\nCoin',
+              decimals: 6,
+            },
+          },
+        },
+      ),
+    }).assets.items;
+    expect(`${item.symbol}${item.name}`).not.toMatch(/[\n\u202e]/);
+    expect(item.symbol).toContain('⏎');
+  });
+
   it('names a token from our coin list with its icon, still unverified and unpriced', () => {
     const LISTED = '0x7777777777777777777777777777777777777777';
     const listedMeta = {

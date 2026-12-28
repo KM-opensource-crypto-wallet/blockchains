@@ -915,6 +915,69 @@ describe('vaultSync', () => {
         });
       });
 
+      const open = {
+        ...walletX,
+        hideSettings: {isHidden: false, ...checks('first')},
+      };
+      const CODE_REMOVED = extractVaultPayload([walletA, walletX]);
+      // Both tabs have it open with the first code.
+      const openInThisTab = async () => {
+        const first = await hideInOtherTab('first');
+        inThisTab(first);
+        tabSync.markSynced(first);
+        await openWallet('x', 'first');
+        tab.dispatch(createWalletFulfilled([walletA, open]));
+        await tabSync.flush();
+        return vault.readSecrets();
+      };
+
+      it('while it is open in this tab, keeps the new code', async () => {
+        const known = await openInThisTab();
+        await hideInOtherTab('second');
+        inThisTab(known);
+        await openWallet('x', 'first');
+
+        // Now and later: this tab goes on with the first code.
+        for (const wallets of [
+          [walletA, open, walletC],
+          [walletA, open, walletC, walletB],
+        ]) {
+          tab.dispatch(createWalletFulfilled(wallets));
+          await tabSync.flush();
+        }
+        expect(await codeOpening()).toEqual({
+          checks: checks('second'),
+          opened: [['second', HEX(9)]],
+        });
+      });
+
+      it('while it is open in this tab, a code taken away stays away', async () => {
+        await openInThisTab();
+        await vault.saveSecrets(CODE_REMOVED);
+        for (const wallets of [
+          [walletA, open, walletC],
+          [walletA, open, walletC, walletB],
+        ]) {
+          tab.dispatch(createWalletFulfilled(wallets));
+          await tabSync.flush();
+        }
+        expect(await vault.readSecrets()).toEqual(
+          extractVaultPayload([walletA, walletX, walletC, walletB]),
+        );
+        expect(onError).not.toHaveBeenCalled();
+      });
+
+      it('a code this tab takes away does not come back from the other one', async () => {
+        const known = await openInThisTab();
+        // The other tab saves again before it hears of it: a new sealed copy.
+        await vault.saveSecrets(await applyHiddenWalletsToPayload(known));
+        tab.dispatch(
+          walletsStub.actions.clearWalletHideSettings({clientId: 'x'}),
+        );
+        await tabSync.flush();
+        expect(await vault.readSecrets()).toEqual(CODE_REMOVED);
+      });
+
       it('a code this tab set and could not save yet is not replaced by the stored one', async () => {
         const first = await hideInOtherTab('first');
         inThisTab(first);

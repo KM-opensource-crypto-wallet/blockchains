@@ -891,3 +891,67 @@ describe('addressToScripthash', () => {
     ).toMatch(/^[0-9a-f]{64}$/);
   });
 });
+
+describe('an answer that is no balance and no list', () => {
+  const ADDRESS = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+  const clientThatAnswers = result => {
+    const handlers = {};
+    const socket = {
+      on: (event, fn) => {
+        (handlers[event] = handlers[event] || []).push(fn);
+      },
+      write: line => {
+        const payload = JSON.parse(line);
+        const items = Array.isArray(payload) ? payload : [payload];
+        setImmediate(() =>
+          (handlers.data || []).forEach(fn =>
+            fn(
+              JSON.stringify(
+                items.map(({id, method}) => ({
+                  jsonrpc: '2.0',
+                  id,
+                  result:
+                    method === 'server.version'
+                      ? ['fake', '1.4']
+                      : method === 'blockchain.headers.subscribe'
+                      ? {height: 900000}
+                      : result,
+                })),
+              ) + '\n',
+            ),
+          ),
+        );
+      },
+      destroy: () => {},
+    };
+    return new ElectrumClient({
+      servers: [{host: 'fake', port: 1}],
+      socketFactory: (_server, onConnect) => {
+        setImmediate(onConnect);
+        return socket;
+      },
+    });
+  };
+  const ask = (query, result) =>
+    ELECTRUM_QUERIES[query](clientThatAnswers(result), {
+      address: ADDRESS,
+      derive_addresses: [{address: ADDRESS}],
+    });
+
+  it.each([[null], [{}], [{message: 'busy'}]])(
+    'is an error for the balance, not 0: %j',
+    async result => {
+      await expect(ask('balances', result)).rejects.toThrow();
+    },
+  );
+
+  it('is an error for the history, not an empty one', async () => {
+    await expect(ask('transactions', null)).rejects.toThrow();
+  });
+
+  it('takes a real 0', async () => {
+    await expect(
+      ask('balances', {confirmed: 0, unconfirmed: 0}),
+    ).resolves.toBeTruthy();
+  });
+});

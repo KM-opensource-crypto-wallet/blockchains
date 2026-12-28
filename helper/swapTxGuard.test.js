@@ -390,11 +390,7 @@ describe('what the swap pays out', () => {
 
   it('does not judge a run that shows nothing, or a swap to another network', () => {
     const payout = PAYOUT;
-    for (const result of [
-      null,
-      {status: 'reverted'},
-      {status: 'unavailable'},
-    ]) {
+    for (const result of [null, {status: 'reverted'}]) {
       expect(() => refuseUnpaidEvmSwap({result, payout})).not.toThrow();
     }
     expect(() =>
@@ -403,6 +399,15 @@ describe('what the swap pays out', () => {
         payout: null,
       }),
     ).not.toThrow();
+  });
+
+  // A contract can write an event of its own that names the payout address.
+  it('refuses a run that cannot be read', () => {
+    for (const status of ['unreadable', 'unavailable']) {
+      expect(() =>
+        refuseUnpaidEvmSwap({result: {status}, payout: PAYOUT}),
+      ).toThrow(/could not be read/);
+    }
   });
 
   it('works the same for Tron and for amounts read from accounts', () => {

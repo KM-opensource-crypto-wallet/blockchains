@@ -200,6 +200,7 @@ import {
 import {getIsMaxWalletLimitReached} from 'dok-wallet-blockchain-networks/redux/cryptoProviders/cryptoProvidersSelectors';
 import {clearTransactionsForSelectedChain} from 'dok-wallet-blockchain-networks/redux/batchTransaction/batchTransactionSlice';
 import {selectCustomRpcUrlByChainAndWallet} from 'dok-wallet-blockchain-networks/redux/customRpc/customRpcSelectors';
+import {getChangedOrderProblem} from 'dok-wallet-blockchain-networks/helper/orderFunds';
 
 const ETH_WALLET_SEND_CALLS = 'wallet_sendCalls';
 
@@ -1298,8 +1299,8 @@ export const refreshCurrentCoin = createAsyncThunk(
 export const revokeDelegation = createAsyncThunk(
   'wallets/revokeDelegation',
   // `coinId` picks a coin of the current wallet (Home); otherwise the coin on
-  // screen. Resolves {status: 'confirmed' | 'pending'}; throws when nothing
-  // was sent or the transaction failed.
+  // screen. Resolves {status: 'confirmed' | 'pending' | 'maybeSent'}; throws
+  // when nothing was sent or the transaction failed.
   async ({coinId} = {}, thunkAPI) => {
     const currentState = thunkAPI.getState();
     const currentWallet = selectCurrentWallet(currentState);
@@ -1317,7 +1318,15 @@ export const revokeDelegation = createAsyncThunk(
       currentWallet,
       customRpcUrl,
     );
-    const txResponse = await nativeCoin.revokeDelegation();
+    let txResponse;
+    try {
+      txResponse = await nativeCoin.revokeDelegation();
+    } catch (e) {
+      if (isMaybeSent(e)) {
+        return {status: 'maybeSent'};
+      }
+      throw e;
+    }
     if (!txResponse) {
       throw new Error('The network did not accept the transaction.');
     }
@@ -2699,6 +2708,12 @@ export const sendFunds = createAsyncThunk(
           router.back();
         }
         return;
+      }
+      const changedOrder = txData?.isExchange
+        ? getChangedOrderProblem(transferData, currentState.exchange)
+        : '';
+      if (changedOrder) {
+        throw notSentError(changedOrder);
       }
       if (txData?.isBatchTransaction && txData?.transactionsData) {
         await fetchBatchTransactionBalances(
@@ -5054,7 +5069,11 @@ export const walletsSlice = createSlice({
       }
     });
     builder.addCase(createWalletsBatch.fulfilled, (state, {payload}) => {
-      const newWallets = payload?.newWallets || [];
+      // One that is in the list by now (a second restore at the same time)
+      // stays as it is: deleting one of two with one id would delete both.
+      const newWallets = (payload?.newWallets || []).filter(
+        wallet => !findWalletByClientId(state, wallet?.clientId),
+      );
       if (newWallets.length > 0) {
         // One that was deleted before and is restored now is no longer deleted.
         const restoredIds = newWallets.map(wallet => wallet?.clientId);

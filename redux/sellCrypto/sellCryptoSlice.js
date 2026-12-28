@@ -293,6 +293,7 @@ const getBackendDetails = async requestDetails => {
       selectedCoin: {
         symbol: selectedFromAsset?.symbol,
         chain_name: selectedFromAsset?.chain_name,
+        contractAddress: selectedFromAsset?.contractAddress,
       },
     });
   } catch (e) {

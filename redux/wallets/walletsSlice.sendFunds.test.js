@@ -7,11 +7,13 @@
  *   npx jest dok-wallet-blockchain-networks/redux/wallets/walletsSlice.sendFunds.test.js
  */
 import {logger} from 'services/logger';
+import {combineReducers, configureStore} from '@reduxjs/toolkit';
 import {ethers} from 'ethers';
 import {thunk} from 'redux-thunk';
 import configureMockStore from 'redux-mock-store';
 import {
   addPendingTransactions,
+  revokeDelegation,
   searchCoinFromCurrency,
   sendFunds,
   sendPendingTransactions,
@@ -22,7 +24,16 @@ import {
   PAYING_WALLET_MISSING_MESSAGE,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {getChain, getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
-import {reportExchangeTransactionHash} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {currentTransferSlice} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
+import {
+  calculateExchange,
+  exchangeSlice,
+  setExchangeFields,
+} from 'dok-wallet-blockchain-networks/redux/exchange/exchangeSlice';
+import {
+  createExchange,
+  reportExchangeTransactionHash,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {MainNavigation} from 'utils/navigation';
 import {showToast} from 'utils/toast';
 import {
@@ -47,6 +58,7 @@ jest.mock('myWallet/wallet.service', () => ({
   generateMnemonics: jest.fn(),
 }));
 jest.mock('dok-wallet-blockchain-networks/service/dokApi', () => ({
+  createExchange: jest.fn(),
   fetchCoinByChainAPI: jest.fn(),
   fetchCurrenciesAPI: jest.fn(),
   registerUserAPI: jest.fn(() => Promise.resolve()),
@@ -949,6 +961,147 @@ describe('sendFunds: receivers, swaps and the link', () => {
         walletClientId: 'client2',
       },
     });
+  });
+});
+
+// In a browser the swap form can be changed behind the confirm page (Back, then
+// Forward). The page then shows the new swap, but pays to the address of the
+// old order.
+describe('a swap whose form was changed after its order was made', () => {
+  const usdt = {...ethCoin, _id: 'usdt', type: 'token', symbol: 'USDT'};
+  const ROUTE = {to: TO, data: '0x12aa3caf', value: '1'};
+  let store;
+  let nativeCoin;
+
+  const order = async (amount, route) => {
+    createExchange.mockResolvedValue({
+      status: 200,
+      data: {amount, amountTo: '20', ...route},
+    });
+    const {error} = await store.dispatch(calculateExchange());
+    expect(error).toBeUndefined();
+  };
+  // What the confirm page does: receiver of the order, amount of the form.
+  const confirm = () => {
+    const {exchange, currentTransfer} = store.getState();
+    return store.dispatch(
+      sendFunds({
+        currentCoin: exchange.selectedFromAsset,
+        currentWallet: exchange.selectedFromWallet,
+        from: FROM,
+        to: currentTransfer.transferData.toAddress,
+        amount: exchange.amountFrom,
+        isExchange: true,
+      }),
+    );
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    store = configureStore({
+      reducer: combineReducers({
+        wallets: walletsSlice.reducer,
+        exchange: exchangeSlice.reducer,
+        currentTransfer: currentTransferSlice.reducer,
+        settings: () => ({localCurrency: 'USD'}),
+        customRpc: () => ({}),
+      }),
+      preloadedState: {
+        wallets: {
+          ...walletsSlice.reducer(undefined, {type: '@@init'}),
+          allWallets: [wallet],
+          currentWalletClientId: 'client1',
+        },
+      },
+      middleware: getDefault =>
+        getDefault({serializableCheck: false, immutableCheck: false}),
+    });
+    store.dispatch(
+      setExchangeFields({
+        selectedFromAsset: ethCoin,
+        selectedToAsset: usdt,
+        selectedFromWallet: wallet,
+        selectedExchangeChain: {providerName: 'A'},
+        customOption: 'Wallet',
+        amountFrom: '1',
+      }),
+    );
+    nativeCoin = {
+      send: jest.fn(async () => HASH),
+      swap: jest.fn(async () => HASH),
+      waitForConfirmation: jest.fn(async () => ({status: 'success'})),
+    };
+    getCoin.mockResolvedValue(nativeCoin);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    ['a deposit', 'send', {depositAddress: TO}],
+    ['a call of the provider', 'swap', {swapData: ROUTE}],
+  ])(
+    'sends nothing (%s); a new order is paid once',
+    async (_, method, route) => {
+      await order('1', route);
+      store.dispatch(setExchangeFields({amountFrom: '2'}));
+      await confirm();
+      expect(nativeCoin.send).not.toHaveBeenCalled();
+      expect(nativeCoin.swap).not.toHaveBeenCalled();
+      expect(showToast.mock.calls).toEqual([
+        [
+          {
+            type: 'errorToast',
+            title: 'Transaction not sent',
+            message:
+              'The swap was changed after this order was made. Go back and press Next again.',
+          },
+        ],
+      ]);
+      expect(store.getState().currentTransfer.transferData.isSubmitting).toBe(
+        false,
+      );
+
+      await order('2', route);
+      await confirm();
+      expect(
+        [nativeCoin.send, nativeCoin.swap].flatMap(({mock}) => mock.calls),
+      ).toHaveLength(1);
+      expect(nativeCoin[method]).toHaveBeenCalledWith(
+        expect.objectContaining({amount: '2'}),
+      );
+    },
+  );
+});
+
+describe('removing the delegation of an account', () => {
+  const removal = nativeCoin => {
+    getCoin.mockResolvedValue(nativeCoin);
+    return makeStore()
+      .dispatch(revokeDelegation({coinId: 'eth'}))
+      .unwrap();
+  };
+
+  // "Failed" would make the user pay the fee a second time.
+  it('is not called failed when only the answer was lost', async () => {
+    const waitForConfirmation = jest.fn();
+    await expect(
+      removal({
+        waitForConfirmation,
+        revokeDelegation: async () => {
+          throw markMaybeSent(new Error('request timeout'), HASH);
+        },
+      }),
+    ).resolves.toEqual({status: 'maybeSent'});
+    expect(waitForConfirmation).not.toHaveBeenCalled();
+    // The node said no: nothing was sent.
+    await expect(
+      removal({
+        revokeDelegation: async () => {
+          throw new Error('insufficient funds for gas');
+        },
+      }),
+    ).rejects.toMatchObject({message: 'insufficient funds for gas'});
   });
 });
 

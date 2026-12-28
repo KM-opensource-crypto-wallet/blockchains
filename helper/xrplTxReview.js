@@ -995,6 +995,9 @@ const reviewFields = (tx, result, raise) => {
   }
 };
 
+export const XRPL_NO_TRANSACTION_REASON =
+  'This XRP Ledger transaction could not be read, so it cannot be signed.';
+
 export const reviewXrplRequest = (signTypeData, walletAddress) => {
   const result = {level: 'none', reasons: [], rows: [], blocked: false};
   const raise = (level, reason) => {
@@ -1015,10 +1018,18 @@ export const reviewXrplRequest = (signTypeData, walletAddress) => {
       return result;
     }
     if (!type) {
-      raise('danger', 'This XRP Ledger transaction could not be read.');
+      result.blocked = true;
+      raise('danger', XRPL_NO_TRANSACTION_REASON);
       return result;
     }
     result.rows.push({label: 'Type', value: String(type)});
+    // A number the site sets can take the place of a waiting payment.
+    if (tx.Sequence !== undefined) {
+      result.rows.push({
+        label: 'Sequence (set by the site)',
+        value: String(tx.Sequence),
+      });
+    }
     const fee = feeDropsOf(tx);
     if (fee === undefined) {
       result.rows.push({

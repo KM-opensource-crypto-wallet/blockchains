@@ -135,6 +135,34 @@ describe('the history', () => {
     ).rejects.toMatchObject({savedPayments: []});
   });
 
+  // Anyone can make a token write such a row, with a look-alike receiver.
+  it('leaves out a token transfer of 0', async () => {
+    const row = (hash, value) => ({
+      hash,
+      from: ME,
+      to: '0x1111000000000000000000000000000000001111',
+      value,
+      contractAddress: TOKEN,
+      timeStamp: '1700000000',
+      nonce: '1',
+      confirmations: '3',
+      input: 'deprecated',
+      functionName: '',
+    });
+    EvmServices.ethereum = {
+      getTransactions: async () => ({
+        data: [row('0x01', '0'), row('0x02', '5000000')],
+      }),
+    };
+    const list = await chain().getTokenTransactions({
+      address: ME,
+      contractAddress: TOKEN,
+      decimal: 6,
+      pendingTransactions: [],
+    });
+    expect(list.map(({amount}) => amount)).toEqual(['5000000']);
+  });
+
   it('names the waiting payments no node gave an answer for', async () => {
     const pendingTransactions = [{hash: '0x11', date: '2026-12-27'}];
     const unread = () =>

@@ -480,6 +480,19 @@ describe('SolanaChain.getTransaction', () => {
     expect(data).toMatchObject({amount: '5000', from: SENDER, to: RECEIVER});
   });
 
+  // It keeps the newest ones only, and answers null for the others.
+  it('gives no empty list when the node lacks the transactions', async () => {
+    jest
+      .spyOn(Connection.prototype, 'getSignaturesForAddress')
+      .mockResolvedValue([{signature: 's1'}, {signature: 's2'}]);
+    jest
+      .spyOn(Connection.prototype, 'getParsedTransactions')
+      .mockResolvedValue([null, null]);
+    await expect(
+      SolanaChain().getTransactions({address: OWNER}),
+    ).rejects.toThrow('does not have these transactions');
+  });
+
   it('gives no empty list of token payments without an answer', async () => {
     history({}, {});
     const read = () =>

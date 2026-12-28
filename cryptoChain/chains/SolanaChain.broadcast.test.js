@@ -16,7 +16,9 @@ import {
   Keypair,
   PublicKey,
   SendTransactionError,
+  StakeInstruction,
   SystemInstruction,
+  TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js';
 import bs58 from 'bs58';
@@ -211,6 +213,32 @@ describe('SolanaChain broadcast pipeline', () => {
         }).lamports,
     );
     expect(lamports).toEqual([1000000n]);
+  });
+
+  it.each([
+    [
+      'put into a stake',
+      'createStaking',
+      {validatorPubKey: 'Vote111111111111111111111111111111111111111'},
+      ix => SystemInstruction.decodeCreateWithSeed(ix),
+    ],
+    [
+      'taken out of a stake',
+      'withdrawStaking',
+      {stakingAddress: 'Stake11111111111111111111111111111111111111'},
+      ix => StakeInstruction.decodeWithdraw(ix),
+    ],
+  ])('never cuts an amount %s', async (_, method, target, read) => {
+    sendRawTransaction.mockResolvedValue('accepted');
+    await SolanaChain()[method]({
+      from: wallet.publicKey.toBase58(),
+      amount: '0.001',
+      privateKey,
+      ...target,
+    });
+    const {message} = decode(sentPayloads()[0]);
+    const [first] = TransactionMessage.decompile(message).instructions;
+    expect(Number(read(first).lamports)).toBe(1000000);
   });
 
   it('treats "already been processed" as success', async () => {

@@ -278,8 +278,25 @@ describe('reviewXrplRequest', () => {
     expect(row(r, 'Bids up to')).toBe('1 XRP');
   });
 
-  it('flags a request without a transaction type as danger', () => {
-    expect(reviewXrplRequest({}).level).toBe('danger');
+  it('refuses a request without a transaction type', () => {
+    expect(reviewXrplRequest({})).toMatchObject({
+      level: 'danger',
+      blocked: true,
+    });
+  });
+
+  // It can take the place of a payment that waits.
+  it('shows the number a site sets', () => {
+    const payment = {
+      TransactionType: 'Payment',
+      Destination: OTHER,
+      Amount: '1',
+    };
+    const label = 'Sequence (set by the site)';
+    expect(
+      row(reviewXrplRequest(request({...payment, Sequence: 77})), label),
+    ).toBe('77');
+    expect(row(reviewXrplRequest(request(payment)), label)).toBeUndefined();
   });
 
   it.each([4, '4', '4x', ['4'], null])(

@@ -1,7 +1,7 @@
 import {ethers, formatUnits} from 'ethers';
 import morphoVaultAbi from '../../abis/spark_abi.json'; // MetaMorpho vaults implement ERC4626
 import {getTokenLogoUrl} from 'dok-wallet-blockchain-networks/helper';
-import {readApy} from './apy';
+import {readApy, readInTime} from './apy';
 import {estimateDepositGas} from './depositGas';
 
 // Steakhouse MetaMorpho vaults on Ethereum mainnet
@@ -279,11 +279,14 @@ export const morphoProvider = {
       logo: getTokenLogoUrl(MORPHO_TOKEN),
     };
     try {
-      const response = await fetch(
-        `${MERKL_API_BASE}/userRewards?user=${from}&chainId=1`,
+      const data = await readInTime(
+        fetch(`${MERKL_API_BASE}/userRewards?user=${from}&chainId=1`).then(
+          response => (response.ok ? response.json() : null),
+        ),
       );
-      if (!response.ok) throw new Error(`Merkl API error: ${response.status}`);
-      const data = await response.json();
+      if (!data) {
+        throw new Error('No answer of the reward server');
+      }
       // data is keyed by token address (may be checksummed or lowercase)
       const morphoKey = Object.keys(data).find(
         k => k.toLowerCase() === MORPHO_TOKEN.toLowerCase(),

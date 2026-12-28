@@ -26,6 +26,7 @@ import {
   fetchSellCryptoQuote,
   sellCryptoSlice,
   setRequestDetails,
+  setTransferDetails,
   initiateSellCryptoTransfer,
   fetchSellCryptoPaymentDetails,
   fetchSellCryptoUrl,
@@ -123,6 +124,15 @@ describe('initiateSellCryptoTransfer', () => {
     });
     expect(update.memo).toBe('4815162342');
     expect(estimate.memo).toBe('4815162342');
+  });
+
+  // Without the mark the fee is taken off, and the provider gets too little.
+  it('marks the payment as an order, so its amount is never lowered', async () => {
+    const {update} = await run({
+      asset: strippedAsset,
+      wallets: [{clientId: 'w1', coins: [liveCoin]}],
+    });
+    expect(update).toMatchObject({amount: '1', isOrder: true});
   });
 
   it('falls back to chain + address + contract when the id differs', async () => {
@@ -518,6 +528,34 @@ describe('fetchSellCryptoUrl', () => {
       type: 'sellCrypto/setRequestDetails',
       payload: {externalTransactionId: null, currencyCode: null},
     });
+  });
+
+  it('leaves nothing of the sale before, also when its details come late', async () => {
+    let answerDetails;
+    getSellCryptoPaymentDetails.mockReset().mockReturnValue(
+      new Promise(resolve => {
+        answerDetails = resolve;
+      }),
+    );
+    getSellCryptoUrl.mockResolvedValue({data: 'https://widget.paybis.com'});
+    const store = configureStore({
+      reducer: {sellCrypto: sellCryptoSlice.reducer},
+      middleware: get => get({serializableCheck: false}),
+    });
+    const before = {depositAddress: 'Told', depositAmount: '1', memo: '7'};
+    store.dispatch(setTransferDetails(before));
+    store.dispatch(
+      setRequestDetails({requestId: 'r1', providerName: 'paybis'}),
+    );
+    const lookup = store.dispatch(fetchSellCryptoPaymentDetails());
+
+    await store.dispatch(fetchSellCryptoUrl({providerName: 'paybis'}));
+    answerDetails({data: {amount: '1', depositAddress: 'Told'}});
+    expect((await lookup).payload).toEqual({ok: false, superseded: true});
+
+    const {transferDetails, requestDetails} = store.getState().sellCrypto;
+    expect(transferDetails.depositAddress).toBe('');
+    expect(requestDetails.requestId).toBeNull();
   });
 });
 

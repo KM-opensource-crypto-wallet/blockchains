@@ -384,6 +384,24 @@ export const addressToScripthash = address => {
   return Buffer.from(bitcoin.crypto.sha256(script)).reverse().toString('hex');
 };
 
+// Another answer than the asked one is no balance of 0 and no empty list: as an
+// error, the next source is asked and the coin is marked as not read.
+const wrongAnswer = () => new Error('Electrum gave an answer of another form');
+
+const requireSats = value => {
+  if (!Number.isFinite(value)) {
+    throw wrongAnswer();
+  }
+  return value;
+};
+
+const requireList = value => {
+  if (!Array.isArray(value)) {
+    throw wrongAnswer();
+  }
+  return value;
+};
+
 /**
  * Same response shape as DokApi 'get_bitcoin_balances':
  * {status, data: {totalBalance, deriveAddresses: [{...item, balance}]}}
@@ -398,8 +416,8 @@ const fetchBalances = async (client, {derive_addresses}) => {
   const results = await client.batchRequestChunked(calls);
   let totalBalance = 0;
   const deriveAddresses = items.map((item, i) => {
-    const confirmed = Number(results[i]?.confirmed) || 0;
-    const unconfirmed = Number(results[i]?.unconfirmed) || 0;
+    const confirmed = requireSats(results[i]?.confirmed);
+    const unconfirmed = requireSats(results[i]?.unconfirmed);
     const balance = Math.max(confirmed + unconfirmed, 0);
     totalBalance += balance;
     return {...item, balance: String(balance)};
@@ -423,7 +441,7 @@ const fetchUTXO = async (client, {derive_addresses}) => {
   const results = await client.batchRequestChunked(calls);
   const data = [];
   items.forEach((item, i) => {
-    (results[i] || []).forEach(utxo => {
+    requireList(results[i]).forEach(utxo => {
       data.push({
         transaction_hash: utxo.tx_hash,
         index: utxo.tx_pos,
@@ -729,7 +747,7 @@ const fetchTransactions = async (client, {address, derive_addresses}) => {
   );
   const heightByTxid = new Map();
   histories.forEach(history => {
-    (history || []).forEach(({tx_hash, height}) => {
+    requireList(history).forEach(({tx_hash, height}) => {
       const known = heightByTxid.get(tx_hash);
       if (known === undefined || height > known) {
         heightByTxid.set(tx_hash, height);
@@ -831,9 +849,9 @@ const fetchAddressUsage = async (client, {addresses}) => {
     const result = results[i];
     // A lone per-address error among successes means "history too large",
     // which implies the address is used.
-    usage[address] = Array.isArray(result)
-      ? result.length > 0
-      : !!result?.electrumError;
+    usage[address] = result?.electrumError
+      ? true
+      : requireList(result).length > 0;
   });
   return usage;
 };

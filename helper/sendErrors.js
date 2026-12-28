@@ -160,3 +160,22 @@ export const waitForSent = async wait => {
     return 'pending';
   }
 };
+
+/** What to show when "Remove Delegation" / "Switch off batch sending" is done. */
+export const delegationRemovalToast = (status, doneTitle) => {
+  if (status === 'maybeSent') {
+    return {
+      type: 'warningToast',
+      title: 'Removal not confirmed',
+      message:
+        'We could not confirm it. It may have been sent: check your history before you try again.',
+    };
+  }
+  return status === 'pending'
+    ? {
+        type: 'successToast',
+        title: 'Removal submitted',
+        message: 'It should finish within a minute.',
+      }
+    : {type: 'successToast', title: doneTitle};
+};

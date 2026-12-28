@@ -1,6 +1,7 @@
 import {
   buildExchangePairKey,
   buildSwapCoinOptions,
+  getCoinToSell,
   getSwapCoinDetails,
 } from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
 
@@ -176,6 +177,25 @@ describe('swap coin picker', () => {
       selectedCoinDetails: {},
       selectedWalletDetails: {},
     });
+  });
+});
+
+describe('getCoinToSell', () => {
+  const sold = ({contractAddress, symbol, chain_name}) => ({
+    options: {contractAddress, symbol, chain_name},
+  });
+
+  it('is the picked token, never another one with its symbol', () => {
+    const open = wallet('a', [fake, token(), coin()]);
+    expect(getCoinToSell(sold(token()), open)).toEqual(token());
+    expect(getCoinToSell(sold(fake), open)).toEqual(fake);
+    expect(getCoinToSell(sold(coin()), open)).toEqual(coin());
+  });
+
+  it('is nothing when the wallet does not have it switched on', () => {
+    const off = wallet('a', [fake, token({isInWallet: false})]);
+    expect(getCoinToSell(sold(token()), off)).toBeUndefined();
+    expect(getCoinToSell(sold(token()), undefined)).toBeUndefined();
   });
 });
 

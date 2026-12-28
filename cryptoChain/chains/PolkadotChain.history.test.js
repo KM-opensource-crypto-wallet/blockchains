@@ -71,6 +71,20 @@ describe('the page of a payment', () => {
     await expect(page(null)).resolves.toBeNull();
   });
 
+  it('has no outcome while the payment waits for its block', async () => {
+    const data = await page({
+      success: false,
+      pending: true,
+      account_id: ME,
+      block_num: 0,
+      params: [
+        {name: 'dest', value: {Id: OTHER}},
+        {name: 'value', value: '700'},
+      ],
+    });
+    expect(data).toBeNull();
+  });
+
   it('gives only the outcome when it holds no payment of this address', async () => {
     const data = await page({success: true, block_num: 100, event: []});
     expect(data).toMatchObject({

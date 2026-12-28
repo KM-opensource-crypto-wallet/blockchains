@@ -27,3 +27,25 @@ export const getOrderFundsProblem = (transferData, amount) => {
       : `The balance does not cover the ${amount} ${symbol} and the network fee of ${fee} ${symbol}.`
   } You can send up to ${BigNumber.max(canSendBN, 0).toFixed()} ${symbol}.`;
 };
+
+/** What an order was made for, kept with it (`transferData.orderForm`). */
+export const getOrderForm = exchange =>
+  [
+    exchange?.selectedFromWallet?.clientId,
+    exchange?.selectedFromAsset?._id,
+    exchange?.selectedFromAsset?.address,
+    exchange?.amountFrom,
+    exchange?.selectedToAsset?._id,
+    exchange?.exchangeToAddress,
+    exchange?.amountTo,
+    exchange?.selectedExchangeChain?.providerName,
+  ].join('|');
+
+/**
+ * The confirm page shows the swap form, but pays to the address of the order.
+ * In a browser the form can be changed behind it (Back, then Forward).
+ */
+export const getChangedOrderProblem = (transferData, exchange) =>
+  transferData?.orderForm && transferData.orderForm !== getOrderForm(exchange)
+    ? 'The swap was changed after this order was made. Go back and press Next again.'
+    : '';

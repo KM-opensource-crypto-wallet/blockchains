@@ -368,6 +368,17 @@ describe('EVMChain EIP-7702 authorizations', () => {
     expect(authorizeCalls).toEqual([{address: ZERO, nonce: 8, chainId: 84532}]);
   });
 
+  // With the number of a waiting payment it would push that payment out.
+  it('revokes with the number after a payment that still waits', async () => {
+    const chain = loadChain('base');
+    provider.getTransactionCount = jest.fn(async (_, tag) =>
+      tag === 'pending' ? 8 : 7,
+    );
+    await chain.revokeDelegation({privateKey: '0xkey'}).catch(() => {});
+
+    expect(authorizeCalls).toEqual([{address: ZERO, nonce: 9, chainId: 84532}]);
+  });
+
   // The request screen's fee for a WalletConnect batch: the same estimate,
   // and the gas limit and price sendBatchTransaction sets.
   describe('estimateWalletConnectBatchFee', () => {

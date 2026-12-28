@@ -102,3 +102,73 @@ it.each([
     expect(await read(wrong)).toBeUndefined();
   }
 });
+
+// Listed, such a payment looks failed and takes the saved one, with its
+// Speed up and Cancel, off the list.
+it.each([
+  [
+    'VicScan',
+    VicScan,
+    VicScanAPI,
+    {
+      data: [
+        {hash: '0xa', timestamp: null},
+        {hash: '0xb', timestamp: 1},
+      ],
+    },
+  ],
+  [
+    'Ethereum Classic',
+    EthereumClassicScan,
+    EthereumClassicScanAPI,
+    {
+      items: [
+        {hash: '0xa', result: 'pending', timestamp: null, block_number: null},
+        {hash: '0xb', status: 'ok', timestamp: '2026-12-28T00:00:00Z'},
+      ],
+    },
+  ],
+  [
+    'Ethereum PoW',
+    EthereumPowScan,
+    EthereumPowScanAPI,
+    {
+      code: '0',
+      data: [
+        {
+          transactionList: [
+            {txId: '0xa', state: 'pending'},
+            {txId: '0xb', state: 'success'},
+          ],
+        },
+      ],
+    },
+  ],
+])(
+  '%s: leaves out a payment without a block',
+  async (_, explorer, api, data) => {
+    api.get.mockResolvedValue({status: 200, data});
+    const resp = await explorer.getTransactions({address: '0x1'});
+    expect(resp.data.map(({hash}) => hash)).toEqual(['0xb']);
+  },
+);
+
+// Seen in its public list: from 1e21 on it writes an amount with an exponent.
+it.each([
+  ['VIC', null],
+  ['a token', '0x3'],
+])('VicScan: reads a large amount of %s', async (_, contractAddress) => {
+  const row = value => ({value, timestamp: 1798400000, status: 'success'});
+  VicScanAPI.get.mockResolvedValue({
+    status: 200,
+    data: {data: [row('1.09e+24'), row('999000000000000000000')]},
+  });
+  const {data} = await VicScan.getTransactions({
+    address: '0x1',
+    contractAddress,
+  });
+  expect(data.map(({value}) => BigInt(value))).toEqual([
+    1090000n * 10n ** 18n,
+    999n * 10n ** 18n,
+  ]);
+});

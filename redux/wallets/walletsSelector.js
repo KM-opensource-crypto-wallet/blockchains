@@ -4,7 +4,10 @@ import {
   generateUniqueKeyForChain,
   isBitcoinChain,
 } from 'dok-wallet-blockchain-networks/helper';
-import {buildSwapCoinOptions} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
+import {
+  buildSwapCoinOptions,
+  getSwapCoinKey,
+} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {createSelector} from '@reduxjs/toolkit';
 import dayjs from 'dayjs';
@@ -354,6 +357,35 @@ export const getUserCoinsOptions = createSelector(
       });
     }
     return dropDownData;
+  },
+);
+
+// For the page that makes a payment link: each of two tokens with one symbol.
+export const getPaymentLinkCoinsOptions = createSelector(
+  [selectCurrentWallet],
+  currentWallet => {
+    const coins = (currentWallet?.coins ?? []).filter(
+      coin => coin?.isInWallet && !isHederaUnactivated(coin),
+    );
+    return buildSwapCoinOptions([{coins}]).map(({value, options, label}) => {
+      const coin = coins.find(item => getSwapCoinKey(item) === value);
+      return {
+        value,
+        label,
+        options: {
+          ...options,
+          type: coin.type,
+          contractAddress: coin.contractAddress,
+          walletAddress: getHederaLedgerAddress(coin),
+          displayTitle: [
+            `${coin.symbol} (${coin.chain_display_name})`,
+            options.contract_label,
+          ]
+            .filter(Boolean)
+            .join(' '),
+        },
+      };
+    });
   },
 );
 

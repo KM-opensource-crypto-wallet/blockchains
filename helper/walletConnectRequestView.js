@@ -1572,6 +1572,17 @@ const markLineBreaks = value =>
   typeof value === 'string'
     ? markHiddenCharacters(value.replace(/\r\n|[\r\n\u2028\u2029]/g, ' ⏎ '))
     : value;
+const assetsOnOneLine = assets =>
+  assets?.items
+    ? {
+        ...assets,
+        items: assets.items.map(item => ({
+          ...item,
+          symbol: markLineBreaks(item.symbol),
+          name: markLineBreaks(item.name),
+        })),
+      }
+    : assets;
 const onOneLine = ({first, more, ...rest}) => {
   const clean = rows =>
     rows?.map(row => ({
@@ -1586,7 +1597,7 @@ export const buildWalletConnectRequestView = input => {
   const chain = createChainContext(input);
   const {method, evmReview, batchReview, nativeCoin, signerName} = input;
   const site = siteRow(input.peer, input.transactionData?.verifyContext);
-  const assets = buildAssets(input, chain);
+  const assets = assetsOnOneLine(buildAssets(input, chain));
   const evmDetails = () =>
     evmCallDetails(withSavedFee(evmReview, input.customFee?.overrides), chain);
   const fromAddress =

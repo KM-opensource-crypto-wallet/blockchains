@@ -9,7 +9,12 @@ import {
   BUY_LINK_PROBLEMS,
   getBuyLinkProblem,
   getBuyLinkRequestError,
+  getBuyOrder,
 } from 'dok-wallet-blockchain-networks/helper/buyLink';
+import {
+  REQUEST_FIELDS,
+  pickListedFields,
+} from 'dok-wallet-blockchain-networks/config/requestFields';
 
 const MINE = '0x2222222222222222222222222222222222222222';
 const OTHER = '0x9999999999999999999999999999999999999999';
@@ -576,6 +581,75 @@ describe('getBuyLinkRequestError', () => {
     const long = `Transak did not open a purchase: ${'x'.repeat(500)}`;
     expect(getBuyLinkRequestError(failed(long)).length).toBeLessThanOrEqual(
       240,
+    );
+  });
+});
+
+describe('getBuyOrder', () => {
+  const offer = {
+    provider_name: 'transak',
+    title: 'Transak',
+    src: 'https://logo',
+    api_base_url: 'https://provider',
+    fromAmount: 100,
+    toAmount: 0.001,
+    extraData: {quote_id: 'q', user_id: 'u', wallet_id: 'w'},
+  };
+  const selectedCoin = {
+    symbol: 'BTC',
+    chain_name: 'bitcoin',
+    walletAddress: 'bc1qown',
+    type: 'coin',
+    title: 'Bitcoin',
+    currencyRate: '1',
+    privateKey: 'THE-KEY',
+  };
+  const order = getBuyOrder(offer, {
+    selectedCoin,
+    fiatCurrency: 'EUR',
+    amount: '100',
+    payment_method: 'apple_pay',
+    appVersion: '1.2.3',
+  });
+
+  it('holds what our server reads and nothing else', () => {
+    expect(order).toEqual({
+      provider_name: 'transak',
+      toAmount: 0.001,
+      extraData: offer.extraData,
+      selectedCoin: {
+        symbol: 'BTC',
+        chain_name: 'bitcoin',
+        walletAddress: 'bc1qown',
+        type: 'coin',
+      },
+      fiatCurrency: 'EUR',
+      amount: '100',
+      payment_method: 'apple_pay',
+      appVersion: '1.2.3',
+    });
+    expect(
+      pickListedFields(REQUEST_FIELDS['POST /get-buy-crypto-url'], order),
+    ).toEqual({data: order, left: []});
+  });
+
+  it('tells the user why an order was not started', () => {
+    const {walletAddress, ...coin} = selectedCoin;
+    let error;
+    try {
+      pickListedFields(
+        REQUEST_FIELDS['POST /get-buy-crypto-url'],
+        getBuyOrder(offer, {
+          selectedCoin: coin,
+          fiatCurrency: 'EUR',
+          amount: '1',
+        }),
+      );
+    } catch (e) {
+      error = e;
+    }
+    expect(getBuyLinkRequestError(error)).toBe(
+      'The order was not started, because the address that gets the coins is missing. Nothing was paid.',
     );
   });
 });

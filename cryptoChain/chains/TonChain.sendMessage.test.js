@@ -82,6 +82,9 @@ const readValidUntil = boc => {
   return slice.loadUint(32);
 };
 
+// A comment: 32 zero bits, then the text.
+const readText = cell => cell.beginParse().skip(32).loadStringTail();
+
 const request = overrides => ({
   valid_until: nowSeconds() + 300,
   network: '-239',
@@ -327,7 +330,7 @@ describe('TonChain.send and the fee estimates', () => {
     jest.restoreAllMocks();
   });
 
-  const send = (isMax, to = RECIPIENT) =>
+  const send = (isMax, to = RECIPIENT, memo) =>
     TonChain().send({
       to,
       from: wallet.address.toString(),
@@ -335,6 +338,7 @@ describe('TonChain.send and the fee estimates', () => {
       transactionFee: '0.005',
       privateKey,
       isMax,
+      memo,
     });
   const sentMessage = () => opened.createTransfer.mock.calls[0][0].messages[0];
 
@@ -403,6 +407,15 @@ describe('TonChain.send and the fee estimates', () => {
     expect(opened.createTransfer.mock.calls[0][0].sendMode).toBe(
       SendMode.PAY_GAS_SEPARATELY,
     );
+  });
+
+  // It is public, and the confirm screen does not show it.
+  it('adds no text of its own to a payment', async () => {
+    await send(false);
+    expect(sentMessage().body.equals(Cell.EMPTY)).toBe(true);
+    await send(false, RECIPIENT, 'Rent');
+    const [{body}] = opened.createTransfer.mock.calls[1][0].messages;
+    expect(readText(body)).toBe('Rent');
   });
 
   describe('broadcast', () => {
@@ -682,13 +695,14 @@ describe('TonChain jetton wallet check', () => {
     jest.restoreAllMocks();
   });
 
-  const sendToken = () =>
+  const sendToken = memo =>
     TonChain().sendToken({
       contractAddress: TOKEN.toString(),
       to: RECIPIENT,
       amount: '1',
       decimal: 6,
       privateKey,
+      memo,
     });
 
   it('reports a token send whose answer was lost as maybe sent', async () => {
@@ -703,6 +717,26 @@ describe('TonChain jetton wallet check', () => {
     expect(opened.send).toHaveBeenCalledTimes(1);
     const [message] = opened.createTransfer.mock.calls[0][0].messages;
     expect(message.info.dest.equals(JETTON_WALLET)).toBe(true);
+  });
+
+  it('adds no text of its own to a token payment', async () => {
+    stubNode();
+    await sendToken();
+    await sendToken('Rent');
+    const [none, rent] = opened.createTransfer.mock.calls.map(
+      ([{messages}]) => {
+        // Operation, query id, amount, receiver, sender, no custom payload,
+        // and the TON that goes on.
+        const slice = messages[0].body.beginParse().skip(96);
+        slice.loadCoins();
+        slice.loadAddress();
+        slice.loadAddress();
+        slice.skip(1).loadCoins();
+        return slice.loadMaybeRef();
+      },
+    );
+    expect(none).toBeNull();
+    expect(readText(rent)).toBe('Rent');
   });
 
   it('sends nothing when the token has other decimals on the network', async () => {

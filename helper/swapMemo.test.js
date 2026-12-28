@@ -38,6 +38,10 @@ describe('getSwapMemoProblem', () => {
       `=:ETH.ETH:${DEST}/${OWN_BTC_CHANGE.toUpperCase()}:0`,
     ],
     ['an empty refund address', `=:ETH.ETH:${DEST}/:0`],
+    [
+      'an id of the provider behind the end of the memo',
+      `=:ETH.ETH:${DEST}::lifi:0|0x4977d81c2a5d6bd8`,
+    ],
     ['one fee for one affiliate', `=:ETH.ETH:${DEST}:0:aff:300`],
     ['one fee for three affiliates', `=:ETH.ETH:${DEST}:0:a/b/c:100`],
     ['a fee for each affiliate', `=:ETH.ETH:${DEST}:0:a/b/c:100/100/100`],

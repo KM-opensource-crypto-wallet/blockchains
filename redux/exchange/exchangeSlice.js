@@ -51,6 +51,7 @@ import {
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {ethers} from 'ethers';
 import bs58 from 'bs58';
+import {getOrderForm} from 'dok-wallet-blockchain-networks/helper/orderFunds';
 
 // Permit2's IAllowanceTransfer.approve(token, spender, uint160 amount, uint48 expiration)
 // caps amount at uint160 max, so "unlimited" must use that ceiling on the permit2
@@ -246,7 +247,6 @@ const buildQuoteBasePayload = (
 ) => ({
   coinFrom: selectedFromAsset?.symbol,
   coinTo: selectedToAsset?.symbol,
-  rateType: 'fixed',
   // Chain names are the only network identifiers sent — symbols are ambiguous
   // (ethereum/arbitrum/base all use ETH); the backend maps chain_name to each
   // provider's own network code.
@@ -596,7 +596,6 @@ export const calculateExchange = createAsyncThunk(
         // Base payload quotes for the destination wallet; the create must
         // honour a validated custom address instead.
         withdrawalAddress,
-        validName,
         refundAddress: getHederaLedgerAddress(selectedFromAsset),
         extraData,
         providerName: selectedExchangeChain?.providerName,
@@ -615,6 +614,11 @@ export const calculateExchange = createAsyncThunk(
       }
       if (resp?.status === 201 || resp?.status === 200) {
         const data = resp?.data;
+        // Without one in the order: the amount of the chosen offer.
+        const shownAmountTo = [
+          data?.amountTo,
+          getExchange(currentState).amountTo,
+        ].find(value => new BigNumber(value).gt(0));
         // A swap memo the provider gives must pay out to this address, not far
         // less than shown, and refund only to the wallet's own.
         const swapMemo = {
@@ -626,10 +630,7 @@ export const calculateExchange = createAsyncThunk(
           destination: withdrawalAddress,
           coin: selectedToAsset,
           refundAddresses: getOwnRefundAddresses(selectedFromAsset),
-          // Without one in the order: the amount of the chosen offer.
-          amount: [data?.amountTo, getExchange(currentState).amountTo].find(
-            value => new BigNumber(value).gt(0),
-          ),
+          amount: shownAmountTo,
           slippage: payload.slippage,
         });
         if (memoProblem) {
@@ -685,7 +686,7 @@ export const calculateExchange = createAsyncThunk(
                 from: selectedFromAsset,
                 to: selectedToAsset,
                 address: withdrawalAddress,
-                amount: finalAmountTo,
+                amount: shownAmountTo,
                 slippage: payload.slippage,
               }),
               // An own receiver of the user, kept for the look-alike warning.
@@ -703,6 +704,7 @@ export const calculateExchange = createAsyncThunk(
               amount: finalAmount,
               isSendFunds: false,
               isOrder: true,
+              orderForm: getOrderForm(getExchange(thunkAPI.getState())),
               // Freshness window for the created transaction, enforced at
               // every commit point on the Transfer screen and in sendFunds.
               // Providers set their own TTL; absent (CEX deposit addresses)

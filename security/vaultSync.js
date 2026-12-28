@@ -76,6 +76,10 @@ const FORGET_ACTIONS = Object.freeze([
   'wallets/clearWalletHideSettings',
   'wallets/deleteWallet',
 ]);
+const CODE_ACTIONS = Object.freeze([
+  'wallets/setWalletHideSettings',
+  'wallets/clearWalletHideSettings',
+]);
 // walletsSlice.clearWalletKeys (by type: this module does not import the
 // slice).
 const CLEAR_KEYS_ACTION = 'wallets/clearWalletKeys';
@@ -159,6 +163,9 @@ export const droppedKeyedWallets = (previous, next) => {
   return keyedWalletIds(previous).filter(id => !stillKeyed.has(id));
 };
 
+const codeOf = (payload, id) =>
+  payload?.wallets?.[id]?.hideSettings?.secretCodeHash ?? null;
+
 /**
  * `keepUnknownWallets`: read the vault before every write and keep wallets
  * this store has never seen (written by another tab of the same browser
@@ -194,6 +201,12 @@ export const createVaultSync = ({
   // without them is saved (one that is in the vault after that was restored in
   // another tab), or the list has such a wallet again.
   const removed = new Map();
+  // Hidden wallets whose code another tab changed or took away: until the next
+  // sign-in this tab knows only the old one.
+  const othersCode = new Set();
+  // Those this tab gave a code, or took it away (null), and the vault does not
+  // know yet ({clientId: secretCodeHash}).
+  const ownCode = new Map();
   // The revision of a "Reset Wallet" the vault does not hold yet: until then
   // nothing that is in the vault is kept.
   let resetRevision = null;
@@ -202,6 +215,8 @@ export const createVaultSync = ({
 
   const startOver = () => {
     removed.clear();
+    othersCode.clear();
+    ownCode.clear();
     resetRevision = null;
     isUserTold = false;
   };
@@ -338,6 +353,30 @@ export const createVaultSync = ({
           payload.wallets[id] = entry;
         }
       }
+      for (const id of Object.keys(stored?.wallets || {})) {
+        const isChanged =
+          previous?.wallets?.[id] &&
+          codeOf(stored, id) !== codeOf(previous, id);
+        // A code given (or taken away) here since then counts, not the other
+        // tab's: check values and sealed copy must come from one tab.
+        if (isChanged && !othersCode.has(id) && !ownCode.has(id)) {
+          othersCode.add(id);
+          // This tab's copy opens with the old code.
+          forgetWallet(id);
+        }
+        // Without a code any more; its keys here can be newer.
+        if (othersCode.has(id) && payload.wallets[id] && !codeOf(stored, id)) {
+          const {hideSettings: _oldCode, ...entry} = payload.wallets[id];
+          payload.wallets[id] = entryHasKeys(entry)
+            ? entry
+            : stored.wallets[id];
+        }
+        // The copy in the vault opens with the other tab's code.
+        if (ownCode.has(id)) {
+          const {[id]: _oldCopy, ...others} = stored.sealed || {};
+          stored = {...stored, sealed: others};
+        }
+      }
       // Sealed copies another tab wrote are kept as well.
       adoptSealedWallets(stored, lastWritten ? previous : null);
       // A sealed copy opens only with its own code, so it is written with
@@ -379,6 +418,11 @@ export const createVaultSync = ({
       for (const id of [...removed.keys()]) {
         if (!payload.wallets[id]) {
           removed.delete(id);
+        }
+      }
+      for (const [id, code] of [...ownCode]) {
+        if (codeOf(payload, id) === code) {
+          ownCode.delete(id);
         }
       }
       if (resetRevision !== null && snapshot.rev >= resetRevision) {
@@ -425,6 +469,22 @@ export const createVaultSync = ({
       for (const id of removedWalletIds(action, api.getOriginalState())) {
         removed.set(id, revision);
         delete carried[id];
+      }
+    },
+  });
+
+  listener.startListening({
+    predicate: action => CODE_ACTIONS.includes(action?.type),
+    effect: ({payload}, api) => {
+      const wallet = (api.getState().wallets?.allWallets || []).find(
+        item => item?.clientId === payload?.clientId,
+      );
+      if (wallet) {
+        ownCode.set(
+          wallet.clientId,
+          wallet.hideSettings?.secretCodeHash ?? null,
+        );
+        othersCode.delete(wallet.clientId);
       }
     },
   });

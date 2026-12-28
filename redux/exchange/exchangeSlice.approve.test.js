@@ -1,5 +1,6 @@
 /**
- * A failed approval says what failed in the title and why in the message.
+ * The approval of a swap: a failed one says what failed in the title and why
+ * in the message, and it is for the amount and the wallet of the swap.
  *
  *   npx jest dok-wallet-blockchain-networks/redux/exchange/exchangeSlice.approve.test.js
  */
@@ -19,6 +20,7 @@ jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
 }));
 jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
   getChain: jest.fn(),
+  getCoin: jest.fn(),
 }));
 jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
   getNativeCoin: jest.fn(),
@@ -26,6 +28,7 @@ jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
 jest.mock('services/logger', () => ({captureError: jest.fn()}));
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
+import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
 import {
   approveExchangePermit2,
@@ -38,8 +41,8 @@ const SPENDER = '0x1111111111111111111111111111111111111111';
 const REASON =
   'The node refused this approval: insufficient funds for the network fee.';
 
-const run = thunk =>
-  thunk({type: 'unlimited'})(
+const run = (thunk, {type = 'unlimited', coin, state} = {}) =>
+  thunk({type})(
     jest.fn(),
     () => ({
       exchange: {
@@ -49,6 +52,7 @@ const run = thunk =>
           contractAddress: '0x3333333333333333333333333333333333333333',
           address: '0x2222222222222222222222222222222222222222',
           decimal: 6,
+          ...coin,
         },
         selectedFromWallet: {clientId: 'w1'},
         amountFrom: '1',
@@ -58,6 +62,7 @@ const run = thunk =>
       currentTransfer: {
         transferData: {swapData: {spender: SPENDER, to: SPENDER}},
       },
+      ...state,
     }),
     undefined,
   );
@@ -97,4 +102,54 @@ describe('approval toasts', () => {
       });
     },
   );
+});
+
+describe('the approval of a swap', () => {
+  let approve;
+  beforeEach(() => {
+    jest.clearAllMocks();
+    approve = jest.fn(async () => ({}));
+  });
+
+  it.each([
+    ['of a token without decimals', 0, 1n],
+    ['of a token with 6 decimals', 6, 1000000n],
+    ['of a token that names no decimals', undefined, 10n ** 18n],
+  ])('is for the typed amount %s', async (_, decimal, amountInWei) => {
+    getNativeCoin.mockResolvedValue({approve});
+    await run(approveSwapAllowance, {type: 'exact', coin: {decimal}});
+    expect(approve.mock.calls[0][0].amountInWei).toBe(amountInWei);
+  });
+
+  // The form keeps a copy of the wallet without its phrase.
+  it('uses the phrase and the own node of the paying wallet, not of the open one', async () => {
+    getNativeCoin.mockImplementation(
+      jest.requireActual(
+        'dok-wallet-blockchain-networks/service/wallet.service',
+      ).getNativeCoin,
+    );
+    getCoin.mockResolvedValue({approve});
+    await run(approveSwapAllowance, {
+      state: {
+        wallets: {
+          allWallets: [
+            {clientId: 'open', phrase: 'phrase of the open wallet'},
+            {clientId: 'w1', phrase: 'phrase of the paying wallet'},
+          ],
+          currentWalletClientId: 'open',
+        },
+        customRpc: {
+          customRpcList: {
+            ethereum_open: {customRpcUrl: 'https://open.example'},
+            ethereum_w1: {customRpcUrl: 'https://paying.example'},
+          },
+        },
+      },
+    });
+    const [phrase, , , wallet, customRpcUrl] = getCoin.mock.calls[0];
+    expect(phrase).toBe('phrase of the paying wallet');
+    expect(wallet.clientId).toBe('w1');
+    expect(customRpcUrl).toBe('https://paying.example');
+    expect(approve).toHaveBeenCalledTimes(1);
+  });
 });

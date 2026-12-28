@@ -20,7 +20,7 @@ import {stripCoinSecrets} from 'dok-wallet-blockchain-networks/redux/wallets/wal
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {MIN_FEE_RATES} from 'dok-wallet-blockchain-networks/helper/feesOptions';
 import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availableAmount';
-import {getDustLimit} from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
+import {getSmallestPaymentProblem} from 'dok-wallet-blockchain-networks/helper/smallestPayment';
 import {getPickedUtxos} from 'dok-wallet-blockchain-networks/helper/pickedUtxos';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import {NETWORK_NOT_AVAILABLE_MESSAGE} from 'dok-wallet-blockchain-networks/helper/sendErrors';
@@ -508,17 +508,12 @@ export const calculateEstimateFee = createAsyncThunk(
           throw new Error('Insufficient balance to pay the network fee');
         }
         // The amount the fee leaves can be too small as well.
-        const paidCoin = latest?.currentCoin;
-        if (isBitcoinTypeChain(paidCoin?.chain_name)) {
-          const smallest = parseBalance(
-            getDustLimit(paidCoin.chain_name).toString(),
-            paidCoin.decimal,
-          );
-          if (new BigNumber(fitted.amount ?? latest.amount).lt(smallest)) {
-            throw new Error(
-              `The smallest payment this wallet sends is ${smallest} ${paidCoin.symbol}.`,
-            );
-          }
+        const tooSmall = getSmallestPaymentProblem({
+          currentCoin: latest?.currentCoin,
+          amount: fitted.amount ?? latest?.amount,
+        });
+        if (tooSmall) {
+          throw new Error(tooSmall);
         }
         dispatch(
           setCurrentTransferData({

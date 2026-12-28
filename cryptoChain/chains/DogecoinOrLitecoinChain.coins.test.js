@@ -348,6 +348,10 @@ describe('addresses', () => {
   it('refuses bitcoincash1…, which is no cash address', () => {
     const segwit = bech32.encode('bitcoincash', [0, ...bech32.toWords(hash)]);
     expect(isValid('bitcoin_cash', segwit)).toBe(false);
+    // The library itself must not build an output for it either.
+    expect(() =>
+      bitcoin.address.toOutputScript(segwit, NETWORKS.bitcoin_cash),
+    ).toThrow('invalid prefix');
   });
 
   it('refuses doge1…: Dogecoin has no such addresses, the money would be lost', async () => {

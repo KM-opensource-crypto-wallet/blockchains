@@ -28,6 +28,7 @@ import {
   getXrplInexactValueReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
+  XRPL_NO_TRANSACTION_REASON,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
 // WalletConnect: a transaction for another account or another network, one
@@ -36,6 +37,9 @@ import {
 // exactly as the review screen read it, and the wallet's own account).
 const checkedTxJson = (data, walletAddress) => {
   const txJson = extractTxJson(data);
+  if (!txJson?.TransactionType) {
+    throw new Error(XRPL_NO_TRANSACTION_REASON);
+  }
   const reason =
     getXrplUnreadableTypeReason(txJson) ||
     getXrplOtherAccountReason(txJson, walletAddress) ||
@@ -406,7 +410,12 @@ export const RippleChain = () => {
           rippleProvider.request({command: 'ledger_current'}).catch(() => null),
         ]);
         const tx = data?.result;
-        const blockNumber = tx?.ledger_index ?? null;
+        // A node also answers for a payment that still waits for its ledger.
+        // Not in one yet is not failed.
+        if (!tx?.validated) {
+          return {data: null};
+        }
+        const blockNumber = tx.ledger_index ?? null;
         const currentLedger = ledgerData?.result?.ledger_current_index ?? null;
         const confirmations =
           blockNumber !== null && currentLedger !== null

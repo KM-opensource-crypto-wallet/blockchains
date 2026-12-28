@@ -13,6 +13,7 @@ import {
   Connection,
   Keypair,
   PublicKey,
+  SendTransactionError,
   StakeProgram,
   StakeAuthorizationLayout,
   SystemProgram,
@@ -692,6 +693,71 @@ describe('SolanaChain swap checks', () => {
       readAccounts.mockResolvedValue(accounts({}));
       simulate.mockResolvedValue({value: {err: null}});
       await expect(swap({before: {}, runs: []})).resolves.toBe('sent');
+    });
+  });
+
+  // The user would press again, and the first transaction would run twice.
+  describe('a swap whose first transaction went out', () => {
+    const legs = [600, 400].map(lamports =>
+      providerTx(
+        SystemProgram.transfer({
+          fromPubkey: wallet.publicKey,
+          toPubkey: recipient,
+          lamports,
+        }),
+      ),
+    );
+    const swap = () =>
+      SolanaChain()
+        .swap({
+          swapData: {svmTransactions: legs},
+          from: wallet.publicKey.toBase58(),
+          privateKey,
+          amount: '1',
+        })
+        .catch(e => e);
+    const idOf = bytes =>
+      bs58.encode(VersionedTransaction.deserialize(bytes).signatures[0]);
+    let sendRaw;
+    let statuses;
+    beforeEach(() => {
+      simulate.mockResolvedValue({value: {err: null}});
+      sendRaw = jest
+        .spyOn(Connection.prototype, 'sendRawTransaction')
+        .mockResolvedValue('signature');
+      statuses = jest
+        .spyOn(Connection.prototype, 'getSignatureStatuses')
+        .mockResolvedValue({value: [{confirmationStatus: 'finalized'}]});
+    });
+
+    it('is not called failed when nobody confirms it in time', async () => {
+      jest.useFakeTimers();
+      statuses.mockResolvedValue({value: [null]});
+      const running = swap();
+      await jest.advanceTimersByTimeAsync(60000);
+      const error = await running;
+      jest.useRealTimers();
+      expect(sendRaw).toHaveBeenCalledTimes(1);
+      expect(error).toMatchObject({
+        maybeSent: true,
+        txHash: idOf(sendRaw.mock.calls[0][0]),
+      });
+    });
+
+    it('is not called failed when the second one is refused', async () => {
+      sendRaw.mockResolvedValueOnce('signature').mockRejectedValue(
+        new SendTransactionError({
+          action: 'send',
+          signature: '',
+          transactionMessage: 'Transaction simulation failed',
+        }),
+      );
+      const error = await swap();
+      expect(sendRaw).toHaveBeenCalledTimes(2);
+      expect(error).toMatchObject({
+        maybeSent: true,
+        txHash: idOf(sendRaw.mock.calls[0][0]),
+      });
     });
   });
 

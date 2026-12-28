@@ -4,6 +4,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/RippleChain.walletConnect.test.js
  */
+import {Buffer} from 'buffer';
 import {ec as EC} from 'elliptic';
 import {deriveAddress, verify} from 'ripple-keypairs';
 import {encodeForSigning} from 'ripple-binary-codec';
@@ -57,6 +58,20 @@ describe('RippleChain WalletConnect signing', () => {
           privateKey,
         }),
       ).rejects.toThrow(/sign for your XRP account/);
+      expect(mockClient.autofill).not.toHaveBeenCalled();
+      expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['signRawTransaction', 'sendRawTransaction'])(
+    '%s refuses a request without a transaction in it',
+    async method => {
+      await expect(
+        RippleChain()[method]({
+          payload: {signTypeData: {tx_json: {TransactionType: 'Payment'}}},
+          privateKey,
+        }),
+      ).rejects.toThrow(/could not be read/);
       expect(mockClient.autofill).not.toHaveBeenCalled();
       expect(mockClient.submitAndWait).not.toHaveBeenCalled();
     },

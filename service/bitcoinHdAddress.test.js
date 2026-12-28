@@ -732,6 +732,18 @@ describe('BitcoinChain without a real answer', () => {
     }
   });
 
+  it('has no balance for a wallet with one address, never 0', async () => {
+    for (const data of ['<html></html>', {error: 'busy'}, undefined]) {
+      fetchBitcoinBalances.mockResolvedValue({data});
+      await expect(
+        BitcoinChain().getBalance({
+          address: FIRST_RECEIVE_ADDRESS,
+          chain_name: 'bitcoin',
+        }),
+      ).rejects.toThrow('could not be read');
+    }
+  });
+
   it('has no list of coins, never an empty one', async () => {
     fetchBitcoinUTXO.mockRejectedValueOnce(new Error('timeout'));
     await expect(BitcoinChain().getUTXOs({deriveAddresses})).rejects.toThrow(

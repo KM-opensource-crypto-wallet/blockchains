@@ -23,7 +23,9 @@ jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
   getNativeCoin: jest.fn(),
 }));
 jest.mock('dok-wallet-blockchain-networks/service/stakingProvider', () => ({
-  EvmStakingProvider: {},
+  EvmStakingProvider: {
+    getStakingAddress: async () => ({stakingProviderAddress: '0xpool'}),
+  },
 }));
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
@@ -109,6 +111,35 @@ describe('approval for staking', () => {
     });
   });
 });
+
+it.each([
+  ['the allowance', fetchStakingAllowance, 'readAllowance'],
+  [
+    'the fee of the approval',
+    fetchStakingApproveEstimationFee,
+    'getEstimateFeForAllowanceApprove',
+  ],
+])(
+  'asks for %s with the typed amount of a token without decimals',
+  async (_, thunk, method) => {
+    const chain = {[method]: jest.fn(async () => ({allowance: 0n}))};
+    getChain.mockReturnValue(chain);
+    const coin = {_id: 'c1', chain_name: 'ethereum', decimal: 0};
+    await thunk({amount: '5'})(
+      () => {},
+      () => ({
+        staking: stakingSlice.getInitialState(),
+        wallets: {
+          allWallets: [{clientId: 'w1', selectedCoin: 'c1', coins: [coin]}],
+          currentWalletClientId: 'w1',
+        },
+        customRpc: {},
+      }),
+      undefined,
+    );
+    expect(chain[method].mock.calls[0][0].amountInWei).toBe(5n);
+  },
+);
 
 // An empty page would say that this network has no validators.
 it.each([

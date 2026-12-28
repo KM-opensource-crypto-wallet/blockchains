@@ -41,9 +41,8 @@ const readOwnStaking = (item, address) => {
       info.stakeAuthority,
       info.withdrawAuthority,
       info.authority,
-      info.authorized?.staker,
+      // Not the staker: anyone can name this wallet as the one of their stake.
       info.authorized?.withdrawer,
-      info.staker,
       info.withdrawer,
       info.destination,
     ].includes(address),

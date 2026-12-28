@@ -282,6 +282,14 @@ export const refuseUnsafeEvmSwap = ({
   });
 };
 
+const refuseUnreadable = result => {
+  if (result.status !== 'success' || !Array.isArray(result.changes)) {
+    refuse(
+      'the simulation of it could not be read, so what it moves is not known. Choose another provider.',
+    );
+  }
+};
+
 // What a node's simulation of the swap says leaves the wallet: a SimResult
 // (helper/walletConnectAssetChanges) for the wallet's account, or null. Only
 // the coin or token shown may leave, and no more than the amount shown.
@@ -300,11 +308,7 @@ const refuseOutflows = ({
   if (!result || result.status === 'reverted') {
     return;
   }
-  if (result.status !== 'success' || !Array.isArray(result.changes)) {
-    refuse(
-      'the simulation of it could not be read, so what it moves is not known. Choose another provider.',
-    );
-  }
+  refuseUnreadable(result);
   const isToken = Boolean(contractAddress);
   const limit = toUnits(amount, isToken ? decimal : coinDecimals);
   for (const {asset, delta} of result.changes) {
@@ -355,12 +359,14 @@ export const refuseMissingPayout = ({payout, units}) => {
   }
 };
 
-// `result`: the run as the payout address sees it. A run that shows nothing
-// (none, a failed one) is not judged here, as with the outflows above.
+// `result`: the run as the payout address sees it, judged like the outflows
+// above: no run or a failed one shows nothing, one that cannot be read is
+// refused.
 const refuseUnpaidSwap = ({result, payout, coinType, tokenType, same}) => {
-  if (!payout || result?.status !== 'success') {
+  if (!payout || !result || result.status === 'reverted') {
     return;
   }
+  refuseUnreadable(result);
   const units = result.changes
     .filter(({asset}) =>
       payout.contractAddress

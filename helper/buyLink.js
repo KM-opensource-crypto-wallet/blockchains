@@ -312,8 +312,28 @@ const BUY_LINK_REQUEST_FAILED =
 // (e.g. "Transak did not open a purchase: <the provider's reason>").
 const PROVIDER_REFUSED = /^[\w .-]{1,40} did not open a purchase\b/;
 
+/**
+ * The order for a provider link: what our server reads (config/requestFields.js)
+ * and nothing else of the offer or the coin.
+ */
+export const getBuyOrder = (offer, {selectedCoin, ...order}) => ({
+  provider_name: offer?.provider_name,
+  toAmount: offer?.toAmount,
+  extraData: offer?.extraData,
+  selectedCoin: {
+    symbol: selectedCoin?.symbol,
+    chain_name: selectedCoin?.chain_name,
+    walletAddress: selectedCoin?.walletAddress,
+    type: selectedCoin?.type,
+  },
+  ...order,
+});
+
 /** What to tell the user when the backend could not make a provider link. */
 export const getBuyLinkRequestError = error => {
+  if (error?.isOrderStopped) {
+    return error.message;
+  }
   const message = error?.response?.data?.message;
   return typeof message === 'string' && PROVIDER_REFUSED.test(message)
     ? message.slice(0, 240)

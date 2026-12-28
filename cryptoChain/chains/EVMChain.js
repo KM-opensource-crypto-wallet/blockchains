@@ -658,10 +658,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     return BigInt(gas);
   }
 
-  async function revokeAuthorization(walletSigner, evmProvider) {
+  // The transaction only: createSendTransaction signs it once and sends it.
+  async function buildRevokeTransaction(walletSigner, evmProvider) {
     try {
+      // Counts the payments that still wait, as getNonce does: with the number
+      // of one of them the removal would push that payment out.
       const currentNonce = await evmProvider.getTransactionCount(
         walletSigner.address,
+        'pending',
       );
       const revokeAuth = await createAuthorization(
         walletSigner,
@@ -688,9 +692,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         delete revokeTx.maxPriorityFeePerGas;
         revokeTx.gasPrice = finalGasPrice;
       }
-      const txResponse = await walletSigner.sendTransaction(revokeTx);
-      console.log('Authorization revoked, tx hash:', txResponse.hash);
-      return txResponse;
+      return revokeTx;
     } catch (e) {
       console.error('Failed to revoke authorization:', e);
       // Never let a failed revoke read as success.
@@ -2632,7 +2634,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             .forEach(pending.removePending);
           const finalTransactions = [
             ...tempPendingTransactions,
-            ...transactionsData,
+            // Anyone can make a token write a transfer of 0 "from" this wallet
+            // to an address that looks like a known one.
+            ...transactionsData.filter(({amount}) => amount !== '0'),
           ];
           return finalTransactions.sort(
             (a, b) => new Date(b.date) - new Date(a.date),
@@ -3459,13 +3463,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
         // `error` tells "could not read" apart from "not delegated".
         {isDelegated: false, contractAddress: null, error: true},
       ),
-    revokeDelegation: ({privateKey}) =>
-      retryFunc(async evmProvider => {
-        const wallet = new ethers.Wallet(privateKey);
-        const walletSigner = wallet.connect(evmProvider);
-        return await revokeAuthorization(walletSigner, evmProvider);
-      }),
-    // Network fee of revokeAuthorization's transaction (50000 gas limit).
+    revokeDelegation: async ({privateKey}) => {
+      const wallet = new ethers.Wallet(privateKey);
+      const tx = await retryFunc(evmProvider =>
+        buildRevokeTransaction(wallet.connect(evmProvider), evmProvider),
+      );
+      return createSendTransaction(wallet, tx);
+    },
+    // Network fee of buildRevokeTransaction (50000 gas limit).
     estimateRevokeDelegationFee: ({address}) =>
       retryFunc(async evmProvider => {
         const {fee, estimatedFee} = await calculateTotalFees({

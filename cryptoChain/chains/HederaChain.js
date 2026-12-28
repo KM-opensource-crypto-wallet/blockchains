@@ -262,13 +262,34 @@ const UNKNOWN_NODE_RE = /not included in the Client's node list/;
 const isFirstPart = (transaction, id) =>
   partsOf(transaction) === 1 ||
   String(id) === String(transaction._transactionIds?.list?.[0]);
+// The SDK keeps an answer that got lost to itself and asks the next node; only
+// the last answer comes out. Once one is lost, no later refusal counts: the
+// first node may have passed the transaction on.
+const watchLostAnswers = transaction => {
+  const seen = {isLost: false};
+  const ask = transaction._executeRequestWithGrpcDeadline;
+  if (typeof ask === 'function') {
+    transaction._executeRequestWithGrpcDeadline = async function (...request) {
+      try {
+        return await ask.apply(this, request);
+      } catch (e) {
+        seen.isLost = true;
+        throw e;
+      }
+    };
+  }
+  return seen;
+};
+
 const executeOnce = async (transaction, client) => {
+  const answers = watchLostAnswers(transaction);
   try {
     return await transaction.execute(client);
   } catch (e) {
     const isRefusal =
       UNKNOWN_NODE_RE.test(e?.message) ||
       (e instanceof PrecheckStatusError &&
+        !answers.isLost &&
         e.status !== Status.DuplicateTransaction &&
         isFirstPart(transaction, e.transactionId));
     if (isRefusal) {

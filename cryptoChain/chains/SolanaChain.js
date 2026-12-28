@@ -80,6 +80,17 @@ import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHisto
 
 const defaultDeductionAmount = 20000n;
 
+// A node that keeps only the newest transactions knows the signatures of the
+// others and answers null for each. All of them null is no empty history: the
+// next node is asked.
+const requireTransactions = transactions => {
+  const list = requireHistory(transactions);
+  if (list.length && list.every(item => !item)) {
+    throw new Error('The node does not have these transactions');
+  }
+  return list;
+};
+
 // The 64-byte secret key, as text in base58. Android wrote the key of an
 // address with an own path as the 32-byte seed in hex, and wallets saved like
 // that keep it.
@@ -981,7 +992,7 @@ export const SolanaChain = () => {
     },
     isValidPrivateKey: ({privateKey}) => {
       try {
-        const secretKey = bs58.decode(privateKey);
+        const secretKey = readSecretKey(privateKey);
         const fromPair = Keypair.fromSecretKey(secretKey, {
           skipValidation: false,
         });
@@ -991,7 +1002,7 @@ export const SolanaChain = () => {
       }
     },
     createWalletByPrivateKey: ({privateKey}) => {
-      const buffer = bs58.decode(privateKey);
+      const buffer = readSecretKey(privateKey);
       const keyPair = Keypair.fromSecretKey(buffer, {skipValidation: false});
       return {
         address: keyPair.publicKey.toBase58(),
@@ -1648,7 +1659,7 @@ export const SolanaChain = () => {
             },
           );
           const finalData = [];
-          requireHistory(transactionData).forEach(item => {
+          requireTransactions(transactionData).forEach(item => {
             const transfer = readSolTransfer(item, address);
             if (transfer) {
               const txHash = item?.transaction?.signatures[0];
@@ -1725,7 +1736,7 @@ export const SolanaChain = () => {
             },
           );
           const finalData = [];
-          requireHistory(transactionData).forEach(item => {
+          requireTransactions(transactionData).forEach(item => {
             const transfer = readTokenTransfer(item, contractAddress, address);
             if (transfer) {
               const txHash = item?.transaction?.signatures[0];

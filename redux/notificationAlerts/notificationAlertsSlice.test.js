@@ -290,10 +290,11 @@ describe('list of the alerts', () => {
     coin: {symbol: 'USDC', chain_name: 'polygon', ...coin},
     direction: 'both',
   });
-  const storeWith = notificationAlerts =>
+  const storeWith = (notificationAlerts, wallets = allWallets) =>
     configureStore({
       reducer: {
-        wallets: (state = {masterClientId: INSTALL_ID, allWallets}) => state,
+        wallets: (state = {masterClientId: INSTALL_ID, allWallets: wallets}) =>
+          state,
         notificationAlerts: notificationAlertsSlice.reducer,
       },
       preloadedState: {
@@ -321,6 +322,34 @@ describe('list of the alerts', () => {
       'native',
       'bridged',
       'bridged',
+    ]);
+  });
+
+  // The server saves the type of the coin.
+  it('reads an alert for the coin of the network as one', async () => {
+    api.getSubscriptionsByUser.mockResolvedValue({
+      data: [
+        sub('a', {symbol: 'ETH', chain_name: 'ethereum', type: 'coin'}),
+        sub('b', {symbol: 'ETH', chain_name: 'ethereum', type: 'token'}),
+      ],
+    });
+    const eth = (_id, type) => ({
+      _id,
+      symbol: 'ETH',
+      chain_name: 'ethereum',
+      type,
+      contractAddress: type === 'token' ? NATIVE : null,
+    });
+    const store = storeWith(
+      [],
+      [{clientId: 'w', coins: [eth('fake', 'token'), eth('eth', 'coin')]}],
+    );
+    await store.dispatch(fetchSubscriptionsThunk());
+    expect(
+      ownerOf(store).notificationAlerts.map(a => [a.coinId, a.coinType]),
+    ).toEqual([
+      ['eth', 'coin'],
+      ['fake', 'token'],
     ]);
   });
 

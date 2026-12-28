@@ -418,3 +418,45 @@ describe('EVMChain sendToken', () => {
     expect(broadcast).not.toHaveBeenCalled();
   });
 });
+
+describe('Remove Delegation', () => {
+  const revoke = () => EVMChain('ethereum').revokeDelegation({privateKey: KEY});
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    node();
+    mockFreeUrls = ['http://127.0.0.1:10'];
+  });
+  afterEach(() => {
+    mockFreeUrls = [];
+    jest.restoreAllMocks();
+  });
+
+  it('signs a transaction to the own account that takes the delegation away', async () => {
+    const {hash} = await revoke();
+    const tx = signedTx();
+    expect(hash).toBe(tx.hash);
+    expect(tx).toMatchObject({type: 4, from: FROM, to: FROM, nonce: 4});
+    expect(tx.value).toBe(0n);
+    expect(tx.gasLimit).toBe(50000n);
+    expect(tx.authorizationList).toHaveLength(1);
+    const [{address, nonce, chainId}] = tx.authorizationList;
+    expect(address).toBe(ethers.ZeroAddress);
+    // The payment itself takes the first number.
+    expect(nonce).toBe(5n);
+    expect(chainId).toBe(tx.chainId);
+  });
+
+  // It was signed anew for the next node: with the first one in a block by
+  // then, a second removal was paid for.
+  it('is signed once, and says that it may have been sent', async () => {
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    const error = await revoke().catch(e => e);
+    expect(error).toMatchObject({maybeSent: true});
+    const sent = broadcast.mock.calls.map(([raw]) => raw);
+    expect(sent.length).toBeGreaterThan(1);
+    expect(new Set(sent).size).toBe(1);
+  });
+});

@@ -226,13 +226,25 @@ export const fetchRpcSession = async () => {
   return resp?.data;
 };
 
+const quotedCoin = payload => ({
+  fiatCurrency: payload?.fiatCurrency,
+  amount: payload?.amount,
+  chain_name: payload?.chain_name,
+  symbol: payload?.symbol,
+});
+
 export const getBuyCryptoQuote = async payload => {
   try {
     const resp = await DokApi.post('/get-buy-crypto-quote', {
       country_code: payload?.currentCountry,
       from_device: payload?.fromDevice,
       is_sandbox: IS_SANDBOX,
-      crypto_payload: {...payload},
+      crypto_payload: {
+        ...quotedCoin(payload),
+        payment_method: payload?.payment_method,
+        type: payload?.type,
+        walletAddress: payload?.walletAddress,
+      },
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
@@ -247,7 +259,10 @@ export const getSellCryptoQuote = async payload => {
       country_code: payload?.currentCountry,
       from_device: payload?.fromDevice,
       is_sandbox: IS_SANDBOX,
-      crypto_payload: {...payload},
+      crypto_payload: {
+        ...quotedCoin(payload),
+        contractAddress: payload?.contractAddress,
+      },
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
@@ -301,39 +316,36 @@ export const getSellCryptoPaymentDetails = async payload => {
   }
 };
 
+// Our server gets addresses and coins. The derivation path and the key of each
+// one stay on the device and are put back from the app's own list.
+const addressesOnly = items =>
+  Array.isArray(items) ? items.map(item => ({address: item?.address})) : items;
+
+const outpointOf = item => `${item?.txid}:${item?.vout}`;
+
 export const fetchBitcoinBalances = async payload => {
   try {
-    // Strip privateKey before sending to backend; keep a map to restore after
-    const privateKeyMap = {};
-    const sanitizedDeriveAddresses = Array.isArray(payload?.derive_addresses)
-      ? payload.derive_addresses.map(item => {
-          if (item?.privateKey) {
-            privateKeyMap[item.address] = item.privateKey;
-            const {privateKey, ...rest} = item;
-            return rest;
-          }
-          return item;
-        })
-      : payload?.derive_addresses;
     const resp = await DokApi.post('/get-blockchair-api', {
       is_sandbox: IS_SANDBOX,
       type: 'get_bitcoin_balances',
-      ...payload,
-      derive_addresses: sanitizedDeriveAddresses,
+      derive_addresses: addressesOnly(payload?.derive_addresses),
     });
-
-    // Restore privateKey to matching items in the response
     const data = resp?.data?.data;
-    const deriveAddresses = data?.deriveAddresses;
-    const hydratedDeriveAddresses = Array.isArray(deriveAddresses)
-      ? deriveAddresses.map(item => {
-          const pk = privateKeyMap[item?.address];
-          return pk ? {...item, privateKey: pk} : item;
-        })
-      : deriveAddresses;
+    const own = new Map(
+      (payload?.derive_addresses || []).map(item => [item?.address, item]),
+    );
     return {
       status: resp?.status,
-      data: data ? {...data, deriveAddresses: hydratedDeriveAddresses} : data,
+      data: Array.isArray(data?.deriveAddresses)
+        ? {
+            ...data,
+            deriveAddresses: data.deriveAddresses.map(item => ({
+              ...own.get(item?.address),
+              address: item?.address,
+              balance: item?.balance,
+            })),
+          }
+        : data,
     };
   } catch (e) {
     console.error('Error in fetchBitcoinBalances', describeApiError(e));
@@ -341,25 +353,12 @@ export const fetchBitcoinBalances = async payload => {
   }
 };
 
-const withoutPrivateKey = item => {
-  if (!item || typeof item !== 'object') {
-    return item;
-  }
-  const {privateKey, ...rest} = item;
-  return rest;
-};
-
 export const fetchBitcoinUTXO = async payload => {
   try {
-    // The backend only needs the addresses, and callers already hold the keys
-    // for the UTXOs it returns, so none are sent.
     const resp = await DokApi.post('/get-blockchair-api', {
       is_sandbox: IS_SANDBOX,
       type: 'get_bitcoin_utxos',
-      ...payload,
-      derive_addresses: Array.isArray(payload?.derive_addresses)
-        ? payload.derive_addresses.map(withoutPrivateKey)
-        : payload?.derive_addresses,
+      derive_addresses: addressesOnly(payload?.derive_addresses),
     });
     return {status: resp?.status, data: resp?.data?.data};
   } catch (e) {
@@ -370,35 +369,35 @@ export const fetchBitcoinUTXO = async payload => {
 
 export const fetchBitcoinTransactionDetails = async payload => {
   try {
-    // Keys stay on the device: strip them from the request and put them back
-    // on the response by outpoint (txid:vout), which the backend echoes.
-    // A defined but empty key is kept as such: buildUTXO tells "no key field"
-    // apart from "empty key".
-    const privateKeyByOutpoint = {};
-    const transactionData = Array.isArray(payload?.transaction_data)
-      ? payload.transaction_data.map(item => {
-          if (item?.privateKey !== undefined) {
-            privateKeyByOutpoint[`${item.txid}:${item.vout}`] = item.privateKey;
-          }
-          return withoutPrivateKey(item);
-        })
-      : payload?.transaction_data;
+    const coins = payload?.transaction_data;
     const resp = await DokApi.post('/get-blockchair-api', {
       is_sandbox: IS_SANDBOX,
       type: 'get_transaction_details',
-      ...payload,
-      transaction_data: transactionData,
+      transaction_data: Array.isArray(coins)
+        ? coins.map(({txid, vout, value, fromAddress}) => ({
+            txid,
+            vout,
+            value,
+            fromAddress,
+          }))
+        : coins,
     });
     const data = resp?.data?.data;
+    const own = new Map((coins || []).map(item => [outpointOf(item), item]));
     return {
       status: resp?.status,
       data: Array.isArray(data)
-        ? data.map(item => {
-            const privateKey =
-              privateKeyByOutpoint[`${item?.txid}:${item?.vout}`];
-            return privateKey !== undefined
-              ? {...withoutPrivateKey(item), privateKey}
-              : withoutPrivateKey(item);
+        ? data.map(({derivePath: _path, privateKey: _key, ...row}) => {
+            const coin = own.get(outpointOf(row));
+            return {
+              ...row,
+              ...(coin?.derivePath !== undefined
+                ? {derivePath: coin.derivePath}
+                : {}),
+              ...(coin?.privateKey !== undefined
+                ? {privateKey: coin.privateKey}
+                : {}),
+            };
           })
         : data,
     };
