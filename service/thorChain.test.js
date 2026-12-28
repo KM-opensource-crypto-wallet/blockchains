@@ -95,6 +95,21 @@ describe('THORChain nodes', () => {
     expect(getRPCUrl('thorchain_rpc')).toBe(RPC);
   });
 
+  // The wallet keeps what it knows; 0 would look as if the money was gone.
+  it('fails without an answer for balance and history', async () => {
+    axios.get.mockRejectedValue(new Error('timeout'));
+    await expect(ThorChainService.getThorBalance(ADDRESS)).rejects.toThrow(
+      'timeout',
+    );
+    await expect(ThorChainService.getThorTransactions(ADDRESS)).rejects.toThrow(
+      'timeout',
+    );
+    await expect(ThorChain().getBalance({address: ADDRESS})).rejects.toThrow();
+    await expect(
+      ThorChain().getTransactions({address: ADDRESS}),
+    ).rejects.toThrow();
+  });
+
   it('reads balance, fee, history and status from those nodes', async () => {
     await expect(ThorChainService.getThorBalance(ADDRESS)).resolves.toEqual({
       status: 200,

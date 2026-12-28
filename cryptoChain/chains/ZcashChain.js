@@ -22,6 +22,7 @@ import {BlockChairAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/b
 import {ZecBlockAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/zecblock';
 import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {refuseFeeAboveShown} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const CHAIN_CODE = 'zec';
 const ZEC_DECIMALS = 8;
@@ -369,7 +370,7 @@ export const ZcashChain = () => {
         return await BitcoinFork.getBalance({chain: CHAIN_CODE, address});
       } catch (e) {
         console.error('error in get balance from zcash', e);
-        return '0';
+        throw e;
       }
     },
     getTransactions: async ({address}) => {
@@ -378,8 +379,7 @@ export const ZcashChain = () => {
           chain: CHAIN_CODE,
           address,
         });
-        if (!Array.isArray(transactions)) return [];
-        return transactions.map(item => ({
+        return requireHistory(transactions).map(item => ({
           amount: item?.amount?.toString(),
           link: item?.hash,
           url: getExplorerTxUrl('zcash', item?.hash),
@@ -394,7 +394,7 @@ export const ZcashChain = () => {
         }));
       } catch (e) {
         console.error('error getting transactions for zcash', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {

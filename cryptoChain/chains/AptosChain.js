@@ -18,6 +18,10 @@ import {
   notSentError,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  requireAmount,
+  requireHistory,
+} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // The dApp's origin, as a browser wallet reports `application`.
 const toOrigin = url => {
@@ -50,10 +54,9 @@ export const AptosChain = () => {
   const fetchAptosApi = path => fetchRequest(`${getRPCUrl('aptos')}${path}`);
 
   const fetchAptosBalance = async (address, asset) => {
-    const balance = await fetchAptosApi(
-      `/accounts/${address}/balance/${asset}`,
+    return requireAmount(
+      await fetchAptosApi(`/accounts/${address}/balance/${asset}`),
     );
-    return balance?.toString() || '0';
   };
 
   const getAccountFromPrivateKey = privateKey => {
@@ -377,7 +380,7 @@ export const AptosChain = () => {
         return await fetchAptosBalance(address, APT_COIN);
       } catch (e) {
         console.error('error in get balance from aptos', e);
-        return '0';
+        throw e;
       }
     },
     getTokenBalance: async ({address, contractAddress}) => {
@@ -390,7 +393,7 @@ export const AptosChain = () => {
           : balance;
       } catch (e) {
         console.error(`error getting token balance for aptos ${e}`);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({toAddress, amount, privateKey, fromAddress}) => {
@@ -451,11 +454,8 @@ export const AptosChain = () => {
         const transactions = await fetchAptosApi(
           `/accounts/${address}/transactions?limit=10`,
         );
-        if (!Array.isArray(transactions)) {
-          return [];
-        }
         const finalData = [];
-        transactions.forEach(item => {
+        requireHistory(transactions).forEach(item => {
           if (item?.type !== 'user_transaction') {
             return;
           }
@@ -492,7 +492,7 @@ export const AptosChain = () => {
         return finalData;
       } catch (e) {
         console.error(`error getting transactions for aptos ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {

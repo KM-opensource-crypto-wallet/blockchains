@@ -34,7 +34,7 @@ jest.mock(
   () => ({
     BitcoinFork: {
       getUTXO: jest.fn(),
-      getBalanceOrThrow: jest.fn(),
+      getBalance: jest.fn(),
       getTransactions: jest.fn(),
       fetchTransactionDetails: jest.fn(),
       getTransactionFees: jest.fn(),
@@ -295,7 +295,7 @@ describe('an imported Litecoin key', () => {
     network: NETWORKS.litecoin,
   }).address;
   const balances = values =>
-    BitcoinFork.getBalanceOrThrow.mockImplementation(
+    BitcoinFork.getBalance.mockImplementation(
       async ({address}) => values[address] ?? '0',
     );
 
@@ -327,7 +327,7 @@ describe('an imported Litecoin key', () => {
   });
 
   it('is not imported with a guessed address when nobody answers', async () => {
-    BitcoinFork.getBalanceOrThrow.mockRejectedValue(new Error('down'));
+    BitcoinFork.getBalance.mockRejectedValue(new Error('down'));
     await expect(importKey()).rejects.toThrow('did not answer');
   });
 
@@ -336,7 +336,7 @@ describe('an imported Litecoin key', () => {
     await expect(importKey({}, {knownAddress: legacy})).resolves.toMatchObject({
       address: legacy,
     });
-    expect(BitcoinFork.getBalanceOrThrow).not.toHaveBeenCalled();
+    expect(BitcoinFork.getBalance).not.toHaveBeenCalled();
     await expect(
       importKey({}, {knownAddress: legacyAddress('litecoin', 9)}),
     ).resolves.toMatchObject({address: segwit});
@@ -346,7 +346,7 @@ describe('an imported Litecoin key', () => {
     const {address} = await importKey({compressed: false});
     expect(address).toMatch(/^L/);
     expect(address).not.toBe(legacy);
-    expect(BitcoinFork.getBalanceOrThrow).not.toHaveBeenCalled();
+    expect(BitcoinFork.getBalance).not.toHaveBeenCalled();
   });
 
   it('asks nothing for Dogecoin', async () => {
@@ -354,6 +354,6 @@ describe('an imported Litecoin key', () => {
       'dogecoin',
     ).createWalletByPrivateKey({privateKey: keyOf('dogecoin', 7).toWIF()});
     expect(address).toBe(legacyAddress('dogecoin', 7));
-    expect(BitcoinFork.getBalanceOrThrow).not.toHaveBeenCalled();
+    expect(BitcoinFork.getBalance).not.toHaveBeenCalled();
   });
 });

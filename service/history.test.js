@@ -247,3 +247,38 @@ describe('Filecoin', () => {
     );
   });
 });
+
+// The wallet keeps the history it knows; an empty one would look as if nothing
+// was ever sent.
+describe('without an answer', () => {
+  const lists = [
+    ['Cosmos', COSMOS_REST_API.get, () => CosmosScan.getTransactions(ME)],
+    [
+      'Cardano',
+      BlockChairAPI.get,
+      () => CardanoChainService.getCardanoTransactions(ME),
+    ],
+    [
+      'the Cardano balance',
+      BlockChairAPI.get,
+      () => CardanoChainService.getCardanoBalance(ME),
+    ],
+    ['Filecoin', FilScanApi.post, () => FilScan.getTransactions({address: ME})],
+  ];
+
+  it.each(lists)(
+    '%s fails when the request fails',
+    async (_, request, read) => {
+      request.mockRejectedValue(new Error('timeout'));
+      await expect(read()).rejects.toThrow('timeout');
+    },
+  );
+
+  it.each(lists.filter(([name]) => !name.includes('balance')))(
+    '%s fails when the answer is no list',
+    async (_, request, read) => {
+      request.mockResolvedValue({status: 200, data: {error: 'busy'}});
+      await expect(read()).rejects.toThrow('The history could not be read');
+    },
+  );
+});

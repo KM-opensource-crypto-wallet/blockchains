@@ -477,7 +477,7 @@ export const PolkadotChain = () => {
       retryFunc(async api => {
         const resp = await api.query.system.account(address);
         return resp?.data.free?.toString() || '0';
-      }, '0'),
+      }),
     // The part of the balance the account cannot send, in DOT.
     getMinimumBalance: async ({address}) =>
       retryFunc(async api => (await readAccount(api, address)).kept.toFixed()),
@@ -509,7 +509,7 @@ export const PolkadotChain = () => {
     getTransactions: async ({address}) => {
       try {
         const transactions = await PolkadotScan.getTransactions(address);
-        return readDotTransfers(transactions?.data ?? [], address)
+        return readDotTransfers(transactions.data, address)
           .slice(0, 20)
           .map(({item, isDone, from, to, amount}) => ({
             amount,
@@ -525,7 +525,7 @@ export const PolkadotChain = () => {
           }));
       } catch (e) {
         console.error(`error getting transactions for polkadot ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {

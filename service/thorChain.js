@@ -1,6 +1,7 @@
 import axios from 'axios';
 import BigNumber from 'bignumber.js';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 // Base URLs come from the RPC list (config thorchain rpc_urls, replaceable by
 // the backend): thorchain_midgard for balances and history, thorchain_api
@@ -12,15 +13,14 @@ const thornodeUrl = path => thorUrl('thorchain_api', path);
 
 export const ThorChainService = {
   getThorBalance: async address => {
-    try {
-      const resp = await axios.get(midgardUrl(`/v2/balance/${address}`));
-      const coins = resp?.data?.coins;
-      const runeBalance =
-        coins?.find(item => item.asset === 'THOR.RUNE')?.amount || '0';
-      return {status: resp?.status, data: runeBalance};
-    } catch (e) {
-      console.error('Error in getThorBalance', e);
+    const resp = await axios.get(midgardUrl(`/v2/balance/${address}`));
+    const coins = resp?.data?.coins;
+    if (!Array.isArray(coins)) {
+      throw new Error('The THORChain balance could not be read');
     }
+    const runeBalance =
+      coins.find(item => item.asset === 'THOR.RUNE')?.amount || '0';
+    return {status: resp?.status, data: runeBalance};
   },
   getBaseThorFee: async () => {
     try {
@@ -31,20 +31,15 @@ export const ThorChainService = {
     }
   },
   getThorTransactions: async address => {
-    try {
-      const [resp, latestBlock] = await Promise.all([
-        axios.get(getThorTransactionUrl(address)),
-        getLatestBlock(),
-      ]);
-      // An action without RUNE from or to this address is not its payment.
-      return withoutAnsweredOrders(resp.data.actions, address)
-        .map(item => parseThorTransaction(item, latestBlock, address))
-        .filter(({isOwn}) => isOwn)
-        .slice(0, 20);
-    } catch (e) {
-      console.error('Error in getThortransaction', e);
-      return [];
-    }
+    const [resp, latestBlock] = await Promise.all([
+      axios.get(getThorTransactionUrl(address)),
+      getLatestBlock(),
+    ]);
+    // An action without RUNE from or to this address is not its payment.
+    return withoutAnsweredOrders(requireHistory(resp?.data?.actions), address)
+      .map(item => parseThorTransaction(item, latestBlock, address))
+      .filter(({isOwn}) => isOwn)
+      .slice(0, 20);
   },
   getThorTransaction: async (txHash, address) => {
     try {

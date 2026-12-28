@@ -1,6 +1,6 @@
 /**
- * Prepared Lightning payments are kept per wallet connection, recipient and
- * amount, each with one key that makes a repeated send safe.
+ * Prepared Lightning payments are kept per wallet, recipient and amount,
+ * each with one key that makes a repeated send safe.
  *
  *   npx jest dok-wallet-blockchain-networks/helper/preparedPayments.test.js
  */
@@ -13,8 +13,8 @@ const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe('createPreparedPayments', () => {
-  const walletA = {name: 'A'};
-  const walletB = {name: 'B'};
+  const walletA = 'hash of A';
+  const walletB = 'hash of B';
 
   it('returns only the payment prepared for the same wallet, recipient and amount', () => {
     const prepared = createPreparedPayments();
@@ -60,14 +60,14 @@ describe('createPreparedPayments', () => {
     );
   });
 
-  it('keeps a limited number per wallet and ignores an owner that is not a connection', () => {
+  it('keeps a limited number per wallet and ignores a missing owner', () => {
     const prepared = createPreparedPayments(2);
     prepared.remember(walletA, 'r1', '1', {});
     prepared.remember(walletA, 'r2', '1', {});
     prepared.remember(walletA, 'r3', '1', {});
     expect(prepared.find(walletA, 'r1', '1')).toBeUndefined();
     expect(prepared.find(walletA, 'r3', '1')).toBeDefined();
-    for (const owner of [undefined, null, 'mnemonic words']) {
+    for (const owner of [undefined, null, '']) {
       prepared.remember(owner, 'r1', '1', {});
       expect(prepared.find(owner, 'r1', '1')).toBeUndefined();
       expect(() => prepared.forget(owner, 'r1', '1')).not.toThrow();
@@ -76,31 +76,42 @@ describe('createPreparedPayments', () => {
 });
 
 describe('a payment whose answer was lost', () => {
-  const wallet = {name: 'A'};
+  const wallet = 'hash of A';
+  const payment = [wallet, 'lnbc1', '0.001'];
 
-  it('is still known as maybe sent after the next estimate', () => {
+  it('is still open after the next estimate, until it went through', () => {
     const prepared = createPreparedPayments();
-    prepared.remember(wallet, 'lnbc1', '0.001', {id: 'first'});
-    expect(prepared.find(wallet, 'lnbc1', '0.001').isMaybeSent).toBe(false);
-    prepared.markMaybeSent(wallet, 'lnbc1', '0.001');
-    prepared.remember(wallet, 'lnbc1', '0.001', {id: 'refreshed'});
-    expect(prepared.find(wallet, 'lnbc1', '0.001').isMaybeSent).toBe(true);
-    prepared.forget(wallet, 'lnbc1', '0.001');
-    prepared.remember(wallet, 'lnbc1', '0.001', {});
-    expect(prepared.find(wallet, 'lnbc1', '0.001').isMaybeSent).toBe(false);
+    prepared.remember(...payment, {id: 'first'});
+    expect(prepared.find(...payment).openTries).toBe(0);
+    prepared.startTry(...payment);
+    prepared.remember(...payment, {id: 'refreshed'});
+    expect(prepared.find(...payment).openTries).toBe(1);
+    prepared.forget(...payment);
+    prepared.remember(...payment, {});
+    expect(prepared.find(...payment).openTries).toBe(0);
+  });
+
+  it('stays open when only a later try was refused', () => {
+    const prepared = createPreparedPayments();
+    prepared.remember(...payment, {});
+    prepared.startTry(...payment);
+    prepared.startTry(...payment);
+    prepared.endRefusedTry(...payment);
+    expect(prepared.find(...payment).openTries).toBe(1);
+    prepared.endRefusedTry(...payment);
+    prepared.endRefusedTry(...payment);
+    expect(prepared.find(...payment).openTries).toBe(0);
   });
 
   it('keeps its key however many other estimates follow', () => {
     const prepared = createPreparedPayments(2);
-    prepared.remember(wallet, 'lnbc1', '0.001', {});
-    const {idempotencyKey} = prepared.find(wallet, 'lnbc1', '0.001');
-    prepared.markMaybeSent(wallet, 'lnbc1', '0.001');
+    prepared.remember(...payment, {});
+    const {idempotencyKey} = prepared.find(...payment);
+    prepared.startTry(...payment);
     ['1', '2', '3', '4'].forEach(amount =>
       prepared.remember(wallet, 'lnbc1', amount, {}),
     );
-    expect(prepared.find(wallet, 'lnbc1', '0.001').idempotencyKey).toBe(
-      idempotencyKey,
-    );
+    expect(prepared.find(...payment).idempotencyKey).toBe(idempotencyKey);
     expect(prepared.find(wallet, 'lnbc1', '1')).toBeUndefined();
     expect(prepared.find(wallet, 'lnbc1', '4')).toBeDefined();
   });
@@ -109,18 +120,41 @@ describe('a payment whose answer was lost', () => {
     const prepared = createPreparedPayments(2);
     ['1', '2', '3'].forEach(amount => {
       prepared.remember(wallet, 'lnbc1', amount, {});
-      prepared.markMaybeSent(wallet, 'lnbc1', amount);
+      prepared.startTry(wallet, 'lnbc1', amount);
     });
     prepared.remember(wallet, 'lnbc1', '4', {id: 'new'});
     expect(prepared.find(wallet, 'lnbc1', '4').response).toEqual({id: 'new'});
     expect(prepared.find(wallet, 'lnbc1', '1')).toBeDefined();
   });
 
-  it('ignores a mark for a payment that is not on file', () => {
+  it('keeps its key without the price when the connections are closed', () => {
     const prepared = createPreparedPayments();
-    prepared.markMaybeSent(wallet, 'lnbc1', '0.001');
-    prepared.markMaybeSent(undefined, 'lnbc1', '0.001');
-    expect(prepared.find(wallet, 'lnbc1', '0.001')).toBeUndefined();
+    prepared.remember(...payment, {id: 'first'});
+    prepared.remember(wallet, 'lnbc1', '0.002', {id: 'only priced'});
+    prepared.remember(wallet, 'lnbc1', '0.003', {id: 'refused'});
+    const {idempotencyKey} = prepared.find(...payment);
+    prepared.startTry(...payment);
+    prepared.startTry(wallet, 'lnbc1', '0.003');
+    prepared.endRefusedTry(wallet, 'lnbc1', '0.003');
+    prepared.forgetPrices();
+    expect(prepared.find(wallet, 'lnbc1', '0.002')).toBeUndefined();
+    expect(prepared.find(wallet, 'lnbc1', '0.003')).toBeUndefined();
+    expect(prepared.find(...payment).response).toBeUndefined();
+    prepared.remember(...payment, {id: 'second'});
+    expect(prepared.find(...payment)).toEqual({
+      idempotencyKey,
+      openTries: 1,
+      response: {id: 'second'},
+    });
+  });
+
+  it('ignores a try of a payment that is not on file', () => {
+    const prepared = createPreparedPayments();
+    prepared.startTry(...payment);
+    prepared.startTry(undefined, 'lnbc1', '0.001');
+    prepared.endRefusedTry(...payment);
+    prepared.forgetPrices();
+    expect(prepared.find(...payment)).toBeUndefined();
   });
 });
 

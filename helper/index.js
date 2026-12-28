@@ -17,7 +17,6 @@ import {
   decodeBatchExecuteCalls,
   decodeEvmCalldata,
 } from 'dok-wallet-blockchain-networks/helper/evmCalldata';
-import {hasConflictingPaymentFields} from 'dok-wallet-blockchain-networks/helper/paymentLinkFields';
 import axios from 'axios';
 dayjs.extend(duration);
 
@@ -69,71 +68,6 @@ export function debounce(callback, timer) {
       callback.apply(context, args);
     }, timer);
   };
-}
-
-// `hasConflict`: the code names a field twice with different values, so there
-// is nothing to pay in the answer.
-export function parseCryptoQrCodeString(qrCodeString) {
-  if (hasConflictingPaymentFields(qrCodeString)) {
-    return {hasConflict: true};
-  }
-  const parts = qrCodeString.split(':');
-  if (parts.length !== 2) {
-    return {address: qrCodeString};
-  }
-
-  const scheme = parts[0]?.toUpperCase();
-  const addressPart = parts[1].split('?');
-
-  if (addressPart.length < 1) {
-    throw new Error('Invalid QR code string format');
-  }
-
-  const address = addressPart[0];
-  const parameters = {};
-
-  if (addressPart.length > 1) {
-    const queryParams = addressPart[1].split('&');
-    queryParams.forEach(queryParam => {
-      const [key, value] = queryParam.split('=');
-      parameters[key] = decodeQrValue(value);
-    });
-  }
-
-  return {
-    scheme,
-    address,
-    parameters,
-    // The memo / destination tag the code asks for, so a scan does not drop
-    // it (a payment to an exchange without its tag is not credited).
-    memo: readQrMemo(parameters),
-  };
-}
-
-const QR_MEMO_PARAMETERS = ['memo', 'dt', 'tag'];
-
-function decodeQrValue(value) {
-  if (typeof value !== 'string') {
-    return value;
-  }
-  try {
-    return decodeURIComponent(value);
-  } catch (e) {
-    return value;
-  }
-}
-
-function readQrMemo(parameters) {
-  for (const [key, value] of Object.entries(parameters)) {
-    if (
-      QR_MEMO_PARAMETERS.includes(key?.toLowerCase?.()) &&
-      typeof value === 'string' &&
-      value.trim()
-    ) {
-      return value.trim();
-    }
-  }
-  return undefined;
 }
 
 export function validateSupportedChain(chain_name) {

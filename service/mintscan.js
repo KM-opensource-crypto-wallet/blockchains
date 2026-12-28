@@ -1,5 +1,6 @@
 import {COSMOS_REST_API} from 'dok-wallet-blockchain-networks/config/mintscan';
 import {sumOwnTransfers} from 'dok-wallet-blockchain-networks/helper/ownTransfers';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const DENOM = 'uatom';
 
@@ -81,40 +82,35 @@ const fetchTxs = (query, limit = 20) =>
 
 export const CosmosScan = {
   getTransactions: async address => {
-    try {
-      const [sentResp, receivedResp] = await Promise.all([
-        fetchTxs(`message.sender='${address}'`),
-        fetchTxs(`transfer.recipient='${address}'`),
-      ]);
+    const [sentResp, receivedResp] = await Promise.all([
+      fetchTxs(`message.sender='${address}'`),
+      fetchTxs(`transfer.recipient='${address}'`),
+    ]);
 
-      const seen = new Set();
-      const combined = [];
+    const seen = new Set();
+    const combined = [];
 
-      const addAll = ({tx_responses, txs} = {}, isSigned) => {
-        (tx_responses || []).forEach((txResp, i) => {
-          if (seen.has(txResp.txhash)) {
-            return;
-          }
-          const row = parseCosmosTransaction(txResp, txs?.[i], address);
-          // The wallet paid a fee for what it signed itself; what others sent
-          // without ATOM for it is not a payment of this coin.
-          if (row.isOwn || isSigned) {
-            seen.add(txResp.txhash);
-            combined.push(row.isOwn ? row : {...row, from: address});
-          }
-        });
-      };
+    const addAll = ({tx_responses, txs} = {}, isSigned) => {
+      requireHistory(tx_responses).forEach((txResp, i) => {
+        if (seen.has(txResp.txhash)) {
+          return;
+        }
+        const row = parseCosmosTransaction(txResp, txs?.[i], address);
+        // The wallet paid a fee for what it signed itself; what others sent
+        // without ATOM for it is not a payment of this coin.
+        if (row.isOwn || isSigned) {
+          seen.add(txResp.txhash);
+          combined.push(row.isOwn ? row : {...row, from: address});
+        }
+      });
+    };
 
-      addAll(sentResp?.data, true);
-      addAll(receivedResp?.data, false);
+    addAll(sentResp?.data, true);
+    addAll(receivedResp?.data, false);
 
-      combined.sort((a, b) => (b.blockNumber || 0) - (a.blockNumber || 0));
+    combined.sort((a, b) => (b.blockNumber || 0) - (a.blockNumber || 0));
 
-      return {status: 200, data: combined.slice(0, 20)};
-    } catch (e) {
-      console.error('Error in CosmosScan transactions', e);
-      return {status: null, data: []};
-    }
+    return {status: 200, data: combined.slice(0, 20)};
   },
   getTransaction: async ({txHash, address}) => {
     try {

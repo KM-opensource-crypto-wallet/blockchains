@@ -5,6 +5,7 @@ import {collectCoinDetails} from './coinDetails';
 import {readWalletTransfer} from './walletTransfer';
 import {convertToSmallAmount} from 'dok-wallet-blockchain-networks/helper';
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const chainName = {
   btc: 'bitcoin',
@@ -56,7 +57,9 @@ export const BlockDaemon = {
     const resp = await BlockDaemonAPI.get(
       `universal/v1/${chainName[chain]}/${network}/account/${address}/txs?order=desc&limit=20`,
     );
-    const txs = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
+    const txs = requireHistory(
+      resp?.data?.data ?? (resp?.data?.total === 0 ? [] : null),
+    );
     const finalAddresses = Array.isArray(derive_addresses)
       ? derive_addresses
       : [address];

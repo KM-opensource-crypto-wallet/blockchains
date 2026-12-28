@@ -20,6 +20,7 @@ import {stripCoinSecrets} from 'dok-wallet-blockchain-networks/redux/wallets/wal
 import {findSavedPendingPayment} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {MIN_FEE_RATES} from 'dok-wallet-blockchain-networks/helper/feesOptions';
 import {getAvailableAmount} from 'dok-wallet-blockchain-networks/helper/availableAmount';
+import {getDustLimit} from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
 import {getPickedUtxos} from 'dok-wallet-blockchain-networks/helper/pickedUtxos';
 import {POLKADOT_RECEIVER_MESSAGE} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 import BigNumber from 'bignumber.js';
@@ -91,6 +92,8 @@ const initialState = {
     // The payment of an order (a swap by deposit address, a sale): it is sent
     // with exactly this amount or not at all.
     isOrder: false,
+    // A press on this confirm page ended without an answer of the network.
+    isAnswerLost: false,
     // {balance, kept, symbol} an order of a coin is paid from (helper/orderFunds)
     orderFunds: null,
     // Provider-quoted swap calldata. Only DEX aggregators return it; providers
@@ -233,9 +236,10 @@ const findPayer = (state, payload, transfer) => {
 // its accounts. null: no answer, then the screen goes by the shown one.
 const readBatchFeeBalance = async (nativeCoin, {address, chain_name}) => {
   try {
-    const balance = await nativeCoin.chain.getBalance({address, chain_name});
-    // A node answers with a text; the number 0 stands for "no node answered".
-    return typeof balance === 'string' ? parseBalance(balance, 18) : null;
+    return parseBalance(
+      await nativeCoin.chain.getBalance({address, chain_name}),
+      18,
+    );
   } catch (e) {
     console.error('Error in the balance of the batch account', e);
     return null;
@@ -500,6 +504,19 @@ export const calculateEstimateFee = createAsyncThunk(
           // than store a Max of zero or less.
           throw new Error('Insufficient balance to pay the network fee');
         }
+        // The amount the fee leaves can be too small as well.
+        const paidCoin = latest?.currentCoin;
+        if (isBitcoinTypeChain(paidCoin?.chain_name)) {
+          const smallest = parseBalance(
+            getDustLimit(paidCoin.chain_name).toString(),
+            paidCoin.decimal,
+          );
+          if (new BigNumber(fitted.amount ?? latest.amount).lt(smallest)) {
+            throw new Error(
+              `The smallest payment this wallet sends is ${smallest} ${paidCoin.symbol}.`,
+            );
+          }
+        }
         dispatch(
           setCurrentTransferData({
             isMax: fitted.isMax,
@@ -599,6 +616,9 @@ export const fetchTokenTransferFee = createAsyncThunk(
   },
 );
 
+const NETWORK_NOT_AVAILABLE_MESSAGE =
+  'This network could not be loaded. Please try again.';
+
 export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
   'currentTransfer/calculateEstimateFeeForPendingTransaction',
   async (payload, thunkAPI) => {
@@ -627,7 +647,8 @@ export const calculateEstimateFeeForPendingTransaction = createAsyncThunk(
         selectedWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading.
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
 
       const respData = await nativeCoin?.getEstimateFeeForPendingTransaction({
@@ -697,7 +718,8 @@ export const fetchTransactionData = createAsyncThunk(
         selectedWallet,
       );
       if (!nativeCoin) {
-        return null;
+        // Thrown, not returned: the catch ends the loading.
+        throw new Error(NETWORK_NOT_AVAILABLE_MESSAGE);
       }
       // The app's own record of this payment, when it sent it and saved
       // one: it is what gets shown and re-signed, not the node's copy.

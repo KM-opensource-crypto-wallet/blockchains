@@ -1296,6 +1296,18 @@ describe('revokeDelegation', () => {
     expect(getCoin.mock.calls[0][1]).toBe(baseCoin);
   });
 
+  it('counts a lost answer after sending as pending, not as failed', async () => {
+    getCoin.mockResolvedValue({
+      revokeDelegation: jest.fn(async () => ({hash: '0x' + '01'.repeat(32)})),
+      waitForConfirmation: jest.fn(async () => {
+        throw new Error('timeout of 30000ms exceeded');
+      }),
+    });
+    await expect(
+      storeWithCoins().dispatch(revokeDelegation()).unwrap(),
+    ).resolves.toEqual({status: 'pending'});
+  });
+
   it('rejects when the transaction failed on the network', async () => {
     getCoin.mockResolvedValue({
       revokeDelegation: jest.fn(async () => ({hash: '0x' + '01'.repeat(32)})),

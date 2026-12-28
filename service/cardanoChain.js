@@ -1,6 +1,7 @@
 import BigNumber from 'bignumber.js';
 import {BlockChairAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/blockChair';
 import {readWalletTransfer} from 'dok-wallet-blockchain-networks/service/bitcoinFork/walletTransfer';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const sidesOf = list =>
   (list ?? []).map(item => ({
@@ -31,33 +32,22 @@ const readTransfer = (ins, outs, address) => {
 
 export const CardanoChainService = {
   getCardanoBalance: async address => {
-    try {
-      const resp = await BlockChairAPI.get(`/cardano/raw/address/${address}`);
-      const balance = resp.data?.data?.[address]?.address?.caBalance?.getCoin;
-      return {status: resp?.status, data: balance};
-    } catch (e) {
-      console.error('error in getCardanoBalance', e);
+    const resp = await BlockChairAPI.get(`/cardano/raw/address/${address}`);
+    const balance = resp.data?.data?.[address]?.address?.caBalance?.getCoin;
+    if (balance == null) {
+      throw new Error('The Cardano balance could not be read');
     }
+    return {status: resp?.status, data: balance};
   },
   getCardanoTransactions: async address => {
-    try {
-      const resp = await BlockChairAPI.get(`/cardano/raw/address/${address}`);
-      const transactions = resp.data?.data?.[address]?.address?.caTxList;
-      const last20Transactions = transactions.slice(0, 20);
-      if (Array.isArray(last20Transactions)) {
-        return last20Transactions.map(item => {
-          return {
-            txHash: item?.ctbId,
-            timestamp: item?.ctbTimeIssued * 1000,
-            ...readTransfer(item?.ctbInputs, item?.ctbOutputs, address),
-          };
-        });
-      }
-      return [];
-    } catch (e) {
-      console.error('Error in getCardanoTransactions', e);
-      return [];
-    }
+    const resp = await BlockChairAPI.get(`/cardano/raw/address/${address}`);
+    return requireHistory(resp.data?.data?.[address]?.address?.caTxList)
+      .slice(0, 20)
+      .map(item => ({
+        txHash: item?.ctbId,
+        timestamp: item?.ctbTimeIssued * 1000,
+        ...readTransfer(item?.ctbInputs, item?.ctbOutputs, address),
+      }));
   },
   getCardanoTransaction: async ({txHash, address}) => {
     try {

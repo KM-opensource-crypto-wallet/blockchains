@@ -190,10 +190,13 @@ export const CosmosChain = () => {
             'cosmos_rest',
           )}/cosmos/bank/v1beta1/balances/${address}/by_denom?denom=uatom`,
         );
-        return data?.balance?.amount || '0';
+        if (data?.balance?.amount == null) {
+          throw new Error('The Cosmos balance could not be read');
+        }
+        return data.balance.amount;
       } catch (e) {
         console.error('error in get balance from cosmos', e);
-        return '0';
+        throw e;
       }
     },
     // Only measures: the payment is simulated, never signed or sent.
@@ -255,10 +258,10 @@ export const CosmosChain = () => {
             transactionType: 'regular',
           }));
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error(`error getting transactions for cosmos ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {
@@ -321,7 +324,7 @@ export const CosmosChain = () => {
         }
         if (outcome === 'landed') {
           pendingPayments.delete(key, pending);
-          throw alreadySentError();
+          throw alreadySentError(pending.hash);
         }
         if (outcome === 'over') {
           pendingPayments.delete(key, pending);

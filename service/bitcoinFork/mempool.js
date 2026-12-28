@@ -3,6 +3,10 @@ import BigNumber from 'bignumber.js';
 import {BitcoinMempoolAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/bitcoinMempool';
 import {collectCoinDetails, isOutputOfCoin, uniqueTxids} from './coinDetails';
 import {readWalletTransfer} from './walletTransfer';
+import {
+  requireAmount,
+  requireHistory,
+} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const APIProvider = {
   btc: BitcoinMempoolAPI,
@@ -39,13 +43,14 @@ const SEGWIT_TYPES = ['p2wsh', 'p2wpkh', 'p2sh', 'p2tr'];
 export const Mempool = {
   getBalance: async ({address, chain}) => {
     const resp = await APIProvider[chain].get(`/address/${address}`);
-    const total = new BigNumber(resp?.data?.chain_stats?.funded_txo_sum || 0);
-    const spent = new BigNumber(resp?.data?.chain_stats?.spent_txo_sum || 0);
-    return total.minus(spent).toString();
+    const {funded_txo_sum, spent_txo_sum} = resp?.data?.chain_stats ?? {};
+    return new BigNumber(requireAmount(funded_txo_sum))
+      .minus(requireAmount(spent_txo_sum))
+      .toString();
   },
   getTransactions: async ({address, chain, derive_addresses}) => {
     const resp = await APIProvider[chain].get(`/address/${address}/txs`);
-    const txs = Array.isArray(resp?.data) ? resp?.data : [];
+    const txs = requireHistory(resp?.data);
     const finalAddresses = Array.isArray(derive_addresses)
       ? derive_addresses
       : [address];

@@ -22,6 +22,7 @@ import {
   getTezosRefusalReason,
   getTezosSendOperations,
 } from 'dok-wallet-blockchain-networks/helper/tezosTxReview';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
@@ -263,10 +264,14 @@ export const TezosChain = () => {
             'tezos',
           )}/chains/main/blocks/head/context/contracts/${address}/balance`,
         );
-        return resp?.toString();
+        // The node answers with the bare amount, 0 for an unused address.
+        if (resp == null || !Number.isFinite(Number(resp))) {
+          throw new Error('The Tezos balance could not be read');
+        }
+        return resp.toString();
       } catch (e) {
         console.error('error in get balance from tezos', e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({toAddress, amount, privateKey}) => {
@@ -332,8 +337,9 @@ export const TezosChain = () => {
     getTransactions: async ({address}) => {
       try {
         const resp = await Tzkt.getTezosTransactions(address);
-        const cutAt = resp?.data?.[TEZOS_LIST_ROWS - 1];
-        return readOwnOperations(resp?.data, address, cutAt)
+        const operations = requireHistory(resp?.data);
+        const cutAt = operations[TEZOS_LIST_ROWS - 1];
+        return readOwnOperations(operations, address, cutAt)
           .slice(0, 20)
           .map(({item, isDone, from, to, amount}) => ({
             amount,
@@ -349,7 +355,7 @@ export const TezosChain = () => {
           }));
       } catch (e) {
         console.error('error getting transactions for tezos', e);
-        return [];
+        throw e;
       }
     },
 

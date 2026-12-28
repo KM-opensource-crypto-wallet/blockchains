@@ -40,13 +40,17 @@ import {
   createWallet,
   createWalletsBatch,
   deleteWallet,
+  rearrangeCurrentWalletCoins,
   recoverVaultOnlyWallets,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {hasVisibleWallet} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {settingsSlice} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
-import {fetchCurrenciesAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {
+  fetchCoinByChainAPI,
+  fetchCurrenciesAPI,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
 
 const ETH = {
   _id: 'eth',
@@ -138,6 +142,39 @@ describe('a wallet only the vault still has', () => {
       walletName: 'Recovered wallet',
     });
     expect(found.hideSettings).toBeUndefined();
+  });
+
+  it.each([
+    ['its phrase came from the vault', {restoreClientId: 'L'}, false],
+    ['it is restored on this device', {isVaultRestore: true}, false],
+    ['its phrase was typed in', {}, true],
+  ])(
+    'counts as backed up only when typed in: %s',
+    async (_, how, isBackedup) => {
+      const store = makeStore([wallet('A')]);
+      await store
+        .dispatch(createWallet({phrase: 'lost', walletName: 'New', ...how}))
+        .unwrap();
+      expect(store.getState().wallets.allWallets[1].isBackedup).toBe(
+        isBackedup,
+      );
+    },
+  );
+
+  it('has no phrase to confirm when it was made from a private key', async () => {
+    fetchCoinByChainAPI.mockResolvedValue(ETH);
+    const store = makeStore([wallet('A')]);
+    await store
+      .dispatch(
+        createWallet({
+          privateKey: '0xkey',
+          chain_name: 'ethereum',
+          walletName: 'New',
+          isVaultRestore: true,
+        }),
+      )
+      .unwrap();
+    expect(store.getState().wallets.allWallets[1].isBackedup).toBe(true);
   });
 
   it('comes back hidden when it has a secret code', async () => {
@@ -262,4 +299,25 @@ it('a list with hidden wallets only counts as no wallet', () => {
   expect(hasVisibleWallet(makeStore([]).getState())).toBe(false);
   expect(hasVisibleWallet(makeStore([hidden, shown]).getState())).toBe(true);
   expect(hasVisibleWallet(makeStore([wallet('A')]).getState())).toBe(true);
+});
+
+it('a new order of the coins never drops one or brings old amounts back', () => {
+  const coins = ['btc', 'bch', 'eth', 'bnb'].map(_id => ({
+    _id,
+    totalAmount: '2',
+  }));
+  const store = makeStore([wallet('A', {coins})]);
+  // The list of a search, with the amounts of before the last refresh.
+  store.dispatch(
+    rearrangeCurrentWalletCoins({
+      rearrangeCoins: [
+        {_id: 'bnb', totalAmount: '1'},
+        {_id: 'btc', totalAmount: '1'},
+        {_id: 'gone', totalAmount: '1'},
+      ],
+    }),
+  );
+  expect(store.getState().wallets.allWallets[0].coins).toEqual(
+    ['bnb', 'btc', 'bch', 'eth'].map(_id => ({_id, totalAmount: '2'})),
+  );
 });

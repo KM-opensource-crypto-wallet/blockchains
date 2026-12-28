@@ -42,7 +42,8 @@ export const EtherScan = {
             },
           });
           console.log('resp data status', resp.data?.status);
-          if (resp?.data?.status === '0') {
+          // An address without payments has status 0 too, with an empty list.
+          if (resp?.data?.status === '0' && !Array.isArray(resp.data.result)) {
             throw new Error(resp?.data?.result);
           }
           return {status: resp?.status, data: resp?.data?.result};

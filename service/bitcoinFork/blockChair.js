@@ -3,6 +3,7 @@ import BigNumber from 'bignumber.js';
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {collectCoinDetails, isOutputOfCoin, uniqueTxids} from './coinDetails';
 import {readWalletTransfer} from './walletTransfer';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const chainName = {
   btc: IS_SANDBOX ? 'bitcoin/testnet' : 'bitcoin',
@@ -79,10 +80,10 @@ export const BlockChair = {
       );
       const idSet = new Set();
       addressResps.forEach((resp, index) => {
-        const ids = resp?.data?.data?.[finalAddresses[index]]?.transactions;
-        if (Array.isArray(ids)) {
-          ids.forEach(id => idSet.add(id));
-        }
+        const answer = resp?.data?.data?.[finalAddresses[index]];
+        requireHistory(
+          answer?.transactions ?? (answer?.address ? [] : null),
+        ).forEach(id => idSet.add(id));
       });
       txIds = Array.from(idSet);
     } else {
@@ -95,9 +96,8 @@ export const BlockChair = {
           },
         },
       );
-      txIds = Array.isArray(resp?.data?.data?.transactions)
-        ? resp.data.data.transactions
-        : [];
+      const answer = resp?.data?.data;
+      txIds = requireHistory(answer?.transactions ?? (answer?.set ? [] : null));
     }
 
     const chunks = [];

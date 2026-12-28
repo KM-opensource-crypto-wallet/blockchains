@@ -2,17 +2,13 @@ import {TonScanAPI} from '../config/tonScan';
 
 export const TonScan = {
   getTokenTransactions: async ({address, contractAddress}) => {
-    try {
-      const resp = await TonScanAPI.get('/api/v3/jetton/transfers', {
-        params: {
-          address: address,
-          jetton_master: contractAddress,
-        },
-      });
-      return {status: resp?.status, data: resp?.data?.jetton_transfers};
-    } catch (e) {
-      console.error('Error in getAllValidators for tron', e);
-    }
+    const resp = await TonScanAPI.get('/api/v3/jetton/transfers', {
+      params: {
+        address: address,
+        jetton_master: contractAddress,
+      },
+    });
+    return {status: resp?.status, data: resp?.data?.jetton_transfers};
   },
   // The decimals of a token: written in its contract, or in the file the
   // contract links to, which the index has read. 9 is the TEP-64 default.

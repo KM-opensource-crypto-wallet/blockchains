@@ -75,6 +75,7 @@ import {withRpcSessionFetch} from 'dok-wallet-blockchain-networks/rpcUrls/rpcSes
 import {getStakingByChain} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {StakeWiz} from 'dok-wallet-blockchain-networks/service/stakeWiz';
 import {getStakeActivation} from '@anza-xyz/solana-rpc-get-stake-activation';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const defaultDeductionAmount = 20000n;
 
@@ -1414,7 +1415,7 @@ export const SolanaChain = () => {
           console.error('error in get balance from solana', e);
           throw e;
         }
-      }, '0'),
+      }),
     getStakingBalance: async ({address}) =>
       retryFunc(
         async solanaProvider => {
@@ -1617,10 +1618,14 @@ export const SolanaChain = () => {
           );
           return sumTokenAccounts(data?.value);
         } catch (e) {
+          // No such token on the network: nobody can hold it.
+          if (/could not find mint/i.test(e?.message ?? e)) {
+            return '0';
+          }
           console.error(`error getting token balance for solana ${e}`);
           throw e;
         }
-      }, '0'),
+      }),
     getTransactions: async ({address}) =>
       retryFunc(async solanaProvider => {
         try {
@@ -1638,31 +1643,28 @@ export const SolanaChain = () => {
               maxSupportedTransactionVersion: 0,
             },
           );
-          if (Array.isArray(transactionData)) {
-            const finalData = [];
-            transactionData.forEach(item => {
-              const transfer = readSolTransfer(item, address);
-              if (transfer) {
-                const txHash = item?.transaction?.signatures[0];
-                finalData.push({
-                  ...transfer,
-                  link: txHash,
-                  url: getExplorerTxUrl('solana', txHash),
-                  status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
-                  date: item?.blockTime * 1000,
-                  totalCourse: '0$',
-                  blockNumber: item?.slot,
-                });
-              }
-            });
-            return finalData;
-          }
-          return [];
+          const finalData = [];
+          requireHistory(transactionData).forEach(item => {
+            const transfer = readSolTransfer(item, address);
+            if (transfer) {
+              const txHash = item?.transaction?.signatures[0];
+              finalData.push({
+                ...transfer,
+                link: txHash,
+                url: getExplorerTxUrl('solana', txHash),
+                status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
+                date: item?.blockTime * 1000,
+                totalCourse: '0$',
+                blockNumber: item?.slot,
+              });
+            }
+          });
+          return finalData;
         } catch (e) {
           console.error(`error getting transactions for solana ${e}`);
           throw e;
         }
-      }, []),
+      }),
     getTransaction: async ({txHash, address, contractAddress}) =>
       retryFunc(
         async solanaProvider => {
@@ -1718,34 +1720,27 @@ export const SolanaChain = () => {
               maxSupportedTransactionVersion: 0,
             },
           );
-          if (Array.isArray(transactionData)) {
-            let finalData = [];
-            transactionData.forEach(item => {
-              const transfer = readTokenTransfer(
-                item,
-                contractAddress,
-                address,
-              );
-              if (transfer) {
-                const txHash = item?.transaction?.signatures[0];
-                finalData.push({
-                  ...transfer,
-                  link: txHash,
-                  url: getExplorerTxUrl('solana', txHash),
-                  status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
-                  date: item?.blockTime * 1000,
-                  totalCourse: '0$',
-                });
-              }
-            });
-            return finalData;
-          }
-          return [];
+          const finalData = [];
+          requireHistory(transactionData).forEach(item => {
+            const transfer = readTokenTransfer(item, contractAddress, address);
+            if (transfer) {
+              const txHash = item?.transaction?.signatures[0];
+              finalData.push({
+                ...transfer,
+                link: txHash,
+                url: getExplorerTxUrl('solana', txHash),
+                status: item?.meta?.err == null ? 'SUCCESS' : 'FAILED',
+                date: item?.blockTime * 1000,
+                totalCourse: '0$',
+              });
+            }
+          });
+          return finalData;
         } catch (e) {
           console.error(`error getting token transactions for solana ${e}`);
           throw e;
         }
-      }, []),
+      }),
     send: async ({to, from, amount, privateKey, memo, gasFee, estimateGas}) => {
       try {
         // Prepare (reads only) may retry across RPCs; sign+broadcast happens

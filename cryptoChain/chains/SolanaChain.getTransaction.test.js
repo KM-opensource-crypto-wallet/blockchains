@@ -479,4 +479,24 @@ describe('SolanaChain.getTransaction', () => {
     });
     expect(data).toMatchObject({amount: '5000', from: SENDER, to: RECEIVER});
   });
+
+  it('gives no empty list of token payments without an answer', async () => {
+    history({}, {});
+    const read = () =>
+      SolanaChain().getTokenTransactions({
+        address: OWNER,
+        contractAddress: USDC,
+      });
+    await expect(read()).resolves.toEqual([]);
+    ['getTokenAccountsByOwner', 'getParsedTokenAccountsByOwner'].forEach(
+      method =>
+        jest
+          .spyOn(Connection.prototype, method)
+          .mockRejectedValue(new Error('429')),
+    );
+    jest
+      .spyOn(Connection.prototype, 'getSignaturesForAddress')
+      .mockRejectedValue(new Error('429'));
+    await expect(read()).rejects.toThrow('429');
+  });
 });

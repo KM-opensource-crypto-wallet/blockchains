@@ -19,11 +19,15 @@ import {
 import {captureError, logger} from 'services/logger';
 import {
   clearSelectedUTXOs,
+  setCurrentTransferData,
   setCurrentTransferSubmitting,
   setPendingTransferSubmitting,
   setUpdateTransactionSubmitting,
 } from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSlice';
-import {getPrice} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
+import {
+  getPrice,
+  NO_PRICES,
+} from 'dok-wallet-blockchain-networks/service/coinMarketCap';
 import {
   keepRateOfCurrency,
   withoutRate,
@@ -299,11 +303,34 @@ const CHANGED_MEANWHILE_FIELDS = [
   'listOfUnClaimedDeposits',
   'isDelegationAvailable',
 ];
+// What one read of the balance gives.
+const BALANCE_FIELDS = [
+  'totalAmount',
+  'totalCourse',
+  'totalBalance',
+  'totalBalanceCourse',
+  'stakingBalance',
+  'stakingCourse',
+  'energyBalance',
+  'bandwidthBalance',
+  'minimumBalance',
+  'isBalanceUnread',
+];
 // `asked`: the lists a refresh of one coin did ask for; its answer counts.
-const pickChangedMeanwhile = (started, stored, asked = []) => {
+const pickChangedMeanwhile = (started, stored, refreshed, asked = []) => {
   const fields = {};
   if (!started) {
     return fields;
+  }
+  // Without an answer a refresh has only the amounts from when it started.
+  if (
+    refreshed.isBalanceUnread &&
+    (started.totalAmount !== stored.totalAmount ||
+      started.totalBalance !== stored.totalBalance)
+  ) {
+    BALANCE_FIELDS.forEach(field => {
+      fields[field] = stored[field];
+    });
   }
   CHANGED_MEANWHILE_FIELDS.forEach(field => {
     if (started[field] !== stored[field] && !asked.includes(field)) {
@@ -313,6 +340,14 @@ const pickChangedMeanwhile = (started, stored, asked = []) => {
   // "The old addresses were searched" goes with the list that has them.
   if ('deriveAddresses' in fields) {
     fields.isLegacyScanDone = stored.isLegacyScanDone;
+  }
+  // "The history could not be read" goes with the history.
+  if (
+    'transactions' in fields ||
+    (!asked.includes('transactions') &&
+      !!started.isHistoryUnread !== !!stored.isHistoryUnread)
+  ) {
+    fields.isHistoryUnread = stored.isHistoryUnread;
   }
   return fields;
 };
@@ -329,6 +364,9 @@ const NOTHING_LOADED = {
   stakingCourse: '0',
   energyBalance: '0',
   bandwidthBalance: '0',
+  isBalanceUnread: false,
+  isHistoryUnread: false,
+  isDelegationAvailable: false,
   transactions: [],
   staking: [],
   stakingInfo: [],
@@ -661,6 +699,10 @@ export const createWallet = createAsyncThunk(
       keepCurrentWallet: Boolean(walletData.keepCurrentWallet),
       isFromImportWallet,
       isImportWalletWithPrivateKey,
+      // Its phrase came from the vault: nobody typed it in.
+      isRebuilt: Boolean(
+        walletData.restoreClientId || walletData.isVaultRestore,
+      ),
       address,
       privateKey,
       chain_name,
@@ -897,6 +939,10 @@ export const createWalletsBatch = createAsyncThunk(
         clientId: walletData.clientId || v4(),
         updateTimestamp: Date.now(),
         coinsSortOption: walletData.coinsSortOption || 'default',
+        // Its rates can be of another currency than this app's.
+        ...(Array.isArray(walletData.coins) && {
+          coins: walletData.coins.map(withoutRate),
+        }),
       };
     });
 
@@ -984,15 +1030,24 @@ export const addToken = createAsyncThunk(
     }
 
     let legacyScanDone = false;
-    if (isBitcoin) {
+    let isBalanceUnread = false;
+    try {
       const resp = (await nativeCoin.getBalance?.()) || 0;
-      balance = resp?.totalBalance || 0;
-      if (Array.isArray(resp?.deriveAddresses)) {
-        deriveAddresses = resp?.deriveAddresses;
+      if (isBitcoin) {
+        balance = resp?.totalBalance || 0;
+        if (Array.isArray(resp?.deriveAddresses)) {
+          deriveAddresses = resp?.deriveAddresses;
+        }
+        legacyScanDone = !!resp?.isLegacyScanDone;
+      } else {
+        balance = resp;
       }
-      legacyScanDone = !!resp?.isLegacyScanDone;
-    } else {
-      balance = (await nativeCoin.getBalance?.()) || 0;
+    } catch (e) {
+      // The coin is added all the same; the next refresh asks again.
+      isBalanceUnread = true;
+      if (isBitcoin && Array.isArray(nativeCoin.deriveAddresses)) {
+        deriveAddresses = nativeCoin.deriveAddresses;
+      }
     }
 
     const totalBalanceString = new BigNumber(stakingBalance)
@@ -1009,6 +1064,9 @@ export const addToken = createAsyncThunk(
       totalCourse: calculatePrice(balance, tokenData?.decimal, currentPrice),
       currencyRate: currentPrice,
       isUnverifiedTicker,
+      isPriceUnread:
+        priceObj === NO_PRICES && !isUnverifiedTicker && !currentPrice,
+      isBalanceUnread,
       totalAmount: parseBalance(balance, tokenData?.decimal),
       appVersion: APP_VERSION,
       transactions: [],
@@ -1050,6 +1108,20 @@ export const addToken = createAsyncThunk(
   },
 );
 
+// A coin that cannot be read stays as it is, and never holds up the others.
+const readCoinOrKeep = async (state, coin, ...options) => {
+  try {
+    return await getCoinSnapshot(state, coin, ...options);
+  } catch (e) {
+    const [, , , isHistoryAsked] = options;
+    return {
+      ...coin,
+      isBalanceUnread: true,
+      isHistoryUnread: isHistoryAsked || !!coin?.isHistoryUnread,
+    };
+  }
+};
+
 export const refreshCoins = createAsyncThunk(
   'wallets/refreshCoins',
   async (refreshData, thunkAPI) => {
@@ -1072,8 +1144,8 @@ export const refreshCoins = createAsyncThunk(
       const localCurrency = currentState.settings.localCurrency || 'USD';
       const priceObj = await getPrice(allSymbols, localCurrency);
       const resp = await Promise.all(
-        filterCoins.map(async coin => {
-          return await getCoinSnapshot(
+        filterCoins.map(coin =>
+          readCoinOrKeep(
             currentState,
             coin,
             currentWallet,
@@ -1081,8 +1153,8 @@ export const refreshCoins = createAsyncThunk(
             false,
             false,
             false,
-          );
-        }),
+          ),
+        ),
       );
       // A Hedera coin saved by an older build as `0.0.N` is migrated to its
       // EVM address on the next refresh; the backend keys coins by address,
@@ -1156,9 +1228,14 @@ export const refreshCurrentCoin = createAsyncThunk(
     const symbol = currentCoin?.symbol;
     const localCurrency = currentState.settings.localCurrency || 'USD';
     const priceObj = await getPrice(symbol, localCurrency);
-    const updatedCurrentCoin = await getCoinSnapshot(
+    // The swap form gives its own copy of the coin: that one does not know when
+    // the currency changed.
+    const {currencyRate} =
+      currentWallet?.coins?.find(item => item?._id === currentCoin._id) ||
+      currentCoin;
+    const updatedCurrentCoin = await readCoinOrKeep(
       currentState,
-      currentCoin,
+      {...currentCoin, currencyRate},
       currentWallet,
       priceObj,
       false,
@@ -1172,7 +1249,7 @@ export const refreshCurrentCoin = createAsyncThunk(
     let updatedNativeCoin;
     if (parentCoin) {
       const parentPriceObj = await getPrice(parentCoin?.symbol, localCurrency);
-      updatedNativeCoin = await getCoinSnapshot(
+      updatedNativeCoin = await readCoinOrKeep(
         currentState,
         parentCoin,
         currentWallet,
@@ -1203,7 +1280,9 @@ export const refreshCurrentCoin = createAsyncThunk(
       // To see what changed while this ran, except the lists it asked for.
       startedWith: {currentCoin, nativeCoin: parentCoin},
       askedFields: [
-        isFetchTransactions && 'transactions',
+        isFetchTransactions &&
+          !updatedCurrentCoin.isHistoryUnread &&
+          'transactions',
         isFetchUTXOs && 'UTXOs',
         isFetchStaking && 'staking',
         isFetchStaking && 'stakingInfo',
@@ -1241,11 +1320,14 @@ export const revokeDelegation = createAsyncThunk(
     if (!txResponse) {
       throw new Error('The network did not accept the transaction.');
     }
-    const result = await nativeCoin.waitForConfirmation({
-      transaction: txResponse,
-      retries: 10,
-      interval: 3000,
-    });
+    // The transaction is out: an answer that got lost is no failure.
+    const result = await waitForSent(() =>
+      nativeCoin.waitForConfirmation({
+        transaction: txResponse,
+        retries: 10,
+        interval: 3000,
+      }),
+    );
     if (result?.status === 'failed') {
       throw new Error('The transaction failed on the network.');
     }
@@ -2390,6 +2472,33 @@ const reportSent = (txData, tx_hash) => {
   }
 };
 
+// A swap, a sale or the payment link of a site waits for one payment. When the
+// first press on its page got no answer and the next one finds that payment on
+// the ledger (`sentHash`), it is this payment: it goes on as sent, because
+// "Press Send again" would pay for the same order twice. Two swaps can have the
+// same deposit address, amount and memo: a payment counts only for the swap it
+// was made for (`swapOfLostPayment`).
+const swapOfLostPayment = new Map();
+const sendOnce = async (txData, transferData, send) => {
+  try {
+    return await send();
+  } catch (e) {
+    const isAwaited = transferData?.isOrder || txData?.isForSite;
+    const isOfOtherSwap =
+      swapOfLostPayment.has(e?.sentHash) &&
+      swapOfLostPayment.get(e.sentHash) !== transferData?.exchangeHistoryId;
+    if (
+      e?.sentHash &&
+      transferData?.isAnswerLost &&
+      isAwaited &&
+      !isOfOtherSwap
+    ) {
+      return e.sentHash;
+    }
+    throw e;
+  }
+};
+
 // Payments after which the coin has other stakes.
 const STAKING_CHANGES = [
   'isCreateStaking',
@@ -2505,6 +2614,8 @@ const savePendingPayment = (thunkAPI, currentCoin, tx_hash) => {
       value: {
         hash: tx_hash,
         date: new Date().toISOString(),
+        // Another token of this network can have the same symbol.
+        contractAddress: currentCoin?.contractAddress || null,
         ...(sent ? {sent} : {}),
       },
     }),
@@ -2701,20 +2812,22 @@ export const sendFunds = createAsyncThunk(
             maxNetworkFee: transferData?.maxNetworkFee,
             payout: transferData?.swapPayout,
           })
-        : await nativeCoin.send({
-            to: txData.to,
-            amount: txData.amount,
-            gasFee: transferData?.gasFee,
-            maxPriorityFeePerGas: transferData?.maxPriorityFeePerGas,
-            isMax: transferData?.isMax,
-            estimateGas: transferData?.estimateGas,
-            nonce: txData?.nonce ?? transferData?.nonce,
-            transactionFee: transferData?.transactionFee,
-            maxNetworkFee: transferData?.maxNetworkFee,
-            phrase,
-            memo: txData?.memo,
-            selectedUTXOs: transferData?.selectedUTXOs,
-          });
+        : await sendOnce(txData, transferData, () =>
+            nativeCoin.send({
+              to: txData.to,
+              amount: txData.amount,
+              gasFee: transferData?.gasFee,
+              maxPriorityFeePerGas: transferData?.maxPriorityFeePerGas,
+              isMax: transferData?.isMax,
+              estimateGas: transferData?.estimateGas,
+              nonce: txData?.nonce ?? transferData?.nonce,
+              transactionFee: transferData?.transactionFee,
+              maxNetworkFee: transferData?.maxNetworkFee,
+              phrase,
+              memo: txData?.memo,
+              selectedUTXOs: transferData?.selectedUTXOs,
+            }),
+          );
       let confirmTransaction;
 
       if (res) {
@@ -2923,7 +3036,8 @@ export const sendFunds = createAsyncThunk(
             : confirmTransaction?.status === 'failed' || isDropped
             ? 1
             : 3;
-        // Public chain data only: no addresses or amounts next to user.id.
+        // No addresses or amounts next to user.id, and no hash of a payment
+        // that worked: support needs only the failed ones.
         if (isDropped) {
           logger.warn('send.dropped', {
             ...describeSendForLogs(txData),
@@ -2933,7 +3047,7 @@ export const sendFunds = createAsyncThunk(
           logger.info('send.submitted', {
             ...describeSendForLogs(txData),
             status,
-            tx_hash,
+            ...(status === 1 ? {tx_hash} : {}),
           });
         }
         return {tx_hash, status};
@@ -3017,11 +3131,15 @@ export const sendFunds = createAsyncThunk(
             : {}),
         });
         if (tx_hash) {
+          if (!swapOfLostPayment.has(tx_hash)) {
+            swapOfLostPayment.set(tx_hash, transferData?.exchangeHistoryId);
+          }
           // The history then shows it as soon as a node knows it.
           savePendingPayment(thunkAPI, currentCoin, tx_hash);
           reportExchangeHistory({from_tx_hash: tx_hash});
         }
         reportSent(txData, '');
+        thunkAPI.dispatch(setCurrentTransferData({isAnswerLost: true}));
       }
       if (isEVMChain(txData?.currentCoin?.chain_name)) {
         if (e?.userTitle && !maybeSent) {
@@ -3373,7 +3491,12 @@ export const refreshAllWalletsCoins = createAsyncThunk(
           try {
             await thunkAPI
               .dispatch(refreshCoins({walletClientId: wallet.clientId}))
-              .unwrap();
+              .unwrap()
+              .then(({coinData}) => {
+                if (coinData.some(coin => coin?.isBalanceUnread)) {
+                  failed += 1;
+                }
+              });
           } catch (e) {
             // refreshCoins already logged and breadcrumbed the failure.
             failed += 1;
@@ -4056,6 +4179,10 @@ export const walletsSlice = createSlice({
             deriveAddresses: healedDeriveAddresses,
             address: isFoundWallet?.address,
             privateKey: privateKey || undefined,
+            // A Bitcoin coin shows all its addresses together.
+            ...(item.address !== address &&
+              !isBitcoinChain(chain_name) &&
+              NOTHING_LOADED),
           };
         }
         return item;
@@ -4199,7 +4326,15 @@ export const walletsSlice = createSlice({
       const currentWallet = getCurrentWallet(state);
       const rearrangeCoins = payload?.rearrangeCoins;
       if (Array.isArray(rearrangeCoins)) {
-        currentWallet.coins = rearrangeCoins;
+        // Only the order is taken over: the list of a screen can lack coins (a
+        // search) or hold older amounts.
+        const places = new Map(
+          rearrangeCoins.map((coin, index) => [coin?._id, index]),
+        );
+        const placeOf = coin => places.get(coin?._id) ?? places.size;
+        currentWallet.coins = [...(currentWallet.coins ?? [])].sort(
+          (first, second) => placeOf(first) - placeOf(second),
+        );
       } else {
         console.log('rearrangeCoins is not valid array');
       }
@@ -4759,7 +4894,7 @@ export const walletsSlice = createSlice({
               ? stored
               : {
                   ...keepCatalogFields(refreshed, stored),
-                  ...pickChangedMeanwhile(started, stored),
+                  ...pickChangedMeanwhile(started, stored, refreshed),
                 };
           });
         currentWallet.coins = coins;
@@ -4830,6 +4965,7 @@ export const walletsSlice = createSlice({
             ...pickChangedMeanwhile(
               payload.startedWith?.currentCoin,
               allCoins[foundIndex],
+              updatedCurrentCoin,
               payload.askedFields,
             ),
           };
@@ -4850,6 +4986,7 @@ export const walletsSlice = createSlice({
             ...pickChangedMeanwhile(
               payload.startedWith?.nativeCoin,
               allCoins[foundNativeCoinIndex],
+              updatedNativeCoin,
             ),
           };
         }
@@ -4953,7 +5090,10 @@ export const walletsSlice = createSlice({
       const isImportWalletWithPrivateKey =
         payload?.isImportWalletWithPrivateKey;
       newStoreWallet.updateTimestamp = Date.now();
-      newStoreWallet.isBackedup = isFromImportWallet;
+      // A private key has no phrase to confirm.
+      newStoreWallet.isBackedup =
+        isFromImportWallet &&
+        (!payload?.isRebuilt || !!isImportWalletWithPrivateKey);
       newStoreWallet.isImported = isFromImportWallet;
       newStoreWallet.isImportWalletWithPrivateKey =
         isImportWalletWithPrivateKey;

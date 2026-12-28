@@ -40,7 +40,14 @@ it('says once in 15 seconds that a node does not answer', async () => {
   await ask('https://one.test');
   expect(showToast).toHaveBeenCalledTimes(1);
   expect(showToast).toHaveBeenCalledWith(
-    expect.objectContaining({type: 'rpcError'}),
+    // The message offers to drop the server that failed, so it names it.
+    expect.objectContaining({
+      type: 'rpcError',
+      props: expect.objectContaining({
+        chain_name: 'ethereum',
+        customRpcUrl: 'https://one.test',
+      }),
+    }),
   );
   await ask('https://two.test');
   expect(showToast).toHaveBeenCalledTimes(2);

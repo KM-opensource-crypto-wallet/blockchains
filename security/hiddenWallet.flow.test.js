@@ -129,6 +129,11 @@ const wallets = createSlice({
           : wallet,
       );
     },
+    clearLastCoinScanData: (state, {payload}) => {
+      state.allWallets.find(
+        w => w.clientId === payload.clientId,
+      ).lastCoinsScanTimestamp = null;
+    },
     deleteWallet: (state, {payload}) => {
       state.allWallets = state.allWallets.filter(w => w.clientId !== payload);
     },
@@ -266,6 +271,51 @@ describe('hidden wallet keys', () => {
     const seen = seeCleared();
     await hide();
     expect(seen).toEqual([{clientIds: ['b'], addresses: ['0xb', '0xb2']}]);
+  });
+
+  describe('with coins of a scan nobody added yet', () => {
+    const scanOf = (syncingWalletClientId, isCancelled = false) => {
+      const coinSync = {
+        syncingWalletClientId,
+        isCancelled,
+        coinsWithBalance: [{symbol: 'X', privateKey: HEX(8)}],
+      };
+      store.replaceReducer((state, action) => ({
+        wallets: wallets.reducer(state?.wallets, action),
+        coinSync,
+      }));
+      store.dispatch(
+        wallets.actions.setWallets(
+          [shown, secret].map(wallet => ({
+            ...wallet,
+            lastCoinsScanTimestamp: 'today',
+          })),
+        ),
+      );
+    };
+    const scans = () =>
+      store
+        .getState()
+        .wallets.allWallets.map(wallet => wallet.lastCoinsScanTimestamp);
+
+    it('hiding the wallet lets it be scanned again today', async () => {
+      scanOf('b');
+      await hide();
+      expect(scans()).toEqual(['today', null]);
+      // The change is saved without the keys.
+      const stored = await vault.readSecrets();
+      expect(JSON.stringify(stored.wallets)).not.toContain(HEX(7));
+      expect(stored.sealed.b).toBeDefined();
+    });
+
+    it.each([
+      ['the scan of another wallet', 'a', false],
+      ['a scan the user stopped', 'b', true],
+    ])('%s still counts', async (_, clientId, isCancelled) => {
+      scanOf(clientId, isCancelled);
+      await hide();
+      expect(scans()).toEqual(['today', 'today']);
+    });
   });
 
   it('a deleted wallet is named with its addresses, too', async () => {

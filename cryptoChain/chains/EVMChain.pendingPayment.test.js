@@ -495,6 +495,14 @@ describe('EVMChain pending payment record', () => {
           pendingTransactions: mockSavedPayments,
           ...extra,
         });
+      // Without a history the caller gets an error that carries them.
+      const readUnread = (method, extra) =>
+        readHistory(method, extra).then(
+          () => {
+            throw new Error('It must not look like a history');
+          },
+          ({savedPayments}) => savedPayments,
+        );
 
       it.each(LISTS)(
         '%s keeps it when the history settles an older one',
@@ -521,7 +529,7 @@ describe('EVMChain pending payment record', () => {
               ],
             }),
           };
-          const shown = await readHistory(method, extra);
+          const shown = await readUnread(method, extra);
           expect(shown.map(({link}) => link)).toEqual([HASH]);
           expect(mockSavedPayments.map(({hash}) => hash)).toEqual([HASH]);
         },
@@ -544,7 +552,7 @@ describe('EVMChain pending payment record', () => {
         '%s shows it while the explorer %s',
         async (method, _, extra, getTransactions) => {
           mockEvmServices.ethereum = {getTransactions};
-          const shown = await readHistory(method, extra);
+          const shown = await readUnread(method, extra);
           expect(shown.map(({link}) => link)).toEqual([HASH]);
         },
       );
@@ -582,7 +590,7 @@ describe('EVMChain pending payment record', () => {
           async (method, _, extra, getTransactions) => {
             setReceipt(1);
             mockEvmServices.ethereum = {getTransactions};
-            const shown = await readHistory(method, extra);
+            const shown = await readUnread(method, extra);
             expect(shown).toHaveLength(1);
             expect(shown[0]).toMatchObject({
               link: HASH,
@@ -600,7 +608,7 @@ describe('EVMChain pending payment record', () => {
         it('shows a failed one as failed', async () => {
           setReceipt(0);
           mockEvmServices.ethereum = {getTransactions: async () => undefined};
-          const shown = await readHistory('getTransactions', {});
+          const shown = await readUnread('getTransactions', {});
           expect(shown.map(({status}) => status)).toEqual(['FAIL']);
         });
 

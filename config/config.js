@@ -383,6 +383,9 @@ export const CHAIN_CONFIG = {
       label: 'Optimism Binance Smart Chain',
       order: 15,
     },
+    // Etherscan does not list this network any more: the page sends the user
+    // to the explorer.
+    tx_list_not_supported: true,
     scan_service: 'etherscan',
     tx_hash_path: 'hash',
     gas_oracle: '0x420000000000000000000000000000000000000F',
@@ -479,6 +482,9 @@ export const CHAIN_CONFIG = {
       label: 'Fantom',
       order: 8,
     },
+    // Etherscan does not list this network any more: the page sends the user
+    // to the explorer.
+    tx_list_not_supported: true,
     scan_service: 'etherscan',
     tx_hash_path: 'hash',
     gas_fee_options: true,
@@ -624,6 +630,9 @@ export const CHAIN_CONFIG = {
       label: 'zkSync Era',
       order: 20,
     },
+    // Etherscan does not list this network any more: the page sends the user
+    // to the explorer.
+    tx_list_not_supported: true,
     scan_service: 'etherscan',
     tx_hash_path: 'hash',
     private_key_list: {

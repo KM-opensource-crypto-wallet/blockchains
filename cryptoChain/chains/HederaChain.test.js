@@ -426,11 +426,27 @@ describe('HederaChain', () => {
   });
 
   describe('getBalance', () => {
-    it('reads zero for an address with no account and does not throw', async () => {
+    it('fails when the answer has no balance', async () => {
+      HEDERA.getAccountInfo.mockResolvedValue({
+        status: 200,
+        data: {balance: {balance: 0}},
+      });
+      await expect(HederaChain().getBalance({address: EVM})).resolves.toBe('0');
+      for (const data of ['<html></html>', {error: 'busy'}, null]) {
+        HEDERA.getAccountInfo.mockResolvedValue({status: 200, data});
+        await expect(HederaChain().getBalance({address: EVM})).rejects.toThrow(
+          'could not be read',
+        );
+      }
+    });
+
+    it('reads zero for an address with no account, never without an answer', async () => {
       HEDERA.getAccountInfo.mockResolvedValue({status: 404, data: null});
       await expect(HederaChain().getBalance({address: EVM})).resolves.toBe('0');
       HEDERA.getAccountInfo.mockRejectedValue(new Error('timeout'));
-      await expect(HederaChain().getBalance({address: EVM})).resolves.toBe('0');
+      await expect(HederaChain().getBalance({address: EVM})).rejects.toThrow(
+        'timeout',
+      );
     });
   });
 

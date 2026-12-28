@@ -185,6 +185,7 @@ describe('RippleChain.send', () => {
         message:
           'This payment is already in your history. Press Send again to make another one.',
       });
+      expect(error.sentHash).toMatch(/^HASH-/);
       expect(error.maybeSent).toBeUndefined();
       expect(mockClient.submitAndWait).toHaveBeenCalledTimes(1);
       expect(mockClient.autofill).toHaveBeenCalledTimes(1);
@@ -727,5 +728,30 @@ describe('RippleChain.getEstimateFee', () => {
     });
     await expect(RippleChain().send(payment())).rejects.toMatchObject(refusal);
     expect(mockClient.submitAndWait).not.toHaveBeenCalled();
+  });
+});
+
+// 0 or an empty history would look as if the money was gone.
+describe('balance and history', () => {
+  const chain = () => RippleChain();
+  const refused = error => Object.assign(new Error(error), {data: {error}});
+
+  it('are empty for an account the ledger does not have', async () => {
+    mockAccounts = {};
+    mockLookup.mockRejectedValue(refused('actNotFound'));
+    await expect(chain().getBalance({address: FROM})).resolves.toBe('0');
+    await expect(chain().getTransactions({address: FROM})).resolves.toEqual([]);
+  });
+
+  it('give the balance in drops', async () => {
+    mockAccounts = {[FROM]: {Balance: '20000001'}};
+    await expect(chain().getBalance({address: FROM})).resolves.toBe('20000001');
+  });
+
+  it('fail without an answer', async () => {
+    mockAccounts = {[FROM]: refused('noNetwork')};
+    mockLookup.mockRejectedValue(refused('noNetwork'));
+    await expect(chain().getBalance({address: FROM})).rejects.toThrow();
+    await expect(chain().getTransactions({address: FROM})).rejects.toThrow();
   });
 });

@@ -5,6 +5,7 @@
  *   npx jest dok-wallet-blockchain-networks/redux/staking/stakingSlice.late.test.js
  */
 import {
+  executeApprove,
   fetchStakingAllowance,
   fetchStakingApproveEstimationFee,
   fetchValidatorByChain,
@@ -13,6 +14,7 @@ import {
 } from 'dok-wallet-blockchain-networks/redux/staking/stakingSlice';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {showToast} from 'utils/toast';
+import {isSameVotes} from 'dok-wallet-blockchain-networks/redux/staking/stakingSelectors';
 
 jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
   getChain: jest.fn(),
@@ -137,3 +139,28 @@ it.each([
     expect(showToast).toHaveBeenCalledTimes(toasts);
   },
 );
+
+it('compares votes without their order and without empty ones', () => {
+  expect(isSameVotes({T1: 3, T2: 5}, {T2: '5', T1: 3, T3: 0})).toBe(true);
+  expect(isSameVotes(null, {T1: 0})).toBe(true);
+  expect(isSameVotes({T1: 3}, {T1: 4})).toBe(false);
+  expect(isSameVotes({T1: 3}, {T2: 3})).toBe(false);
+});
+
+it('says why an approval was not sent', async () => {
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+  getChain.mockReturnValue({});
+  await executeApprove({})(
+    jest.fn(),
+    () => ({
+      staking: stakingSlice.getInitialState(),
+      wallets: {allWallets: [], currentWalletIndex: 0},
+    }),
+    undefined,
+  );
+  expect(showToast.mock.lastCall[0]).toMatchObject({
+    type: 'errorToast',
+    title: 'Approval failed',
+    message: 'No private key available',
+  });
+});

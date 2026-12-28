@@ -1,4 +1,5 @@
 import {VicScanAPI} from 'dok-wallet-blockchain-networks/config/vicScan';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 export const VicScan = {
   getTransactions: async ({address, contractAddress = null}) => {
@@ -14,7 +15,7 @@ export const VicScan = {
           },
         },
       );
-      const items = Array.isArray(resp?.data?.data) ? resp?.data?.data : [];
+      const items = requireHistory(resp?.data?.data);
       const mapItems = contractAddress
         ? items.map(subItem => ({
             ...subItem,

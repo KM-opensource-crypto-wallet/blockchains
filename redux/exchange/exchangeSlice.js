@@ -1,5 +1,6 @@
 import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
 import {captureError} from 'services/logger';
+import {approvalErrorToast} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {getExchange} from 'dok-wallet-blockchain-networks/redux/exchange/exchangeSelectors';
 import {
   calculateEstimateFee,
@@ -1015,11 +1016,7 @@ export const approveSwapAllowance = createAsyncThunk(
     } catch (error) {
       captureError(error, {tags: {area: 'exchange', op: 'approve_allowance'}});
       dispatch(setExchangeFields({approveLoading: false}));
-      showToast({
-        type: 'errorToast',
-        title: 'Approval failed',
-        message: error?.message,
-      });
+      showToast(approvalErrorToast(error));
       return thunkAPI.rejectWithValue(error?.message);
     }
   },
@@ -1205,11 +1202,7 @@ export const approveExchangePermit2 = createAsyncThunk(
     } catch (error) {
       captureError(error, {tags: {area: 'exchange', op: 'approve_permit2'}});
       dispatch(setExchangeFields({permitApproveLoading: false}));
-      showToast({
-        type: 'errorToast',
-        title: 'Permit approval failed',
-        message: error?.message,
-      });
+      showToast(approvalErrorToast(error, 'Permit approval failed'));
       return thunkAPI.rejectWithValue(error?.message);
     }
   },

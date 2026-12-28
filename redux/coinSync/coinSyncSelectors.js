@@ -56,6 +56,14 @@ export const selectIsSyncing = state =>
   getShownScan(state)?.status === 'creating_wallets' ||
   getShownScan(state)?.status === 'fetching';
 
+// What a finished scan could not check; '' when it checked all.
+export const selectUncheckedNote = state => {
+  const scan = getShownScan(state);
+  return scan?.status === 'completed' && scan.uncheckedCoins
+    ? `${scan.uncheckedCoins} of ${scan.totalCoins} coins could not be checked: their networks did not answer. You can scan again.`
+    : '';
+};
+
 // Count of selected coins
 export const selectSelectedCount = createSelector(
   [selectCoinsWithBalance],
