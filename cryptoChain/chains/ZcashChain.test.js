@@ -35,15 +35,18 @@ const loadZcashChain = isSandbox => {
     getExplorerTxUrl: jest.fn(),
     parseBalance: jest.fn(value => value),
   }));
-  jest.doMock('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork', () => ({
-    BitcoinFork: {
-      getBalance: jest.fn(),
-      getTransactions: jest.fn(),
-      getTransaction: jest.fn(),
-      getUTXO: jest.fn(),
-      createTransaction: jest.fn(),
-    },
-  }));
+  jest.doMock(
+    'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork',
+    () => ({
+      BitcoinFork: {
+        getBalance: jest.fn(),
+        getTransactions: jest.fn(),
+        getTransaction: jest.fn(),
+        getUTXO: jest.fn(),
+        createTransaction: jest.fn(),
+      },
+    }),
+  );
   jest.doMock(
     'dok-wallet-blockchain-networks/config/bitcoinFork/cipherscan',
     () => ({
@@ -120,7 +123,9 @@ const assertTransparentAddress = (address, expectedPrefix, publicKey) => {
 afterEach(() => {
   jest.dontMock('dok-wallet-blockchain-networks/config/config');
   jest.dontMock('dok-wallet-blockchain-networks/helper');
-  jest.dontMock('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+  jest.dontMock(
+    'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork',
+  );
   jest.dontMock('dok-wallet-blockchain-networks/config/bitcoinFork/cipherscan');
   jest.dontMock('dok-wallet-blockchain-networks/config/bitcoinFork/blockChair');
   jest.dontMock('dok-wallet-blockchain-networks/config/bitcoinFork/zecblock');
@@ -322,6 +327,108 @@ describe('ZcashChain getEstimateFee', () => {
     expect(result.fee).toBe('10000');
   });
 
+  // Max with the lower fee leaves balance - 10000; "Normal" then asks for the
+  // fee of that amount. The caller lowers the amount by the new fee.
+  it('estimates the higher fee after "Max" was fitted to the lower one', async () => {
+    const zcash = loadZcashChain(false);
+    const {
+      BitcoinFork,
+    } = require('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+    BitcoinFork.getUTXO.mockResolvedValue([
+      {hash: '11'.repeat(32), vout: 0, value: 300000},
+      {hash: '22'.repeat(32), vout: 0, value: 200000},
+    ]);
+    const result = await zcash.getEstimateFee({
+      fromAddress: 't1from',
+      amount: '0.0049', // 500000 - 10000 zatoshi
+      feesType: 'normal',
+    });
+    expect(result.fee).toBe('15000');
+    expect(result.estimateGas).toBe(2);
+  });
+
+  // Max with two coins that cost more than they bring: every estimate counts
+  // all of them, because the payment spends all of them.
+  it('keeps the fee of "Max" the same when it is asked again', async () => {
+    const zcash = loadZcashChain(false);
+    const {
+      BitcoinFork,
+    } = require('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+    BitcoinFork.getUTXO.mockResolvedValue(
+      [1000000, 3000, 4000].map((value, i) => ({
+        hash: `${i + 1}`.repeat(64),
+        vout: 0,
+        value,
+      })),
+    );
+    for (const amount of ['0.01007', '0.00992', '0.00997']) {
+      const result = await zcash.getEstimateFee({
+        fromAddress: 't1from',
+        amount,
+        sendsAll: true,
+      });
+      expect(result.fee).toBe('15000');
+      expect(result.estimateGas).toBe(3);
+    }
+  });
+
+  // A typed amount that does not fit with the fee: the caller lowers it, and
+  // the next estimate is asked with the lowered one. Fewer coins could pay
+  // that, so amount and fee would jump with every refresh.
+  it('keeps the fee of a lowered amount the same when it is asked again', async () => {
+    const zcash = loadZcashChain(false);
+    const {
+      BitcoinFork,
+    } = require('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+    BitcoinFork.getUTXO.mockResolvedValue(
+      [150000000, 30000000, 3000].map((value, i) => ({
+        hash: `${i + 1}`.repeat(64),
+        vout: 0,
+        value,
+      })),
+    );
+    const estimate = (amount, typedAmount) =>
+      zcash.getEstimateFee({fromAddress: 't1from', amount, typedAmount});
+    for (const amount of ['1.8', '1.79988']) {
+      const result = await estimate(amount, '1.8');
+      expect(result.fee).toBe('15000');
+      expect(result.estimateGas).toBe(3);
+    }
+    // The coins were spent elsewhere: what is left decides.
+    expect((await estimate('0.5', '9')).fee).toBe('10000');
+    // Not a payment of the send form.
+    expect((await estimate('0.5')).fee).toBe('10000');
+  });
+
+  // The saved balance can be old. The caller fits the amount to this one.
+  it('says what the coins hold', async () => {
+    const zcash = loadZcashChain(false);
+    const {
+      BitcoinFork,
+    } = require('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+    BitcoinFork.getUTXO.mockResolvedValue([
+      {hash: '11'.repeat(32), vout: 0, value: 1000000},
+    ]);
+    const result = await zcash.getEstimateFee({
+      fromAddress: 't1from',
+      amount: '0.00995',
+    });
+    expect(result).toMatchObject({fee: '10000', spendableBalance: '1000000'});
+  });
+
+  it('refuses an amount above the balance', async () => {
+    const zcash = loadZcashChain(false);
+    const {
+      BitcoinFork,
+    } = require('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+    BitcoinFork.getUTXO.mockResolvedValue([
+      {hash: '11'.repeat(32), vout: 0, value: 500000},
+    ]);
+    await expect(
+      zcash.getEstimateFee({fromAddress: 't1from', amount: '0.00500001'}),
+    ).rejects.toThrow('Insufficient balance');
+  });
+
   it('still throws for a dust-only balance that cannot even cover a fee', async () => {
     const zcash = loadZcashChain(false);
     const {
@@ -338,6 +445,116 @@ describe('ZcashChain getEstimateFee', () => {
 });
 
 describe('ZcashChain send', () => {
+  const setUp = values => {
+    const zcash = loadZcashChain(false);
+    const {
+      BitcoinFork,
+    } = require('dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork');
+    // eslint-disable-next-line no-undef
+    const privateKey = ECPair.fromPrivateKey(Buffer.alloc(32, 7), {
+      network: bitcoin.networks.bitcoin,
+    }).toWIF();
+    const {address: from} = zcash.createWalletByPrivateKey({privateKey});
+    BitcoinFork.getUTXO.mockResolvedValue(
+      values.map((value, i) => ({
+        hash: `${i + 1}${i + 1}`.repeat(32),
+        vout: 0,
+        value,
+      })),
+    );
+    const sent = [];
+    BitcoinFork.createTransaction.mockImplementation(
+      answerWithOwnTxid(hex => sent.push(hex)),
+    );
+    return {zcash, sent, from, privateKey};
+  };
+  const KEY_RECEIVER = 't1QahNjDdibyE4EdYkawUSKBBcVTSqv64CS';
+
+  // Exchanges give out t3 addresses: the money of a script, not of a key.
+  it('pays a t3 address with the output script of a script', async () => {
+    const {zcash, sent, from, privateKey} = setUp([1000000]);
+    // eslint-disable-next-line no-undef
+    const hash = Buffer.alloc(20, 9);
+    // eslint-disable-next-line no-undef
+    const payload = Buffer.concat([Buffer.from([0x1c, 0xbd]), hash]);
+    const to = bs58.encode(
+      // eslint-disable-next-line no-undef
+      Buffer.concat([payload, bitcoin.crypto.hash256(payload).subarray(0, 4)]),
+    );
+    expect(to.startsWith('t3')).toBe(true);
+    expect(zcash.isValidAddress({address: to})).toBe(true);
+    await zcash.send({
+      to,
+      from,
+      amount: '0.001',
+      privateKey,
+      transactionFee: '0.0001',
+    });
+    const [receiver, change] = parseZcashV5(sent[0]).tx.outputs;
+    // OP_HASH160 <20 bytes> OP_EQUAL
+    expect(receiver.script.toString('hex')).toBe(
+      `a914${hash.toString('hex')}87`,
+    );
+    expect(receiver.value).toBe(100000n);
+    // The change still goes to the wallet's own key.
+    expect(change.script.toString('hex')).toMatch(/^76a914[0-9a-f]{40}88ac$/);
+    assertValidZip244Signatures(sent[0], {
+      inputValues: [1000000n],
+      branchIdHex: TEST_BRANCH_ID,
+    });
+  });
+
+  it('signs nothing for an address of the other network', async () => {
+    const {zcash, sent, from, privateKey} = setUp([1000000]);
+    await expect(
+      zcash.send({
+        to: 't27eWDgjFYJGVXmzrXeVjnb5J3uXDM9xH9v',
+        from,
+        amount: '0.001',
+        privateKey,
+        transactionFee: '0.0001',
+      }),
+    ).rejects.toThrow('Invalid Zcash transparent address');
+    expect(sent).toEqual([]);
+  });
+
+  // The big coin of the estimate was spent meanwhile: four small ones cost
+  // twice as much.
+  it('signs nothing when the fee is now higher than the one shown', async () => {
+    const {zcash, sent, from, privateKey} = setUp([30000, 30000, 30000, 40000]);
+    const payment = {to: KEY_RECEIVER, from, amount: '0.001', privateKey};
+    for (const transactionFee of ['0.0001', undefined, '0']) {
+      await expect(
+        zcash.send({...payment, transactionFee}),
+      ).rejects.toMatchObject({userTitle: 'Network fee changed'});
+    }
+    expect(sent).toEqual([]);
+    await zcash.send({...payment, transactionFee: '0.0002'});
+    expect(sent).toHaveLength(1);
+  });
+
+  // A fee the user typed stays on the screen, so the text says what helps.
+  it('says that more coins are needed when only the fee of them is missing', async () => {
+    const {zcash, sent, from, privateKey} = setUp([100000, 100000, 100000]);
+    const payment = {to: KEY_RECEIVER, from, amount: '0.00185', privateKey};
+    await expect(
+      zcash.send({...payment, gasFee: 10000, transactionFee: '0.0002'}),
+    ).rejects.toThrow('Choose another network fee or a smaller amount');
+    expect(sent).toEqual([]);
+  });
+
+  it('sends when a rest too small to send back goes to the fee', async () => {
+    const {zcash, sent, from, privateKey} = setUp([110545]);
+    await zcash.send({
+      to: KEY_RECEIVER,
+      from,
+      amount: '0.001',
+      privateKey,
+      transactionFee: '0.0001',
+    });
+    expect(parseZcashV5(sent[0]).tx.outputs).toHaveLength(1);
+  });
+
   it('produces a v5 transaction with a valid ZIP 244 signature and returns its txid', async () => {
     const zcash = loadZcashChain(false);
     const {
@@ -369,6 +586,7 @@ describe('ZcashChain send', () => {
       from: fromAddress,
       amount: '0.001', // 100000 zatoshi
       privateKey: wif,
+      transactionFee: '0.001',
     });
 
     expect(txid).toBe(getZcashV5Txid(parseZcashV5(capturedHex).tx));
@@ -394,6 +612,7 @@ describe('ZcashChain send', () => {
         from: 't1from',
         amount: '0.0001',
         privateKey: 'irrelevant',
+        transactionFee: '0.001',
       }),
     ).rejects.toThrow('Insufficient balance');
   });
@@ -439,6 +658,7 @@ describe('ZcashChain send', () => {
       from: fromAddress,
       amount: '0.0049', // 500000 - 10000 zatoshi, net of the estimated fee
       privateKey: wif,
+      transactionFee: '0.001',
     });
 
     // Doesn't re-verify the signature itself (see the dedicated signature
@@ -483,6 +703,7 @@ describe('ZcashChain send', () => {
       amount: '0.001', // 100000 zatoshi
       privateKey: wif,
       gasFee: 20000, // above the 5000 zat/action protocol minimum
+      transactionFee: '0.001',
     });
 
     const [recipientValue, changeValue] = decodeOutputValues(capturedHex);
@@ -522,6 +743,7 @@ describe('ZcashChain send', () => {
       amount: '0.001',
       privateKey: wif,
       gasFee: 100, // below the protocol minimum -- must not be honored as-is
+      transactionFee: '0.001',
     });
 
     const [recipientValue, changeValue] = decodeOutputValues(capturedHex);

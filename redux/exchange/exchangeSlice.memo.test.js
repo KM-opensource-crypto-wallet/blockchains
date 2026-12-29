@@ -22,13 +22,12 @@ jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
 jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
   getNativeCoin: jest.fn(),
 }));
-jest.mock('services/logger', () => ({captureError: jest.fn()}), {
-  virtual: true,
-});
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('services/logger', () => ({captureError: jest.fn()}));
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 import {Buffer} from 'buffer';
 import {Address} from '@ton/core';
+import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {
   createExchange,
   getExchangeQuote,
@@ -42,9 +41,9 @@ import {
 const OWN = '0x1111111111111111111111111111111111111111';
 const OTHER = '0x2222222222222222222222222222222222222222';
 const OWN_BTC = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
-const memoFor = (address, refund = '') =>
+const memoFor = (address, refund = '', limit = '0') =>
   Buffer.from(
-    `=:ETH.ETH:${address}${refund ? `/${refund}` : ''}:0`,
+    `=:ETH.ETH:${address}${refund ? `/${refund}` : ''}:${limit}`,
     'utf8',
   ).toString('hex');
 const BTC = {
@@ -96,6 +95,49 @@ describe('calculateExchange swap memo', () => {
     expect(update.memo).toBe(memoFor(OWN));
   });
 
+  it('compares the minimum of the memo with the amount shown', async () => {
+    const order = {amount: '0.01', depositAddress: 'bc1qvault'};
+    const low = memoFor(OWN, '', '1/1/0');
+    // The amount of the order, else the one of the chosen offer.
+    for (const options of [
+      {data: {...order, amountTo: '0.3', memo: low}},
+      {data: {...order, memo: low}, exchange: {amountTo: '0.3'}},
+    ]) {
+      const {result, update} = await run(low, options);
+      expect(result.payload).toBe(
+        'The swap was stopped: it could pay out only 0.00000001 of the 0.3 ETH shown. Choose another provider.',
+      );
+      expect(update).toBeUndefined();
+    }
+    const good = memoFor(OWN, '', '29500000');
+    const {result, update} = await run(good, {
+      data: {...order, amountTo: '0.3', memo: good},
+      exchange: {slippage: '3'},
+    });
+    expect(result.error).toBeUndefined();
+    expect(update.hasNoSwapMinimum).toBe(false);
+  });
+
+  it('remembers that the memo has no minimum', async () => {
+    const {update} = await run(memoFor(OWN));
+    expect(update.hasNoSwapMinimum).toBe(true);
+  });
+
+  it('stops a swap whose memo asks for another coin', async () => {
+    const {result, update} = await run(memoFor(OWN), {
+      to: {
+        chain_name: 'ethereum',
+        symbol: 'USDT',
+        address: OWN,
+        contractAddress: OTHER,
+      },
+    });
+    expect(result.payload).toBe(
+      'The swap was stopped: its memo asks for another coin than USDT. Choose another provider.',
+    );
+    expect(update).toBeUndefined();
+  });
+
   it('stops a swap whose memo pays out elsewhere', async () => {
     const {result, update} = await run(memoFor(OTHER));
     expect(result.payload).toMatch(/^The swap was stopped: .*another address/);
@@ -125,7 +167,7 @@ describe('calculateExchange swap memo', () => {
     async (_, from, extra) => {
       const {result, update} = await run(undefined, {
         from: {...from, address: 'own'},
-        data: {amount: '1', depositAddress: OTHER, memo: '1234', ...extra},
+        data: {amount: '0.01', depositAddress: OTHER, memo: '1234', ...extra},
       });
       expect(result.payload).toMatch(
         /^The swap was stopped: it needs a memo that .* cannot carry/,
@@ -138,10 +180,49 @@ describe('calculateExchange swap memo', () => {
     getChain.mockReturnValue({isValidAddress: () => true});
     const {result, update} = await run(undefined, {
       from: {chain_name: 'ripple', symbol: 'XRP', address: 'rOwn'},
-      data: {amount: '1', depositAddress: 'rDeposit', memo: '1234'},
+      data: {amount: '0.01', depositAddress: 'rDeposit', memo: '1234'},
     });
     expect(result.error).toBeUndefined();
     expect(update.memo).toBe('1234');
+  });
+});
+
+describe('calculateExchange amount', () => {
+  const pay = (amount, amountFrom) =>
+    run(undefined, {
+      data: {amount, depositAddress: 'bc1qvault'},
+      exchange: {amountFrom},
+    });
+  beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    ['the same amount', '0.01', '0.01', '0.01'],
+    ['the same amount as a number', 0.01, '0.010', '0.01'],
+    ['the amount in 8 digits', 0.12345679, '0.123456789012', '0.12345679'],
+    ['no amount', undefined, '0.01', '0.01'],
+    ['no usable amount', 'abc', '0.01', '0.01'],
+  ])('goes on with %s', async (_, amount, typed, expected) => {
+    const {result, update} = await pay(amount, typed);
+    expect(result.error).toBeUndefined();
+    expect(update.amount).toBe(expected);
+  });
+
+  it.each([
+    ['more', '0.02'],
+    ['a little more', 0.01001],
+    ['less', '0.005'],
+    ['nothing', 0],
+  ])('stops when the provider wants %s', async (_, amount) => {
+    const {result, update} = await pay(amount, '0.01');
+    expect(result.payload).toBe(
+      `The swap was stopped: the provider asks for ${amount} BTC instead of 0.01 BTC. Choose another provider or enter that amount.`,
+    );
+    // An error report keeps the reason, not the amounts.
+    expect(hideAmounts(result.payload)).toContain(
+      'asks for [AMOUNT] BTC instead of [AMOUNT] BTC.',
+    );
+    expect(update).toBeUndefined();
   });
 });
 
@@ -165,12 +246,12 @@ describe('calculateExchange deposit address', () => {
   it('goes on with a valid deposit address or with calldata', async () => {
     const deposit = await run(undefined, {
       from: ETH_FROM,
-      data: {amount: '1', depositAddress: OTHER.toLowerCase()},
+      data: {amount: '0.01', depositAddress: OTHER.toLowerCase()},
     });
     expect(deposit.update.toAddress).toBe(OTHER.toLowerCase());
     const calldata = await run(undefined, {
       from: ETH_FROM,
-      data: {amount: '1', swapData: {to: OTHER, data: '0x12aa3caf'}},
+      data: {amount: '0.01', swapData: {to: OTHER, data: '0x12aa3caf'}},
     });
     expect(calldata.result.error).toBeUndefined();
   });
@@ -182,13 +263,13 @@ describe('calculateExchange deposit address', () => {
     const tron = {chain_name: 'tron', symbol: 'TRX', address: 'TOwn'};
     const bad = await run(undefined, {
       from: tron,
-      data: {amount: '1', depositAddress: 'TInvalid'},
+      data: {amount: '0.01', depositAddress: 'TInvalid'},
     });
     expect(bad.result.payload).toMatch(/did not give a valid address/);
     expect(getChain).toHaveBeenCalledWith('tron');
     const good = await run(undefined, {
       from: tron,
-      data: {amount: '1', depositAddress: 'TValid'},
+      data: {amount: '0.01', depositAddress: 'TValid'},
     });
     expect(good.update.toAddress).toBe('TValid');
   });
@@ -203,7 +284,7 @@ describe('calculateExchange deposit address', () => {
     const ln = {chain_name: 'bitcoin_lightning', symbol: 'BTC', address: 'Own'};
     const {update} = await run(undefined, {
       from: ln,
-      data: {amount: '1', depositAddress: 'bc1qdeposit'},
+      data: {amount: '0.01', depositAddress: 'bc1qdeposit'},
     });
     expect(update.toAddress).toBe('bc1qdeposit');
     expect(check).not.toHaveBeenCalled();
@@ -219,13 +300,13 @@ describe('calculateExchange deposit address', () => {
     const programAddress = '6oAXZqiNqmSy5L6LsBcGMkQpC9nA4fqjKZAXKcdotjkR';
     const good = await run(undefined, {
       from: sol,
-      data: {amount: '1', depositAddress: programAddress},
+      data: {amount: '0.01', depositAddress: programAddress},
     });
     expect(good.update.toAddress).toBe(programAddress);
     for (const depositAddress of ['not-base58!', programAddress.slice(0, 40)]) {
       const bad = await run(undefined, {
         from: sol,
-        data: {amount: '1', depositAddress},
+        data: {amount: '0.01', depositAddress},
       });
       expect(bad.result.payload).toMatch(/did not give a valid address/);
     }
@@ -243,7 +324,7 @@ describe('calculateExchange deposit address', () => {
         address: 'Own',
       },
       data: {
-        amount: '1',
+        amount: '0.01',
         depositAddress: '6oAXZqiNqmSy5L6LsBcGMkQpC9nA4fqjKZAXKcdotjkR',
       },
     });
@@ -259,7 +340,7 @@ describe('calculateExchange deposit address', () => {
     const tron = {chain_name: 'tron', symbol: 'TRX', address: 'TOwn'};
     const {result} = await run(undefined, {
       from: tron,
-      data: {amount: '1', depositAddress: 'not-base58'},
+      data: {amount: '0.01', depositAddress: 'not-base58'},
     });
     expect(result.payload).toMatch(
       /^The swap was stopped: the provider did not give a valid address/,
@@ -287,7 +368,7 @@ describe('TON payout address', () => {
     expect(TON.address).not.toBe(payout);
     await run(undefined, {
       to: TON,
-      data: {amount: '1', depositAddress: 'bc1qvault'},
+      data: {amount: '0.01', depositAddress: 'bc1qvault'},
     });
     expect(createExchange.mock.lastCall[0].withdrawalAddress).toBe(payout);
 
@@ -309,7 +390,7 @@ describe('TON payout address', () => {
     const testOnly = {...TON, address: tonAddress.toString({testOnly: true})};
     await run(undefined, {
       to: testOnly,
-      data: {amount: '1', depositAddress: 'bc1qvault'},
+      data: {amount: '0.01', depositAddress: 'bc1qvault'},
     });
     expect(createExchange.mock.lastCall[0].withdrawalAddress).toBe(
       tonAddress.toString({bounceable: false, testOnly: true}),
@@ -321,7 +402,7 @@ describe('TON payout address', () => {
     await run(undefined, {
       to: TON,
       exchange: {customOption: 'Custom', customAddress: custom},
-      data: {amount: '1', depositAddress: 'bc1qvault'},
+      data: {amount: '0.01', depositAddress: 'bc1qvault'},
     });
     expect(createExchange.mock.lastCall[0].withdrawalAddress).toBe(custom);
   });

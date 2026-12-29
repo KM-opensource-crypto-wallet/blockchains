@@ -23,6 +23,12 @@ const record = (addresses, address, chain_name = 'ethereum', max = MAX) =>
   computeNextAddresses(addresses, {chain_name, address}, max);
 
 describe('computeNextAddresses', () => {
+  it('keeps one form of an address', () => {
+    const state = record({}, A.slice(2));
+    expect(state.evm).toEqual([A]);
+    expect(record(state, A.toUpperCase().replace('0X', '0x')).evm).toEqual([A]);
+  });
+
   it('stores newest-first', () => {
     let state = record({}, A);
     state = record(state, B);

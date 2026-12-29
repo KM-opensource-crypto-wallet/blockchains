@@ -26,6 +26,7 @@ import {
   generateUniqueKeyForChain,
   isEVMChain,
 } from 'dok-wallet-blockchain-networks/helper';
+import {SECRET_FIELD_NAMES} from './secretFieldNames';
 
 export const VAULT_PAYLOAD_VERSION = 1;
 
@@ -44,14 +45,7 @@ export const SECRET_WALLET_FIELDS = Object.freeze({
   walletData: Object.freeze(['privateKey', 'extendedPrivateKey', 'phrase']),
 });
 
-// Every key name that may only ever hold a secret, anywhere in wallet state.
-export const SECRET_FIELD_NAMES = Object.freeze([
-  'phrase',
-  'privateKey',
-  'extendedPrivateKey',
-  'secretCodeHash',
-  'secretCodeSalt',
-]);
+export {SECRET_FIELD_NAMES};
 
 // The six fields a `chain_existing_coin` entry is made of; the only readers
 // (cryptoChain createWalletForChain, selectLivePrivateKey) use nothing else.
@@ -285,33 +279,75 @@ const fill = (target, source, fields) => {
   return out;
 };
 
+const isSameAddress = (chain_name, a, b) =>
+  isEVMChain(chain_name)
+    ? String(a).toLowerCase() === String(b).toLowerCase()
+    : a === b;
+
+// The key of the address the coin shows. The key saved with the coin can be of
+// another one: the list and the vault are two saves, and with two tabs open they
+// can come from different ones.
+const keyOfShownAddress = (coin, deriveAddresses, extendedPrivateKey) => {
+  const shown = deriveAddresses.find(
+    entry =>
+      hasValue(entry?.address) &&
+      isSameAddress(coin.chain_name, entry.address, coin.address),
+  );
+  if (shown?.privateKey || !shown?.derivePath || !extendedPrivateKey) {
+    return shown?.privateKey;
+  }
+  // Only here: every page loads this file, and the library is large.
+  const {
+    derivePrivateKeyForPath,
+  } = require('dok-wallet-blockchain-networks/service/bitcoinHdAddress');
+  return derivePrivateKeyForPath({
+    chain_name: coin.chain_name,
+    extendedPrivateKey,
+    derivePath: shown.derivePath,
+  });
+};
+
 const hydrateCoin = (coin, walletSecrets) => {
   if (!isPlainObject(coin)) {
     return coin;
   }
-  let out = fill(
+  const saved = walletSecrets.coins?.[getCoinKey(coin)];
+  if (!Array.isArray(coin.deriveAddresses)) {
+    return fill(coin, saved, SECRET_WALLET_FIELDS.coin);
+  }
+  const familyKeys =
+    walletSecrets.deriveKeys?.[getDeriveFamily(coin.chain_name)] || {};
+  let changed = false;
+  const deriveAddresses = coin.deriveAddresses.map(entry => {
+    const key = getDeriveEntryKey(entry);
+    const filled = fill(entry, {privateKey: familyKeys[key]}, ['privateKey']);
+    changed = changed || filled !== entry;
+    return filled;
+  });
+  const shownKey = hasValue(coin.privateKey)
+    ? null
+    : keyOfShownAddress(
+        coin,
+        deriveAddresses,
+        coin.extendedPrivateKey || saved?.extendedPrivateKey,
+      );
+  const out = fill(
     coin,
-    walletSecrets.coins?.[getCoinKey(coin)],
+    shownKey ? {...saved, privateKey: shownKey} : saved,
     SECRET_WALLET_FIELDS.coin,
   );
-  const familyKeys =
-    walletSecrets.deriveKeys?.[getDeriveFamily(coin.chain_name)];
-  if (familyKeys && Array.isArray(coin.deriveAddresses)) {
-    let changed = false;
-    const deriveAddresses = coin.deriveAddresses.map(entry => {
-      const key = getDeriveEntryKey(entry);
-      const filled = fill(entry, {privateKey: familyKeys[key]}, ['privateKey']);
-      changed = changed || filled !== entry;
-      return filled;
-    });
-    if (changed) {
-      out = {...out, deriveAddresses};
-    }
-  }
-  return out;
+  return changed ? {...out, deriveAddresses} : out;
 };
 
 /** Returns a new allWallets array with vault secrets merged back in. */
+// The vault holds the plain keys of a wallet the list calls hidden, and no code.
+// A sealed one has no plain keys (prepareHiddenWalletsForUnlock).
+const isWithoutCode = (wallet, secrets) =>
+  isPlainObject(wallet.hideSettings) &&
+  !hasValue(wallet.hideSettings.secretCodeHash) &&
+  !hasValue(secrets.hideSettings?.secretCodeHash) &&
+  (hasValue(secrets.phrase) || hasValue(secrets.privateKey));
+
 export const hydrateWalletSecrets = (allWallets, payload) => {
   if (!Array.isArray(allWallets) || !isPlainObject(payload?.wallets)) {
     return allWallets;
@@ -322,7 +358,11 @@ export const hydrateWalletSecrets = (allWallets, payload) => {
       return wallet;
     }
     let out = fill(wallet, secrets, SECRET_WALLET_FIELDS.wallet);
-    if (secrets.hideSettings && isPlainObject(wallet.hideSettings)) {
+    if (isWithoutCode(wallet, secrets)) {
+      // The list is older than the vault (another tab, or a save that failed):
+      // its code was removed. Still hidden, no code could ever open it.
+      out = omit(out, ['hideSettings']);
+    } else if (secrets.hideSettings && isPlainObject(wallet.hideSettings)) {
       const hideSettings = fill(
         wallet.hideSettings,
         secrets.hideSettings,

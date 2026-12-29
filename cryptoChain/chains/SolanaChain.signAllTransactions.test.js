@@ -118,6 +118,53 @@ describe('SolanaChain.signAllTransactions (solana_signAllTransactions)', () => {
   });
 });
 
+describe('SolanaChain.signRawTransaction (solana_signTransaction)', () => {
+  const site = Keypair.fromSeed(Uint8Array.from({length: 32}, () => 8));
+  const unsigned = payer =>
+    // eslint-disable-next-line no-undef
+    Buffer.from(
+      new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: payer.publicKey,
+          recentBlockhash,
+          instructions: [
+            SystemProgram.transfer({
+              fromPubkey: signer.publicKey,
+              toPubkey: recipient,
+              lamports: 1000,
+            }),
+          ],
+        }).compileToV0Message(),
+      ).serialize(),
+    ).toString('base64');
+
+  it.each([
+    ['the wallet pays the fee', signer],
+    ['the site pays the fee', site],
+  ])("returns the wallet's own signature when %s", async (_, payer) => {
+    const transaction = unsigned(payer);
+    const {signature} = await SolanaChain().signRawTransaction({
+      payload: {signTypeData: {transaction}},
+      privateKey,
+    });
+    expect(
+      nacl.sign.detached.verify(
+        decode(transaction).message.serialize(),
+        bs58.decode(signature),
+        signer.publicKey.toBytes(),
+      ),
+    ).toBe(true);
+  });
+
+  // Android saved the key of an address with an own path like this.
+  it('signs with a key saved as the hex seed', async () => {
+    const payload = {signTypeData: {transaction: unsigned(signer)}};
+    const sign = key =>
+      SolanaChain().signRawTransaction({payload, privateKey: key});
+    expect(await sign('07'.repeat(32))).toEqual(await sign(privateKey));
+  });
+});
+
 describe('SolanaChain WalletConnect signing: account takeover', () => {
   // Assigns the wallet account itself to another program.
   const assignTx = () => {

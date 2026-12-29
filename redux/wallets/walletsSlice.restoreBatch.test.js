@@ -98,6 +98,46 @@ describe('createWalletsBatch', () => {
     expect(getCoin).not.toHaveBeenCalled();
   });
 
+  it('drops the rates of the backup: its currency can be another one', async () => {
+    const {newWallets} = await run([
+      {
+        clientId: 'w5',
+        walletName: 'Euro',
+        coins: [
+          {
+            symbol: 'ETH',
+            totalAmount: '2',
+            totalCourse: '6000.00',
+            currencyRate: 3000,
+          },
+        ],
+      },
+    ]);
+    expect(newWallets[0].coins[0]).toMatchObject({
+      totalAmount: '2',
+      totalCourse: '0',
+      currencyRate: 0,
+    });
+  });
+
+  // Two restores at the same time: deleting one of two would delete both.
+  it('adds a wallet that is in the list by now only once', () => {
+    const add = state =>
+      walletsSlice.reducer(state, {
+        type: createWalletsBatch.fulfilled.type,
+        payload: {newWallets: [backupWallet('w1')]},
+      });
+    const once = add({
+      ...walletsSlice.getInitialState(),
+      allWallets: [backupWallet('main')],
+    });
+    expect(once.allWallets.map(({clientId}) => clientId)).toEqual([
+      'main',
+      'w1',
+    ]);
+    expect(add(once).allWallets).toEqual(once.allWallets);
+  });
+
   it('reports a wallet without a phrase or key from such a backup as failed', async () => {
     const {newWallets, failedWallets} = await run([
       backupWallet('w3', {fromLegacyBackup: true, phrase: undefined}),

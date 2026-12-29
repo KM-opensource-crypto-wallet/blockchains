@@ -28,7 +28,7 @@ Resolution needs no work on mobile (babel `module-resolver` with
 namespaces already in use.
 
 Current seams: `utils/toast`, `utils/common`, `utils/wlData`,
-`utils/navigation`, `utils/hideWallet`, `utils/localStorageData`, `utils/xmtp`,
+`utils/navigation`, `utils/hideWallet`, `utils/localStorageData`,
 `utils/electrumTransport`, `myWallet/wallet.service`,
 `myWallet/wallet-lightning.service`, `redux/store`, `data/currency`.
 

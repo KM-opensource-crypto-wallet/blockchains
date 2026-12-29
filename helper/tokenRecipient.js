@@ -2,8 +2,8 @@ import {getAddress, isAddress} from 'ethers';
 import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 /*
- * A token sent to the token's own address, or on TON to somebody's token
- * account instead of their wallet, is lost: both are valid addresses, but
+ * A token sent to the token's own address, or on TON and Solana to somebody's
+ * token account instead of their wallet, is lost: both are valid addresses, but
  * nobody can move the tokens from there. Such a payment is refused.
  */
 
@@ -49,7 +49,7 @@ export const refuseTokenRecipient = async ({chain, token, to}) => {
   }
   if (await chain?.isTokenAccount?.({address: to})) {
     throw notSentError(
-      'The receiver is a TON token account, not a wallet. Ask for the wallet address.',
+      'The receiver is a token account, not a wallet. Ask for the wallet address.',
     );
   }
 };

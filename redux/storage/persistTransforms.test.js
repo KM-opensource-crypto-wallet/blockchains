@@ -3,7 +3,6 @@ import {
   WALLETS_REFRESH_RESET,
   WALLET_PERSIST_LIMITS,
   batchTransactionPersistTransform,
-  createMessagePersistTransform,
   createWalletsPersistTransform,
   recentTransactions,
   schedulePaymentPersistTransform,
@@ -73,7 +72,8 @@ describe('persistTransforms', () => {
       expect(transform.out('w1', 'refreshingWalletClientId')).toBeNull();
       expect(transform.out({w1: 'r'}, 'refreshCoinsRequestIds')).toEqual({});
       expect(transform.out('w1', 'currentWalletClientId')).toBe('w1');
-      expect(Object.keys(WALLETS_REFRESH_RESET)).toHaveLength(3);
+      expect(transform.out(true, 'areKeysCleared')).toBe(false);
+      expect(Object.keys(WALLETS_REFRESH_RESET)).toHaveLength(4);
     });
   });
 
@@ -256,20 +256,6 @@ describe('persistTransforms', () => {
         'h7',
       ]);
       expect(WALLET_PERSIST_LIMITS.maxTransactionsPerCoin).toBe(200);
-    });
-
-    it('message transform keeps the newest messages per conversation', () => {
-      const transform = createMessagePersistTransform({
-        maxMessagesPerConversation: 2,
-      });
-      const out = transform.in(
-        {t1: [{id: 'new'}, {id: 'mid'}, {id: 'old'}], t2: [{id: 'x'}]},
-        'messageData',
-      );
-      expect(out.t1.map(m => m.id)).toEqual(['new', 'mid']);
-      expect(out.t2).toHaveLength(1);
-      expect(transform.in({a: 1}, 'conversationData')).toEqual({a: 1});
-      expect(WALLET_PERSIST_LIMITS.maxMessagesPerConversation).toBe(100);
     });
   });
 });

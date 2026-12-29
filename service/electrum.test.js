@@ -160,8 +160,13 @@ describe('ElectrumClient per-server batch cap', () => {
  *   'ok'           handshake + batches answered normally
  *   'closeOnBatch' handshake ok, then the socket closes when a batch arrives
  *   'connectError' socket errors before the connect callback fires
+ *   'silent'       handshake ok, then no batch is ever answered
+ *   'skipsBoom'    answers everything but a batch that starts with 'boom'
  */
-const createFailoverHarness = behaviours => {
+const createFailoverHarness = (
+  behaviours,
+  {failure = new Error('ECONNREFUSED')} = {},
+) => {
   const servers = behaviours.map((_b, i) => ({host: `srv${i}`, port: 1}));
   const factoryCalls = [];
   const sockets = [];
@@ -194,6 +199,12 @@ const createFailoverHarness = behaviours => {
           setImmediate(() => socket.emit('close'));
           return;
         }
+        if (
+          behaviour === 'silent' ||
+          (behaviour === 'skipsBoom' && payload[0].params?.[0] === 'boom')
+        ) {
+          return;
+        }
         setImmediate(() =>
           socket.emit(
             'data',
@@ -211,7 +222,7 @@ const createFailoverHarness = behaviours => {
     };
     sockets.push(socket);
     if (behaviour === 'connectError') {
-      setImmediate(() => socket.emit('error', new Error('ECONNREFUSED')));
+      setImmediate(() => socket.emit('error', failure));
     } else {
       setImmediate(onConnect);
     }
@@ -239,6 +250,157 @@ describe('ElectrumClient failover', () => {
       'addr-2',
     ]);
     expect(factoryCalls).toEqual(['srv0', 'srv1']);
+  });
+
+  // A payment that was offered then never left the phone.
+  it('says that no server was reached, however the socket reports it', async () => {
+    for (const failure of ['Connection refused', new Error('ENETUNREACH')]) {
+      const {client} = createFailoverHarness(['connectError', 'connectError'], {
+        failure,
+      });
+      const error = await client.request('any').catch(e => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toBe(failure.message ?? failure);
+      expect(error.notReached).toBe(true);
+    }
+  });
+
+  it('does not say so of a server that was reached and then lost', async () => {
+    const {client} = createFailoverHarness(['closeOnBatch']);
+    const error = await client.batchRequest([{method: 'any'}]).catch(e => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.notReached).toBeUndefined();
+  });
+
+  describe('a server that does not answer', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({doNotFake: ['setImmediate', 'nextTick']});
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    };
+
+    it('is given up when it says nothing at all, and the next one is asked', async () => {
+      const {client, factoryCalls} = createFailoverHarness(['silent', 'ok']);
+      const first = client.batchRequest(makeCalls(1)).catch(e => e);
+      await settle();
+      jest.advanceTimersByTime(20000);
+      const error = await first;
+      expect(error.message).toBe('Electrum request timeout');
+      // It was reached: a payment offered to it may have been taken.
+      expect(error.notReached).toBeUndefined();
+      await expect(client.batchRequest(makeCalls(1))).resolves.toEqual([
+        'addr-0',
+      ]);
+      expect(factoryCalls).toEqual(['srv0', 'srv1']);
+    });
+
+    it('is not kept for the requests that wait beside the first one', async () => {
+      const {client, factoryCalls} = createFailoverHarness(['silent', 'ok']);
+      const first = client.batchRequest(makeCalls(1)).catch(e => e);
+      await settle();
+      jest.advanceTimersByTime(15000);
+      const second = client.batchRequest(makeCalls(1)).catch(e => e);
+      await settle();
+      jest.advanceTimersByTime(5000);
+      expect((await first).message).toBe('Electrum request timeout');
+      expect((await second).message).toBe('Electrum request timeout');
+      await client.batchRequest(makeCalls(1));
+      // One step on, not two.
+      expect(factoryCalls).toEqual(['srv0', 'srv1']);
+    });
+
+    it('is kept while it answers others', async () => {
+      const {client, factoryCalls} = createFailoverHarness(['skipsBoom', 'ok']);
+      const slow = client.batchRequest(makeCalls(1, 0)).catch(e => e);
+      await settle();
+      jest.advanceTimersByTime(10000);
+      await client.batchRequest(makeCalls(1));
+      jest.advanceTimersByTime(10000);
+      expect((await slow).message).toBe('Electrum request timeout');
+      await client.batchRequest(makeCalls(1));
+      expect(factoryCalls).toEqual(['srv0']);
+    });
+  });
+
+  // Our own server is the first one; the others are public.
+  describe('the way back to the first server', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({doNotFake: ['setImmediate', 'nextTick']});
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+    const later = minutes => jest.setSystemTime(Date.now() + minutes * 60000);
+    const ask = client => client.batchRequest(makeCalls(1));
+
+    it('is taken after five minutes, when nothing is under way', async () => {
+      const behaviours = ['connectError', 'ok', 'ok'];
+      const {client, factoryCalls} = createFailoverHarness(behaviours);
+      await ask(client);
+      behaviours[0] = 'ok';
+      later(4);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1']);
+      later(2);
+      await Promise.all([ask(client), ask(client)]);
+      await ask(client);
+      later(60);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv0']);
+    });
+
+    it('waits another five minutes when it is still down', async () => {
+      const {client, factoryCalls} = createFailoverHarness([
+        'connectError',
+        'ok',
+      ]);
+      await ask(client);
+      later(6);
+      await expect(ask(client)).resolves.toEqual(['addr-0']);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv0', 'srv1']);
+    });
+
+    it('never cuts off a question under way', async () => {
+      const {client, factoryCalls} = createFailoverHarness([
+        'connectError',
+        'skipsBoom',
+      ]);
+      await ask(client);
+      const slow = client.batchRequest(makeCalls(1, 0)).catch(e => e);
+      await new Promise(resolve => setImmediate(resolve));
+      later(6);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1']);
+      jest.advanceTimersByTime(20000);
+      await slow;
+    });
+
+    it('is also taken after a loss in the middle of a question', async () => {
+      const behaviours = ['closeOnBatch', 'ok'];
+      const {client, factoryCalls} = createFailoverHarness(behaviours);
+      await ask(client).catch(() => {});
+      behaviours[0] = 'ok';
+      await ask(client);
+      later(6);
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv0']);
+    });
+
+    it('is first again when all of them had failed', async () => {
+      const behaviours = ['connectError', 'connectError', 'connectError'];
+      const {client, factoryCalls} = createFailoverHarness(behaviours);
+      await ask(client).catch(() => {});
+      behaviours.fill('ok');
+      await ask(client);
+      expect(factoryCalls).toEqual(['srv0', 'srv1', 'srv2', 'srv0']);
+    });
   });
 
   it('does not rotate on an idle close', async () => {
@@ -727,5 +889,69 @@ describe('addressToScripthash', () => {
     expect(
       addressToScripthash('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'),
     ).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('an answer that is no balance and no list', () => {
+  const ADDRESS = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+  const clientThatAnswers = result => {
+    const handlers = {};
+    const socket = {
+      on: (event, fn) => {
+        (handlers[event] = handlers[event] || []).push(fn);
+      },
+      write: line => {
+        const payload = JSON.parse(line);
+        const items = Array.isArray(payload) ? payload : [payload];
+        setImmediate(() =>
+          (handlers.data || []).forEach(fn =>
+            fn(
+              JSON.stringify(
+                items.map(({id, method}) => ({
+                  jsonrpc: '2.0',
+                  id,
+                  result:
+                    method === 'server.version'
+                      ? ['fake', '1.4']
+                      : method === 'blockchain.headers.subscribe'
+                      ? {height: 900000}
+                      : result,
+                })),
+              ) + '\n',
+            ),
+          ),
+        );
+      },
+      destroy: () => {},
+    };
+    return new ElectrumClient({
+      servers: [{host: 'fake', port: 1}],
+      socketFactory: (_server, onConnect) => {
+        setImmediate(onConnect);
+        return socket;
+      },
+    });
+  };
+  const ask = (query, result) =>
+    ELECTRUM_QUERIES[query](clientThatAnswers(result), {
+      address: ADDRESS,
+      derive_addresses: [{address: ADDRESS}],
+    });
+
+  it.each([[null], [{}], [{message: 'busy'}]])(
+    'is an error for the balance, not 0: %j',
+    async result => {
+      await expect(ask('balances', result)).rejects.toThrow();
+    },
+  );
+
+  it('is an error for the history, not an empty one', async () => {
+    await expect(ask('transactions', null)).rejects.toThrow();
+  });
+
+  it('takes a real 0', async () => {
+    await expect(
+      ask('balances', {confirmed: 0, unconfirmed: 0}),
+    ).resolves.toBeTruthy();
   });
 });

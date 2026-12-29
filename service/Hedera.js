@@ -1,4 +1,5 @@
 import {HEDERA_API} from 'dok-wallet-blockchain-networks/config/Hedera';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const isNotFound = e => e?.response?.status === 404;
 
@@ -65,54 +66,49 @@ export const HEDERA = {
     }
   },
   getTransactions: async address => {
-    try {
-      const [resp, latestBlockResp] = await Promise.all([
-        HEDERA_API.get('/api/v1/transactions', {
-          params: {
-            'account.id': address,
-            transactiontype: 'CRYPTOTRANSFER',
-            limit: 20,
-            order: 'desc',
-          },
-        }),
-        HEDERA_API.get('/api/v1/blocks', {
-          params: {order: 'desc', limit: 1},
-        }).catch(() => null),
-      ]);
-      const transactions = resp?.data?.transactions || [];
-      const latestBlockNumber =
-        latestBlockResp?.data?.blocks?.[0]?.number ?? null;
-      const hbarOnly = transactions.filter(
-        tx =>
-          tx?.transfers?.some(t => t.account === address) &&
-          !tx?.token_transfers?.some(t => t.account === address),
-      );
-      const enriched = await Promise.all(
-        hbarOnly.map(async tx => {
-          const consensusTimestamp = tx?.consensus_timestamp;
-          let blockNumber = null;
-          if (consensusTimestamp) {
-            const blockResp = await HEDERA_API.get('/api/v1/blocks', {
-              params: {
-                timestamp: `lte:${consensusTimestamp}`,
-                order: 'desc',
-                limit: 1,
-              },
-            }).catch(() => null);
-            blockNumber = blockResp?.data?.blocks?.[0]?.number ?? null;
-          }
-          const confirmations =
-            blockNumber !== null && latestBlockNumber !== null
-              ? latestBlockNumber - blockNumber
-              : null;
-          return {...tx, blockNumber, confirmations};
-        }),
-      );
-      return {status: resp?.status, data: enriched};
-    } catch (e) {
-      console.error('Error in HEDERA getTransactions', e);
-      return {status: null, data: []};
-    }
+    const [resp, latestBlockResp] = await Promise.all([
+      HEDERA_API.get('/api/v1/transactions', {
+        params: {
+          'account.id': address,
+          transactiontype: 'CRYPTOTRANSFER',
+          limit: 20,
+          order: 'desc',
+        },
+      }),
+      HEDERA_API.get('/api/v1/blocks', {
+        params: {order: 'desc', limit: 1},
+      }).catch(() => null),
+    ]);
+    const transactions = requireHistory(resp?.data?.transactions);
+    const latestBlockNumber =
+      latestBlockResp?.data?.blocks?.[0]?.number ?? null;
+    const hbarOnly = transactions.filter(
+      tx =>
+        tx?.transfers?.some(t => t.account === address) &&
+        !tx?.token_transfers?.some(t => t.account === address),
+    );
+    const enriched = await Promise.all(
+      hbarOnly.map(async tx => {
+        const consensusTimestamp = tx?.consensus_timestamp;
+        let blockNumber = null;
+        if (consensusTimestamp) {
+          const blockResp = await HEDERA_API.get('/api/v1/blocks', {
+            params: {
+              timestamp: `lte:${consensusTimestamp}`,
+              order: 'desc',
+              limit: 1,
+            },
+          }).catch(() => null);
+          blockNumber = blockResp?.data?.blocks?.[0]?.number ?? null;
+        }
+        const confirmations =
+          blockNumber !== null && latestBlockNumber !== null
+            ? latestBlockNumber - blockNumber
+            : null;
+        return {...tx, blockNumber, confirmations};
+      }),
+    );
+    return {status: resp?.status, data: enriched};
   },
   getTransaction: async txHash => {
     try {

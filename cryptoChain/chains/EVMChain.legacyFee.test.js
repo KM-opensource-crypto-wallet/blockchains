@@ -49,9 +49,7 @@ jest.mock('ethers', () => {
   }
   return {...actual, JsonRpcProvider};
 });
-jest.mock('redux/store', () => ({store: {dispatch: jest.fn()}}), {
-  virtual: true,
-});
+jest.mock('redux/store', () => ({store: {dispatch: jest.fn()}}));
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
   EvmServices: {},

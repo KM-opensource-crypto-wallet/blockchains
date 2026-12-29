@@ -9,8 +9,11 @@ import {Interface, id} from 'ethers';
 import {
   PERMIT2_ADDRESS,
   refuseChangedTronSwap,
+  refuseMissingPayout,
   refuseSwapOutflows,
   refuseTronSwapOutflows,
+  refuseUnpaidEvmSwap,
+  refuseUnpaidTronSwap,
   refuseUnsafeEvmSwap,
   requirePermit2,
   refuseUnsafeTronRawSwap,
@@ -306,6 +309,128 @@ describe('refuseSwapOutflows', () => {
 
 // The same rules for a Tron swap: TRX has 6 decimals, tokens are TRC-20 and
 // their contracts are compared in any Tron address form.
+describe('what the swap pays out', () => {
+  const PAYOUT = {
+    address: FROM,
+    symbol: 'USDT',
+    amount: '100',
+    slippage: 1,
+    contractAddress: TOKEN,
+    decimal: 6,
+  };
+  const erc20 = (contract, delta) => ({
+    asset: {type: 'erc20', contract},
+    delta,
+  });
+  const run = (changes, extra) => () =>
+    refuseUnpaidEvmSwap({
+      result: {status: 'success', changes},
+      payout: {...PAYOUT, ...extra},
+    });
+
+  it.each([
+    ['the amount shown', '100000000'],
+    ['a little less, inside the slippage', '99200000'],
+    ['less a fee the token takes itself', '90000000'],
+    ['more', '101000000'],
+  ])('accepts %s', (_l, delta) => {
+    expect(
+      run([erc20(TOKEN.toUpperCase().replace('0X', '0x'), delta)]),
+    ).not.toThrow();
+  });
+
+  it('adds up what arrives in parts', () => {
+    expect(
+      run([erc20(TOKEN, '60000000'), erc20(TOKEN, '40000000')]),
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['nothing arrives', []],
+    ['another token arrives', [erc20(OTHER, '100000000')]],
+    [
+      'the coin of the network arrives',
+      [{asset: {type: 'native'}, delta: '100000000'}],
+    ],
+    ['the token leaves', [erc20(TOKEN, '-1')]],
+  ])('refuses a swap when %s', (_l, changes) => {
+    expect(run(changes)).toThrow(
+      `The swap was stopped: the USDT would not arrive at ${FROM}. Choose another provider.`,
+    );
+  });
+
+  it('refuses less than the slippage allows, with the amounts', () => {
+    expect(run([erc20(TOKEN, '89000000')])).toThrow(
+      `The swap was stopped: only 89 of the 100 USDT shown would arrive at ${FROM}. Choose another provider.`,
+    );
+    // 50 % slippage was allowed.
+    expect(run([erc20(TOKEN, '46000000')], {slippage: 50})).not.toThrow();
+    expect(run([erc20(TOKEN, '44000000')], {slippage: 50})).toThrow(/only 44/);
+  });
+
+  it('checks the coin of the network', () => {
+    const native = delta =>
+      run([{asset: {type: 'native'}, delta}], {
+        symbol: 'ETH',
+        amount: '1',
+        contractAddress: null,
+        decimal: 18,
+      });
+    expect(native('1000000000000000000')).not.toThrow();
+    expect(native('500000000000000000')).toThrow(/only 0.5 of the 1 ETH/);
+  });
+
+  it('asks only for its arrival without the amount or the digits', () => {
+    expect(run([erc20(TOKEN, '1')], {amount: null})).not.toThrow();
+    expect(run([erc20(TOKEN, '1')], {decimal: undefined})).not.toThrow();
+    expect(run([], {decimal: undefined})).toThrow(/would not arrive/);
+    // A token without decimals has its digits: 0.
+    expect(run([erc20(TOKEN, '1')], {decimal: 0})).toThrow(/only 1 of the 100/);
+  });
+
+  it('does not judge a run that shows nothing, or a swap to another network', () => {
+    const payout = PAYOUT;
+    for (const result of [null, {status: 'reverted'}]) {
+      expect(() => refuseUnpaidEvmSwap({result, payout})).not.toThrow();
+    }
+    expect(() =>
+      refuseUnpaidEvmSwap({
+        result: {status: 'success', changes: []},
+        payout: null,
+      }),
+    ).not.toThrow();
+  });
+
+  // A contract can write an event of its own that names the payout address.
+  it('refuses a run that cannot be read', () => {
+    for (const status of ['unreadable', 'unavailable']) {
+      expect(() =>
+        refuseUnpaidEvmSwap({result: {status}, payout: PAYOUT}),
+      ).toThrow(/could not be read/);
+    }
+  });
+
+  it('works the same for Tron and for amounts read from accounts', () => {
+    const contractAddress = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+    const paid = delta => () =>
+      refuseUnpaidTronSwap({
+        result: {
+          status: 'success',
+          changes: [{asset: {type: 'trc20', contract: contractAddress}, delta}],
+        },
+        payout: {...PAYOUT, contractAddress},
+      });
+    expect(paid('99000000')).not.toThrow();
+    expect(paid('1')).toThrow(/only 0.000001 of the 100 USDT/);
+    expect(() =>
+      refuseMissingPayout({payout: PAYOUT, units: 99000000n}),
+    ).not.toThrow();
+    expect(() => refuseMissingPayout({payout: PAYOUT, units: 0n})).toThrow(
+      /would not arrive/,
+    );
+  });
+});
+
 describe('refuseTronSwapOutflows', () => {
   const USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
   const USDT_HEX = '41a614f803b6fd780986a42c78ec9c7f77e6ded13c';
@@ -470,6 +595,7 @@ describe('refuseChangedTronSwap', () => {
           },
         },
         call: checked,
+        feeLimit: 1000000000,
         from: WALLET,
         amount: '2',
       });
@@ -484,6 +610,12 @@ describe('refuseChangedTronSwap', () => {
     ['a coin value', {call_value: 1}],
   ])('refuses a transaction with %s', (_, value) => {
     expect(built(value)).toThrow(
+      /The swap was stopped: .*not the swap that was checked/,
+    );
+  });
+
+  it('refuses another fee limit than the one that was asked for', () => {
+    expect(built({}, {fee_limit: 999999999})).toThrow(
       /The swap was stopped: .*not the swap that was checked/,
     );
   });

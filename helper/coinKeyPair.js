@@ -66,3 +66,21 @@ export const getPrivateKeyForCoinAddress = coin => {
     ? entryKey
     : privateKey;
 };
+
+/**
+ * The key of one EVM account among a wallet's coins: the account need not be
+ * the one picked at the moment. Undefined when no coin has a key that really
+ * belongs to the address.
+ */
+export const findAccountPrivateKey = (coins, {chain_name, address} = {}) => {
+  for (const coin of coins || []) {
+    if (coin?.chain_name !== chain_name) {
+      continue;
+    }
+    const privateKey = getPrivateKeyForCoinAddress({...coin, address});
+    if (isPrivateKeyForAddress(privateKey, address)) {
+      return privateKey;
+    }
+  }
+  return undefined;
+};

@@ -10,6 +10,10 @@ import {
 import {getFreeRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {FilScan} from 'dok-wallet-blockchain-networks/service/filScan';
 import {
+  broadcastToServers,
+  refuseOtherWalletPhrase,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
   HttpJsonRpcConnector,
   LotusClient,
   LotusWalletProvider,
@@ -17,6 +21,32 @@ import {
 } from 'filecoin.js';
 
 const derivedPath = IS_SANDBOX ? "m/44'/1'/0'/0/0" : "m/44'/461'/0'/0/0";
+
+// The node turned the message down: its own answer (a JSON-RPC error) or an
+// HTTP 4xx. Not so when it gave up waiting, or has this very message already.
+const isFilecoinRefusal = error =>
+  typeof error?.code === 'number' &&
+  error.code < 500 &&
+  error.code !== 408 &&
+  !/timeout|timed out|deadline|canceled|already in mpool/i.test(
+    error?.message ?? '',
+  );
+
+// The library signs with the key it derives from a phrase. A wallet made from
+// a private key has no phrase: its signer gets the key itself.
+const createSigningProvider = async ({client, phrase, privateKey, from}) => {
+  const provider = new MnemonicWalletProvider(client, phrase, derivedPath);
+  if (phrase) {
+    await provider.newAddress();
+    return provider;
+  }
+  const keyPair = keyPairFromPrivateKey(privateKey, IS_SANDBOX ? 't' : 'f');
+  refuseOtherWalletPhrase(keyPair.address, from);
+  const signer = provider.getSigner();
+  signer.addresses = [from];
+  signer.privKeys = {[from]: keyPair.privateKey.padStart(64, '0')};
+  return provider;
+};
 
 export const FilecoinChain = chain_name => {
   const allRpcUrls = getFreeRPCUrl(chain_name);
@@ -103,7 +133,7 @@ export const FilecoinChain = chain_name => {
           console.error('Error in get balance from filecoin', e);
           throw e;
         }
-      }, '0'),
+      }),
     getEstimateFee: async ({toAddress, fromAddress, amount}) =>
       retryFunc(async ({wallet}) => {
         try {
@@ -124,7 +154,16 @@ export const FilecoinChain = chain_name => {
             GasPremium.toString(),
           );
           return {
-            fee: parseBalance(totalGasFee, 18),
+            // What the network holds back until the payment is in a block. Max
+            // and the balance check go by it.
+            fee: parseBalance(
+              new BigNumber(GasLimit.toString())
+                .times(GasFeeCap.toString())
+                .toFixed(0),
+              18,
+            ),
+            // What the payment will likely cost.
+            estimatedFee: parseBalance(totalGasFee, 18),
             estimateGas: {
               nonce: nonce,
               gasLimit: GasLimit,
@@ -156,7 +195,7 @@ export const FilecoinChain = chain_name => {
         });
       } catch (e) {
         console.error('error in get transactions from filecoin', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {
@@ -191,36 +230,55 @@ export const FilecoinChain = chain_name => {
       from,
       amount,
       phrase,
+      privateKey,
       estimateGas: {nonce, gasLimit, gasFeeCap, gasPremium},
-    }) =>
-      retryFunc(async ({wallet, lotusClient}) => {
-        try {
-          const walletProvider = new MnemonicWalletProvider(
-            lotusClient,
-            phrase,
-            derivedPath,
-          );
-          await walletProvider.newAddress();
-          const amountToSend = convertToSmallAmount(amount, 18);
-          const message = await wallet.createMessage({
-            To: to,
-            From: from,
-            Nonce: nonce,
-            Value: amountToSend,
-            GasLimit: gasLimit,
-            GasFeeCap: new BigNumber(gasFeeCap),
-            GasPremium: new BigNumber(gasPremium),
-          });
-          const sendMessage = await walletProvider.signMessage(message);
-          const sendSignedMessage = await walletProvider.sendSignedMessage(
-            sendMessage,
-          );
-          return sendSignedMessage['/'];
-        } catch (e) {
-          console.error('Error in send filecoin transaction', e);
-          throw e;
-        }
-      }, null),
+    }) => {
+      try {
+        // Signed once, with the nonce of the estimate: every node gets the
+        // same message, so a second one can never be a second payment. The
+        // library's createMessage asks for a new nonce when it is 0.
+        const walletProvider = await createSigningProvider({
+          client: new LotusClient(new HttpJsonRpcConnector(allRpcUrls[0])),
+          phrase,
+          privateKey,
+          from,
+        });
+        const signedMessage = await walletProvider.signMessage({
+          To: to,
+          From: from,
+          Nonce:
+            nonce ?? (await retryFunc(({wallet}) => wallet.getNonce(from))),
+          Value: convertToSmallAmount(amount, 18),
+          GasLimit: gasLimit,
+          GasFeeCap: new BigNumber(gasFeeCap),
+          GasPremium: new BigNumber(gasPremium),
+          Method: 0,
+          Params: '',
+          Version: 0,
+        });
+        return await broadcastToServers(
+          allRpcUrls,
+          async rpcUrl => {
+            const lotusClient = new LotusClient(
+              new HttpJsonRpcConnector(rpcUrl),
+            );
+            const cid = (
+              await new LotusWalletProvider(lotusClient).sendSignedMessage(
+                signedMessage,
+              )
+            )?.['/'];
+            if (!cid) {
+              throw new Error('The node did not name the payment');
+            }
+            return cid;
+          },
+          isFilecoinRefusal,
+        );
+      } catch (e) {
+        console.error('Error in send filecoin transaction', e);
+        throw e;
+      }
+    },
     waitForConfirmation: async ({transaction, interval, retries}) =>
       retryFunc(async ({lotusClient}) => {
         const sleep = ms =>
@@ -231,11 +289,11 @@ export const FilecoinChain = chain_name => {
               {'/': transaction},
               0,
             );
-            if (receipt?.Receipt?.ExitCode === 0) {
-              return receipt;
-            } else {
-              throw new Error('Transaction failed');
+            const exitCode = receipt?.Receipt?.ExitCode;
+            if (typeof exitCode !== 'number') {
+              return 'pending';
             }
+            return exitCode === 0 ? receipt : {status: 'failed'};
           } catch (e) {
             if (e.code >= 500) {
               return 'pending';

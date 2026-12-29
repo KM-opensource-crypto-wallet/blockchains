@@ -13,22 +13,42 @@ import {
   debounce,
   generateUniqueKeyForChain,
 } from 'dok-wallet-blockchain-networks/helper';
+import {isCoinOfLink} from 'dok-wallet-blockchain-networks/helper/paymentLinkFields';
 import {showToast} from 'utils/toast';
+
+// For each list its flags, how many of its pages are here, and the number of
+// the newest request.
+const PAGED_LISTS = {
+  allCoins: {loading: 'allCoinsLoading', isMore: 'isAllCoinAvailable'},
+  allGroupCoins: {
+    loading: 'groupCoinsLoading',
+    isMore: 'isAllGroupCoinAvailable',
+  },
+  searchAllCoins: {
+    loading: 'searchAllCoinsLoading',
+    isMore: 'searchIsAllCoinAvailable',
+  },
+  searchAllGroupCoins: {
+    loading: 'searchAllGroupCoinsLoading',
+    isMore: 'searchIsAllGroupCoinAvailable',
+  },
+};
 
 const initialState = {
   loading: true,
+  pages: Object.fromEntries(
+    Object.keys(PAGED_LISTS).map(list => [list, {number: 0, loaded: 0}]),
+  ),
   currencies: [],
   error: null,
   allCoins: [],
   allGroupCoins: [],
   allCoinsLoading: true,
   groupCoinsLoading: true,
-  allCoinError: true,
   isAllCoinAvailable: false,
   isAllGroupCoinAvailable: false,
   searchAllCoins: [],
   searchAllCoinsLoading: false,
-  searchAllCoinError: true,
   searchIsAllCoinAvailable: false,
   isAskedBackedUpModal: {},
   newCoins: [],
@@ -48,7 +68,10 @@ export const fetchCurrencies = createAsyncThunk(
     const {checkNewCoins, ...apiPayload} = payload || {};
     dispatch(setCurrencyLoading(true));
     const resp = await fetchCurrenciesAPI({...apiPayload, status: true});
-    const currencies = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
+    const currencies = resp?.data?.data;
+    if (!Array.isArray(currencies)) {
+      throw new Error('The server sent no coin list');
+    }
 
     if (checkNewCoins) {
       const currentState = thunkAPI.getState();
@@ -70,62 +93,83 @@ export const fetchCurrencies = createAsyncThunk(
   },
 );
 
+// A list that is read page by page: all coins, the groups, and what a search
+// found of each. The pages it has are counted here (`pages`): the screens count
+// on after a page that failed, and after a refresh that starts again at 1.
+const loadPage = async (thunkAPI, payload, {list, ask, toRows, setLoading}) => {
+  const {dispatch, getState} = thunkAPI;
+  dispatch(startPage(list));
+  const {number, loaded} = getState().currency.pages[list];
+  // A newer request, or a newer search text, takes over.
+  const isOld = () => getState().currency.pages[list].number !== number;
+  try {
+    const page = payload?.page > 1 ? loaded + 1 : 1;
+    const resp = await ask({...payload, page});
+    if (isOld()) {
+      return;
+    }
+    const data = resp?.data?.data;
+    if (!Array.isArray(data)) {
+      throw new Error('The server sent no list');
+    }
+    const state = getState();
+    const known = page > 1 ? state.currency[list] : [];
+    const rows = [...known, ...toRows(data, state)];
+    dispatch(
+      setPage({list, rows, page, isMore: resp.data.total > rows.length}),
+    );
+  } catch (e) {
+    console.error(`Error in the list ${list}`, e);
+    if (!isOld()) {
+      // What another search text found must not stand under this one.
+      if (list.startsWith('search') && !(payload?.page > 1)) {
+        dispatch(setPage({list, rows: [], page: 0, isMore: false}));
+      }
+      dispatch(setLoading(false));
+      showToast({
+        type: 'errorToast',
+        title: 'Coins not loaded',
+        message: 'The server did not answer. Check your connection.',
+      });
+    }
+  }
+};
+
+const markInWallet = (coins, state) => {
+  const isInWalletByKey = selectAllCoinWithIsInWalletSymbol(state);
+  return coins.map(item => ({
+    ...item,
+    isInWallet: !!isInWalletByKey[generateUniqueKeyForChain(item)],
+  }));
+};
+
 export const fetchAllCoins = createAsyncThunk(
   'currency/fetchAllCoins',
   async (payload, thunkAPI) => {
-    try {
-      const dispatch = thunkAPI.dispatch;
-      if (payload.page === 1) {
-        dispatch(setAllCoinsLoading(true));
-      }
-      const resp = await fetchCurrenciesAPI(payload);
-      const state = thunkAPI.getState();
-      const existedUserCoinIsInWalletSymbol =
-        selectAllCoinWithIsInWalletSymbol(state);
-      const previousData = payload?.page > 1 ? state?.currency?.allCoins : [];
-      const data = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
-      const total = resp?.data?.total;
-
-      const newData = data.map(item => {
-        const key = generateUniqueKeyForChain(item);
-        return {
-          ...item,
-          isInWallet: !!existedUserCoinIsInWalletSymbol[key],
-        };
-      });
-      const finalData = [...previousData, ...newData];
-      dispatch(setAllCoins(finalData));
-      const isAvailable = total > finalData.length;
-      dispatch(setAllCoinsAvailable(isAvailable));
-    } catch (e) {
-      console.error('Error in all coins', e);
-      setAllCoinsError(e?.message);
+    if (payload.page === 1) {
+      thunkAPI.dispatch(setAllCoinsLoading(true));
     }
+    await loadPage(thunkAPI, payload, {
+      list: 'allCoins',
+      ask: fetchCurrenciesAPI,
+      toRows: markInWallet,
+      setLoading: setAllCoinsLoading,
+    });
   },
 );
 
 export const fetchGroupCoins = createAsyncThunk(
   'currency/fetchGroupCoins',
   async (payload, thunkAPI) => {
-    const dispatch = thunkAPI.dispatch;
-    try {
-      if (payload.page === 1) {
-        dispatch(setGroupCoinsLoading(true));
-      }
-      const resp = await fetchCoinGroupAPI(payload);
-      const state = thunkAPI.getState();
-      const previousData =
-        payload?.page > 1 ? state?.currency?.allGroupCoins : [];
-      const data = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
-      const total = resp?.data?.total;
-      const finalData = [...previousData, ...data];
-      dispatch(setAllGroupCoins(finalData));
-      const isAvailable = total > finalData.length;
-      dispatch(setAllGroupCoinAvailable(isAvailable));
-    } catch (e) {
-      dispatch(setGroupCoinsLoading(false));
-      console.error('Error in all group coins', e);
+    if (payload.page === 1) {
+      thunkAPI.dispatch(setGroupCoinsLoading(true));
     }
+    await loadPage(thunkAPI, payload, {
+      list: 'allGroupCoins',
+      ask: fetchCoinGroupAPI,
+      toRows: groups => groups,
+      setLoading: setGroupCoinsLoading,
+    });
   },
 );
 
@@ -154,48 +198,25 @@ export const checkNewCoinAvailable = createAsyncThunk(
 export const checkNewsAvailable = createAsyncThunk(
   'currency/checkNewsAvailable',
   async (payload, thunkAPI) => {
-    try {
-      const key = payload?.key;
-      const resp = await getNewsAPI(key);
-      const data = Array?.isArray(resp?.data) ? resp?.data : [];
-      const foundData = data.find(item => item.key === key);
-      const message = foundData?.message;
-      if (message && typeof message === 'string') {
-        thunkAPI.dispatch(setNewsMessage(message));
-      }
-    } catch (e) {
-      console.error('Error in get news', e);
+    const key = payload?.key;
+    const resp = await getNewsAPI(key);
+    if (!Array.isArray(resp?.data)) {
+      throw new Error('The server sent no news list');
+    }
+    const message = resp.data.find(item => item?.key === key)?.message;
+    if (message && typeof message === 'string') {
+      thunkAPI.dispatch(setNewsMessage(message));
     }
   },
 );
 
-const searchHandler = async (payload, thunkAPI) => {
-  try {
-    const dispatch = thunkAPI.dispatch;
-    const resp = await fetchCurrenciesAPI(payload);
-    const state = thunkAPI.getState();
-    const existedUserCoinIsInWalletSymbol =
-      selectAllCoinWithIsInWalletSymbol(state);
-    const previousData =
-      payload?.page > 1 ? state?.currency?.searchAllCoins : [];
-    const data = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
-    const total = resp?.data?.total;
-    const newData = data.map(item => {
-      const key = generateUniqueKeyForChain(item);
-      return {
-        ...item,
-        isInWallet: !!existedUserCoinIsInWalletSymbol[key],
-      };
-    });
-    const finalData = [...previousData, ...newData];
-    dispatch(setSearchAllCoins(finalData));
-    const isAvailable = total > finalData.length;
-    dispatch(setSearchAllCoinsAvailable(isAvailable));
-  } catch (e) {
-    console.error('Error in search all coins', e);
-    setSearchAllCoinsError(e?.message);
-  }
-};
+const searchHandler = (payload, thunkAPI) =>
+  loadPage(thunkAPI, payload, {
+    list: 'searchAllCoins',
+    ask: fetchCurrenciesAPI,
+    toRows: markInWallet,
+    setLoading: setSearchAllCoinsLoading,
+  });
 
 const debouncedSearchHandler = debounce(searchHandler, 800);
 
@@ -209,40 +230,24 @@ export const fetchAllSearchCoins = createAsyncThunk(
   searchHandler,
 );
 
-const searchCoinGroupHandler = async (payload, thunkAPI) => {
-  const dispatch = thunkAPI.dispatch;
-  try {
-    const resp = await fetchCoinGroupAPI(payload);
-    const state = thunkAPI.getState();
-    const allActiveCoins = selectUserCoins(state);
-    const previousData =
-      payload?.page > 1 ? state?.currency?.searchAllGroupCoins : [];
-    const data = Array?.isArray(resp?.data?.data) ? resp?.data?.data : [];
-    const total = resp?.data?.total;
-
-    const newData = data.map(item => {
-      const tempCoins = item?.coins || [];
-      const isGroupCoinsAdded = tempCoins.every(coin => {
-        const key = generateUniqueKeyForChain(coin);
-        return !!allActiveCoins.find(activeCoin => {
-          const activeCoinKey = activeCoin?.key;
-          return key === activeCoinKey;
-        });
-      });
-      return {
-        ...item,
-        isGroupCoinsAdded,
-      };
-    });
-    const finalData = [...previousData, ...newData];
-    dispatch(setSearchAllGroupCoins(finalData));
-    const isAvailable = total > finalData.length;
-    dispatch(setSearchAllGroupCoinsAvailable(isAvailable));
-  } catch (e) {
-    dispatch(setSearchGroupCoinsLoading(false));
-    console.error('Error in all search group coins', e);
-  }
+const markAddedGroups = (groups, state) => {
+  const allActiveCoins = selectUserCoins(state);
+  return groups.map(item => ({
+    ...item,
+    isGroupCoinsAdded: (item?.coins || []).every(coin => {
+      const key = generateUniqueKeyForChain(coin);
+      return allActiveCoins.some(activeCoin => key === activeCoin?.key);
+    }),
+  }));
 };
+
+const searchCoinGroupHandler = (payload, thunkAPI) =>
+  loadPage(thunkAPI, payload, {
+    list: 'searchAllGroupCoins',
+    ask: fetchCoinGroupAPI,
+    toRows: markAddedGroups,
+    setLoading: setSearchGroupCoinsLoading,
+  });
 
 const debouncedSearchCoinGroupHandler = debounce(searchCoinGroupHandler, 800);
 
@@ -262,8 +267,10 @@ export const searchAndAddCoins = createAsyncThunk(
     const state = thunkAPI.getState();
     const dispatch = thunkAPI.dispatch;
     try {
-      const {currency} = payload;
-      const [chainName, symbol] = currency?.split(':') || [];
+      const {currency, contract} = payload;
+      // Only the first ":" ends the network: a symbol can hold one too.
+      const [chainName, ...symbolParts] = currency?.split(':') || [];
+      const symbol = symbolParts.join(':');
       // A coin-slug link ('ethereum-eth') is lower-cased, so every comparison
       // below has to be case-insensitive - uppercasing the slug would not do,
       // mixed-case symbols exist (stETH, cbETH).
@@ -271,62 +278,62 @@ export const searchAndAddCoins = createAsyncThunk(
       const wantSymbol = symbol?.toLowerCase();
       const isChain = coin => coin?.chain_name?.toLowerCase() === wantChain;
       const isSymbol = coin => coin?.symbol?.toLowerCase() === wantSymbol;
+      const isToken = coin =>
+        coin?.type === 'token' &&
+        isSymbol(coin) &&
+        isCoinOfLink(coin, contract);
 
       const userCoins = selectUserCoins(state).filter(isChain);
 
-      const hasExactCoin = userCoins.find(
-        coin => coin.type === 'coin' && isSymbol(coin),
-      );
+      const hasExactCoin =
+        !contract &&
+        userCoins.find(coin => coin.type === 'coin' && isSymbol(coin));
       if (hasExactCoin) {
         return {coinId: hasExactCoin?._id};
       }
+      const ownTokens = userCoins.filter(isToken);
+      if (ownTokens.length) {
+        return ownTokens.length === 1
+          ? {coinId: ownTokens[0]._id}
+          : {isUnclear: true};
+      }
 
+      // Never into the main list: that one is the whole coin list.
+      const searchCoins = async search => {
+        const resp = await fetchCurrenciesAPI({search, status: true});
+        return Array.isArray(resp?.data?.data) ? resp.data.data : [];
+      };
       const coinsList = [];
-      let isCoinsMissing = false;
 
       const hasChain = userCoins.find(coin => coin.type === 'coin');
 
       if (hasChain) {
         coinsList.push(hasChain);
       } else {
-        const fetched = await dispatch(
-          fetchCurrencies({search: chainName.replace(/_/g, ' ')}),
-        ).unwrap();
+        const fetched = await searchCoins(chainName.split('_').join(' '));
         const found = fetched.find(
-          coin => isChain(coin) && (coin.type === 'coin' || isSymbol(coin)),
+          coin => isChain(coin) && coin.type === 'coin',
         );
         if (found) {
           coinsList.push(found);
         }
-        isCoinsMissing = true;
       }
 
-      const hasToken = userCoins.find(
-        coin => coin.type === 'token' && isSymbol(coin),
+      const listed = (await searchCoins(symbol)).filter(
+        coin => isChain(coin) && isToken(coin),
       );
-      if (hasToken) {
-        coinsList.push(hasToken);
-        return {coinId: hasToken?._id};
-      } else {
-        const fetched = await dispatch(
-          fetchCurrencies({search: symbol}),
-        ).unwrap();
-        const found = fetched.find(
-          coin => isChain(coin) && coin.type === 'token' && isSymbol(coin),
-        );
-        if (found) {
-          coinsList.push(found);
-        }
-        isCoinsMissing = true;
+      // Two tokens of one symbol: the link does not say which one it means.
+      if (listed.length === 1) {
+        coinsList.push(listed[0]);
       }
 
-      if (isCoinsMissing) {
-        // Only the coin the link asks for, with the coin that pays its fee.
-        // The network's own coin alone would turn an amount of an unknown
-        // token into the same amount of that coin.
-        dispatch(setMissingCoins(coinsList.some(isSymbol) ? coinsList : []));
-        throw new Error('Currency not found in the selected wallet');
-      }
+      // Only the coin the link asks for, with the coin that pays its fee.
+      // The network's own coin alone would turn an amount of an unknown
+      // token into the same amount of that coin.
+      const isAsked = coin =>
+        isToken(coin) || (!contract && coin?.type === 'coin' && isSymbol(coin));
+      dispatch(setMissingCoins(coinsList.some(isAsked) ? coinsList : []));
+      throw new Error('Currency not found in the selected wallet');
     } catch (err) {
       console.error('Error in searchAndAddCoins:', err);
       throw err;
@@ -350,58 +357,37 @@ export const currencySlice = createSlice({
     setCurrencyLoading(state, {payload}) {
       state.loading = payload;
     },
-    setAllCoins(state, {payload}) {
-      state.allCoins = payload;
-      state.allCoinsLoading = false;
-      state.allCoinError = null;
+    startPage(state, {payload: list}) {
+      state.pages[list].number += 1;
     },
-    setAllCoinsError(state, {payload}) {
-      state.allCoinError = payload;
-      state.allCoinsLoading = false;
+    setPage(state, {payload: {list, rows, page, isMore}}) {
+      state[list] = rows;
+      state.pages[list].loaded = page;
+      state[PAGED_LISTS[list].isMore] = isMore;
+      state[PAGED_LISTS[list].loading] = false;
     },
     setAllCoinsLoading(state, {payload}) {
       state.allCoinsLoading = payload;
     },
-    setAllCoinsAvailable(state, {payload}) {
-      state.isAllCoinAvailable = payload;
-    },
     setGroupCoinsLoading(state, {payload}) {
       state.groupCoinsLoading = payload;
-    },
-    setAllGroupCoins(state, {payload}) {
-      state.allGroupCoins = payload;
-      state.groupCoinsLoading = false;
-    },
-    setAllGroupCoinAvailable(state, {payload}) {
-      state.isAllGroupCoinAvailable = payload;
     },
     setIsAskedBackupModal(state, {payload}) {
       state.isAskedBackedUpModal[payload] = true;
     },
-    setSearchAllGroupCoinsAvailable(state, {payload}) {
-      state.searchIsAllGroupCoinAvailable = payload;
-    },
+    // The screens set it with every letter that is typed: what was asked for
+    // the text before does not count any more.
     setSearchGroupCoinsLoading(state, {payload}) {
       state.searchAllGroupCoinsLoading = payload;
-    },
-    setSearchAllGroupCoins(state, {payload}) {
-      state.searchAllGroupCoins = payload;
-      state.searchAllGroupCoinsLoading = false;
-    },
-    setSearchAllCoins(state, {payload}) {
-      state.searchAllCoins = payload;
-      state.searchAllCoinsLoading = false;
-      state.allCoinError = null;
-    },
-    setSearchAllCoinsError(state, {payload}) {
-      state.searchAllCoinError = payload;
-      state.searchAllCoinsLoading = false;
+      if (payload) {
+        state.pages.searchAllGroupCoins.number += 1;
+      }
     },
     setSearchAllCoinsLoading(state, {payload}) {
       state.searchAllCoinsLoading = payload;
-    },
-    setSearchAllCoinsAvailable(state, {payload}) {
-      state.searchIsAllCoinAvailable = payload;
+      if (payload) {
+        state.pages.searchAllCoins.number += 1;
+      }
     },
     setNewCoins(state, {payload}) {
       state.newCoins = payload;
@@ -451,23 +437,15 @@ export const {
   setCurrencies,
   setCurrencyError,
   setCurrencyLoading,
-  setAllCoinsError,
+  startPage,
+  setPage,
   setAllCoinsLoading,
-  setAllCoins,
-  setAllCoinsAvailable,
   setIsAskedBackupModal,
-  setSearchAllCoinsAvailable,
-  setSearchAllCoinsError,
   setSearchAllCoinsLoading,
-  setSearchAllCoins,
   setNewCoins,
   setNewsMessage,
   setNewsModalVisible,
   setGroupCoinsLoading,
-  setAllGroupCoins,
-  setAllGroupCoinAvailable,
-  setSearchAllGroupCoins,
-  setSearchAllGroupCoinsAvailable,
   setSearchGroupCoinsLoading,
   resetIsAddingGroup,
   setIsAddingGroup,

@@ -34,10 +34,16 @@ const KUSAMA = encodeAddress(ACCOUNT, 2);
 const GENERIC = encodeAddress(ACCOUNT, 42);
 
 describe('Polkadot recipient addresses', () => {
-  it('accepts SS58 addresses of a 32-byte account', () => {
-    for (const address of [POLKADOT, KUSAMA, GENERIC]) {
-      expect(isPolkadotAccountAddress(address)).toBe(true);
-      expect(PolkadotChain().isValidAddress({address})).toBe(true);
+  it('accepts a Polkadot address of a 32-byte account', () => {
+    expect(isPolkadotAccountAddress(POLKADOT)).toBe(true);
+    expect(PolkadotChain().isValidAddress({address: POLKADOT})).toBe(true);
+  });
+
+  // An exchange would not credit DOT that is sent to its Kusama address.
+  it('refuses the address the same key has on another network', () => {
+    for (const address of [KUSAMA, GENERIC]) {
+      expect(isPolkadotAccountAddress(address)).toBe(false);
+      expect(PolkadotChain().isValidAddress({address})).toBe(false);
     }
   });
 

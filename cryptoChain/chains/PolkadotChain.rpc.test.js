@@ -106,7 +106,13 @@ const fakeApi = ({free = '5000000000', overrides = {}} = {}) => {
       setSignedExtensions: jest.fn(),
       createType: jest.fn((type, value) =>
         type === 'Hash' || type === 'Call'
-          ? {toHex: () => value}
+          ? {
+              toHex: () => value,
+              section: 'system',
+              method: 'remark',
+              args: [],
+              meta: {args: []},
+            }
           : {sign: () => ({signature: '0xsig'})},
       ),
     },
@@ -375,7 +381,7 @@ describe('PolkadotChain RPC selection', () => {
     expect(freeApi.rpc.author.submitExtrinsic).toHaveBeenCalledTimes(1);
   });
 
-  it('returns the default response when every endpoint fails, and rejects when there is none', async () => {
+  it('fails when every endpoint fails, for the balance too', async () => {
     routeCreate({
       [PROXY_URL]: new Error('down'),
       [FREE_1]: new Error('down'),
@@ -383,7 +389,7 @@ describe('PolkadotChain RPC selection', () => {
     });
     const chain = loadChain();
 
-    await expect(chain.getBalance({address: 'addr'})).resolves.toBe('0');
+    await expect(chain.getBalance({address: 'addr'})).rejects.toThrow('down');
     await expect(
       chain.getEstimateFee({
         toAddress: 'to',

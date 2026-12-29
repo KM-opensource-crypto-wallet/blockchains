@@ -100,10 +100,14 @@ describe('Bitcoin backend requests', () => {
       txid,
       vout: 0,
       fromAddress: 'bc1qa',
-      derivePath: 'p0',
     });
     expect(resp.data[0].privateKey).toBe(KEY_B);
     expect(resp.data[1].privateKey).toBe(KEY_A);
+    expect(resp.data.map(row => row.derivePath)).toEqual([
+      'p1',
+      'p0',
+      undefined,
+    ]);
     expect('privateKey' in resp.data[2]).toBe(false);
   });
 

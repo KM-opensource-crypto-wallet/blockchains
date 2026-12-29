@@ -9,14 +9,19 @@ import {
   AccountId,
   AccountUpdateTransaction,
   ContractCallQuery,
+  ContractCreateTransaction,
   ContractExecuteTransaction,
+  ContractId,
   CustomFeeLimit,
   CustomFixedFee,
+  FileUpdateTransaction,
   Hbar,
   PrivateKey,
   ScheduleCreateTransaction,
   ScheduleSignTransaction,
+  TokenAirdropTransaction,
   TokenAssociateTransaction,
+  TokenBurnTransaction,
   TokenDissociateTransaction,
   TokenUpdateTransaction,
   TopicMessageSubmitTransaction,
@@ -462,6 +467,118 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
     expect(r.level).toBe('danger');
     expect(r.blocked).toBe(false);
     expect(r.reasons.join(' ')).toMatch(/not checked by the wallet/);
+    expect(row(r, 'Token')).toBe('0.0.777');
+    expect(row(r, 'Memo')).toBe('x');
+  });
+
+  it.each([
+    [
+      'a burn',
+      new TokenBurnTransaction()
+        .setTokenId('0.0.777')
+        .setAmount(500)
+        .setSerials([7, 8]),
+      {Token: '0.0.777', 'Serial numbers': '7, 8'},
+    ],
+    [
+      'a new contract',
+      new ContractCreateTransaction()
+        .setGas(70000)
+        .setInitialBalance(new Hbar(3)),
+      {Gas: '70000', 'Initial balance': '3 ℏ'},
+    ],
+    [
+      'a file change',
+      new FileUpdateTransaction().setFileId('0.0.12').setKeys([newKey]),
+      {
+        'File ID': '0.0.12',
+        Keys: `(keys: (ECDSASecp256k1: 0x${newKey.toStringRaw()}))`,
+      },
+    ],
+  ])('shows what %s says, also when it is scheduled', (_name, tx, rows) => {
+    const direct = review(tx);
+    const scheduled = review(
+      new ScheduleCreateTransaction().setScheduledTransaction(
+        Transaction.fromBytes(tx.toBytes()),
+      ),
+    );
+    Object.entries(rows).forEach(([label, value]) => {
+      expect([label, row(direct, label)]).toEqual([label, value]);
+      expect([label, row(scheduled, label)]).toEqual([label, value]);
+    });
+    expect(direct.level).toBe('danger');
+    expect(scheduled.level).toBe('danger');
+  });
+
+  it('shows an airdrop like a token transfer, with the fees of the token', () => {
+    const airdrop = () =>
+      new TokenAirdropTransaction()
+        .addTokenTransfer('0.0.777', '0.0.1234', -10)
+        .addTokenTransfer('0.0.777', '0.0.3', 10)
+        .addNftTransfer('0.0.888', 5, '0.0.1234', '0.0.3');
+    const r = review(airdrop(), {
+      tokenFees: {'0.0.777': FREE, '0.0.888': FREE},
+    });
+    expect(row(r, 'Token 0.0.777')).toBe('0.0.1234: -10, 0.0.3: 10');
+    expect(row(r, 'NFT 0.0.888')).toBe('#5 0.0.1234 → 0.0.3');
+    expect(r.level).toBe('warn');
+    expect(r.reasons.join(' ')).toMatch(/airdrop/);
+    expect(review(airdrop()).level).toBe('danger');
+    expect(
+      getHederaMovedTokens({
+        transactionList: b64(withId(airdrop()).toBytes()),
+      }),
+    ).toEqual(['0.0.777', '0.0.888']);
+  });
+
+  it('names a contract by its EVM address, and the memo of a scheduled transaction', () => {
+    const address = `0x${'22'.repeat(20)}`;
+    const call = new ContractExecuteTransaction()
+      .setContractId(ContractId.fromEvmAddress(0, 0, address))
+      .setGas(100000)
+      .setTransactionMemo('later');
+    const scheduled = review(
+      new ScheduleCreateTransaction().setScheduledTransaction(
+        Transaction.fromBytes(call.toBytes()),
+      ),
+    );
+    expect(row(scheduled, 'Memo of the scheduled transaction')).toBe('later');
+    // Ready to sign: its bytes name the contract, the SDK's own value does not.
+    const frozen = withId(call)
+      .setNodeAccountIds([AccountId.fromString('0.0.3')])
+      .freeze();
+    const direct = reviewHederaRequest('hedera_signAndExecuteTransaction', {
+      signerAccountId: SIGNER,
+      transactionList: b64(frozen.toBytes()),
+    });
+    expect(row(direct, 'Contract')).toBe(address);
+  });
+
+  it('shows the function of a contract call, its values and the gas', () => {
+    const call = data =>
+      review(
+        new ContractExecuteTransaction()
+          .setContractId('0.0.5')
+          .setGas(100000)
+          .setPayableAmount(new Hbar(4))
+          .setFunctionParameters(Buffer.from(data, 'hex')),
+      );
+    const spender = 'ab'.repeat(20);
+    const approve = `095ea7b3${spender.padStart(64, '0')}${'5'.padStart(
+      64,
+      '0',
+    )}`;
+    const known = call(approve);
+    expect(row(known, 'Contract')).toBe('0.0.5');
+    expect(row(known, 'Function')).toBe('approve');
+    expect(row(known, '_spender').toLowerCase()).toBe(`0x${spender}`);
+    expect(row(known, '_value')).toBe('5');
+    expect(row(known, 'Function data')).toBe(`0x${approve}`);
+    expect(row(known, 'Gas limit')).toBe('100000');
+    expect(row(known, 'Also sends')).toBe('4 ℏ');
+    expect(known.level).toBe('danger');
+    expect(row(call('deadbeef01'), 'Function')).toBe('0xdeadbeef');
+    expect(row(call(''), 'Function')).toBe('None');
   });
 
   it('shows a topic message and asks for the tick when its fee has no limit', () => {

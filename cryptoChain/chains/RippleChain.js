@@ -9,10 +9,13 @@ import {
   getExplorerTxUrl,
   validateNumber,
 } from 'dok-wallet-blockchain-networks/helper';
+import {getAmountAfterFee} from 'dok-wallet-blockchain-networks/helper/availableAmount';
 import {createSignedSendCache} from 'dok-wallet-blockchain-networks/helper/signedSendCache';
 import {
   alreadySentError,
+  broadcastStep,
   markMaybeSent,
+  NOT_SENT_TITLE,
   notSentError,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
@@ -20,28 +23,38 @@ import {
   XRP_TAG_ERROR,
 } from 'dok-wallet-blockchain-networks/helper/xrpTag';
 import {
-  extractXrplTxJson as extractTxJson,
   getXrplNetworkIdReason,
   getXrplOtherAccountReason,
+  getXrplOtherKeyReason,
+  getXrplInexactValueReason,
   getXrplTakeoverReason,
   getXrplUnreadableTypeReason,
+  readXrplRequest,
+  withoutUnknownFields,
+  XRPL_NO_TRANSACTION_REASON,
 } from 'dok-wallet-blockchain-networks/helper/xrplTxReview';
 
 // WalletConnect: a transaction for another account or another network, one
-// that hands over or switches off the account's key, or one whose type cannot
-// be read, is never signed. Returns the tx JSON to sign (its type as a name,
+// that hands over or switches off the account's key, or one whose type or
+// values cannot be read, is never signed. Returns the tx JSON to sign (its type as a name,
 // exactly as the review screen read it, and the wallet's own account).
-const checkedTxJson = (data, walletAddress) => {
-  const txJson = extractTxJson(data);
+const checkedTxJson = (request, walletAddress) => {
+  const txJson = request.tx;
+  if (!txJson?.TransactionType) {
+    throw new Error(XRPL_NO_TRANSACTION_REASON);
+  }
   const reason =
     getXrplUnreadableTypeReason(txJson) ||
+    request.refusal ||
+    getXrplOtherKeyReason(request, walletAddress) ||
     getXrplOtherAccountReason(txJson, walletAddress) ||
     getXrplNetworkIdReason(txJson) ||
-    getXrplTakeoverReason(txJson);
+    getXrplTakeoverReason(txJson) ||
+    getXrplInexactValueReason(txJson);
   if (reason) {
     throw new Error(`${reason} It was not signed.`);
   }
-  return {...txJson, Account: walletAddress};
+  return {...withoutUnknownFields(txJson), Account: walletAddress};
 };
 
 // xrpl.js autofill adds a NetworkID when the node reports a network above
@@ -53,6 +66,32 @@ const refuseOtherNetwork = prepared => {
   }
   return prepared;
 };
+
+const signTx = (tx, publicKey, privateKey) => {
+  const prepared = {...tx, SigningPubKey: publicKey};
+  prepared.TxnSignature = sign(encodeForSigning(prepared), privateKey);
+  return prepared;
+};
+
+// What a transaction became that the ledger included: an error when it failed.
+const refuseFailed = result => {
+  const code = xrplResultCode(result);
+  if (typeof code === 'string' && code !== XRPL_SUCCESS) {
+    throw new Error(
+      `The XRP Ledger included this transaction but it failed (${code}).`,
+    );
+  }
+};
+
+// How long a site waits for the result of a transaction the wallet sent: a bit
+// more than the 20 ledgers the library gives one. The last ledger a site sets
+// itself can be hours away.
+const SITE_WAIT_MS = 90000;
+const LOOK_EVERY_MS = 2000;
+// How many more ledgers are looked at after the network said that a
+// transaction can no longer land: it can also be there already.
+const LEDGERS_AFTER_REFUSAL = 5;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // A payment the wallet signs may land only within this many ledgers after
 // the ledger it was signed at (its LastLedgerSequence).
@@ -112,6 +151,40 @@ const xrplRefusalMessage = e =>
 const isXrplExpiry = e =>
   /greater than the transaction's LastLedgerSequence/.test(e?.message ?? '');
 
+// What every account must keep, and more for each object it owns (a trust
+// line, an offer, …), in XRP. The node reports both; these are used when an
+// answer leaves them out.
+const XRPL_BASE_RESERVE = 1;
+const XRPL_OWNER_RESERVE = 0.2;
+const getBaseReserve = info =>
+  new BigNumber(info?.validated_ledger?.reserve_base_xrp ?? XRPL_BASE_RESERVE);
+const getAccountReserve = (info, account) =>
+  getBaseReserve(info).plus(
+    new BigNumber(
+      info?.validated_ledger?.reserve_inc_xrp ?? XRPL_OWNER_RESERVE,
+    ).multipliedBy(Number(account?.OwnerCount) || 0),
+  );
+
+// The receiver set "a destination tag is needed": the ledger refuses a
+// payment without one, and still charges the fee.
+const REQUIRE_TAG_FLAG = 0x00020000;
+const refuseMissingTag = (receiver, tag) => {
+  // eslint-disable-next-line no-bitwise
+  if (tag === null && (Number(receiver?.Flags) & REQUIRE_TAG_FLAG) !== 0) {
+    throw Object.assign(
+      new Error(
+        'The receiving address needs a destination tag. Add the tag the receiver gave you, then try again.',
+      ),
+      {userTitle: 'This address needs a destination tag'},
+    );
+  }
+};
+
+// What the ledger puts in front of the bytes of a transaction, a payment
+// channel claim, … before it checks a signature: three letters and a zero
+// byte. A message that starts like that could be used as one of them.
+const LEDGER_PREFIX = /^[A-Za-z]{3}\0/;
+
 // Payments signed but not yet known to have landed or expired, by what they
 // send. See helper/signedSendCache.
 const pendingPayments = createSignedSendCache();
@@ -133,7 +206,10 @@ function bytesToHex(bytes) {
 
 function derivePublicKey(privateKey) {
   const keyUpper = privateKey.toUpperCase();
-  if (keyUpper.startsWith('ED')) {
+  // Only 33 bytes that start with ED are an ed25519 key, as ripple-keypairs
+  // reads it. The phone's keys are the plain 32 bytes, and 1 of 256 of those
+  // starts with ED too.
+  if (keyUpper.length === 66 && keyUpper.startsWith('ED')) {
     const ed = new EDDSA('ed25519');
     return (
       'ED' +
@@ -181,6 +257,33 @@ export const RippleChain = () => {
     console.error(`error creating RippleChain ${e}`);
     throw e;
   }
+  // The account as the last closed ledger has it, or null when the ledger
+  // itself says that there is none. Without an answer it throws: the form
+  // would ask for the amount a new account needs.
+  const isNoSuchAccount = e =>
+    e?.data?.error === 'actNotFound' ||
+    /account not found/i.test(e?.message ?? '');
+  const getAccount = async address => {
+    try {
+      const resp = await rippleProvider.request({
+        command: 'account_info',
+        account: address,
+        ledger_index: 'validated',
+      });
+      const account = resp?.result?.account_data;
+      if (!account) {
+        throw new Error('The answer of the node has no account data');
+      }
+      return account;
+    } catch (e) {
+      if (isNoSuchAccount(e)) {
+        return null;
+      }
+      throw e;
+    }
+  };
+  const getServerInfo = async () =>
+    (await rippleProvider.request({command: 'server_info'}))?.result?.info;
   // The transaction with this hash if the ledger has included it, else null.
   // Any other failure (the node cannot be asked) is thrown: without an
   // answer nothing new may be signed.
@@ -215,6 +318,101 @@ export const RippleChain = () => {
       throw e;
     }
   };
+  // Fills in what is missing, never what is there. With a ticket the network
+  // wants the sequence 0: the library would take the number of the account.
+  const fillIn = async tx =>
+    refuseOtherNetwork(
+      await rippleProvider.autofill(
+        (tx.TicketSequence ?? null) !== null && (tx.Sequence ?? null) === null
+          ? {...tx, Sequence: 0}
+          : tx,
+      ),
+    );
+  // The ledger first: a transaction that lands in between is found. {} when
+  // the node has no answer: it is asked again.
+  const lookFor = async hash => {
+    try {
+      const ledger = await rippleProvider.getLedgerIndex();
+      return {ledger, found: await findValidatedTransaction(hash)};
+    } catch (e) {
+      console.warn('XRP: no answer about a transaction:', e?.message);
+      return {};
+    }
+  };
+  // Sends a transaction of a site and looks for it, at most SITE_WAIT_MS.
+  // Returns its record, or null when nobody could say what became of it.
+  const submitAndLook = async ({tx, hash}) => {
+    const {result} = await rippleProvider.submit(tx);
+    const code = result?.engine_result;
+    const refusal = xrplRefusalMessage({
+      message: `${code}: ${result?.engine_result_message}`,
+    });
+    if (/^tem/.test(code)) {
+      throw notSentError(refusal);
+    }
+    const isTooLate = /^tef/.test(code);
+    const lastLedger = Math.min(
+      Number(tx.LastLedgerSequence),
+      isTooLate && result.validated_ledger_index
+        ? result.validated_ledger_index + LEDGERS_AFTER_REFUSAL
+        : Infinity,
+    );
+    const end = Date.now() + SITE_WAIT_MS;
+    while (Date.now() < end) {
+      await sleep(LOOK_EVERY_MS);
+      const {ledger, found} = await lookFor(hash);
+      if (found) {
+        return found;
+      }
+      if (ledger > lastLedger) {
+        throw notSentError(
+          isTooLate
+            ? refusal
+            : 'The XRP network did not take this transaction in time. Nothing was sent.',
+        );
+      }
+    }
+    return null;
+  };
+  // Signs a request in the standard form and, when it says so, sends it. The
+  // site compares the answer with what it asked for, so nothing it set is
+  // changed, its last ledger included.
+  const answerStandardRequest = async ({
+    request,
+    tx,
+    publicKey,
+    privateKey,
+    onPending,
+  }) => {
+    const lastLedger = tx.LastLedgerSequence ?? null;
+    if (
+      lastLedger !== null &&
+      (await rippleProvider.getLedgerIndex()) >= Number(lastLedger)
+    ) {
+      throw notSentError(
+        'The time the site gave this transaction is over. Ask the site to send it again. It was not signed.',
+      );
+    }
+    const signed = signTx(
+      request.autofill ? await fillIn(tx) : tx,
+      publicKey,
+      privateKey,
+    );
+    const hash = hashes.hashSignedTx(signed);
+    if (request.isSent) {
+      const found = await broadcastStep(
+        () => submitAndLook({tx: signed, hash}),
+        e => e?.userTitle === NOT_SENT_TITLE,
+        hash,
+      );
+      if (found) {
+        refuseFailed(found.result);
+      } else {
+        onPending?.();
+      }
+    }
+    return {tx_json: {...signed, hash}};
+  };
   return {
     isValidAddress: ({address}) => {
       return !(
@@ -226,39 +424,59 @@ export const RippleChain = () => {
     getBalance: async ({address}) => {
       try {
         await rippleProvider.connect();
-        const balances = await rippleProvider.getBalances(address);
-        if (!balances[0]?.value) {
-          return '0';
-        }
-        return new BigNumber(balances[0].value)
-          .multipliedBy(new BigNumber(1000000))
-          .toString();
+        // In drops. No account: nobody has paid to this address yet.
+        return (await getAccount(address))?.Balance ?? '0';
       } catch (e) {
         console.error('error in get balance from ripple', e);
-        return '0';
+        throw e;
       }
     },
-    getEstimateFee: async ({toAddress, amount, minimumBalance}) => {
+    // The part of the balance the account cannot send, in XRP.
+    getMinimumBalance: async ({address}) => {
+      await rippleProvider.connect();
+      const [info, account] = await Promise.all([
+        getServerInfo(),
+        getAccount(address),
+      ]);
+      return account ? getAccountReserve(info, account).toString() : '0';
+    },
+    getEstimateFee: async ({fromAddress, toAddress, amount, memo}) => {
       try {
-        const isAccountExist = await RippleChain().isAccountExist(toAddress);
-        const localMinimumBalance = minimumBalance || 10;
-        if (
-          !isAccountExist &&
-          new BigNumber(amount).lt(new BigNumber(localMinimumBalance))
-        ) {
+        await rippleProvider.connect();
+        const [info, sender, receiver] = await Promise.all([
+          getServerInfo(),
+          fromAddress ? getAccount(fromAddress) : null,
+          getAccount(toAddress),
+        ]);
+        const loadFactor = info?.load_factor || 1;
+        const baseFee = info?.validated_ledger?.base_fee_xrp || 0.00001;
+        const finalAmount = new BigNumber(baseFee).multipliedBy(loadFactor);
+        const reserve = getAccountReserve(info, sender);
+        const spendable = sender
+          ? BigNumber.max(
+              new BigNumber(sender.Balance).shiftedBy(-6).minus(reserve),
+              0,
+            )
+          : null;
+        const newAccountMinimum = getBaseReserve(info);
+        const sent = getAmountAfterFee({amount, spendable, fee: finalAmount});
+        if (!receiver && sent.lt(newAccountMinimum)) {
           throw Error(
-            `The account does not exist on the ripple so transaction must be greater than or equal to ${localMinimumBalance} XRP`,
+            `The account does not exist on the ripple so transaction must be greater than or equal to ${newAccountMinimum} XRP${
+              sent.lt(amount)
+                ? `. This account can send ${sent.toFixed()} XRP.`
+                : ''
+            }`,
           );
         }
-        await rippleProvider.connect();
-        const data = await rippleProvider.request({command: 'server_info'});
-        const loadFactor = data?.result?.info?.load_factor || 1;
-        const baseFee =
-          data?.result?.info?.validated_ledger?.base_fee_xrp || 0.00001;
-        const finalAmount = new BigNumber(baseFee).multipliedBy(loadFactor);
+        refuseMissingTag(receiver, parseXrpDestinationTag(memo));
         return {
           fee: finalAmount?.toString(),
           gasFee: finalAmount?.toString(),
+          ...(sender && {
+            minimumBalance: reserve.toString(),
+            spendableBalance: spendable.toFixed(),
+          }),
         };
       } catch (e) {
         console.error('Error in gas fee for ripple', e);
@@ -296,10 +514,13 @@ export const RippleChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
+        if (isNoSuchAccount(e)) {
+          return [];
+        }
         console.error(`error getting transactions for ripple ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash}) => {
@@ -315,7 +536,12 @@ export const RippleChain = () => {
           rippleProvider.request({command: 'ledger_current'}).catch(() => null),
         ]);
         const tx = data?.result;
-        const blockNumber = tx?.ledger_index ?? null;
+        // A node also answers for a payment that still waits for its ledger.
+        // Not in one yet is not failed.
+        if (!tx?.validated) {
+          return {data: null};
+        }
+        const blockNumber = tx.ledger_index ?? null;
         const currentLedger = ledgerData?.result?.ledger_current_index ?? null;
         const confirmations =
           blockNumber !== null && currentLedger !== null
@@ -340,21 +566,28 @@ export const RippleChain = () => {
         return {data: null};
       }
     },
-    signRawTransaction: async ({payload, privateKey}) => {
+    // `onPending`: a request in the standard form was sent, and nobody could
+    // say yet what became of it.
+    signRawTransaction: async ({payload, privateKey, onPending}) => {
       try {
-        const finalPayload = payload?.signTypeData?.transaction;
+        const request = readXrplRequest(payload?.signTypeData);
         const publicKey = derivePublicKey(privateKey);
-        const tx = checkedTxJson(finalPayload, deriveAddress(publicKey));
+        const tx = checkedTxJson(request, deriveAddress(publicKey));
         await rippleProvider.connect();
+        if (request.isStandard) {
+          return await answerStandardRequest({
+            request,
+            tx,
+            publicKey,
+            privateKey,
+            onPending,
+          });
+        }
         // Drop any LastLedgerSequence the dApp pre-computed — by the time
         // the user reviews and approves in the WC modal it may already
         // have expired, so let autofill recompute it fresh relative to now.
         delete tx.LastLedgerSequence;
-        const prepared = refuseOtherNetwork(await rippleProvider.autofill(tx));
-        prepared.SigningPubKey = publicKey;
-        const encoded = encodeForSigning(prepared);
-        prepared.TxnSignature = sign(encoded, privateKey);
-        return prepared;
+        return signTx(await fillIn(tx), publicKey, privateKey);
       } catch (e) {
         console.error('Error in ripple signTransaction', e);
         throw e;
@@ -362,30 +595,38 @@ export const RippleChain = () => {
     },
     sendRawTransaction: async ({payload, privateKey}) => {
       try {
-        const finalPayload = payload?.signTypeData?.transaction;
+        const request = readXrplRequest(
+          payload?.signTypeData,
+          'xrpl_submitTransaction',
+        );
         const publicKey = derivePublicKey(privateKey);
-        const tx = checkedTxJson(finalPayload, deriveAddress(publicKey));
+        const tx = checkedTxJson(request, deriveAddress(publicKey));
         await rippleProvider.connect();
         delete tx.LastLedgerSequence;
-        const prepared = refuseOtherNetwork(await rippleProvider.autofill(tx));
-        prepared.SigningPubKey = publicKey;
-        const encoded = encodeForSigning(prepared);
-        prepared.TxnSignature = sign(encoded, privateKey);
-        const result = await rippleProvider.submitAndWait(prepared);
-        const code = xrplResultCode(result?.result);
-        if (typeof code === 'string' && code !== XRPL_SUCCESS) {
-          throw new Error(
-            `The XRP Ledger included this transaction but it failed (${code}).`,
-          );
-        }
+        const prepared = signTx(await fillIn(tx), publicKey, privateKey);
+        const hash = hashes.hashSignedTx(prepared);
+        const result = await broadcastStep(
+          () => submitPayment({tx: prepared, hash}),
+          e => isXrplRefusal(e) || isXrplExpiry(e),
+          hash,
+        );
+        refuseFailed(result?.result);
         return {hash: result?.result?.hash ?? result?.hash};
       } catch (e) {
         console.error('Error in ripple signAndSubmitTransaction', e);
         throw e;
       }
     },
-    signMessage: ({message, privateKey}) => {
+    signMessage: ({signTypeData: message, privateKey}) => {
       try {
+        if (typeof message !== 'string' || !message) {
+          throw new Error('Invalid or missing message in XRPL signing request');
+        }
+        if (LEDGER_PREFIX.test(message)) {
+          throw new Error(
+            'This message could be used as a transaction. It was not signed.',
+          );
+        }
         // eslint-disable-next-line no-undef
         const messageHex = Buffer.from(message, 'utf8')
           .toString('hex')
@@ -429,7 +670,7 @@ export const RippleChain = () => {
           const landed = await findValidatedTransaction(pending.hash);
           if (landed && xrplResultCode(landed.result) === XRPL_SUCCESS) {
             pendingPayments.delete(key, pending);
-            throw alreadySentError();
+            throw alreadySentError(pending.hash);
           }
           // It failed on the ledger, or it is past its last ledger by the
           // node and by the clock: it can never be included any more.
@@ -441,6 +682,9 @@ export const RippleChain = () => {
           }
         }
         if (!pending) {
+          if (tag === null) {
+            refuseMissingTag(await getAccount(to), tag);
+          }
           const ledgerAtSign = await rippleProvider.getLedgerIndex();
           const transaction = {
             TransactionType: 'Payment',
@@ -487,7 +731,7 @@ export const RippleChain = () => {
         // Signed, now or by an earlier press, and not known to be out: the
         // ledger may have the payment.
         if (pending && !isXrplExpiry(e)) {
-          throw markMaybeSent(e);
+          throw markMaybeSent(e, pending.hash);
         }
       }
     },
@@ -499,15 +743,6 @@ export const RippleChain = () => {
         return {status: 'failed', hash: transaction?.result?.hash};
       }
       return true;
-    },
-    isAccountExist: async address => {
-      try {
-        await rippleProvider.connect();
-        const balances = await rippleProvider.getBalances(address);
-        return !!balances;
-      } catch (e) {
-        return false;
-      }
     },
   };
 };

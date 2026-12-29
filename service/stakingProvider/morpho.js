@@ -1,6 +1,8 @@
 import {ethers, formatUnits} from 'ethers';
 import morphoVaultAbi from '../../abis/spark_abi.json'; // MetaMorpho vaults implement ERC4626
 import {getTokenLogoUrl} from 'dok-wallet-blockchain-networks/helper';
+import {readApy, readInTime} from './apy';
+import {estimateDepositGas} from './depositGas';
 
 // Steakhouse MetaMorpho vaults on Ethereum mainnet
 const MORPHO_VAULT_BY_TOKEN = {
@@ -46,7 +48,7 @@ const fetchMorphoVaultAPY = async vaultAddress => {
   const json = await response.json();
   const state = json?.data?.vaultByAddress?.state;
   const raw = state?.netApy ?? state?.apy ?? 0;
-  return `${(parseFloat(raw) * 100).toFixed(2)}% APY`;
+  return (Number.parseFloat(raw) * 100).toFixed(2);
 };
 
 export const morphoProvider = {
@@ -114,14 +116,16 @@ export const morphoProvider = {
       walletSigner,
     );
 
-    let estimateGas;
-    try {
-      estimateGas = await vault.deposit.estimateGas(amountInWei, from);
-      estimateGas = (estimateGas * 110n) / 100n; // add 10% buffer
-    } catch (e) {
-      console.error('Error in estimateGas:', e?.message);
-      estimateGas = 275_000n; // fallback when allowance not yet set
-    }
+    const estimateGas = await estimateDepositGas({
+      estimate: () => vault.deposit.estimateGas(amountInWei, from),
+      fallback: 275_000n,
+      providerName: 'Morpho',
+      contractAddress,
+      owner: from,
+      spender: vaultAddress,
+      amountInWei,
+      walletSigner,
+    });
     return {
       estimateGas,
       toAddress: vaultAddress,
@@ -236,17 +240,16 @@ export const morphoProvider = {
       const vaultAddress = getVaultAddress(contractAddress);
       if (!vaultAddress) return null;
 
-      const apy = await fetchMorphoVaultAPY(vaultAddress);
-
       const vault = new ethers.Contract(
         vaultAddress,
         morphoVaultAbi,
         evmProvider,
       );
 
-      const [totalAssets, userShares] = await Promise.all([
+      const [totalAssets, userShares, apy] = await Promise.all([
         vault.totalAssets(),
         walletAddress ? vault.balanceOf(walletAddress) : Promise.resolve(null),
+        readApy(fetchMorphoVaultAPY(vaultAddress)),
       ]);
 
       const totalStaked = formatUnits(totalAssets, tokenDecimals);
@@ -262,7 +265,7 @@ export const morphoProvider = {
       return {apy, stakedAmount, stakedAmountRaw, totalStaked};
     } catch (error) {
       console.warn('[morphoProvider] fetchData error:', error);
-      return null;
+      throw error;
     }
   },
   getEstimateFeeForClaimRewards: async () => {
@@ -276,11 +279,14 @@ export const morphoProvider = {
       logo: getTokenLogoUrl(MORPHO_TOKEN),
     };
     try {
-      const response = await fetch(
-        `${MERKL_API_BASE}/userRewards?user=${from}&chainId=1`,
+      const data = await readInTime(
+        fetch(`${MERKL_API_BASE}/userRewards?user=${from}&chainId=1`).then(
+          response => (response.ok ? response.json() : null),
+        ),
       );
-      if (!response.ok) throw new Error(`Merkl API error: ${response.status}`);
-      const data = await response.json();
+      if (!data) {
+        throw new Error('No answer of the reward server');
+      }
       // data is keyed by token address (may be checksummed or lowercase)
       const morphoKey = Object.keys(data).find(
         k => k.toLowerCase() === MORPHO_TOKEN.toLowerCase(),

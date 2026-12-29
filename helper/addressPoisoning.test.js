@@ -33,6 +33,7 @@ import {
   findLookalikeAddress,
   getAddressGroupKey,
   getCommonAffixLengths,
+  toUsualEvmAddress,
 } from './addressPoisoning';
 
 // A trusted address and a lookalike sharing first-6 (0x + 4) and last-6 chars.
@@ -85,6 +86,36 @@ describe('getCommonAffixLengths', () => {
       prefixLength: 0,
       suffixLength: 0,
     });
+  });
+});
+
+describe('an address written in another way', () => {
+  const REAL = '0x52908400098527886E0F7030069857D2E4169EE7';
+  const FAKE = '0x5290999999999999999999999999999999169ee7';
+  const ICAP = 'XE1222Q908LN1QBBU6XUQSO1OHWJIOS46OO'; // of another account
+  const find = (inputAddress, sent) =>
+    findLookalikeAddress({
+      inputAddress,
+      chain_name: 'ethereum',
+      sentHistory: {evm: sent},
+    });
+
+  it('is compared with and without 0x', () => {
+    expect(find(FAKE.slice(2), [REAL.toLowerCase()])).toBe(REAL.toLowerCase());
+    // An entry of an older version, kept as it was typed.
+    expect(find(FAKE, [REAL.slice(2).toLowerCase()])).toBe(REAL.toLowerCase());
+    // The same address is no look-alike of itself.
+    expect(find(REAL.slice(2), [REAL.toLowerCase()])).toBeNull();
+    expect(find(REAL, [REAL.slice(2).toLowerCase()])).toBeNull();
+  });
+
+  it('is shown and compared in the usual form, also from ICAP', () => {
+    const usual = toUsualEvmAddress(ICAP);
+    expect(usual).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    expect(find(ICAP, [usual.toLowerCase()])).toBeNull();
+    const lookalike = `${usual.slice(0, 6)}${'0'.repeat(30)}${usual.slice(-6)}`;
+    expect(find(ICAP, [lookalike.toLowerCase()])).toBe(lookalike.toLowerCase());
+    expect(toUsualEvmAddress(' vitalik.eth ')).toBe('vitalik.eth');
   });
 });
 

@@ -41,11 +41,27 @@ const payment = (extra = {}) => ({
   from: wallet.publicKey(),
   amount: String(nextAmount++),
   privateKey: wallet.secret(),
+  transactionFee: '0.00001',
   ...extra,
 });
 const notFound = () =>
   Object.assign(new Error('404'), {response: {status: 404}});
 const submitted = () => axios.post.mock.calls.map(call => call[1]);
+
+// What the network keeps back for each entry of an account, in stroops.
+let baseReserve;
+beforeEach(() => {
+  baseReserve = async () => ({records: [{base_reserve_in_stroops: 5000000}]});
+  jest.spyOn(StellarSdk.Horizon.Server.prototype, 'ledgers').mockReturnValue({
+    order: () => ({limit: () => ({call: () => baseReserve()})}),
+  });
+});
+
+// Horizon's fee_stats: what the payments of the last ledgers were charged.
+const feeStats = (p95 = '100') => ({
+  last_ledger_base_fee: '100',
+  fee_charged: {p50: '100', p95},
+});
 
 describe('StellarChain.send', () => {
   let sequence;
@@ -54,8 +70,8 @@ describe('StellarChain.send', () => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     sequence = 100;
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(
@@ -74,6 +90,30 @@ describe('StellarChain.send', () => {
     expect(axios.post).toHaveBeenCalledTimes(1);
     expect(axios.get).not.toHaveBeenCalled();
   });
+
+  const signedFee = () =>
+    StellarSdk.TransactionBuilder.fromXDR(
+      new URLSearchParams(submitted()[0]).get('tx'),
+      StellarSdk.Networks.TESTNET,
+    ).fee;
+
+  it('signs the fee that was shown, not one that is asked again', async () => {
+    StellarSdk.Horizon.Server.prototype.feeStats.mockResolvedValue(
+      feeStats('50000'),
+    );
+    await StellarChain().send(payment({transactionFee: '0.0000123'}));
+    expect(signedFee()).toBe('123');
+  });
+
+  it.each([undefined, null, '', '0', 'abc', '-0.00001', '0.00000001'])(
+    'signs nothing when no usable fee was shown (%p)',
+    async transactionFee => {
+      await expect(
+        StellarChain().send(payment({transactionFee})),
+      ).rejects.toMatchObject({userTitle: 'Network fee changed'});
+      expect(axios.post).not.toHaveBeenCalled();
+    },
+  );
 
   it('submits the same signed transaction again after an attempt with no answer', async () => {
     const args = payment();
@@ -108,6 +148,7 @@ describe('StellarChain.send', () => {
       .send(args)
       .catch(e => e);
     expect(error).toMatchObject(alreadySent);
+    expect(error.sentHash).toMatch(/^[0-9a-f]{64}$/);
     expect(error.maybeSent).toBeUndefined();
     expect(axios.post).toHaveBeenCalledTimes(1);
   });
@@ -232,7 +273,7 @@ describe('StellarChain.send', () => {
   });
 
   it('does not say maybe sent when nothing was signed', async () => {
-    StellarSdk.Horizon.Server.prototype.fetchBaseFee.mockRejectedValueOnce(
+    StellarSdk.Horizon.Server.prototype.loadAccount.mockRejectedValueOnce(
       new Error('network error'),
     );
     await expect(StellarChain().send(payment())).resolves.toBeUndefined();
@@ -260,8 +301,8 @@ describe('StellarChain: the same payment sent again while another send still wai
     jest.spyOn(console, 'error').mockImplementation(() => {});
     sequence = 100;
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(
@@ -347,8 +388,8 @@ describe('StellarChain memo required by the receiver', () => {
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest
-      .spyOn(StellarSdk.Horizon.Server.prototype, 'fetchBaseFee')
-      .mockResolvedValue(100);
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
     loadAccount = jest
       .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
       .mockImplementation(async id =>
@@ -415,7 +456,7 @@ describe('StellarChain memo required by the receiver', () => {
     });
     await expect(StellarChain().send(payment())).resolves.toBe('TXID');
     await expect(
-      StellarChain().getEstimateFee({toAddress: other}),
+      StellarChain().getEstimateFee({toAddress: other, amount: '1'}),
     ).resolves.toEqual({fee: '0.00001'});
   });
 
@@ -424,5 +465,202 @@ describe('StellarChain memo required by the receiver', () => {
     await expect(
       StellarChain().getEstimateFee({toAddress: other}),
     ).rejects.toThrow('network error');
+  });
+});
+
+describe('StellarChain receiver that cannot be looked up', () => {
+  const operationOf = xdr =>
+    StellarSdk.TransactionBuilder.fromXDR(
+      new URLSearchParams(xdr).get('tx'),
+      StellarSdk.Networks.TESTNET,
+    ).operations[0].type;
+  let receiver;
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
+      .mockImplementation(async id =>
+        id === wallet.publicKey()
+          ? new StellarSdk.Account(id, '1')
+          : receiver(),
+      );
+    jest.spyOn(axios, 'post').mockResolvedValue({data: {id: 'TXID'}});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('is created only when the ledger does not know it', async () => {
+    receiver = () => {
+      throw notFound();
+    };
+    await StellarChain().send(payment());
+    expect(operationOf(submitted()[0])).toBe('createAccount');
+  });
+
+  it('gets nothing while Horizon does not answer', async () => {
+    receiver = () => {
+      throw Object.assign(new Error('504'), {response: {status: 504}});
+    };
+    // With a memo nothing else reads the receiving account first.
+    await StellarChain()
+      .send(payment({memo: 'x'}))
+      .catch(() => {});
+    expect(axios.post).not.toHaveBeenCalled();
+  });
+});
+
+describe('StellarChain: what an account must keep', () => {
+  const me = wallet.publicKey();
+  const account = extra => ({
+    balances: [{asset_type: 'native', balance: '10.0000000'}],
+    subentry_count: 0,
+    num_sponsoring: 0,
+    num_sponsored: 0,
+    ...extra,
+  });
+  let accounts;
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    accounts = {[me]: account(), [other]: account()};
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'feeStats')
+      .mockResolvedValue(feeStats());
+    jest
+      .spyOn(StellarSdk.Horizon.Server.prototype, 'loadAccount')
+      .mockImplementation(async id => {
+        if (!accounts[id]) {
+          throw notFound();
+        }
+        return accounts[id];
+      });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    ['a plain account', {}, '1'],
+    ['two trust lines and an offer', {subentry_count: 3}, '2.5'],
+    ['entries it pays for others', {num_sponsoring: 2}, '2'],
+    ['entries others pay for', {subentry_count: 2, num_sponsored: 2}, '1'],
+    [
+      'XLM that an open offer sells',
+      {
+        subentry_count: 1,
+        balances: [
+          {asset_type: 'credit_alphanum4', selling_liabilities: '9.0000000'},
+          {
+            asset_type: 'native',
+            balance: '10.0000000',
+            selling_liabilities: '2.5000000',
+          },
+        ],
+      },
+      '4',
+    ],
+  ])('counts %s', async (_, extra, minimum) => {
+    accounts[me] = account(extra);
+    await expect(StellarChain().getMinimumBalance({address: me})).resolves.toBe(
+      minimum,
+    );
+    await expect(
+      StellarChain().getEstimateFee({
+        fromAddress: me,
+        toAddress: other,
+        amount: '1',
+      }),
+    ).resolves.toEqual({
+      fee: '0.00001',
+      minimumBalance: minimum,
+      spendableBalance: String(10 - Number(minimum)),
+    });
+  });
+
+  // A busy network takes the payments that offer most. It charges only what is
+  // needed, so the offer is the most the payment can cost.
+  it.each([
+    ['100', '0.00001'],
+    ['6649', '0.0006649'],
+    ['90000000', '0.1'],
+    [undefined, '0.00001'],
+    ['50', '0.00001'],
+  ])('offers what others were charged (%s stroops)', async (p95, fee) => {
+    const stats = feeStats(p95);
+    if (p95 === undefined) {
+      delete stats.fee_charged;
+    }
+    StellarSdk.Horizon.Server.prototype.feeStats.mockResolvedValue(stats);
+    await expect(
+      StellarChain().getEstimateFee({
+        fromAddress: me,
+        toAddress: other,
+        amount: '1',
+      }),
+    ).resolves.toMatchObject({fee});
+  });
+
+  it('is nothing for an account that does not exist yet', async () => {
+    delete accounts[me];
+    await expect(StellarChain().getMinimumBalance({address: me})).resolves.toBe(
+      '0',
+    );
+  });
+
+  it('is an error, not zero, while the account cannot be read', async () => {
+    StellarSdk.Horizon.Server.prototype.loadAccount.mockRejectedValue(
+      new Error('network error'),
+    );
+    await expect(
+      StellarChain().getMinimumBalance({address: me}),
+    ).rejects.toThrow('network error');
+  });
+
+  it('follows the reserve of the network, and takes 0.5 when it is unknown', async () => {
+    baseReserve = async () => ({
+      records: [{base_reserve_in_stroops: 10000000}],
+    });
+    await expect(StellarChain().getMinimumBalance({address: me})).resolves.toBe(
+      '2',
+    );
+    baseReserve = async () => {
+      throw new Error('no answer');
+    };
+    await expect(StellarChain().getMinimumBalance({address: me})).resolves.toBe(
+      '1',
+    );
+  });
+
+  it('never gives a negative amount to send', async () => {
+    accounts[me] = account({
+      balances: [{asset_type: 'native', balance: '0.5000000'}],
+    });
+    await expect(
+      StellarChain().getEstimateFee({
+        fromAddress: me,
+        toAddress: other,
+        amount: '1',
+      }),
+    ).resolves.toMatchObject({spendableBalance: '0'});
+  });
+
+  it('refuses less than a new account must hold', async () => {
+    delete accounts[other];
+    const estimate = amount =>
+      StellarChain().getEstimateFee({
+        fromAddress: me,
+        toAddress: other,
+        amount,
+      });
+    await expect(estimate('0.9999999')).rejects.toThrow(
+      'The receiving address is not active yet: the first payment to it must be at least 1 XLM.',
+    );
+    await expect(estimate('1')).resolves.toMatchObject({fee: '0.00001'});
+    // The fee lowers it below that.
+    accounts[me] = account({
+      balances: [{asset_type: 'native', balance: '2.0000050'}],
+    });
+    await expect(estimate('1.000001')).rejects.toThrow(
+      /at least 1 XLM. This account can send 0\.999995 XLM/,
+    );
   });
 });

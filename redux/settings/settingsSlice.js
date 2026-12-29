@@ -8,10 +8,6 @@ const state = {
   },
   fingerprint: false,
   lockTime: 0,
-  paymentUrlCoin: {},
-  paymentUrlAmount: '',
-  paymentUrlCurrencyAmount: '',
-  chatsOptions: false,
   searchInHomeScreen: true,
   isWalletReset: false,
   isCustomDerivedChecked: false,
@@ -36,9 +32,6 @@ export const settingsSlice = createSlice({
     updateFingerprint(state, {payload}) {
       state.fingerprint = payload;
     },
-    updateChatOptions(state, {payload}) {
-      state.chatsOptions = payload;
-    },
     updateSearchInHomeScreen(state, {payload}) {
       state.searchInHomeScreen = payload;
     },
@@ -49,19 +42,6 @@ export const settingsSlice = createSlice({
       const number = Number(payload);
       const validNumber = isNaN(number) ? 0 : number;
       state.lockTime = validNumber;
-    },
-    setPaymentUrlCoin(state, {payload}) {
-      state.paymentUrlCoin = payload;
-    },
-    setPaymentUrlAmount(state, {payload}) {
-      state.paymentUrlAmount = payload;
-    },
-    setPaymentUrlCurrencyAmount(state, {payload}) {
-      state.paymentUrlCurrencyAmount = payload;
-    },
-    resetPaymentUrl(state) {
-      state.paymentUrlAmount = '';
-      state.paymentUrlCoin = {};
     },
     setResetWallet(state, {payload}) {
       state.isWalletReset = payload;
@@ -84,11 +64,6 @@ export const {
   updateSent,
   updateFingerprint,
   updateLockTime,
-  resetPaymentUrl,
-  setPaymentUrlAmount,
-  setPaymentUrlCoin,
-  updateChatOptions,
-  setPaymentUrlCurrencyAmount,
   updateSearchInHomeScreen,
   setResetWallet,
   setWalletsSortOption,

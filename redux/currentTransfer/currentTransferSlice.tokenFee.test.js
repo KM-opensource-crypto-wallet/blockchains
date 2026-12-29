@@ -27,11 +27,11 @@ const token = {
 };
 const FEE = {tokenFee: '2', receiverGets: '98'};
 
-const makeStore = transferData => {
+const makeStore = (transferData, wallets = {allWallets: []}) => {
   const store = configureStore({
     reducer: {
       currentTransfer: currentTransferSlice.reducer,
-      wallets: (state = {allWallets: []}) => state,
+      wallets: (state = wallets) => state,
     },
     middleware: getDefaultMiddleware =>
       getDefaultMiddleware({serializableCheck: false, immutableCheck: false}),
@@ -69,9 +69,25 @@ describe('fetchTokenTransferFee', () => {
     expect(tokenFeeOf(store)).toEqual(FEE);
   });
 
+  it('asks for the wallet that pays, not for the open one', async () => {
+    const paying = {clientId: 'w2', coins: [token]};
+    const store = makeStore(undefined, {
+      allWallets: [{clientId: 'open', coins: []}, paying],
+      currentWalletClientId: 'open',
+    });
+    await store.dispatch(fetchTokenTransferFee());
+    expect(getNativeCoin.mock.calls[0][2]).toBe(paying);
+  });
+
+  it('asks for a Tron token too', async () => {
+    const store = makeStore({currentCoin: {...token, chain_name: 'tron'}});
+    await store.dispatch(fetchTokenTransferFee());
+    expect(tokenFeeOf(store)).toEqual(FEE);
+  });
+
   it.each([
     ['a coin', {currentCoin: {...token, type: 'coin'}}],
-    ['another network', {currentCoin: {...token, chain_name: 'tron'}}],
+    ['another network', {currentCoin: {...token, chain_name: 'solana'}}],
     ['a swap', {swapData: {to: '0x1'}}],
     ['a batch', {calls: [{to: '0x1'}]}],
   ])('asks nothing for %s', async (_, transferData) => {

@@ -91,17 +91,13 @@ jest.mock('ethers', () => {
 });
 // The saved list of waiting payments, changed as the slice changes it.
 let mockSavedPayments = [];
-jest.mock(
-  'redux/store',
-  () => ({
-    store: {
-      dispatch: change => {
-        mockSavedPayments = change(mockSavedPayments);
-      },
+jest.mock('redux/store', () => ({
+  store: {
+    dispatch: change => {
+      mockSavedPayments = change(mockSavedPayments);
     },
-  }),
-  {virtual: true},
-);
+  },
+}));
 jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
   setPendingTransactions:
     ({value}) =>
@@ -424,6 +420,66 @@ describe('EVMChain pending payment record', () => {
       },
     );
 
+    it.each(LISTS)(
+      '%s lists all payments newest first',
+      async (method, extra) => {
+        const at = date => String(new Date(date) / 1000);
+        const newest = '0x' + '11'.repeat(32);
+        const oldest = '0x' + '22'.repeat(32);
+        mockEvmServices.ethereum = {
+          getTransactions: async () => ({
+            data: [
+              historyRow({hash: newest, timeStamp: at('2026-12-26')}),
+              historyRow({hash: oldest, timeStamp: at('2026-12-20')}),
+            ],
+          }),
+        };
+        const list = await loadChain().chain[method]({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: [
+            {hash: HASH, date: '2026-12-24T00:00:00.000Z', sent: SAVED},
+          ],
+          ...extra,
+        });
+        expect(list.map(({link}) => link)).toEqual([newest, HASH, oldest]);
+      },
+    );
+
+    // No node ever got it, so it has no row of its own.
+    describe('a saved payment that no node knows', () => {
+      const savedAfter = async (method, extra, row) => {
+        for (const url of [PROXY_URL, FREE_1]) {
+          providers[url].getTransaction = jest.fn(async () => null);
+        }
+        mockSavedPayments = [{hash: HASH, date: 'd1', sent: SAVED}];
+        mockEvmServices.ethereum = {
+          getTransactions: async () => ({data: [row]}),
+        };
+        await loadChain().chain[method]({
+          address: FROM,
+          key: 'key',
+          pendingTransactions: mockSavedPayments,
+          ...extra,
+        });
+        return mockSavedPayments.map(({hash}) => hash);
+      };
+
+      it.each(LISTS)(
+        '%s forgets it once another payment took its nonce',
+        async (method, extra) => {
+          const row = historyRow({from: FROM, to: OTHER});
+          expect(await savedAfter(method, extra, row)).toEqual([]);
+        },
+      );
+
+      it.each(LISTS)('%s keeps it until then', async (method, extra) => {
+        expect(await savedAfter(method, extra, historyRow())).toEqual([HASH]);
+        const older = historyRow({from: FROM, to: OTHER, nonce: '1'});
+        expect(await savedAfter(method, extra, older)).toEqual([HASH]);
+      });
+    });
+
     describe('a payment sent while the history is read', () => {
       const NEW_PAYMENT = {hash: '0x' + 'ef'.repeat(32)};
       const sendAnother = () => {
@@ -439,6 +495,14 @@ describe('EVMChain pending payment record', () => {
           pendingTransactions: mockSavedPayments,
           ...extra,
         });
+      // Without a history the caller gets an error that carries them.
+      const readUnread = (method, extra) =>
+        readHistory(method, extra).then(
+          () => {
+            throw new Error('It must not look like a history');
+          },
+          ({savedPayments}) => savedPayments,
+        );
 
       it.each(LISTS)(
         '%s keeps it when the history settles an older one',
@@ -465,7 +529,7 @@ describe('EVMChain pending payment record', () => {
               ],
             }),
           };
-          const shown = await readHistory(method, extra);
+          const shown = await readUnread(method, extra);
           expect(shown.map(({link}) => link)).toEqual([HASH]);
           expect(mockSavedPayments.map(({hash}) => hash)).toEqual([HASH]);
         },
@@ -488,7 +552,7 @@ describe('EVMChain pending payment record', () => {
         '%s shows it while the explorer %s',
         async (method, _, extra, getTransactions) => {
           mockEvmServices.ethereum = {getTransactions};
-          const shown = await readHistory(method, extra);
+          const shown = await readUnread(method, extra);
           expect(shown.map(({link}) => link)).toEqual([HASH]);
         },
       );
@@ -526,7 +590,7 @@ describe('EVMChain pending payment record', () => {
           async (method, _, extra, getTransactions) => {
             setReceipt(1);
             mockEvmServices.ethereum = {getTransactions};
-            const shown = await readHistory(method, extra);
+            const shown = await readUnread(method, extra);
             expect(shown).toHaveLength(1);
             expect(shown[0]).toMatchObject({
               link: HASH,
@@ -544,7 +608,7 @@ describe('EVMChain pending payment record', () => {
         it('shows a failed one as failed', async () => {
           setReceipt(0);
           mockEvmServices.ethereum = {getTransactions: async () => undefined};
-          const shown = await readHistory('getTransactions', {});
+          const shown = await readUnread('getTransactions', {});
           expect(shown.map(({status}) => status)).toEqual(['FAIL']);
         });
 

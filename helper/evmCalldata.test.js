@@ -97,6 +97,23 @@ describe('decodeBatchExecuteCalls', () => {
   });
 });
 
+describe('call data with a filled-up address', () => {
+  // ethers finds the function, and throws when the address is read.
+  const data = `0x39509351${'01'.padEnd(24, '0')}${'33'.repeat(20)}${'f'.repeat(
+    64,
+  )}`;
+  it('is unknown, like any other call it cannot read', () => {
+    expect(decodeEvmCalldata(data)).toEqual({
+      kind: 'unknown',
+      selector: '0x39509351',
+      data,
+    });
+    expect(
+      decodeEvmCalldata(data.replace('0x39509351', '0x095ea7b3')).kind,
+    ).toBe('unknown');
+  });
+});
+
 describe('describeBatchExecuteError', () => {
   const batch = new ethers.Interface(batchAbi);
   const revert = (name, args) => ({

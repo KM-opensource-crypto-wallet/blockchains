@@ -21,6 +21,8 @@ import {CipherscanAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/c
 import {BlockChairAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/blockChair';
 import {ZecBlockAPI} from 'dok-wallet-blockchain-networks/config/bitcoinFork/zecblock';
 import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {refuseFeeAboveShown} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const CHAIN_CODE = 'zec';
 const ZEC_DECIMALS = 8;
@@ -105,27 +107,6 @@ const isValidZcashTransparentAddress = address => {
   );
 };
 
-// Only P2PKH recipients are supported for building outputs (matches what
-// createWalletByPrivateKey ever generates for this wallet's own addresses);
-// a P2SH `to`/change address would need a different output script than
-// p2pkhScript below.
-const addressToHash160 = address => {
-  const payload = decodeZcashTransparentAddress(address);
-  if (!payload) {
-    throw new Error(`Invalid Zcash transparent address: ${address}`);
-  }
-  const p2pkhPrefix = IS_SANDBOX
-    ? ZCASH_TESTNET_P2PKH_PREFIX
-    : ZCASH_MAINNET_P2PKH_PREFIX;
-  if (payload[0] !== p2pkhPrefix[0] || payload[1] !== p2pkhPrefix[1]) {
-    throw new Error(
-      `Unsupported Zcash address type (only transparent P2PKH is supported): ${address}`,
-    );
-  }
-  // eslint-disable-next-line no-undef
-  return Buffer.from(payload.subarray(2));
-};
-
 const p2pkhScript = hash160 =>
   // eslint-disable-next-line no-undef
   Buffer.concat([
@@ -136,7 +117,33 @@ const p2pkhScript = hash160 =>
     Buffer.from([0x88, 0xac]),
   ]);
 
-// Builds and signs a v5 transparent (P2PKH-only) Zcash transaction (ZIP 225,
+const p2shScript = hash160 =>
+  // eslint-disable-next-line no-undef
+  Buffer.concat([
+    // eslint-disable-next-line no-undef
+    Buffer.from([0xa9, 0x14]),
+    hash160,
+    // eslint-disable-next-line no-undef
+    Buffer.from([0x87]),
+  ]);
+
+// The output script of a receiver: a key (t1…) or a script (t3…).
+const addressToOutputScript = address => {
+  if (!isValidZcashTransparentAddress(address)) {
+    throw new Error(`Invalid Zcash transparent address: ${address}`);
+  }
+  const payload = decodeZcashTransparentAddress(address);
+  const [first, second] = IS_SANDBOX
+    ? ZCASH_TESTNET_P2SH_PREFIX
+    : ZCASH_MAINNET_P2SH_PREFIX;
+  // eslint-disable-next-line no-undef
+  const hash160 = Buffer.from(payload.subarray(2));
+  return payload[0] === first && payload[1] === second
+    ? p2shScript(hash160)
+    : p2pkhScript(hash160);
+};
+
+// Builds and signs a v5 transparent Zcash transaction (ZIP 225,
 // signatures per ZIP 244). `branchId` and `expiryHeight` come from
 // buildZcashSigningTarget. All inputs are assumed to be spendable by the same
 // `privateKey`/address, which matches this wallet's single-address-per-coin
@@ -168,7 +175,7 @@ const buildAndSignZcashTransaction = ({
     })),
     outputs: outputs.map(output => ({
       value: BigInt(output.value),
-      script: p2pkhScript(addressToHash160(output.address)),
+      script: addressToOutputScript(output.address),
     })),
   };
   // Every input spends one of this wallet's own P2PKH coins.
@@ -215,6 +222,14 @@ const calculateZip317Fee = (
     actions > ZIP317_GRACE_ACTIONS ? actions : ZIP317_GRACE_ACTIONS;
   return marginalFee * logicalActions;
 };
+
+const atLeastMinimumRate = rate =>
+  BigInt(Math.max(Math.round(rate), Number(ZIP317_MARGINAL_FEE)));
+
+// The rate is fixed, so only more coins can make the fee higher. A fee the user
+// typed is not worked out again on the screen.
+const MORE_COINS_MESSAGE =
+  'This payment needs more of your coins than the fee you confirmed covers. Nothing was sent. Choose another network fee or a smaller amount and try again.';
 
 // Greedily selects UTXOs (in the order returned by the provider) until the
 // running total covers amount + fee, recomputing the ZIP-317 fee (at
@@ -309,6 +324,7 @@ const requireOwnTxid = (answer, txid) => {
     throw Object.assign(new Error(ZCASH_BROADCAST_UNCONFIRMED_MESSAGE), {
       userTitle: 'Transaction not confirmed',
       maybeSent: true,
+      txHash: txid,
     });
   }
   return txid;
@@ -354,7 +370,7 @@ export const ZcashChain = () => {
         return await BitcoinFork.getBalance({chain: CHAIN_CODE, address});
       } catch (e) {
         console.error('error in get balance from zcash', e);
-        return '0';
+        throw e;
       }
     },
     getTransactions: async ({address}) => {
@@ -363,8 +379,7 @@ export const ZcashChain = () => {
           chain: CHAIN_CODE,
           address,
         });
-        if (!Array.isArray(transactions)) return [];
-        return transactions.map(item => ({
+        return requireHistory(transactions).map(item => ({
           amount: item?.amount?.toString(),
           link: item?.hash,
           url: getExplorerTxUrl('zcash', item?.hash),
@@ -379,7 +394,7 @@ export const ZcashChain = () => {
         }));
       } catch (e) {
         console.error('error getting transactions for zcash', e);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {
@@ -419,7 +434,17 @@ export const ZcashChain = () => {
     // `send` receives back as `gasFee` -- so the generic
     // transactionFee = gasPrice * estimateGas math in currentTransferSlice
     // reproduces calculateZip317Fee's own formula unmodified.
-    getEstimateFee: async ({fromAddress, amount, feeMultiplier, feesType}) => {
+    // `typedAmount`: what the user typed, when `amount` can be what the last
+    // estimate lowered it to. Fewer coins can pay the lowered one, so the fee
+    // and the amount would jump with every refresh.
+    getEstimateFee: async ({
+      fromAddress,
+      amount,
+      typedAmount,
+      feeMultiplier,
+      feesType,
+      sendsAll,
+    }) => {
       try {
         const utxos = await BitcoinFork.getUTXO({
           chain: CHAIN_CODE,
@@ -430,11 +455,11 @@ export const ZcashChain = () => {
         }
         const recommendedMultiplier = feeMultiplier?.recommended || 1;
         const normalMultiplier = feeMultiplier?.normal || 1.5;
-        const recommendedMarginalFee = BigInt(
-          Math.round(Number(ZIP317_MARGINAL_FEE) * recommendedMultiplier),
+        const recommendedMarginalFee = atLeastMinimumRate(
+          Number(ZIP317_MARGINAL_FEE) * recommendedMultiplier,
         );
-        const normalMarginalFee = BigInt(
-          Math.round(Number(ZIP317_MARGINAL_FEE) * normalMultiplier),
+        const normalMarginalFee = atLeastMinimumRate(
+          Number(ZIP317_MARGINAL_FEE) * normalMultiplier,
         );
         const feesOptions = [
           {title: 'Recommended', gasPrice: Number(recommendedMarginalFee)},
@@ -443,40 +468,43 @@ export const ZcashChain = () => {
         const marginalFee =
           feesType === 'normal' ? normalMarginalFee : recommendedMarginalFee;
 
-        const amountZatoshi = toZatoshi(amount);
-        let fee;
-        let selectedCount;
-        try {
-          const result = selectUtxosAndFee(utxos, amountZatoshi, marginalFee);
-          fee = result.fee;
-          selectedCount = result.selected.length;
-        } catch (err) {
-          // Sending the "Max" amount passes the full gross balance as
-          // `amount` (the caller nets the fee out of it afterwards), which
-          // leaves no room for selectUtxosAndFee's balance - amount - fee
-          // >= 0 check to ever pass. Fall back to the fee for spending every
-          // UTXO into a single (no-change) output -- what `send` will
-          // actually build once the caller subtracts this fee from amount --
-          // and only re-throw if the balance can't even cover that.
-          const totalUtxoValue = sumUtxoValues(utxos);
-          const maxFee = calculateZip317Fee(utxos.length, 1, marginalFee);
-          if (
-            BigInt(amountZatoshi) !== totalUtxoValue ||
-            totalUtxoValue <= maxFee
-          ) {
-            throw err;
+        const available = sumUtxoValues(utxos);
+        const typedZatoshi = toZatoshi(typedAmount || 0);
+        const amountZatoshi =
+          typedAmount && BigInt(typedZatoshi) <= available
+            ? typedZatoshi
+            : toZatoshi(amount);
+        // Spending every coin into one output: what `send` builds for "Max",
+        // and what is left to do when amount and fee together are more than
+        // the coins (the caller then takes the fee off the amount).
+        const everything = {
+          fee: calculateZip317Fee(utxos.length, 1, marginalFee),
+          selected: utxos,
+        };
+        const isPayable =
+          BigInt(amountZatoshi) <= available && available > everything.fee;
+        let plan = everything;
+        if (!sendsAll || !isPayable) {
+          try {
+            plan = selectUtxosAndFee(utxos, amountZatoshi, marginalFee);
+          } catch (err) {
+            // An amount above the balance, or a balance that does not even
+            // cover the fee.
+            if (!isPayable) {
+              throw err;
+            }
           }
-          fee = maxFee;
-          selectedCount = utxos.length;
         }
         return {
-          fee: parseBalance(fee.toString(), ZEC_DECIMALS),
+          fee: parseBalance(plan.fee.toString(), ZEC_DECIMALS),
+          // The saved balance can be old: more than this cannot be sent.
+          spendableBalance: parseBalance(available.toString(), ZEC_DECIMALS),
           // The zat/action rate actually used, echoed back so `send` can
           // reapply the same rate to whatever UTXO set it ends up choosing.
           gasFee: Number(marginalFee),
           // Logical actions -- stable across Recommended/Normal/Custom since
           // they only change the per-action rate, not which UTXOs get used.
-          estimateGas: Math.max(selectedCount, 2),
+          estimateGas: Math.max(plan.selected.length, 2),
           feesOptions,
         };
       } catch (e) {
@@ -484,7 +512,7 @@ export const ZcashChain = () => {
         throw e;
       }
     },
-    send: async ({to, from, amount, privateKey, gasFee}) => {
+    send: async ({to, from, amount, privateKey, gasFee, transactionFee}) => {
       try {
         const utxos = await BitcoinFork.getUTXO({
           chain: CHAIN_CODE,
@@ -498,18 +526,21 @@ export const ZcashChain = () => {
         // only raise the fee above the ZIP-317 protocol minimum, never lower
         // it -- an under-minimum fee would just make the node reject the
         // broadcast.
-        const requestedMarginalFee = gasFee
-          ? BigInt(Math.round(Number(gasFee)))
-          : ZIP317_MARGINAL_FEE;
-        const marginalFee =
-          requestedMarginalFee > ZIP317_MARGINAL_FEE
-            ? requestedMarginalFee
-            : ZIP317_MARGINAL_FEE;
-        const {selected, change} = selectUtxosAndFee(
+        const marginalFee = atLeastMinimumRate(Number(gasFee) || 0);
+        const {selected, fee, change} = selectUtxosAndFee(
           utxos,
           amountZatoshi,
           marginalFee,
         );
+
+        // The coins may have changed since the estimate, and more of them cost
+        // more. A rest too small to send back goes to the fee on top.
+        refuseFeeAboveShown({
+          fee: fee.toString(),
+          shown: toZatoshi(transactionFee),
+          margin: DUST_THRESHOLD.toString(),
+          message: MORE_COINS_MESSAGE,
+        });
 
         const outputs = [{address: to, value: BigInt(amountZatoshi)}];
         if (change > 0n) {
@@ -537,8 +568,10 @@ export const ZcashChain = () => {
             BitcoinFork.createTransaction({
               chain: CHAIN_CODE,
               txHex: rawTransaction,
+              txid,
             }),
           isZcashBroadcastRefusal,
+          txid,
         );
         return requireOwnTxid(answer, txid);
       } catch (e) {

@@ -2,6 +2,7 @@ import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
 import {captureError} from 'services/logger';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {countSelectedVotes, getSelectedVotes} from './stakingSelectors';
+import {approvalErrorToast} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   convertToSmallAmount,
   parseBalance,
@@ -26,6 +27,9 @@ const initialState = {
   selectedVotes: {},
   allowanceData: null,
   allowanceLoading: false,
+  // The newest requests: an answer to an older one is dropped.
+  allowanceRequestId: null,
+  approveFeeRequestId: null,
   approveLoading: false,
 };
 
@@ -41,7 +45,7 @@ export const fetchStakingAllowance = createAsyncThunk(
       currentWallet?.clientId,
     )(currentState);
     const chain = getChain(chain_name, currentWallet?.phrase, customRPC);
-    const decimals = currentCoin?.decimal || 18;
+    const decimals = currentCoin?.decimal ?? 18;
     const amountInWei = BigInt(
       convertToSmallAmount(payload.amount.toString(), decimals),
     );
@@ -83,7 +87,7 @@ export const fetchStakingApproveEstimationFee = createAsyncThunk(
       currentWallet?.clientId,
     )(currentState);
     const chain = getChain(chain_name, currentWallet?.phrase, customRPC);
-    const decimals = currentCoin?.decimal || 18;
+    const decimals = currentCoin?.decimal ?? 18;
     const amountInWei =
       payload.allowanceType === 'unlimited'
         ? ethers.MaxUint256
@@ -146,9 +150,16 @@ export const fetchValidatorByChain = createAsyncThunk(
       address: currentCoin?.address,
       contractAddress: currentCoin?.contractAddress,
     };
-    const {selectedVotes, validators} = await chain.getStakingValidators(
-      finalPayload,
-    );
+    const {selectedVotes, validators, isIncomplete} =
+      await chain.getStakingValidators(finalPayload);
+    if (!validators?.length || isIncomplete) {
+      showToast({
+        type: 'errorToast',
+        title: 'Validators not loaded',
+        message:
+          'The list of validators could not be loaded. Please try again later.',
+      });
+    }
     return {
       validators: {[chain_name]: validators},
       selectedVotes,
@@ -330,6 +341,7 @@ export const executeApprove = createAsyncThunk(
           provider: payload?.stakingProviderName,
         },
       });
+      showToast(approvalErrorToast(error));
       return thunkAPI.rejectWithValue(error?.message || 'Something went wrong');
     }
   },
@@ -347,37 +359,64 @@ export const stakingSlice = createSlice({
     },
     updateApproveFees(state, {payload}) {
       applyApproveGasPrice(state.allowanceData, payload);
+      // An estimate still on its way was asked before this fee was chosen.
+      state.approveFeeRequestId = null;
     },
   },
   extraReducers: builder => {
-    builder.addCase(fetchStakingAllowance.pending, state => {
+    // The newest request for the allowance and for the fee of its approval
+    // counts; an answer to an older one is dropped.
+    builder.addCase(fetchStakingAllowance.pending, (state, {meta}) => {
       state.allowanceLoading = true;
-    });
-    builder.addCase(fetchStakingAllowance.fulfilled, (state, {payload}) => {
-      state.allowanceLoading = false;
-      state.allowanceData = payload;
-    });
-    builder.addCase(fetchStakingAllowance.rejected, state => {
-      state.allowanceLoading = false;
-      state.allowanceData = null;
+      state.allowanceRequestId = meta.requestId;
+      state.approveFeeRequestId = null;
     });
     builder.addCase(
-      fetchStakingApproveEstimationFee.fulfilled,
-      (state, {payload}) => {
-        state.allowanceData = {...state.allowanceData, ...payload};
+      fetchStakingAllowance.fulfilled,
+      (state, {payload, meta}) => {
+        if (state.allowanceRequestId === meta.requestId) {
+          state.allowanceLoading = false;
+          state.allowanceData = payload;
+        }
       },
     );
-    builder.addCase(fetchStakingApproveEstimationFee.rejected, state => {
-      state.allowanceData = {
-        ...state.allowanceData,
-        gasFee: null,
-        maxPriorityFeePerGas: null,
-        feesOptions: null,
-        estimateGas: null,
-        nonce: null,
-        transactionFee: null,
-      };
+    builder.addCase(fetchStakingAllowance.rejected, (state, {meta}) => {
+      if (state.allowanceRequestId === meta.requestId) {
+        state.allowanceLoading = false;
+        state.allowanceData = null;
+      }
     });
+    builder.addCase(
+      fetchStakingApproveEstimationFee.pending,
+      (state, {meta}) => {
+        state.approveFeeRequestId = meta.requestId;
+      },
+    );
+    builder.addCase(
+      fetchStakingApproveEstimationFee.fulfilled,
+      (state, {payload, meta}) => {
+        if (state.approveFeeRequestId === meta.requestId) {
+          state.allowanceData = {...state.allowanceData, ...payload};
+        }
+      },
+    );
+    builder.addCase(
+      fetchStakingApproveEstimationFee.rejected,
+      (state, {meta}) => {
+        if (state.approveFeeRequestId !== meta.requestId) {
+          return;
+        }
+        state.allowanceData = {
+          ...state.allowanceData,
+          gasFee: null,
+          maxPriorityFeePerGas: null,
+          feesOptions: null,
+          estimateGas: null,
+          nonce: null,
+          transactionFee: null,
+        };
+      },
+    );
     builder.addCase(fetchValidatorByChain.fulfilled, (state, {payload}) => {
       const {validators, selectedVotes} = payload;
       return {

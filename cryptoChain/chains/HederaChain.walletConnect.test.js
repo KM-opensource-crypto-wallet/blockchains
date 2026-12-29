@@ -16,6 +16,7 @@ import {
   PrecheckStatusError,
   PrivateKey,
   Query,
+  ReceiptStatusError,
   ScheduleCreateTransaction,
   Status,
   TopicMessageSubmitTransaction,
@@ -373,6 +374,109 @@ describe('hedera_signAndExecuteTransaction → sendRawTransaction', () => {
 
     expect(error.message).toBe('network down');
     expect(error.jsonRpcError).toBeUndefined();
+    // Nobody knows whether the network took it.
+    expect(error.maybeSent).toBe(true);
+  });
+
+  it('knows that nothing was sent after a precheck failure, except a repeated id', async () => {
+    const run = async status => {
+      executeSpy.mockRejectedValue(
+        new PrecheckStatusError({
+          status,
+          transactionId: TransactionId.fromString(
+            '0.0.1234@1700000000.000000001',
+          ),
+          nodeId: new AccountId(3),
+          contractFunctionResult: null,
+        }),
+      );
+      return HederaChain()
+        .sendRawTransaction({
+          signTypeData: {
+            signerAccountId: SIGNER,
+            transactionList: b64(unfrozenTransfer().toBytes()),
+          },
+          privateKey,
+        })
+        .catch(e => e);
+    };
+    const refused = await run(Status.InsufficientPayerBalance);
+    expect(refused.maybeSent).toBeUndefined();
+    expect(refused.jsonRpcError.code).toBe(9000);
+    expect((await run(Status.DuplicateTransaction)).maybeSent).toBe(true);
+  });
+
+  it('knows that nothing was sent to a node that is not on our list', async () => {
+    executeSpy.mockRejectedValue(
+      new Error(
+        "Attempting to execute a transaction against node 0.0.9999, which is not included in the Client's node list. Please review your Client configuration.",
+      ),
+    );
+    const error = await HederaChain()
+      .sendRawTransaction({
+        signTypeData: {
+          signerAccountId: SIGNER,
+          transactionList: b64(unfrozenTransfer().toBytes()),
+        },
+        privateKey,
+      })
+      .catch(e => e);
+    expect(error.message).toMatch(/node list/);
+    expect(error.maybeSent).toBeUndefined();
+  });
+
+  it('knows that nothing was sent when the first part was refused', async () => {
+    const message = new TopicMessageSubmitTransaction()
+      .setTopicId('0.0.77')
+      .setMessage('x'.repeat(3000))
+      .setMaxChunks(5);
+    const execute = jest
+      .spyOn(TopicMessageSubmitTransaction.prototype, 'execute')
+      .mockImplementation(async function () {
+        throw new PrecheckStatusError({
+          status: Status.InsufficientPayerBalance,
+          transactionId: this._transactionIds.list[0],
+          nodeId: new AccountId(3),
+          contractFunctionResult: null,
+        });
+      });
+    const error = await HederaChain()
+      .sendRawTransaction({
+        signTypeData: {
+          signerAccountId: SIGNER,
+          transactionList: b64(message.toBytes()),
+        },
+        privateKey,
+      })
+      .catch(e => e);
+    execute.mockRestore();
+    expect(error.jsonRpcError.code).toBe(9000);
+    expect(error.maybeSent).toBeUndefined();
+  });
+
+  it('says that parts may have been sent when a later one was refused', async () => {
+    const response = sampleResponse();
+    executeSpy
+      .mockResolvedValueOnce(response)
+      .mockRejectedValue(precheckError());
+    const message = new TopicMessageSubmitTransaction()
+      .setTopicId('0.0.77')
+      .setMessage('x'.repeat(3000))
+      .setMaxChunks(5);
+    const executeAll = jest
+      .spyOn(TopicMessageSubmitTransaction.prototype, 'execute')
+      .mockRejectedValue(precheckError());
+    const error = await HederaChain()
+      .sendRawTransaction({
+        signTypeData: {
+          signerAccountId: SIGNER,
+          transactionList: b64(message.toBytes()),
+        },
+        privateKey,
+      })
+      .catch(e => e);
+    executeAll.mockRestore();
+    expect(error.maybeSent).toBe(true);
   });
 });
 
@@ -500,5 +604,31 @@ describe('EVM executor for the eip155 namespace', () => {
     });
     expect(chain.evm).toBe(evm);
     expect(EVMChain).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('waiting for a payment that is out', () => {
+  const wait = getReceipt =>
+    HederaChain().waitForConfirmation({transaction: {response: {getReceipt}}});
+
+  it('reports one that the network failed as failed', async () => {
+    const failed = new ReceiptStatusError({
+      status: Status.InsufficientPayerBalance,
+      transactionId: '0.0.5@1.1',
+      transactionReceipt: null,
+    });
+    await expect(
+      wait(async () => {
+        throw failed;
+      }),
+    ).resolves.toEqual({status: 'failed'});
+  });
+
+  it('does not take a lost answer for a failure', async () => {
+    await expect(
+      wait(async () => {
+        throw new Error('socket hang up');
+      }),
+    ).rejects.toThrow('socket hang up');
   });
 });

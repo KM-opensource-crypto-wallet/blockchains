@@ -73,7 +73,7 @@ jest.mock(
 jest.mock('dok-wallet-blockchain-networks/redux/wallets/walletsSlice', () => ({
   removeWalletConnectSession: jest.fn(),
 }));
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('utils/logger', () => ({logWalletConnectEvent: jest.fn()}), {
   virtual: true,
 });
@@ -336,6 +336,40 @@ describe('onSessionRequest: wallet_getCapabilities', () => {
     });
     expect(response.result['0x89']).toEqual({});
     expect(response.result['0x127']).toEqual({});
+  });
+
+  it('answers for every network of the session when the site names none', async () => {
+    const answerFor = async params => {
+      mockWalletKit.respondSessionRequest.mockClear();
+      await handlers.session_request(
+        sessionRequest('wallet_getCapabilities', params, 'eip155:1'),
+      );
+      return mockWalletKit.respondSessionRequest.mock.calls[0][0].response
+        .result;
+    };
+    const session = mockWalletKit.engine.signClient.session.get();
+    mockWalletKit.engine.signClient.session.get.mockReturnValue({
+      ...session,
+      namespaces: {
+        ...session.namespaces,
+        eip155: {
+          ...session.namespaces?.eip155,
+          chains: ['eip155:11155111', 'eip155:137'],
+        },
+      },
+    });
+    expect(await answerFor(['0xabc'])).toEqual({
+      '0xaa36a7': {atomic: {status: 'supported'}},
+      '0x89': {},
+    });
+    // An empty list asks for nothing.
+    expect(await answerFor(['0xabc', []])).toEqual({});
+    mockWalletKit.engine.signClient.session.get.mockReturnValue({
+      ...session,
+      namespaces: undefined,
+    });
+    expect(await answerFor(['0xabc'])).toEqual({});
+    mockWalletKit.engine.signClient.session.get.mockReturnValue(session);
   });
 });
 

@@ -11,8 +11,6 @@
 //                     cache (refetched on demand), WalletConnect `walletData`
 //                     reduced to the display fields the session UI reads
 //            outbound reset in-flight refresh flags
-//   message  inbound  ≤100 most recent messages per conversation (bodies stay
-//                     in the encrypted store; never a plaintext cache)
 //   schedulePayment   outbound reset isSubmitting / pendingSubmitCount
 //   sellCrypto        inbound strip the embedded selectedFromWallet
 //   batchTransaction  inbound strip coinInfo secrets; outbound reset addsInFlight
@@ -33,12 +31,10 @@ export const AUTH_PERSIST_BLACKLIST = Object.freeze([
 ]);
 
 // Slimming limits. The full lists stay in memory; a refresh replaces a coin's
-// transactions wholesale (service/wallet.service.js `finalTransactions`) and
-// message pagination re-fetches older messages, so capping what is persisted
-// loses nothing the app cannot recover.
+// transactions wholesale (service/wallet.service.js `finalTransactions`), so
+// capping what is persisted loses nothing the app cannot recover.
 export const WALLET_PERSIST_LIMITS = Object.freeze({
   maxTransactionsPerCoin: 200,
-  maxMessagesPerConversation: 100,
 });
 
 // Heavy or per-session fields that ride along on the coin objects copied into
@@ -144,6 +140,7 @@ export const WALLETS_REFRESH_RESET = Object.freeze({
   isRefreshingAllWallets: false,
   refreshingWalletClientId: null,
   refreshCoinsRequestIds: {},
+  areKeysCleared: false,
 });
 
 const forceRelockHidden = (allWallets, manualRelockOption) =>
@@ -177,26 +174,6 @@ export const createWalletsPersistTransform = ({
       Object.prototype.hasOwnProperty.call(WALLETS_REFRESH_RESET, key)
         ? WALLETS_REFRESH_RESET[key]
         : outbound,
-  );
-
-// XMTP: `messageData[topic]` is newest-first (the initial fetch is the latest
-// page; pagination appends older ones). Keep the newest N per conversation.
-export const createMessagePersistTransform = ({
-  maxMessagesPerConversation = WALLET_PERSIST_LIMITS.maxMessagesPerConversation,
-} = {}) =>
-  createTransform(
-    (inbound, key) =>
-      key === 'messageData' && isPlainObject(inbound)
-        ? Object.fromEntries(
-            Object.entries(inbound).map(([topic, messages]) => [
-              topic,
-              Array.isArray(messages)
-                ? messages.slice(0, maxMessagesPerConversation)
-                : messages,
-            ]),
-          )
-        : inbound,
-    outbound => outbound,
   );
 
 export const schedulePaymentPersistTransform = createTransform(

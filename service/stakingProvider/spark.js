@@ -1,5 +1,6 @@
 import {ethers, formatUnits} from 'ethers';
 import sparkAbi from '../../abis/spark_abi.json';
+import {estimateDepositGas} from './depositGas';
 const SPARK_VAULT_BY_TOKEN = {
   '0xdAC17F958D2ee523a2206206994597C13D831ec7':
     '0xe2e7a17dFf93280dec073C995595155283e3C372', // USDT → spUSDT
@@ -72,15 +73,16 @@ export const sparkProvider = {
 
     const vault = new ethers.Contract(vaultAddress, sparkAbi, walletSigner);
 
-    let estimateGas;
-    try {
-      // Works when allowance is already sufficient
-      estimateGas = await vault.deposit.estimateGas(amountInWei, from);
-      estimateGas = (estimateGas * 110n) / 100n; // add 10% buffer
-    } catch (e) {
-      console.log('error in estimateGas:', e?.message);
-      estimateGas = 275_000n; // fallback when allowance not yet set
-    }
+    const estimateGas = await estimateDepositGas({
+      estimate: () => vault.deposit.estimateGas(amountInWei, from),
+      fallback: 275_000n,
+      providerName: 'Spark',
+      contractAddress,
+      owner: from,
+      spender: vaultAddress,
+      amountInWei,
+      walletSigner,
+    });
     return {
       estimateGas,
       toAddress: vaultAddress,
@@ -186,8 +188,9 @@ export const sparkProvider = {
   }) => {
     try {
       const vaultAddress = getSparkVaultAddress(contractAddress);
-      if (!vaultAddress)
-        throw new Error(`No Spark vault found for token: ${contractAddress}`);
+      if (!vaultAddress) {
+        return null;
+      }
 
       const vault = new ethers.Contract(vaultAddress, sparkAbi, evmProvider);
 

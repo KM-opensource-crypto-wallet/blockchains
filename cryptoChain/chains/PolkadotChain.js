@@ -1,6 +1,9 @@
 import BigNumber from 'bignumber.js';
 import {
   getPolkadotTxPayload,
+  namesFeeAsset,
+  describePolkadotCall,
+  getPolkadotRefusalReason,
   readPolkadotTip,
 } from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
 import {
@@ -11,7 +14,7 @@ import {
 import {ApiPromise, WsProvider} from '@polkadot/api';
 import {Keyring} from '@polkadot/keyring';
 import {isHex, u8aToHex, u8aToU8a, u8aWrapBytes} from '@polkadot/util';
-import {decodeAddress, encodeAddress} from '@polkadot/util-crypto';
+import {decodeAddress} from '@polkadot/util-crypto';
 import {PolkadotScan} from 'dok-wallet-blockchain-networks/service/PolkadotScan';
 import {
   getFreeRPCUrl,
@@ -22,6 +25,10 @@ import {
   broadcastStep,
   notSentError,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  readDotExtrinsic,
+  readDotTransfers,
+} from 'dok-wallet-blockchain-networks/helper/polkadotHistory';
 import {leavesTooLittleDot} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
 
 export const POLKADOT_OTHER_NETWORK_MESSAGE =
@@ -88,13 +95,53 @@ const readExactCall = (api, method) => {
   }
 };
 
+// What a payload signs besides its call: the account's number for it (nonce),
+// how many blocks it stays valid, null when it never ends, and the token that
+// pays the fee when it is not the network's coin. Read with the codec the
+// signature covers, whatever form the site wrote them in.
+const readSignedLimits = (api, payload) => {
+  try {
+    const signed = api.registry.createType('ExtrinsicPayload', payload, {
+      version: payload?.version ?? 4,
+    });
+    const {nonce, era, assetId} = signed;
+    return {
+      nonce: nonce.toString(),
+      validBlocks: era.isMortalEra ? era.asMortalEra.period.toNumber() : null,
+      ...(assetId?.isSome ? {feeAsset: assetId.unwrap().toHuman()} : {}),
+    };
+  } catch (e) {
+    return {};
+  }
+};
+
 // The least an account can hold on the connected network, in DOT.
 const getMinimumBalance = api =>
   parseBalance(api.consts.balances.existentialDeposit.toString(), 10);
 
-const getFreeBalance = async (api, address) => {
-  const resp = await api.query.system.account(address);
-  return parseBalance(resp?.data.free?.toString() || '0', 10);
+// What an account holds, in DOT, and which part of it the network keeps: DOT
+// that is locked or staked (what is reserved for the same reason has left
+// `free` already), and at least the minimum while something else on the
+// network needs the account (`consumers`).
+const readAccount = async (api, address) => {
+  const account = await api.query.system.account(address);
+  const read = name =>
+    new BigNumber(
+      parseBalance(account?.data?.[name]?.toString() || '0', 10) || 0,
+    );
+  const free = read('free');
+  const isNeeded =
+    Number(account?.consumers?.toString() || 0) > 0 &&
+    Number(account?.providers?.toString() || 0) <= 1;
+  const kept = BigNumber.min(
+    BigNumber.max(
+      read('frozen').minus(read('reserved')),
+      isNeeded ? getMinimumBalance(api) : 0,
+      0,
+    ),
+    free,
+  );
+  return {free, kept, spendable: free.minus(kept)};
 };
 
 // A new account must get at least the minimum, or the network refuses the
@@ -102,7 +149,7 @@ const getFreeBalance = async (api, address) => {
 const refuseTooLittleForReceiver = async (api, {to, amount}) => {
   if (
     new BigNumber(amount).lt(getMinimumBalance(api)) &&
-    !new BigNumber(await getFreeBalance(api, to)).gt(0)
+    !(await readAccount(api, to)).free.gt(0)
   ) {
     throw new Error('polkadot_receiver_should_1_dot');
   }
@@ -111,12 +158,27 @@ const refuseTooLittleForReceiver = async (api, {to, amount}) => {
 // The transfer is allowed to empty the account (Max does), so the network
 // would take a rest below the minimum without a word. Every payment passes
 // here: also a swap, and a scheduled payment made when the balance was higher.
-const refuseLostRest = async (api, {from, amount, fee}) => {
+// What the network keeps (`kept`) stays there and counts.
+const refuseLostRest = (api, {account, amount, fee}) => {
   const minimum = getMinimumBalance(api);
-  const balance = await getFreeBalance(api, from);
-  if (leavesTooLittleDot({balance, amount, fee, minimum})) {
+  const {spendable: balance, kept} = account;
+  if (leavesTooLittleDot({balance, kept, amount, fee, minimum})) {
     throw notSentError(
       `The payment would leave less than ${minimum} DOT, the least a Polkadot account can hold, and the network would remove the rest. Leave at least ${minimum} DOT or send everything with Max. Nothing was sent.`,
+    );
+  }
+};
+
+// The network takes the fee and then fails a payment of DOT that is locked.
+const refuseMoreThanSpendable = ({account, amount, fee}) => {
+  const {kept, spendable} = account;
+  if (new BigNumber(amount).plus(fee).gt(spendable)) {
+    throw notSentError(
+      `The payment and its fee need more than the ${spendable.toFixed()} DOT this account can send.${
+        kept.gt(0)
+          ? ` ${kept.toFixed()} DOT is staked or locked and must stay.`
+          : ''
+      } Nothing was sent.`,
     );
   }
 };
@@ -215,15 +277,18 @@ const getOrCreateApi = url => {
   return promise;
 };
 
-// A recipient is an SS58 address of a 32-byte account. decodeAddress also
-// passes any hex string through as raw bytes of any length, which is not an
-// address a person can check, so hex is refused.
+// A recipient is a Polkadot address (SS58 prefix 0) of a 32-byte account. The
+// same key has other addresses on other networks (Kusama, Bittensor): paid
+// there, an exchange would not credit the DOT. decodeAddress also passes any
+// hex string through as raw bytes of any length, which is not an address a
+// person can check, so hex is refused.
+const POLKADOT_SS58_PREFIX = 0;
 export const isPolkadotAccountAddress = address => {
   try {
     if (typeof address !== 'string' || /^0x/i.test(address)) {
       return false;
     }
-    return decodeAddress(address).length === 32;
+    return decodeAddress(address, false, POLKADOT_SS58_PREFIX).length === 32;
   } catch {
     return false;
   }
@@ -302,22 +367,45 @@ export const PolkadotChain = () => {
             return {unreadable: true};
           }
           return {
-            section: call.section,
-            method: call.method,
-            args: call.args.map(value => value.toString()),
-            argNames: call.meta.args.map(meta => meta.name.toString()),
+            ...describePolkadotCall(call),
             decimals: api.registry.chainDecimals?.[0],
             symbol: api.registry.chainTokens?.[0],
+            ...readSignedLimits(api, transactionPayload),
           };
         }, null);
       } catch (e) {
         return null;
       }
     },
+    // The fee of a polkadot_signTransaction payload with its tip, in Planck, as
+    // {feeUnits}. Null for a payload the wallet refuses to sign; throws when
+    // no node answered. No keys.
+    estimateWalletConnectFee: async ({signTypeData, account}) =>
+      retryFunc(async api => {
+        const payload = getPolkadotTxPayload(signTypeData);
+        const tip = readPolkadotTip(payload);
+        const call = isConnectedGenesis(api, payload?.genesisHash)
+          ? readExactCall(api, payload?.method)
+          : null;
+        if (
+          !call ||
+          tip === null ||
+          namesFeeAsset(payload) ||
+          getPolkadotRefusalReason(describePolkadotCall(call))
+        ) {
+          return null;
+        }
+        // The network's figure does not count the tip.
+        const {partialFee} = await api.tx(call).paymentInfo(account);
+        return {
+          feeUnits: (BigInt(partialFee.toString()) + BigInt(tip)).toString(),
+        };
+      }),
     // WalletConnect polkadot_signTransaction: signs only, the dApp broadcasts.
     // Refuses (business error: no eviction, no other endpoint) a payload whose
-    // genesis is not this chain's, whose `method` is not exactly one call, or
-    // whose tip is not a plain number, before the key is touched.
+    // genesis is not this chain's, whose `method` is not exactly one call or
+    // gives another account rights over this one, or whose tip is not a plain
+    // number, before the key is touched.
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         return await retryFunc(async api => {
@@ -326,8 +414,15 @@ export const PolkadotChain = () => {
             throw new Error(POLKADOT_OTHER_NETWORK_MESSAGE);
           }
           const tip = readPolkadotTip(transactionPayload);
-          if (tip === null || !readExactCall(api, transactionPayload?.method)) {
+          const call = readExactCall(api, transactionPayload?.method);
+          if (tip === null || !call) {
             throw new Error(POLKADOT_UNREADABLE_CALL_MESSAGE);
+          }
+          const refusal = getPolkadotRefusalReason(describePolkadotCall(call));
+          if (refusal) {
+            throw Object.assign(new Error(refusal), {
+              userTitle: 'Transaction not signed',
+            });
           }
           const keyring = new Keyring({ss58Format: 0});
           const keypair = keyring.addFromSeed(
@@ -382,7 +477,16 @@ export const PolkadotChain = () => {
       retryFunc(async api => {
         const resp = await api.query.system.account(address);
         return resp?.data.free?.toString() || '0';
-      }, '0'),
+      }),
+    // Staked DOT is reserved: it has left the free balance.
+    getStakingBalance: async ({address}) =>
+      retryFunc(async api => {
+        const resp = await api.query.system.account(address);
+        return {stakingBalance: resp?.data?.reserved?.toString() || '0'};
+      }),
+    // The part of the balance the account cannot send, in DOT.
+    getMinimumBalance: async ({address}) =>
+      retryFunc(async api => (await readAccount(api, address)).kept.toFixed()),
     getEstimateFee: async ({toAddress, amount, fromAddress, sendsAll}) => {
       try {
         return await retryFunc(async api => {
@@ -391,11 +495,14 @@ export const PolkadotChain = () => {
             .transferAllowDeath(toAddress, convertToSmallAmount(amount, 10))
             .paymentInfo(fromAddress);
           const fee = parseBalance(info?.partialFee?.toString(), 10);
+          const account = await readAccount(api, fromAddress);
           if (!sendsAll) {
-            await refuseLostRest(api, {from: fromAddress, amount, fee});
+            refuseLostRest(api, {account, amount, fee});
           }
           return {
             fee,
+            minimumBalance: account.kept.toFixed(),
+            spendableBalance: account.spendable.toFixed(),
             estimateGas: '',
             gasFee: '',
           };
@@ -408,28 +515,23 @@ export const PolkadotChain = () => {
     getTransactions: async ({address}) => {
       try {
         const transactions = await PolkadotScan.getTransactions(address);
-        if (Array.isArray(transactions?.data)) {
-          return transactions?.data?.map(item => {
-            const txHash = item?.hash;
-
-            return {
-              amount: item?.amount_v2 || '',
-              link: txHash,
-              url: getExplorerTxUrl('polkadot', item?.extrinsic_index),
-              status: item?.success ? 'SUCCESS' : 'Failed',
-              date: new Date(item?.block_timestamp * 1000), //new Date(transaction.raw_data.timestamp),
-              from: item?.from,
-              to: item?.to,
-              totalCourse: '0$',
-              transactionType: 'regular',
-              blockNumber: item.block_num,
-            };
-          });
-        }
-        return [];
+        return readDotTransfers(transactions.data, address)
+          .slice(0, 20)
+          .map(({item, isDone, from, to, amount}) => ({
+            amount,
+            link: item.hash,
+            url: getExplorerTxUrl('polkadot', item.extrinsic_index),
+            status: isDone ? 'SUCCESS' : 'FAILED',
+            date: new Date(item.block_timestamp * 1000),
+            from,
+            to,
+            totalCourse: '0$',
+            transactionType: 'regular',
+            blockNumber: item.block_num,
+          }));
       } catch (e) {
         console.error(`error getting transactions for polkadot ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {
@@ -438,90 +540,30 @@ export const PolkadotChain = () => {
           PolkadotScan.getTransaction(txHash),
           PolkadotScan.getLatestBlockNumber(),
         ]);
-        if (transaction) {
-          const txData = transaction?.data;
-          const extrinsic_index = txData?.extrinsic_index;
-          const block_timestamp = txData?.block_timestamp;
-          const blockNumber = txData?.block_num ?? null;
-          const confirmations =
-            blockNumber !== null && latestBlockNumber !== null
-              ? Math.max(0, latestBlockNumber - parseInt(blockNumber, 10))
-              : null;
-          const legacyTransfer = txData?.transfer;
-          let from, to, amount, success;
-          if (legacyTransfer) {
-            from = legacyTransfer.from;
-            to = legacyTransfer.to;
-            amount = legacyTransfer.amount || '';
-            success = legacyTransfer.success;
-          } else {
-            from = txData?.account_id ?? null;
-            success = txData?.success ?? false;
-
-            const callsParam = txData?.params?.find(p => p.name === 'calls');
-            if (callsParam && Array.isArray(callsParam.value)) {
-              const transferCalls = callsParam.value.filter(
-                call =>
-                  call.call_module === 'Balances' && Array.isArray(call.params),
-              );
-              const decodeDestAddress = call => {
-                const destHex = call.params.find(p => p.name === 'dest')?.value
-                  ?.Id;
-                if (!destHex) {
-                  return null;
-                }
-                try {
-                  return encodeAddress(destHex, 0);
-                } catch {
-                  return destHex;
-                }
-              };
-              // If we have the user's address, find the transfer matching them
-              let matchedCall = null;
-              if (address) {
-                matchedCall = transferCalls.find(
-                  call => decodeDestAddress(call) === address,
-                );
-              }
-              const relevantCall = matchedCall ?? transferCalls[0];
-              if (relevantCall) {
-                to = decodeDestAddress(relevantCall);
-                const valueParam = relevantCall.params.find(
-                  p => p.name === 'value',
-                );
-                amount = valueParam?.value ?? '';
-              }
-            } else {
-              const destParam = txData?.params?.find(p => p.name === 'dest');
-              const destHex = destParam?.value?.Id ?? null;
-              if (destHex) {
-                try {
-                  to = encodeAddress(destHex, 0);
-                } catch {
-                  to = destHex;
-                }
-              } else {
-                to = null;
-              }
-              const valueParam = txData?.params?.find(p => p.name === 'value');
-              amount = valueParam?.value ?? '';
-            }
-          }
-          return {
-            data: {
-              amount,
-              link: txHash,
-              url: getExplorerTxUrl('polkadot', extrinsic_index),
-              status: success ? 'SUCCESS' : 'Failed',
-              date: new Date(block_timestamp * 1000),
-              from,
-              to,
-              totalCourse: '0$',
-              blockNumber,
-              confirmations,
-            },
-          };
+        const txData = transaction?.data;
+        // Not there yet: a payment just sent is known only after a while, and
+        // then waits for its block (`pending`).
+        if (!txData || txData.pending) {
+          return {data: null};
         }
+        const blockNumber = txData.block_num ?? null;
+        const confirmations =
+          blockNumber !== null && latestBlockNumber !== null
+            ? Math.max(0, latestBlockNumber - parseInt(blockNumber, 10))
+            : null;
+        const {isDone, own} = readDotExtrinsic(txData, address);
+        return {
+          data: {
+            ...(own ?? {isStatusOnly: true}),
+            link: txHash,
+            url: getExplorerTxUrl('polkadot', txData.extrinsic_index),
+            status: isDone ? 'SUCCESS' : 'FAILED',
+            date: new Date(txData.block_timestamp * 1000),
+            totalCourse: '0$',
+            blockNumber,
+            confirmations,
+          },
+        };
       } catch (e) {
         console.error(`error getting transactions for polkadot ${e}`);
         return {data: null};
@@ -534,13 +576,12 @@ export const PolkadotChain = () => {
         // error can never re-submit the transfer on another endpoint.
         const {api, signedTx} = await retryFunc(async currentApi => {
           await refuseTooLittleForReceiver(currentApi, {to, amount});
+          const account = await readAccount(currentApi, from);
+          const fee = transactionFee || 0;
+          refuseMoreThanSpendable({account, amount, fee});
           // `isMax` also marks an amount that was lowered to leave the fee.
           if (!isMax) {
-            await refuseLostRest(currentApi, {
-              from,
-              amount,
-              fee: transactionFee || 0,
-            });
+            refuseLostRest(currentApi, {account, amount, fee});
           }
           const keyring = new Keyring({ss58Format: 0});
           const keypair = keyring.addFromSeed(
@@ -559,6 +600,7 @@ export const PolkadotChain = () => {
         return await broadcastStep(
           () => api.rpc.author.submitExtrinsic(signedTx),
           isPolkadotPoolRefusal,
+          signedTx.hash?.toHex(),
         );
       } catch (e) {
         console.error('Error in send polkadot transaction', e);

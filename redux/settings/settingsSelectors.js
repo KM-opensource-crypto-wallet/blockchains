@@ -10,16 +10,10 @@ export const isNotificationsReceived = state =>
   state.settings.notifications.received;
 export const isNotificationsSent = state => state.settings.notifications.sent;
 export const isFingerprint = state => state.settings.fingerprint;
-export const isChatOptions = state => state.settings.chatsOptions;
 export const isSearchInHomeScreen = state => state.settings.searchInHomeScreen;
 export const isWalletReset = state => state.settings.isWalletReset;
 export const isCustomDerivedChecked = state =>
   state.settings.isCustomDerivedChecked;
-
-export const getPaymentUrlAmount = state => state.settings.paymentUrlAmount;
-export const getPaymentUrlCurrencyAmount = state =>
-  state.settings.paymentUrlCurrencyAmount;
-export const getPaymentUrlCoin = state => state.settings.paymentUrlCoin;
 
 export const getWalletsSortOption = state =>
   state.settings.walletsSortOption || 'default';

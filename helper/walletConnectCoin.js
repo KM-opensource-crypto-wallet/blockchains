@@ -4,7 +4,11 @@
  * react-native imports so they can be unit tested in a node environment.
  */
 
+import {isMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+
 const WALLET_CONNECT_GENERIC_ERROR_CODE = 5000;
+const MAYBE_SENT_SITE_MESSAGE =
+  'The network did not answer. The transaction may have been sent: check the history of the account before you send it again.';
 
 /**
  * The wallet coin a session_request runs against: the native coin of the
@@ -47,22 +51,29 @@ export const getWalletConnectExecutor = (chain, chainId) =>
 /**
  * JSON-RPC error for a failed request. Chains attach `jsonRpcError` when the
  * protocol defines a specific error (HIP-820 code 9000 with the node status);
- * anything else is the generic user-facing failure.
+ * anything else is the generic user-facing failure. A transaction that may have
+ * been sent always says so.
  */
 export const toWalletConnectError = (
   error,
   fallbackMessage = 'Transaction error',
 ) => {
   const specific = error?.jsonRpcError;
+  // A site that reads "failed" asks again, and the user would pay twice.
+  const maybeSentMessage = isMaybeSent(error) && MAYBE_SENT_SITE_MESSAGE;
   if (specific?.code) {
     return {
       code: specific.code,
-      message: specific.message || error?.message || fallbackMessage,
+      message:
+        maybeSentMessage ||
+        specific.message ||
+        error?.message ||
+        fallbackMessage,
       ...(specific.data !== undefined && {data: specific.data}),
     };
   }
   return {
     code: WALLET_CONNECT_GENERIC_ERROR_CODE,
-    message: error?.message || fallbackMessage,
+    message: maybeSentMessage || error?.message || fallbackMessage,
   };
 };

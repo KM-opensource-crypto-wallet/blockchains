@@ -337,6 +337,7 @@ describe('ZcashChain.send builds v5', () => {
       from: address,
       amount: '0.005', // 500000 zatoshi: needs both coins
       privateKey,
+      transactionFee: '0.001',
     });
 
     expect(sent).toHaveLength(1);
@@ -390,7 +391,13 @@ describe('ZcashChain.send builds v5', () => {
     BitcoinFork.getUTXO.mockResolvedValue(UTXOS);
     const sent = captureBroadcast(BitcoinFork);
 
-    await zcash.send({to: address, from: address, amount: '0.001', privateKey});
+    await zcash.send({
+      to: address,
+      from: address,
+      amount: '0.001',
+      privateKey,
+      transactionFee: '0.001',
+    });
 
     const {tx} = parseZcashV5(sent[0]);
     expect(tx.branchId).toBe('42e13092');
@@ -419,6 +426,7 @@ describe('ZcashChain.send chain height', () => {
       from: address,
       amount: '0.001',
       privateKey,
+      transactionFee: '0.001',
     });
 
     expect(CipherscanAPI.get.mock.calls.map(c => c[0])).toEqual(['/info']);
@@ -443,6 +451,7 @@ describe('ZcashChain.send chain height', () => {
       from: address,
       amount: '0.001',
       privateKey,
+      transactionFee: '0.001',
     });
 
     expect(parseZcashV5(sent[0]).tx.expiryHeight).toBe(TIP + 10 + 121);
@@ -466,6 +475,7 @@ describe('ZcashChain.send chain height', () => {
       from: address,
       amount: '0.001',
       privateKey,
+      transactionFee: '0.001',
     });
 
     expect(parseZcashV5(sent[0]).tx.expiryHeight).toBe(TIP + 121);
@@ -481,7 +491,13 @@ describe('ZcashChain.send chain height', () => {
     BitcoinFork.getUTXO.mockResolvedValue(UTXOS);
 
     await expect(
-      zcash.send({to: TO_ADDRESS, from: address, amount: '0.001', privateKey}),
+      zcash.send({
+        to: TO_ADDRESS,
+        from: address,
+        amount: '0.001',
+        privateKey,
+        transactionFee: '0.001',
+      }),
     ).rejects.toMatchObject({
       message: ZCASH_HEIGHT_UNKNOWN_MESSAGE,
       userTitle: 'Transaction not sent',
@@ -500,7 +516,13 @@ describe('ZcashChain.send chain height', () => {
     BitcoinFork.getUTXO.mockResolvedValue(UTXOS);
 
     await expect(
-      zcash.send({to: TO_ADDRESS, from: address, amount: '0.001', privateKey}),
+      zcash.send({
+        to: TO_ADDRESS,
+        from: address,
+        amount: '0.001',
+        privateKey,
+        transactionFee: '0.001',
+      }),
     ).rejects.toMatchObject({message: ZCASH_UPGRADE_SOON_MESSAGE});
     expect(BitcoinFork.createTransaction).not.toHaveBeenCalled();
   });
@@ -524,6 +546,7 @@ describe('ZcashChain.send broadcast answer', () => {
       from: address,
       amount: '0.001',
       privateKey,
+      transactionFee: '0.001',
     });
     expect(txid).toBe(own);
   });
@@ -542,6 +565,7 @@ describe('ZcashChain.send broadcast answer', () => {
           from: address,
           amount: '0.001',
           privateKey,
+          transactionFee: '0.001',
         }),
       ).rejects.toMatchObject({
         message:
@@ -560,7 +584,13 @@ describe('ZcashChain.send broadcast answer', () => {
     BitcoinFork.getUTXO.mockResolvedValue(UTXOS);
     BitcoinFork.createTransaction.mockRejectedValue(error);
     return zcash
-      .send({to: TO_ADDRESS, from: address, amount: '0.001', privateKey})
+      .send({
+        to: TO_ADDRESS,
+        from: address,
+        amount: '0.001',
+        privateKey,
+        transactionFee: '0.001',
+      })
       .catch(e => e);
   };
 

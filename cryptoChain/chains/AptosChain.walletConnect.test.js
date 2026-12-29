@@ -70,6 +70,37 @@ describe('AptosChain WalletConnect transactions', () => {
     ).rejects.toThrow(/changes who controls your Aptos account/);
   });
 
+  it('refuses another way to sign, and a request for another account', async () => {
+    const transfer = {
+      function: '0x1::aptos_account::transfer',
+      arguments: ['0x2', '1'],
+    };
+    for (const [payload, reason] of [
+      [
+        {
+          function: '0x1::account_abstraction::add_authentication_function',
+          arguments: ['0x2', 'auth', 'any'],
+        },
+        /changes who controls/,
+      ],
+      [{...transfer, multisigAddress: '0x2'}, /another Aptos account/],
+      [{...transfer, sender: '0x2'}, /another Aptos account/],
+    ]) {
+      await expect(
+        AptosChain().signRawTransaction({
+          payload: {transactionData: payload},
+          privateKey,
+        }),
+      ).rejects.toThrow(reason);
+      await expect(
+        AptosChain().sendRawTransaction({
+          signTypeData: {transaction: payload},
+          privateKey,
+        }),
+      ).rejects.toThrow(reason);
+    }
+  });
+
   it('refuses a function id that is not in the plain form', async () => {
     for (const fn of [
       '1::account::rotate_authentication_key_call',

@@ -2,8 +2,12 @@ import {getRevealFee, RpcInjector, TezosToolkit} from '@taquito/taquito';
 import {validateAddress, ValidationResult} from '@taquito/utils';
 import {InMemorySigner} from '@taquito/signer';
 import BigNumber from 'bignumber.js';
-import {Tzkt} from 'dok-wallet-blockchain-networks/service/tzkt';
+import {
+  TEZOS_LIST_ROWS,
+  Tzkt,
+} from 'dok-wallet-blockchain-networks/service/tzkt';
 import {getRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
+import {groupOwnTransfers} from 'dok-wallet-blockchain-networks/helper/ownTransfers';
 import {
   fetchRequest,
   getExplorerTxUrl,
@@ -13,6 +17,12 @@ import {
   broadcastStep,
   isMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {refuseFeeAboveShown} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {
+  getTezosRefusalReason,
+  getTezosSendOperations,
+} from 'dok-wallet-blockchain-networks/helper/tezosTxReview';
+import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 const firstOf = data => (Array.isArray(data) ? data[0] : data);
 
@@ -45,25 +55,44 @@ const getRevealFeeMutez = async (toolkit, signer) => {
 // the same way (getEstimateFee).
 const TEZOS_FEE_MARGIN = 0.1;
 const TEZOS_MIN_FEE_MARGIN_MUTEZ = 100;
-const refuseFeeAboveShown = (estimate, transactionFee, revealFee) => {
-  const shown = new BigNumber(transactionFee).shiftedBy(6);
-  const cost = new BigNumber(estimate?.suggestedFeeMutez)
+const getTezosCost = (estimate, revealFee) =>
+  new BigNumber(estimate?.suggestedFeeMutez)
     .plus(estimate?.burnFeeMutez ?? 0)
     .plus(revealFee);
-  const limit = shown.plus(
-    BigNumber.max(
+const refuseTezosFeeAboveShown = (estimate, transactionFee, revealFee) => {
+  const shown = new BigNumber(transactionFee).shiftedBy(6);
+  refuseFeeAboveShown({
+    fee: getTezosCost(estimate, revealFee),
+    shown,
+    margin: BigNumber.max(
       shown.multipliedBy(TEZOS_FEE_MARGIN),
       TEZOS_MIN_FEE_MARGIN_MUTEZ,
     ),
+  });
+};
+
+// The fee that is signed. Max leaves exactly the fee shown, and the estimate
+// of the signed amount can be a mutez or two dearer (a longer number), so
+// what was shown is signed as long as the network takes it.
+const getSignedFeeMutez = (estimate, transactionFee, revealFee) => {
+  const above = getTezosCost(estimate, revealFee).minus(
+    new BigNumber(transactionFee).shiftedBy(6),
   );
-  if (!shown.gt(0) || !cost.isFinite() || cost.gt(limit)) {
-    throw Object.assign(
-      new Error(
-        'The network fee is now higher than the fee you confirmed. Check the new fee and try again.',
-      ),
-      {userTitle: 'Network fee changed'},
-    );
-  }
+  const shownFee = new BigNumber(estimate.suggestedFeeMutez).minus(above);
+  return above.gt(0) && shownFee.gte(estimate.minimalFeeMutez)
+    ? shownFee.toNumber()
+    : estimate.suggestedFeeMutez;
+};
+
+// With Max nothing would be left for the fee in the node's test run, and it
+// would fail: then the fee is asked for less than the amount.
+const getTestAmount = amount => {
+  const amountBN = new BigNumber(amount);
+  return (
+    amountBN.gt(1)
+      ? amountBN.minus(1)
+      : amountBN.dividedBy(2).decimalPlaces(6, BigNumber.ROUND_UP)
+  ).toFixed();
 };
 
 // The injection is the broadcast. A node that answers with an error turned
@@ -78,11 +107,47 @@ const createBroadcastInjector = toolkit => {
   };
 };
 
+// An operation in a block that did nothing.
+const TEZOS_FAILED_STATUSES = new Set(['failed', 'backtracked', 'skipped']);
+
+// Lets the library estimate for an account whose key is on chain. It signs
+// nothing.
+const createReadOnlySigner = (address, publicKey) => ({
+  publicKeyHash: async () => address,
+  publicKey: async () => publicKey,
+  secretKey: async () => undefined,
+  sign: async () => {
+    throw new Error('This signer only estimates');
+  },
+});
+
 const buildTransferParams = op => ({
   to: op.destination,
   amount: Number(op.amount),
   mutez: true,
 });
+
+// One row per transaction: one hash can hold many payments, also of other
+// people. The explorer lists only operations that are in a block, so one that
+// was not applied has failed.
+const readOwnOperations = (operations, address, cutAt) =>
+  // Oldest first: of equal amounts the first one counts, on list and page.
+  groupOwnTransfers(
+    [...(operations ?? [])].sort((a, b) => a.id - b.id),
+    {
+      address,
+      cutAt,
+      keyOf: ({hash}) => hash,
+      isDone: ({status}) => status === 'applied',
+      partsOf: ({sender, target, amount}) => [
+        {
+          from: sender?.address,
+          to: target?.address,
+          amount: String(amount ?? 0),
+        },
+      ],
+    },
+  ).sort((a, b) => b.item.id - a.item.id);
 
 export const TezosChain = () => {
   // Created on first SDK use so balance-only sessions never load taquito.
@@ -129,20 +194,51 @@ export const TezosChain = () => {
         throw e;
       }
     },
+    // What a tezos_send request costs in mutez, as {feeUnits}: the fees of its
+    // operations and the storage they burn. Null when the wallet refuses the
+    // request, and for an account whose key is not on chain yet: its first
+    // operation can be estimated only with the key. No keys here.
+    estimateWalletConnectFee: async ({signTypeData, account}) => {
+      if (getTezosRefusalReason(signTypeData, account)) {
+        return null;
+      }
+      const operations = getTezosSendOperations(signTypeData);
+      const manager = await tezosProvider().rpc.getManagerKey(account);
+      const publicKey = manager?.key ?? manager;
+      if (typeof publicKey !== 'string' || !publicKey) {
+        return null;
+      }
+      tezosProvider().setProvider({
+        signer: createReadOnlySigner(account, publicKey),
+      });
+      const transfers = operations.map(buildTransferParams);
+      const estimates =
+        transfers.length === 1
+          ? [await tezosProvider().estimate.transfer(transfers[0])]
+          : await tezosProvider().estimate.batch(
+              transfers.map(transfer => ({kind: 'transaction', ...transfer})),
+            );
+      return {
+        feeUnits: BigNumber.sum(
+          ...estimates.map(estimate => getTezosCost(estimate, 0)),
+        ).toFixed(0),
+      };
+    },
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
         const signer = await getSignerConfigure(privateKey);
-        tezosProvider().setProvider({signer});
-        const data = firstOf(signTypeData);
-        const operations = data?.operations ?? [];
-        const isAllTransactions =
-          operations.length > 0 &&
-          operations.every(op => op?.kind === 'transaction');
-        if (!isAllTransactions) {
-          throw new Error(
-            'tezos_send only supports transaction (transfer) operations',
-          );
+        tezosProvider().setProvider({
+          signer,
+          injectorProvider: createBroadcastInjector(tezosProvider()),
+        });
+        const refusal = getTezosRefusalReason(
+          signTypeData,
+          await signer.publicKeyHash(),
+        );
+        if (refusal) {
+          throw new Error(refusal);
         }
+        const operations = getTezosSendOperations(signTypeData);
         let result;
         if (operations.length === 1) {
           result = await tezosProvider().contract.transfer(
@@ -168,28 +264,34 @@ export const TezosChain = () => {
             'tezos',
           )}/chains/main/blocks/head/context/contracts/${address}/balance`,
         );
-        return resp?.toString();
+        // The node answers with the bare amount, 0 for an unused address.
+        if (resp == null || !Number.isFinite(Number(resp))) {
+          throw new Error('The Tezos balance could not be read');
+        }
+        return resp.toString();
       } catch (e) {
         console.error('error in get balance from tezos', e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({toAddress, amount, privateKey}) => {
       try {
         const signer = await getSignerConfigure(privateKey);
-        const bnAmount = new BigNumber(amount);
-        let finalAmount = bnAmount.gt(new BigNumber(1))
-          ? bnAmount.minus(new BigNumber(1)).toString()
-          : amount;
         tezosProvider().setProvider({signer: signer});
-        const estimate = await tezosProvider().estimate.transfer({
-          to: toAddress,
-          amount: finalAmount,
-        });
-        const finalFee =
-          Math.max(estimate?.suggestedFeeMutez, estimate?.totalCost) +
-          (await getRevealFeeMutez(tezosProvider(), signer));
-        const fees = parseBalance(finalFee, 6) || '0';
+        const estimateFor = testAmount =>
+          tezosProvider().estimate.transfer({
+            to: toAddress,
+            amount: testAmount,
+          });
+        // The amount itself first: a contract can take only an exact one.
+        const estimate = await estimateFor(amount).catch(() =>
+          estimateFor(getTestAmount(amount)),
+        );
+        const finalFee = getTezosCost(
+          estimate,
+          await getRevealFeeMutez(tezosProvider(), signer),
+        );
+        const fees = parseBalance(finalFee.toFixed(), 6) || '0';
 
         return {
           fee: fees,
@@ -210,16 +312,13 @@ export const TezosChain = () => {
           to,
           amount,
         });
-        refuseFeeAboveShown(
-          estimate,
-          transactionFee,
-          await getRevealFeeMutez(tezosProvider(), signer),
-        );
+        const revealFee = await getRevealFeeMutez(tezosProvider(), signer);
+        refuseTezosFeeAboveShown(estimate, transactionFee, revealFee);
         return await tezosProvider()
           .wallet.transfer({
             to: to,
             amount,
-            fee: estimate.suggestedFeeMutez,
+            fee: getSignedFeeMutez(estimate, transactionFee, revealFee),
             gasLimit: estimate.gasLimit,
             storageLimit: estimate.storageLimit,
           })
@@ -238,51 +337,59 @@ export const TezosChain = () => {
     getTransactions: async ({address}) => {
       try {
         const resp = await Tzkt.getTezosTransactions(address);
-        return resp?.data.map(item => {
-          const bnValue = BigInt(item?.amount);
-          const txHash = item?.hash;
-          return {
-            amount: bnValue.toString(),
-            link: txHash,
-            url: getExplorerTxUrl('tezos', txHash),
-            status: item?.status === 'applied' ? 'SUCCESS' : 'Pending',
-            date: item?.timestamp, //new Date(transaction.raw_data.timestamp),
-            from: item?.sender?.address,
-            to: item?.target?.address,
+        const operations = requireHistory(resp?.data);
+        const cutAt = operations[TEZOS_LIST_ROWS - 1];
+        return readOwnOperations(operations, address, cutAt)
+          .slice(0, 20)
+          .map(({item, isDone, from, to, amount}) => ({
+            amount,
+            link: item.hash,
+            url: getExplorerTxUrl('tezos', item.hash),
+            status: isDone ? 'SUCCESS' : 'FAILED',
+            date: item.timestamp,
+            from,
+            to,
             totalCourse: '0$',
             transactionType: 'regular',
             blockNumber: item.level,
-            confirmations: item.counter,
-          };
-        });
+          }));
       } catch (e) {
         console.error('error getting transactions for tezos', e);
-        return [];
+        throw e;
       }
     },
 
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
-        const transaction = await Tzkt.getTezosTransaction(txHash);
-        const finalTransaction = transaction?.data?.[0];
-        if (finalTransaction) {
-          return {
-            data: {
-              amount: finalTransaction?.amount?.toString() || '0',
-              link: txHash,
-              url: getExplorerTxUrl('tezos', txHash),
-              status:
-                finalTransaction?.status === 'applied' ? 'SUCCESS' : 'Pending',
-              date: finalTransaction?.timestamp, //new Date(transaction.raw_data.timestamp),
-              from: finalTransaction?.sender?.address,
-              to: finalTransaction?.target?.address,
-              totalCourse: '0$',
-              blockNumber: finalTransaction.level,
-              confirmations: finalTransaction.counter,
-            },
-          };
+        const [transaction, newestLevel] = await Promise.all([
+          Tzkt.getTezosTransaction(txHash),
+          Tzkt.getLevel(),
+        ]);
+        const operations = transaction?.data;
+        const first = operations?.[0];
+        if (!first) {
+          return {data: null};
         }
-        return {data: null};
+        const [own] = readOwnOperations(operations, address);
+        const isDone =
+          own?.isDone ?? operations.some(({status}) => status === 'applied');
+        return {
+          data: {
+            ...(own
+              ? {amount: own.amount, from: own.from, to: own.to}
+              : {isStatusOnly: true}),
+            link: txHash,
+            url: getExplorerTxUrl('tezos', txHash),
+            status: isDone ? 'SUCCESS' : 'FAILED',
+            date: first.timestamp,
+            totalCourse: '0$',
+            blockNumber: first.level,
+            confirmations:
+              newestLevel == null
+                ? null
+                : Math.max(newestLevel - first.level, 0),
+          },
+        };
       } catch (e) {
         console.error('error getting transactions for tezos', e);
         return {data: null};
@@ -306,7 +413,7 @@ export const TezosChain = () => {
           console.error('No transaction id found for tezoschain');
           return null;
         }
-        return new Promise((resolve, reject) => {
+        return new Promise(resolve => {
           let numberOfRetries = 0;
           let timer = setInterval(async () => {
             try {
@@ -315,14 +422,20 @@ export const TezosChain = () => {
               if (status?.toString() === 'applied') {
                 clearInterval(timer);
                 resolve(true);
-              } else if (numberOfRetries === retries) {
+              } else if (TEZOS_FAILED_STATUSES.has(status?.toString())) {
+                clearInterval(timer);
+                resolve({status: 'failed'});
+              } else if (numberOfRetries >= retries) {
                 clearInterval(timer);
                 resolve('pending');
               }
             } catch (e) {
-              clearInterval(timer);
+              // The payment is out: one lost answer is asked for again.
               console.error('Error in get transaction status', e);
-              reject(e);
+              if (numberOfRetries >= retries) {
+                clearInterval(timer);
+                resolve('pending');
+              }
             }
           }, interval);
         });

@@ -234,6 +234,31 @@ describe('hiddenWalletVault', () => {
     expect(isWalletSealed('w')).toBe(true);
   });
 
+  it('at unlock, an older saved list does not take the code of a revealed wallet away', async () => {
+    const checkValues = {
+      secretCodeHash: 'h',
+      secretCodeSalt: 's',
+      secretCodeIterations: 1000,
+    };
+    // Revealed in one tab: plain keys, open key and code are in the vault.
+    await sealWallet('w', ENTRY, '1234');
+    const stored = await applyHiddenWalletsToPayload({
+      v: 1,
+      wallets: {w: {...ENTRY, hideSettings: checkValues}},
+    });
+    expect(stored.openKeys.w).toBeTruthy();
+    resetHiddenWalletVault();
+    loadSealedWallets(stored);
+    // The list was saved last by a tab from before the wallet was hidden.
+    const {payload, rehide} = await prepareHiddenWalletsForUnlock(stored, [
+      {clientId: 'w', walletName: 'Savings'},
+    ]);
+    expect(rehide).toEqual([{clientId: 'w', ...checkValues}]);
+    expect(entryHasKeys(payload.wallets.w)).toBe(false);
+    expect(isWalletSealed('w')).toBe(true);
+    await expect(openWallet('w', '1234')).resolves.toMatchObject(ENTRY);
+  });
+
   it('a sealed wallet that is not in the saved list is not hidden again', async () => {
     await sealWallet('w', ENTRY, '1234');
     const stored = await applyHiddenWalletsToPayload({

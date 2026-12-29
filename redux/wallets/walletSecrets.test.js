@@ -370,6 +370,115 @@ describe('walletSecrets', () => {
       expect('privateKey' in hydrated.coins[2].deriveAddresses[1]).toBe(false);
     });
 
+    describe('the list and the vault are of different moments (two tabs)', () => {
+      const tron = {
+        _id: 'trx',
+        chain_name: 'tron',
+        symbol: 'TRX',
+        address: 'T2',
+        privateKey: 'key-of-T2',
+        deriveAddresses: [
+          {address: 'T1', privateKey: 'key-of-T1', derivePath: 'm/0'},
+          {address: 'T2', privateKey: 'key-of-T2', derivePath: 'm/1'},
+        ],
+      };
+      const open = (inVault, inList) =>
+        hydrateWalletSecrets(
+          stripAllWalletsSecrets([{clientId: 'w', coins: [inList]}]),
+          extractVaultPayload([{clientId: 'w', coins: [inVault]}]),
+        )[0].coins[0];
+
+      it('a coin gets the key of the address it shows', () => {
+        const coin = open(tron, {...tron, address: 'T1'});
+        expect(coin.address).toBe('T1');
+        expect(coin.privateKey).toBe('key-of-T1');
+        expect(open(tron, tron).privateKey).toBe('key-of-T2');
+      });
+
+      it('an EVM address may be written in another way', () => {
+        const eth = {
+          ...tron,
+          chain_name: 'ethereum',
+          deriveAddresses: [
+            {address: '0xAb', privateKey: 'key-1', derivePath: 'm/0'},
+            {address: '0xCd', privateKey: 'key-2', derivePath: 'm/1'},
+          ],
+        };
+        const coin = open(
+          {...eth, address: '0xCd', privateKey: 'key-2'},
+          {...eth, address: '0xab'},
+        );
+        expect(coin.privateKey).toBe('key-1');
+      });
+
+      it('a Bitcoin address without a key of its own gets the one worked out', () => {
+        const {
+          derivePrivateKeyForPath,
+        } = require('dok-wallet-blockchain-networks/service/bitcoinHdAddress');
+        const extendedPrivateKey =
+          'zprvAdG4iTXWBoARxkkzNpNh8r6Qag3irQB8PzEMkAFeTRXxHpbF9z4QgEvBRmfvqWvGp42t42nvgGpNgYSJA9iefm1yYNZKEm7z6qUWCroSQnE';
+        const keyAt = derivePath =>
+          derivePrivateKeyForPath({
+            chain_name: 'bitcoin',
+            extendedPrivateKey,
+            derivePath,
+          });
+        const btc = {
+          _id: 'btc',
+          chain_name: 'bitcoin',
+          symbol: 'BTC',
+          address: 'bc1-second',
+          privateKey: keyAt("m/84'/0'/0'/0/1"),
+          extendedPrivateKey,
+          deriveAddresses: [
+            {address: 'bc1-first', derivePath: "m/84'/0'/0'/0/0"},
+            {
+              address: 'bc1-second',
+              derivePath: "m/84'/0'/0'/0/1",
+              privateKey: keyAt("m/84'/0'/0'/0/1"),
+            },
+          ],
+        };
+        expect(keyAt("m/84'/0'/0'/0/0")).toEqual(expect.any(String));
+        expect(open(btc, {...btc, address: 'bc1-first'}).privateKey).toBe(
+          keyAt("m/84'/0'/0'/0/0"),
+        );
+      });
+
+      it('an address that is in no list keeps the saved key', () => {
+        const coin = {...tron, address: 'T9', privateKey: 'key-of-T9'};
+        expect(open(coin, coin).privateKey).toBe('key-of-T9');
+      });
+    });
+
+    describe('a wallet the list calls hidden', () => {
+      const hidden = {
+        ...stripWalletSecrets(mnemonicWallet()),
+        hideSettings: {isHidden: true, relockOption: 'MANUAL'},
+      };
+      const id = hidden.clientId;
+      const {hideSettings: _, ...open} = extractVaultPayload([mnemonicWallet()])
+        .wallets[id];
+      const code = {secretCodeHash: 'h', secretCodeSalt: 's'};
+      const hydrate = entry =>
+        hydrateWalletSecrets([hidden], {v: 1, wallets: {[id]: entry}})[0];
+
+      it('is open again when the vault has its keys and no code', () => {
+        const wallet = hydrate(open);
+        expect(wallet.phrase).toBe(open.phrase);
+        expect('hideSettings' in wallet).toBe(false);
+      });
+
+      it('stays hidden with a code, or without its keys', () => {
+        expect(hydrate({...open, hideSettings: code}).hideSettings).toEqual({
+          ...hidden.hideSettings,
+          ...code,
+        });
+        expect(hydrate({hideSettings: code}).hideSettings.isHidden).toBe(true);
+        expect(hydrate({}).hideSettings.isHidden).toBe(true);
+      });
+    });
+
     it('leaves wallets with no vault entry untouched (same reference)', () => {
       const stripped = stripWalletSecrets(privateKeyWallet());
       const [out] = hydrateWalletSecrets([stripped], {v: 1, wallets: {}});

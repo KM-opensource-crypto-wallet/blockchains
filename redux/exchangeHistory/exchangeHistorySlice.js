@@ -3,11 +3,17 @@ import {
   getExchangeTransactions,
   getExchangeTransactionById,
 } from 'dok-wallet-blockchain-networks/service/dokApi';
-import {selectCurrentWalletClientId} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {
+  isWalletHiddenAndLocked,
+  selectAllWallets,
+  selectCurrentWalletClientId,
+} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 
 const PAGE_SIZE = 20;
 
 const initialState = {
+  // The wallet the list belongs to; the selectors show it for no other one.
+  walletClientId: null,
   transactions: [],
   meta: {
     currentPage: 0,
@@ -31,6 +37,11 @@ const initialState = {
   listRequestId: null,
   detailRequestId: null,
 };
+
+// Read by the pending reducers, which drop the list of another wallet.
+const getPendingMeta = (_, {getState}) => ({
+  walletClientId: selectCurrentWalletClientId(getState()),
+});
 
 /**
  * First page load / pull-to-refresh of the current wallet's swap history.
@@ -59,6 +70,7 @@ export const fetchExchangeTransactions = createAsyncThunk(
       );
     }
   },
+  {getPendingMeta},
 );
 
 /** Next-page fetch for infinite scroll; no-ops while busy or on the last page. */
@@ -84,9 +96,15 @@ export const fetchMoreExchangeTransactions = createAsyncThunk(
   },
   {
     condition: (_, {getState}) => {
-      const {loading, loadingMore, refreshing, meta} =
-        getState().exchangeHistory;
-      if (loading || loadingMore || refreshing) {
+      const state = getState();
+      const {loading, loadingMore, refreshing, meta, walletClientId} =
+        state.exchangeHistory;
+      if (
+        loading ||
+        loadingMore ||
+        refreshing ||
+        walletClientId !== selectCurrentWalletClientId(state)
+      ) {
         return false;
       }
       return meta.currentPage < meta.totalPages;
@@ -97,19 +115,24 @@ export const fetchMoreExchangeTransactions = createAsyncThunk(
 /**
  * Detail fetch; the backend refreshes a non-terminal transaction from its
  * provider before responding, so this doubles as the polling call.
+ * `walletClientId`: the wallet that paid, when it need not be the open one.
  * Pass {id, refresh: true} for pull-to-refresh so the RefreshControl
  * spinner stays on until this settles; the background poll omits it and
  * shows no spinner at all.
  */
 export const fetchExchangeTransactionDetails = createAsyncThunk(
   'exchangeHistory/fetchExchangeTransactionDetails',
-  async ({id}, {getState, rejectWithValue}) => {
+  async ({id, walletClientId}, {getState, rejectWithValue}) => {
     try {
-      const walletClientId = selectCurrentWalletClientId(getState());
-      if (!walletClientId) {
-        return rejectWithValue('No wallet selected');
+      const state = getState();
+      const ownerId = walletClientId || selectCurrentWalletClientId(state);
+      const owner = selectAllWallets(state)?.find(
+        wallet => wallet?.clientId === ownerId,
+      );
+      if (!owner || isWalletHiddenAndLocked(owner)) {
+        return rejectWithValue('No wallet selected', {isWalletGone: true});
       }
-      const resp = await getExchangeTransactionById(id, walletClientId);
+      const resp = await getExchangeTransactionById(id, ownerId);
       return resp?.data;
     } catch (err) {
       return rejectWithValue(
@@ -143,6 +166,13 @@ export const exchangeHistorySlice = createSlice({
     builder
       .addCase(fetchExchangeTransactions.pending, (state, action) => {
         state.listRequestId = action.meta.requestId;
+        const {walletClientId} = action.meta;
+        if (state.walletClientId !== walletClientId) {
+          state.walletClientId = walletClientId;
+          state.transactions = [];
+          state.meta = {...initialState.meta};
+          state.refreshing = false;
+        }
         if (action.meta.arg?.refresh) {
           state.refreshing = true;
         } else {
@@ -228,6 +258,10 @@ export const exchangeHistorySlice = createSlice({
         state.detailLoading = false;
         state.detailRefreshing = false;
         state.detailError = action.payload || 'Something went wrong';
+        // Hidden again, or deleted, while the page was open.
+        if (action.meta.isWalletGone) {
+          state.currentTransaction = null;
+        }
       });
   },
 });

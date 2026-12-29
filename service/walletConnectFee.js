@@ -3,6 +3,7 @@
  * gas price the site set: what the node estimates the gas to be and what the
  * network currently charges. Read-only; the result only feeds
  * reviewEvmFeeEstimate (helper/evmTxReview), never the transaction itself.
+ * `customRpcUrl`: the wallet's own node, asked instead of ours.
  */
 import {isEvmFeeSetBySite} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 
@@ -15,8 +16,12 @@ export const WALLET_CONNECT_FEE_ESTIMATE_TIMEOUT_MS = 6000;
  * strings or null), or null when the site set no price, the chain is unknown,
  * no node answered or the time limit passed. Never rejects.
  */
-export const fetchEvmWalletConnectFeeEstimate = async ({chain_name, tx}) =>
-  isEvmFeeSetBySite(tx) ? estimateWithin({chain_name, tx}) : null;
+export const fetchEvmWalletConnectFeeEstimate = async ({
+  chain_name,
+  tx,
+  customRpcUrl,
+}) =>
+  isEvmFeeSetBySite(tx) ? estimateWithin({chain_name, tx, customRpcUrl}) : null;
 
 /**
  * What Advanced starts from, whoever set the fee: {gasLimit, gasPrice,
@@ -24,10 +29,13 @@ export const fetchEvmWalletConnectFeeEstimate = async ({chain_name, tx}) =>
  * null when the chain is unknown, no node answered or the time limit passed.
  * Read-only. Never rejects.
  */
-export const fetchEvmWalletConnectFeeDefaults = async ({chain_name, tx}) =>
-  tx ? estimateWithin({chain_name, tx}) : null;
+export const fetchEvmWalletConnectFeeDefaults = async ({
+  chain_name,
+  tx,
+  customRpcUrl,
+}) => (tx ? estimateWithin({chain_name, tx, customRpcUrl}) : null);
 
-const estimateWithin = async ({chain_name, tx}) => {
+const estimateWithin = async ({chain_name, tx, customRpcUrl}) => {
   if (!chain_name) {
     return null;
   }
@@ -43,7 +51,9 @@ const estimateWithin = async ({chain_name, tx}) => {
       );
     });
     const estimate = await Promise.race([
-      EVMChain(chain_name).estimateWalletConnectTx({tx}),
+      EVMChain(chain_name, undefined, customRpcUrl).estimateWalletConnectTx({
+        tx,
+      }),
       timeout,
     ]);
     return estimate ?? null;

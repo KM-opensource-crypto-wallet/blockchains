@@ -6,7 +6,6 @@ import {
   IS_SANDBOX,
 } from 'dok-wallet-blockchain-networks/config/config';
 import {buildRpcProxyUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
-import dayjs from 'dayjs';
 
 const allRPCUrl = {
   ...Object.fromEntries(
@@ -45,39 +44,19 @@ let rpcUrls = {
   ),
 };
 
-let lastCallTimeStamp;
-
+// Rejects when there was no list, so it is asked for again (retryingTasks).
 export const fetchRPCUrl = async () => {
-  try {
-    if (
-      lastCallTimeStamp &&
-      dayjs().diff(dayjs(lastCallTimeStamp), 'minutes') < 9
-    ) {
-      throw new Error('last call made with 10 minutes');
-    }
-    lastCallTimeStamp = new Date();
-
-    const resp = await fetchRpcUrls();
-    const data = isValidObject(resp?.data) ? resp?.data : {};
-    // The backend list replaces built-in nodes at runtime. Only https / wss
-    // addresses are taken over; for anything else the built-in one stays.
-    const freeUrl = filterBackendRpcUrls(
-      isValidObject(data?.free_url) ? data?.free_url : {},
-    );
-    const url = filterBackendRpcUrls(isValidObject(data?.url) ? data?.url : {});
-    rpcUrls = {
-      url: {
-        ...rpcUrls.url,
-        ...(Object.keys(url).length > 0 ? url : {}),
-      },
-      free_url: {
-        ...rpcUrls.free_url,
-        ...(Object.keys(freeUrl).length > 0 ? freeUrl : {}),
-      },
-    };
-  } catch (e) {
-    console.error('Error in fetchRPCUrl', e);
+  const resp = await fetchRpcUrls();
+  const data = resp?.data;
+  if (!isValidObject(data)) {
+    throw new Error('The server sent no node list');
   }
+  // The backend list replaces built-in nodes at runtime. Only https / wss
+  // addresses are taken over; for anything else the built-in one stays.
+  rpcUrls = {
+    url: {...rpcUrls.url, ...filterBackendRpcUrls(data.url)},
+    free_url: {...rpcUrls.free_url, ...filterBackendRpcUrls(data.free_url)},
+  };
 };
 
 export const getRPCUrl = chain_name => {

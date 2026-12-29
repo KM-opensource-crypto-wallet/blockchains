@@ -12,6 +12,17 @@ import {
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
 import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
 import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
+import {getPaymentSize} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
+import {
+  isMaybeSent,
+  notSentError,
+} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {
+  pickCoins,
+  pickCoinsForEstimate,
+  splitChange,
+  sumCoins,
+} from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
 import {toCashAddress} from 'bchaddrjs';
 
 const chainDetails = {
@@ -24,6 +35,67 @@ const ALL_NETWORKS = {
   bitcoin_cash: config.BITCOIN_CASH_NETWORK,
   dogecoin: config.DOGECOIN_NETWORK_STRING,
   litecoin: config.LITECOIN_NETWORK_STRING,
+};
+
+// The output script of a ltc1… address.
+const P2WPKH_SCRIPT_BYTES = 22;
+
+export const LITECOIN_ADDRESS_UNKNOWN_MESSAGE =
+  'The Litecoin network did not answer, so the address of this key could not be found. Check your connection and try again.';
+
+// A Bitcoin Cash coin can hold a CashToken: its output script then starts with
+// this byte and the token. Our library cannot sign such a coin, and spending it
+// would burn the token. Anybody can send one, so the payment goes without it.
+const CASH_TOKEN_PREFIX = 0xef;
+const holdsCashToken = ({scriptpubkey, txhash, vout}) => {
+  const script = scriptpubkey
+    ? // eslint-disable-next-line no-undef
+      Buffer.from(scriptpubkey, 'hex')
+    : bitcoin.Transaction.fromHex(txhash).outs[vout].script;
+  return script[0] === CASH_TOKEN_PREFIX;
+};
+
+const wasUsed = async address => {
+  const history = await BitcoinFork.getTransactions({
+    chain: chainDetails.litecoin,
+    address,
+  });
+  return history?.length > 0;
+};
+
+// One Litecoin key has two addresses: ltc1…, the one a recovery phrase gives
+// here, and the older L…. An imported key gets the one that holds the money.
+// When neither does, L… only if it was used and ltc1… was not. `knownAddress`
+// (a restored backup) decides when it is one of the two.
+const findLitecoinAddress = async ({keyPair, legacy, knownAddress}) => {
+  // Segwit needs the short form of the public key.
+  if (!keyPair.compressed) {
+    return legacy;
+  }
+  const segwit = bitcoin.payments.p2wpkh({
+    pubkey: keyPair.publicKey,
+    network: ALL_NETWORKS.litecoin,
+  }).address;
+  if ([legacy, segwit].includes(knownAddress)) {
+    return knownAddress;
+  }
+  try {
+    const balances = await Promise.all(
+      [legacy, segwit].map(address =>
+        BitcoinFork.getBalance({chain: chainDetails.litecoin, address}),
+      ),
+    );
+    if (!new BigNumber(balances[0]).eq(balances[1])) {
+      return new BigNumber(balances[0]).gt(balances[1]) ? legacy : segwit;
+    }
+    return (await wasUsed(legacy)) && !(await wasUsed(segwit))
+      ? legacy
+      : segwit;
+  } catch (e) {
+    throw Object.assign(new Error(LITECOIN_ADDRESS_UNKNOWN_MESSAGE), {
+      userTitle: 'Wallet not imported',
+    });
+  }
 };
 
 export const DogecoinOrLitecoinChain = chain_name => {
@@ -51,7 +123,7 @@ export const DogecoinOrLitecoinChain = chain_name => {
         return false;
       }
     },
-    createWalletByPrivateKey: ({privateKey}) => {
+    createWalletByPrivateKey: async ({privateKey, knownAddress}) => {
       const ECPair = ECPairFactory(ecc);
       const keyPair = ECPair.fromWIF(privateKey, network);
       let {address} = bitcoin.payments.p2pkh({
@@ -60,6 +132,13 @@ export const DogecoinOrLitecoinChain = chain_name => {
       });
       if (isBitcoinCash) {
         address = toCashAddress(address).replace('bitcoincash:', '');
+      }
+      if (chain_name === 'litecoin') {
+        address = await findLitecoinAddress({
+          keyPair,
+          legacy: address,
+          knownAddress,
+        });
       }
       return {
         address,
@@ -74,7 +153,7 @@ export const DogecoinOrLitecoinChain = chain_name => {
         });
       } catch (e) {
         console.error(`error in get balance from ${chain_name}`, e);
-        return '0';
+        throw e;
       }
     },
     getEstimateFee: async ({
@@ -85,6 +164,7 @@ export const DogecoinOrLitecoinChain = chain_name => {
       feeMultiplier,
       estimateGas: virtualSize,
       feesType,
+      sendsAll,
     }) => {
       try {
         const amountToSend = new BigNumber(amount);
@@ -99,6 +179,7 @@ export const DogecoinOrLitecoinChain = chain_name => {
           feeMultiplier,
           virtualSize,
           feesType,
+          sendsAll,
         });
       } catch (e) {
         console.error(`Error in ${chain_name} gas fee`, e);
@@ -129,10 +210,10 @@ export const DogecoinOrLitecoinChain = chain_name => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error(`error getting transactions for ${chain_name} ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address, deriveAddresses}) => {
@@ -181,14 +262,16 @@ export const DogecoinOrLitecoinChain = chain_name => {
           return await BitcoinFork.createTransaction({
             chain: chainDetails[chain_name],
             txHex: built,
+            txid: bitcoin.Transaction.fromHex(built).getId(),
           });
         } else {
           throw new Error('no built found');
         }
       } catch (e) {
         console.error(`Error in send ${chain_name} transaction`, e);
-        // A refusal written for the user; any other error ends in no hash.
-        if (e?.userTitle) {
+        // A refusal written for the user, or a payment that may be out; any
+        // other error ends in no hash.
+        if (e?.userTitle || isMaybeSent(e)) {
           throw e;
         }
       }
@@ -248,11 +331,21 @@ const buildUTXO = async ({
   feeMultiplier,
   virtualSize,
   feesType,
+  sendsAll,
 }) => {
-  let amountWithFees = new BigNumber(amount);
   let vSize = virtualSize;
   let createdTx;
   let fees;
+  let estimate;
+  const feeRate = isGenerateFee
+    ? validateNumber(
+        await BitcoinFork.getTransactionFees({chain: chainDetails[chain_name]}),
+      ) || 20
+    : null;
+  const normal = feeMultiplier?.normal || 1.4;
+  const recommended = feeMultiplier?.recommended || 1.65;
+  const multiplier = feesType === 'normal' ? normal : recommended;
+  const totalFeeRate = Math.round(feeRate * multiplier);
   if (!vSize) {
     const utxos = await BitcoinFork.getUTXO({
       chain: chainDetails[chain_name],
@@ -264,45 +357,119 @@ const buildUTXO = async ({
     if (fee) {
       const feeBn = convertToSmallAmount(fee, 8);
       fees = new BigNumber(feeBn ? feeBn?.toString() : 10000);
-      amountWithFees = amountWithFees.plus(fees);
     }
-    // Only use the required utxos
-    const [usedUTXOs, sum] = utxos.reduce(
-      ([utxoAcc, total], utxo) =>
-        total.lte(amountWithFees)
-          ? [[...utxoAcc, utxo], total.plus(new BigNumber(utxo.value))]
-          : [utxoAcc, total],
-      [[], new BigNumber(0)],
-    );
-    if (sum.lt(amountWithFees)) {
+    const amountSats = BigInt(new BigNumber(amount).toFixed(0));
+    const needed = amountSats + BigInt(fees?.toFixed(0) ?? 0);
+    if (sumCoins(utxos) < needed) {
       throw new Error('Insufficient balance to broadcast transaction');
     }
-    const fetchTransactionData = usedUTXOs.map(item => ({
-      fromAddress: changeAddress,
-      txid: item.hash,
-      value: item.value,
-      vout: item?.vout,
-    }));
-    const resp = await BitcoinFork.fetchTransactionDetails({
-      chain: chainDetails[chain_name],
-      transactionData: fetchTransactionData,
-      address: changeAddress,
-    });
+    // Only use the required utxos
+    const estimateWith = coins => {
+      const toScript = address =>
+        bitcoin.address.toOutputScript(
+          convertAddress(address, chain_name),
+          network,
+        );
+      const receiver = toScript(toAddress);
+      const own = toScript(changeAddress);
+      return pickCoinsForEstimate({
+        coins,
+        amount: amountSats,
+        feeRate: totalFeeRate,
+        chain_name,
+        sizeOf: (inputCount, hasChange) =>
+          getPaymentSize({
+            // ltc1… is spent like bc1q…, all others like an address with 1.
+            chain_name:
+              own.length === P2WPKH_SCRIPT_BYTES ? 'bitcoin' : 'bitcoin_legacy',
+            isUncompressed: !keyPair.compressed,
+            inputCount,
+            outputs: hasChange ? [receiver, own] : [receiver],
+          }),
+        sendsAll,
+      });
+    };
     // Every coin with the value its own transaction proves. Only Litecoin has
     // segwit coins here; the others always come with their transaction.
-    const inputData = await provePrevouts({
-      requested: fetchTransactionData,
-      rows: resp?.data,
-      fetchRawTx:
-        chain_name === 'litecoin'
-          ? async txid =>
-              (
-                await Mempool.fetchTransactionHex({chain: 'ltc', txid})
-              )?.data
-          : null,
-      isEstimate: isGenerateFee,
-    });
+    const proveCoins = async picked => {
+      const requested = picked.map(item => ({
+        fromAddress: changeAddress,
+        txid: item.hash,
+        value: item.value,
+        vout: item?.vout,
+      }));
+      const resp = await BitcoinFork.fetchTransactionDetails({
+        chain: chainDetails[chain_name],
+        transactionData: requested,
+        address: changeAddress,
+      });
+      return provePrevouts({
+        requested,
+        rows: resp?.data,
+        fetchRawTx:
+          chain_name === 'litecoin'
+            ? async txid =>
+                (await Mempool.fetchTransactionHex({chain: 'ltc', txid}))?.data
+            : null,
+        isEstimate: isGenerateFee,
+      });
+    };
     const isBitcoincash = chain_name === 'bitcoin_cash';
+    let usableCoins = utxos;
+    let usedUTXOs;
+    let inputData;
+    // Anybody can send any number of token coins, so once there is one, all
+    // others are looked at together, not one with each round. A server that
+    // cannot answer for all of them leaves it to the rounds.
+    let areAllChecked = false;
+    const findOtherTokenCoins = async () => {
+      if (areAllChecked) {
+        return [];
+      }
+      areAllChecked = true;
+      try {
+        const others = usableCoins.filter(coin => !usedUTXOs.includes(coin));
+        return others.length
+          ? (await proveCoins(others)).filter(holdsCashToken)
+          : [];
+      } catch (e) {
+        console.warn('Not all coins could be checked for tokens', e?.message);
+        return [];
+      }
+    };
+    for (;;) {
+      estimate = isGenerateFee ? estimateWith(usableCoins) : undefined;
+      usedUTXOs = estimate?.picked ?? pickCoins(usableCoins, needed);
+      inputData = await proveCoins(usedUTXOs);
+      // Only its own transaction says that a coin holds a token, so the choice
+      // is made again without the ones found.
+      const tokenCoins = isBitcoincash ? inputData.filter(holdsCashToken) : [];
+      if (!tokenCoins.length) {
+        break;
+      }
+      tokenCoins.push(...(await findOtherTokenCoins()));
+      usableCoins = usableCoins.filter(
+        ({hash, vout}) =>
+          !tokenCoins.some(
+            coin => coin.txid === hash && Number(coin.vout) === Number(vout),
+          ),
+      );
+      const left = sumCoins(usableCoins);
+      if (!left || (!sendsAll && left < needed)) {
+        throw notSentError(
+          `The wallet can send ${parseBalance(
+            left.toString(),
+            8,
+          )} BCH. The rest is on coins that hold CashTokens, which this wallet cannot send.`,
+        );
+      }
+    }
+    // An estimate leaves the fee out of its transaction: only the size counts.
+    const {change, extraFee} =
+      estimate ?? splitChange(sumCoins(usedUTXOs) - needed, chain_name);
+    if (usableCoins !== utxos && estimate) {
+      estimate.spendable ??= sumCoins(usableCoins);
+    }
     let extraInput = {};
     if (isBitcoincash) {
       const hashType =
@@ -338,17 +505,15 @@ const buildUTXO = async ({
       }
     });
 
-    const change = sum.minus(amountWithFees);
-
     // Add outputs
     tx.addOutput({
       address: convertAddress(toAddress, chain_name),
-      value: Number(amount),
+      value: Number(estimate?.paid ?? amount),
     });
-    if (change.gt(0)) {
+    if (change > 0n) {
       tx.addOutput({
         address: convertAddress(changeAddress, chain_name),
-        value: change.toNumber(),
+        value: Number(change),
       });
     }
     // Estimating (no fee yet): the library's default-style limit. For a real
@@ -368,29 +533,25 @@ const buildUTXO = async ({
     tx.finalizeAllInputs();
     if (fees) {
       // What a transaction pays is fixed by its inputs and outputs. It must
-      // not be more than the fee the user was shown, and the library's own
-      // rate check gets that fee's rate as its limit.
-      const shownFee = fees.toNumber();
-      if (tx.getFee() > shownFee) {
+      // not be more than the fee the user was shown, except for a rest too
+      // small to come back. The library's own rate check gets that fee's rate
+      // as its limit.
+      const maxFee = fees.toNumber() + Number(extraFee);
+      if (tx.getFee() > maxFee) {
         throw new Error(
           `This ${chain_name} transaction would pay a higher fee than shown, so it was not sent.`,
         );
       }
       const size = tx.extractTransaction(true).virtualSize();
-      tx.setMaximumFeeRate(Math.floor(shownFee / size) + 1);
+      tx.setMaximumFeeRate(Math.floor(maxFee / size) + 1);
     }
     createdTx = tx.extractTransaction();
   }
   if (isGenerateFee) {
-    vSize = vSize || createdTx.virtualSize();
-    const feeRate = await BitcoinFork.getTransactionFees({
-      chain: chainDetails[chain_name],
-    });
-    const feeRateNumber = validateNumber(feeRate) || 20;
-    const normal = feeMultiplier?.normal || 1.4;
-    const recommended = feeMultiplier?.recommended || 1.65;
-    const recommendPrice = Math.round(recommended * feeRateNumber);
-    const normalPrice = Math.round(normal * feeRateNumber);
+    // A signature can come out a byte longer next time.
+    vSize = vSize || Math.max(createdTx.virtualSize(), estimate.size);
+    const recommendPrice = Math.round(recommended * feeRate);
+    const normalPrice = Math.round(normal * feeRate);
     const feesOptions = [
       {
         title: 'Recommended',
@@ -401,14 +562,14 @@ const buildUTXO = async ({
         gasPrice: normalPrice,
       },
     ];
-    const multiplier =
-      feesType === 'normal' ? normal || 1.4 : recommended || 1.65;
-    const totalFeeRate = Math.round(feeRateNumber * multiplier);
     const totalFees = Math.round(totalFeeRate * vSize);
     return {
       fee: parseBalance(totalFees, 8),
       estimateGas: vSize,
       feesOptions,
+      ...(estimate?.spendable != null && {
+        spendableBalance: parseBalance(estimate.spendable.toString(), 8),
+      }),
     };
   }
   return createdTx.toHex();

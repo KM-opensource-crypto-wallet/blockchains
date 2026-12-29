@@ -33,6 +33,32 @@ const isPointer = bytes => {
   return index === bytes.length;
 };
 
+// Base addresses: the payment hash, then the stake key's (types 0, 1) or the
+// stake script's (2, 3).
+const KEY_STAKE_HEADER = 0xe1;
+const SCRIPT_STAKE_HEADER = 0xf1;
+
+/** The stake address of a payment address, or null when it has none. */
+export const getCardanoStakeAddress = address => {
+  if (!isValidCardanoAddress(address)) {
+    return null;
+  }
+  const bytes = bech32.fromWords(
+    bech32.decode(address, MAX_ADDRESS_LENGTH).words,
+  );
+  const type = Math.floor(bytes[0] / 16);
+  if (type > 3) {
+    return null;
+  }
+  return bech32.encode(
+    'stake',
+    bech32.toWords([
+      type < 2 ? KEY_STAKE_HEADER : SCRIPT_STAKE_HEADER,
+      ...bytes.slice(1 + HASH_BYTES),
+    ]),
+  );
+};
+
 export const isValidCardanoAddress = address => {
   // Lower case only, as wallets and Koios write it.
   if (typeof address !== 'string' || address !== address.toLowerCase()) {

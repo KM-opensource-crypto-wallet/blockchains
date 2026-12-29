@@ -1,4 +1,7 @@
-import {isRequestFromStoredSession} from './walletConnectSessionOwner';
+import {
+  isRequestFromStoredSession,
+  selectWalletConnectCustomRpcUrl,
+} from './walletConnectSessionOwner';
 
 const state = {
   wallets: {
@@ -16,6 +19,30 @@ const state = {
     ],
   },
 };
+
+describe('selectWalletConnectCustomRpcUrl', () => {
+  const withNodes = {
+    wallets: {...state.wallets, currentWalletClientId: 'a'},
+    customRpc: {
+      customRpcList: {
+        ethereum_a: {customRpcUrl: 'https://node-of-a.test'},
+        ethereum_b: {customRpcUrl: 'https://node-of-b.test'},
+      },
+    },
+  };
+  const urlOf = (sessionId, chainName) =>
+    selectWalletConnectCustomRpcUrl(sessionId, chainName)(withNodes);
+
+  it("gives the node of the session's wallet, not of the open one", () => {
+    expect(urlOf('pairing-1', 'ethereum')).toBe('https://node-of-b.test');
+  });
+
+  it('gives none for another network, or a session no wallet holds', () => {
+    expect(urlOf('pairing-1', 'polygon')).toBeNull();
+    expect(urlOf('pairing-2', 'ethereum')).toBeNull();
+    expect(urlOf(undefined, 'ethereum')).toBeNull();
+  });
+});
 
 describe('isRequestFromStoredSession', () => {
   it('accepts a request from the session stored for its pairing', () => {

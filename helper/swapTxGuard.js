@@ -7,6 +7,7 @@
  */
 import BigNumber from 'bignumber.js';
 import {AbiCoder} from 'ethers';
+import {getLeastPayout} from 'dok-wallet-blockchain-networks/helper/slippage';
 import {toTronAddress} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
 
 // Calls that give another address access to tokens or to the wallet's
@@ -281,6 +282,14 @@ export const refuseUnsafeEvmSwap = ({
   });
 };
 
+const refuseUnreadable = result => {
+  if (result.status !== 'success' || !Array.isArray(result.changes)) {
+    refuse(
+      'the simulation of it could not be read, so what it moves is not known. Choose another provider.',
+    );
+  }
+};
+
 // What a node's simulation of the swap says leaves the wallet: a SimResult
 // (helper/walletConnectAssetChanges) for the wallet's account, or null. Only
 // the coin or token shown may leave, and no more than the amount shown.
@@ -299,11 +308,7 @@ const refuseOutflows = ({
   if (!result || result.status === 'reverted') {
     return;
   }
-  if (result.status !== 'success' || !Array.isArray(result.changes)) {
-    refuse(
-      'the simulation of it could not be read, so what it moves is not known. Choose another provider.',
-    );
-  }
+  refuseUnreadable(result);
   const isToken = Boolean(contractAddress);
   const limit = toUnits(amount, isToken ? decimal : coinDecimals);
   for (const {asset, delta} of result.changes) {
@@ -324,6 +329,75 @@ const refuseOutflows = ({
     }
   }
 };
+
+/**
+ * What the swap pays out must arrive where the swap screen says: at `address`,
+ * the wallet's own or the one the user chose. `payout`: {address, symbol,
+ * amount, slippage, contractAddress, decimal} of the coin that is bought;
+ * `units`: what the test run paid to that address, a BigInt.
+ */
+export const refuseMissingPayout = ({payout, units}) => {
+  if (units <= 0n) {
+    refuse(
+      `the ${payout.symbol} would not arrive at ${payout.address}. Choose another provider.`,
+    );
+  }
+  // Without the amount or the digits of the coin only its arrival counts.
+  if (
+    !payout.amount ||
+    !Number.isInteger(Number(payout.decimal ?? Number.NaN))
+  ) {
+    return;
+  }
+  const shown = new BigNumber(payout.amount);
+  const received = new BigNumber(units.toString()).shiftedBy(
+    -Number(payout.decimal),
+  );
+  if (received.lt(getLeastPayout(payout))) {
+    refuse(
+      `only ${received.toFixed()} of the ${shown.toFixed()} ${
+        payout.symbol
+      } shown would arrive at ${payout.address}. Choose another provider.`,
+    );
+  }
+};
+
+// `result`: the run as the payout address sees it, judged like the outflows
+// above: no run or a failed one shows nothing, one that cannot be read is
+// refused.
+const refuseUnpaidSwap = ({result, payout, coinType, tokenType, same}) => {
+  if (!payout || !result || result.status === 'reverted') {
+    return;
+  }
+  refuseUnreadable(result);
+  const units = result.changes
+    .filter(({asset}) =>
+      payout.contractAddress
+        ? asset?.type === tokenType &&
+          same(asset.contract, payout.contractAddress)
+        : asset?.type === coinType,
+    )
+    .reduce((sum, {delta}) => sum + BigInt(delta), 0n);
+  refuseMissingPayout({payout, units});
+};
+
+export const refuseUnpaidEvmSwap = ({result, payout}) =>
+  refuseUnpaidSwap({
+    result,
+    payout,
+    coinType: 'native',
+    tokenType: 'erc20',
+    same: sameEvm,
+  });
+
+export const refuseUnpaidTronSwap = ({result, payout}) =>
+  refuseUnpaidSwap({
+    result,
+    payout,
+    coinType: 'native',
+    tokenType: 'trc20',
+    same: sameTron,
+  });
 
 // EVM: `result` from parseEvmSimulation.
 export const refuseSwapOutflows = shown =>
@@ -395,9 +469,15 @@ export const refuseUnsafeTronRawSwap = ({decoded, ...shown}) => {
 
 // The transaction a node built (wallet/triggersmartcontract) from the checked
 // call `call`; it is what gets signed. It must pass the raw checks above and
-// be that call: same account, contract, data and coin value. Its TRC-10 value
-// is zero by the raw checks, as the checked call's is.
-export const refuseChangedTronSwap = ({transaction, call, ...shown}) => {
+// be that call: same account, contract, data and coin value, with the fee limit
+// that was asked for. Its TRC-10 value is zero by the raw checks, as the
+// checked call's is.
+export const refuseChangedTronSwap = ({
+  transaction,
+  call,
+  feeLimit,
+  ...shown
+}) => {
   const decoded = transaction?.raw_data;
   refuseUnsafeTronRawSwap({decoded, ...shown});
   const built = decoded.contract[0].parameter?.value;
@@ -405,7 +485,8 @@ export const refuseChangedTronSwap = ({transaction, call, ...shown}) => {
     sameTron(built?.owner_address, call?.owner_address) &&
     sameTron(built?.contract_address, call?.contract_address) &&
     readCallData(built?.data) === readCallData(call?.data) &&
-    readUnits(built?.call_value) === readUnits(call?.call_value);
+    readUnits(built?.call_value) === readUnits(call?.call_value) &&
+    readUnits(decoded.fee_limit) === readUnits(feeLimit);
   if (!isSame) {
     refuse('the transaction the node built is not the swap that was checked.');
   }

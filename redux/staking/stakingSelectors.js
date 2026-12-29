@@ -21,6 +21,16 @@ export const getSelectedVotes = state => {
   return state.staking.selectedVotes;
 };
 
+/** Whether two sets of votes are the same; 0 votes count as none. */
+export const isSameVotes = (first, second) => {
+  const read = votes =>
+    Object.entries(votes ?? {})
+      .map(([address, count]) => [address, validateNumber(count) || 0])
+      .filter(([, count]) => count > 0)
+      .sort(([a], [b]) => (a < b ? -1 : 1));
+  return JSON.stringify(read(first)) === JSON.stringify(read(second));
+};
+
 export const countSelectedVotes = state => {
   const selectedVotes = getSelectedVotes(state);
   const allVotes = selectedVotes ? Object.values(selectedVotes) : [];

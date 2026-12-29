@@ -21,13 +21,14 @@ export const customRpcSlice = createSlice({
         };
       });
     },
+    // `edited`: the entries the form was opened with ({chain_name, wallets}).
+    // Only these are replaced: another wallet, also a hidden one, can have its
+    // own server for the same network.
     updateCustomRpc(state, {payload}) {
-      const {chain_name, chain_display_name, customRpcUrl, wallets} = payload;
-      // Remove all old entries for this chain
-      Object.keys(state.customRpcList).forEach(k => {
-        if (state.customRpcList[k]?.chain_name === chain_name) {
-          delete state.customRpcList[k];
-        }
+      const {chain_name, chain_display_name, customRpcUrl, wallets, edited} =
+        payload;
+      (edited?.wallets || []).forEach(walletClientId => {
+        delete state.customRpcList[`${edited.chain_name}_${walletClientId}`];
       });
       // Add new entries per wallet
       (wallets || []).forEach(walletClientId => {

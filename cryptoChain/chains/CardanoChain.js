@@ -4,13 +4,18 @@ import {
   MeshWallet,
   Transaction,
 } from '@meshsdk/core';
+import axios from 'axios';
 import {
   convertToSmallAmount,
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
 import {CardanoChainService} from 'dok-wallet-blockchain-networks/service/cardanoChain';
-import {isValidCardanoAddress} from 'dok-wallet-blockchain-networks/helper/cardanoAddress';
+import {
+  getCardanoStakeAddress,
+  isValidCardanoAddress,
+} from 'dok-wallet-blockchain-networks/helper/cardanoAddress';
+import {requireAmount} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 import {
   buildScanProxyUrl,
   rpcSessionAdapter,
@@ -64,8 +69,34 @@ export const CardanoChain = () => {
         return resp.data;
       } catch (e) {
         console.error('error in get balance from cardano', e);
-        return '0';
+        throw e;
       }
+    },
+    // Staked ADA stays in the balance; only the rewards are kept apart, on the
+    // stake address. Koios lists no address that was never staked. Not with
+    // Mesh: every refresh would load it, and its fetchAccountInfo fails for
+    // those addresses.
+    getStakingBalance: async ({address}) => {
+      const stakeAddress = getCardanoStakeAddress(address);
+      if (!stakeAddress) {
+        return {stakingBalance: '0'};
+      }
+      const {data} = await axios.post(
+        '/account_info',
+        {_stake_addresses: [stakeAddress]},
+        {
+          baseURL: buildScanProxyUrl('cardano'),
+          adapter: rpcSessionAdapter,
+          timeout: 10000,
+        },
+      );
+      if (Array.isArray(data) && !data.length) {
+        return {stakingBalance: '0'};
+      }
+      const account = Array.isArray(data)
+        ? data.find(item => item?.stake_address === stakeAddress)
+        : null;
+      return {stakingBalance: requireAmount(account?.rewards_available)};
     },
     getTokenBalance: () => {
       return '0';
@@ -115,16 +146,17 @@ export const CardanoChain = () => {
             };
           });
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error('error in get balance from cardano', e);
-        return [];
+        throw e;
       }
     },
-    getTransaction: async ({txHash}) => {
+    getTransaction: async ({txHash, address}) => {
       try {
         const transaction = await CardanoChainService.getCardanoTransaction({
           txHash,
+          address,
         });
         if (transaction) {
           return {

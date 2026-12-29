@@ -58,6 +58,31 @@ describe('reviewPsbt', () => {
     ]);
   });
 
+  it('shows the text of a memo output, and other scripts as they are', () => {
+    const opReturn = (...parts) =>
+      bitcoin.script.compile([bitcoin.opcodes.OP_RETURN, ...parts]);
+    const swap = '=:ETH.ETH:0x2222222222222222222222222222222222222222';
+    const psbt = buildPsbt({
+      outputs: [
+        {script: opReturn(Buffer.from(swap)), value: 0},
+        {script: opReturn(Buffer.from('ff00', 'hex')), value: 1000},
+        {
+          script: opReturn(bitcoin.opcodes.OP_13, Buffer.from('beef', 'hex')),
+          value: 0,
+        },
+      ],
+    });
+    const {rows} = reviewPsbt(
+      {psbt: psbt.toBase64(), signInputs: [{index: 0}]},
+      {chainId: TESTNET, walletAddress},
+    );
+    expect(rows.slice(0, 3)).toEqual([
+      {label: 'Output 1 Memo', value: `${swap}: 0 BTC`},
+      {label: 'Output 2 Memo (hex)', value: 'ff00: 0.00001 BTC'},
+      {label: 'Output 3', value: 'script 6a5d02beef: 0 BTC'},
+    ]);
+  });
+
   // Two requests that pay the same output, one with a normal fee and one
   // that leaves a large part of the input to the miners.
   const payWithInput = (inputValue, outputValue = 1000000) => {

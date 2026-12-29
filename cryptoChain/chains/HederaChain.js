@@ -14,13 +14,15 @@ import {
   PrecheckStatusError,
   PrivateKey,
   Query,
+  ReceiptStatusError,
   Status,
   Transaction,
   TransactionId,
   TransferTransaction,
 } from '@hiero-ledger/sdk';
 import {proto} from '@hiero-ledger/proto';
-import {broadcastStep} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {markMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {isHederaAccountIdText} from 'dok-wallet-blockchain-networks/helper/hederaAddress';
 import {
   getExplorerTxUrl,
   HEDERA_KEY_MISMATCH_MESSAGE,
@@ -30,7 +32,9 @@ import {
   getHederaMixedPayersReason,
   getHederaTakeoverReason,
   HEDERA_MAX_QUERY_PAYMENT_HBAR,
+  partsOf,
 } from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
+import {requireAmount} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 
 /**
  * Account model (HIP-583).
@@ -90,6 +94,30 @@ export const isHederaAccountId = value =>
 
 export const isHederaEvmAddress = value =>
   typeof value === 'string' && EVM_ADDRESS_REGEX.test(value);
+
+// A receiver: an account id, an EVM address (ethers checks mixed case; the
+// zero address is nobody), or an id that names a public key (`0.0.302a…`) or
+// an EVM address (`0.0.<40 hex digits>`, as the library writes it).
+const isHederaReceiver = address => {
+  try {
+    if (isHederaEvmAddress(address)) {
+      return ethers.getAddress(address) !== ethers.ZeroAddress;
+    }
+    if (isHederaAccountIdText(address, IS_SANDBOX ? 'testnet' : 'mainnet')) {
+      return true;
+    }
+    const {aliasKey, evmAddress} = AccountId.fromString(address);
+    return (
+      address.startsWith('0.0.') &&
+      (!!aliasKey || isHederaReceiver(evmAddress?.toString()))
+    );
+  } catch (e) {
+    return false;
+  }
+};
+
+export const HEDERA_INVALID_RECEIVER_MESSAGE =
+  'The receiving address is not a valid Hedera address. Nothing was sent. Check the address and try again.';
 
 const normalizeEvmAddress = value => {
   const hex = value.startsWith('0x') ? value : `0x${value}`;
@@ -224,6 +252,59 @@ const withJsonRpcError = e => {
   throw e;
 };
 
+// A node's precheck refusal means it was not taken; anything else from here may
+// have reached the network. DUPLICATE_TRANSACTION is not a refusal: after a
+// timeout the SDK sends the same transaction id to the next node, which
+// answers so when an earlier node took it. Of a message sent in parts, the
+// parts before the refused one are out. The SDK refuses a transaction for nodes
+// it does not know before it sends anything.
+const UNKNOWN_NODE_RE = /not included in the Client's node list/;
+const isFirstPart = (transaction, id) =>
+  partsOf(transaction) === 1 ||
+  String(id) === String(transaction._transactionIds?.list?.[0]);
+// The SDK keeps an answer that got lost to itself and asks the next node; only
+// the last answer comes out. Once one is lost, no later refusal counts: the
+// first node may have passed the transaction on.
+const watchLostAnswers = transaction => {
+  const seen = {isLost: false};
+  const ask = transaction._executeRequestWithGrpcDeadline;
+  if (typeof ask === 'function') {
+    transaction._executeRequestWithGrpcDeadline = async function (...request) {
+      try {
+        return await ask.apply(this, request);
+      } catch (e) {
+        seen.isLost = true;
+        throw e;
+      }
+    };
+  }
+  return seen;
+};
+
+const executeOnce = async (transaction, client) => {
+  const answers = watchLostAnswers(transaction);
+  try {
+    return await transaction.execute(client);
+  } catch (e) {
+    const isRefusal =
+      UNKNOWN_NODE_RE.test(e?.message) ||
+      (e instanceof PrecheckStatusError &&
+        !answers.isLost &&
+        e.status !== Status.DuplicateTransaction &&
+        isFirstPart(transaction, e.transactionId));
+    if (isRefusal) {
+      throw e;
+    }
+    let transactionId;
+    try {
+      transactionId = toMirrorTransactionId(transaction.transactionId);
+    } catch (idError) {
+      // It failed before it got an id.
+    }
+    throw markMaybeSent(e, transactionId);
+  }
+};
+
 const encodeQueryResult = result =>
   toBase64(result instanceof Uint8Array ? result : result.toBytes());
 
@@ -316,40 +397,44 @@ const isSystemAccount = account => {
  */
 const extractTransferParties = (item, accountId, address) => {
   const transfers = Array.isArray(item?.transfers) ? item.transfers : [];
-  const chargedFee = item?.charged_tx_fee || 0;
   let from = null;
   let to = null;
   let amount = null;
-  const self = accountId
-    ? transfers.find(transfer => transfer.account === accountId)
-    : null;
-  if (self) {
-    if (self.amount < 0) {
+  const isOwn = ({account}) => account === accountId;
+  if (accountId && transfers.some(isOwn)) {
+    const sumOwn = list =>
+      (list || []).filter(isOwn).reduce((sum, part) => sum + part.amount, 0);
+    // The ledger counts the network fee and a staking reward into the same
+    // number. The fee is ours only when we paid the transaction: a site or the
+    // other side can do that, too.
+    const isPayer = item.transaction_id?.split('-')[0] === accountId;
+    const moved =
+      sumOwn(transfers) -
+      sumOwn(item.staking_reward_transfers) +
+      (isPayer ? item.charged_tx_fee || 0 : 0);
+    const others = transfers.filter(transfer => !isOwn(transfer));
+    // The largest one on the other side, before the accounts of the network
+    // itself (fees, rewards).
+    const sideOf = sign => {
+      const side = others
+        .filter(transfer => transfer.amount * sign > 0)
+        .sort((x, y) => (y.amount - x.amount) * sign);
+      return [
+        ...side.filter(({account}) => !isSystemAccount(account)),
+        ...side.filter(({account}) => isSystemAccount(account)),
+      ].map(({account}) => account);
+    };
+    amount = Math.abs(moved);
+    if (moved < 0 || (moved === 0 && isPayer)) {
       from = accountId;
-      amount = Math.abs(self.amount) - chargedFee;
       to =
-        transfers.find(
-          transfer =>
-            transfer.account !== accountId && transfer.amount === amount,
-        )?.account ??
-        transfers
-          .filter(
-            transfer =>
-              transfer.account !== accountId &&
-              transfer.amount > 0 &&
-              !isSystemAccount(transfer.account),
-          )
-          .sort((a, b) => b.amount - a.amount)[0]?.account ??
+        others.find(transfer => amount && transfer.amount === amount)
+          ?.account ??
+        sideOf(1).find(account => !isSystemAccount(account)) ??
         null;
     } else {
       to = accountId;
-      amount = self.amount;
-      from =
-        transfers
-          .filter(
-            transfer => transfer.account !== accountId && transfer.amount < 0,
-          )
-          .sort((a, b) => a.amount - b.amount)[0]?.account ?? null;
+      from = sideOf(-1)[0] ?? null;
     }
   } else {
     const debit = transfers
@@ -424,13 +509,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
       }
       return evmChain;
     },
-    isValidAddress: ({address}) => {
-      try {
-        return !!AccountId.fromString(address).toString();
-      } catch {
-        return false;
-      }
-    },
+    isValidAddress: ({address}) => isHederaReceiver(address),
     isValidPrivateKey: async ({privateKey}) => {
       try {
         const wallet = new ethers.Wallet(privateKey);
@@ -614,7 +693,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
           transaction.freezeWith(client);
         }
         await transaction.sign(key);
-        const response = await transaction.execute(client);
+        const response = await executeOnce(transaction, client);
         return response.toJSON();
       } catch (e) {
         console.error('Error in hedera signAndExecuteTransaction', e);
@@ -635,7 +714,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         );
         const transaction = Transaction.fromBytes(fromBase64(transactionList));
         client = newClient();
-        const response = await transaction.execute(client);
+        const response = await executeOnce(transaction, client);
         return response.toJSON();
       } catch (e) {
         console.error('Error in hedera executeTransaction', e);
@@ -676,10 +755,14 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
     getBalance: async ({address}) => {
       try {
         const resp = await HEDERA.getAccountInfo(address);
-        return resp?.data?.balance?.balance?.toString() || '0';
+        // The ledger has no such account yet.
+        if (resp?.status === 404) {
+          return '0';
+        }
+        return requireAmount(resp?.data?.balance?.balance);
       } catch (e) {
         console.error('error in get balance from hedera', e);
-        return '0';
+        throw e;
       }
     },
 
@@ -745,10 +828,10 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
             toTransactionRecord(item, item?.transaction_id, accountId, address),
           );
         }
-        return [];
+        throw new Error('The history could not be read');
       } catch (e) {
         console.error(`error getting transactions for hedera ${e}`);
-        return [];
+        throw e;
       }
     },
     getTransaction: async ({txHash, address}) => {
@@ -776,6 +859,11 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
     send: async ({to, from, amount, privateKey, memo, transactionFee}) => {
       let client;
       try {
+        if (!isHederaReceiver(to)) {
+          throw Object.assign(new Error(HEDERA_INVALID_RECEIVER_MESSAGE), {
+            userTitle: 'Transaction not sent',
+          });
+        }
         const fromAccountId = await resolveHederaAccountId(from);
         if (!fromAccountId) {
           throw new Error(HEDERA_UNACTIVATED_MESSAGE);
@@ -790,16 +878,7 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         if (transactionFee) {
           transaction.setMaxTransactionFee(toMaxFeeHbar(transactionFee));
         }
-        // A node's precheck refusal means it was not taken; anything else
-        // from here may have reached the network. DUPLICATE_TRANSACTION is
-        // not a refusal: after a timeout the SDK sends the same transaction
-        // id to the next node, which answers so when an earlier node took it.
-        const response = await broadcastStep(
-          () => transaction.execute(client),
-          e =>
-            e instanceof PrecheckStatusError &&
-            e.status !== Status.DuplicateTransaction,
-        );
+        const response = await executeOnce(transaction, client);
         return {
           transactionId: toMirrorTransactionId(response.transactionId),
           // eslint-disable-next-line no-undef
@@ -820,15 +899,17 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
       try {
         const response = transaction?.response ?? transaction;
         client = getReadOnlyClient();
-        // getReceipt throws ReceiptStatusError on any non-success status.
         const receipt = await response.getReceipt(client);
-        if (receipt.status !== Status.Success) {
-          console.error('Transaction status', receipt?.status);
-          throw new Error('Transaction failed');
-        }
-        return transaction;
+        return receipt.status === Status.Success
+          ? transaction
+          : {status: 'failed'};
       } catch (e) {
         console.error('error in wait for transaction', e);
+        // The network's own answer: it was processed and failed. Any other
+        // error is a receipt that could not be read.
+        if (e instanceof ReceiptStatusError) {
+          return {status: 'failed'};
+        }
         throw e;
       } finally {
         closeClient(client);

@@ -1,6 +1,7 @@
 /*
  * One entry point for the WalletConnect review screen: the risk review of a
- * request, or null for methods without one. Never throws.
+ * request, or null for methods without one and for messages with nothing to
+ * say about. Never throws.
  *   {level: 'none'|'warn'|'danger', reasons: string[],
  *    rows: {label, value}[], blocked: boolean}
  * `danger` needs the "I understand" acknowledgement; `blocked` cannot be
@@ -31,6 +32,7 @@ import {
 import {reviewTezosSend} from 'dok-wallet-blockchain-networks/helper/tezosTxReview';
 import {reviewAptosTransaction} from 'dok-wallet-blockchain-networks/helper/aptosTxReview';
 import {reviewPolkadotTransaction} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
+import {reviewSignInText} from 'dok-wallet-blockchain-networks/helper/signInReview';
 
 // The wallet's addresses a bip122 request can use.
 const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
@@ -61,10 +63,10 @@ const REVIEWERS = {
     reviewBitcoinAddressRequest(bitcoinAddressesOf(request)),
   signMessage: request =>
     reviewBitcoinSignMessage(request.signTypeData, bitcoinAddressesOf(request)),
-  tron_signTransaction: ({signTypeData, walletAddress}) =>
-    reviewTronTransaction(signTypeData, walletAddress),
-  tron_sendTransaction: ({signTypeData, walletAddress}) =>
-    reviewTronTransaction(signTypeData, walletAddress),
+  tron_signTransaction: ({signTypeData, walletAddress, knownTokens}) =>
+    reviewTronTransaction(signTypeData, walletAddress, knownTokens),
+  tron_sendTransaction: ({signTypeData, walletAddress, knownTokens}) =>
+    reviewTronTransaction(signTypeData, walletAddress, knownTokens),
   solana_signTransaction: ({signTypeData, walletAddress}) =>
     reviewSolanaRequest(signTypeData, walletAddress, 'solana_signTransaction'),
   solana_signAndSendTransaction: ({signTypeData, walletAddress}) =>
@@ -85,31 +87,51 @@ const REVIEWERS = {
     reviewStellarTransaction(signTypeData, walletAddress),
   xrpl_signTransaction: ({signTypeData, walletAddress}) =>
     reviewXrplRequest(signTypeData, walletAddress),
-  xrpl_submitTransaction: ({signTypeData, walletAddress}) =>
-    reviewXrplRequest(signTypeData, walletAddress),
+  xrpl_submitTransaction: ({method, signTypeData, walletAddress}) =>
+    reviewXrplRequest(signTypeData, walletAddress, method),
   hedera_signAndExecuteTransaction: ({method, signTypeData, decoded}) =>
     reviewHederaRequest(method, signTypeData, decoded),
   hedera_signAndExecuteQuery: ({method, signTypeData}) =>
     reviewHederaRequest(method, signTypeData),
-  ton_sendMessage: ({signTypeData}) => reviewTonTransaction(signTypeData),
+  ton_sendMessage: ({signTypeData, walletAddress, decoded, knownTokens}) =>
+    reviewTonTransaction(signTypeData, {
+      walletAddress,
+      tokens: decoded?.tokens,
+      knownTokens,
+    }),
   ton_signData: ({signTypeData, verifyContext, peerUrl}) =>
     reviewTonSignData(signTypeData, {verifyContext, peerUrl}),
-  tezos_send: ({signTypeData}) => reviewTezosSend(signTypeData),
-  aptos_signTransaction: ({method, signTypeData}) =>
-    reviewAptosTransaction(method, signTypeData),
-  aptos_signAndSubmitTransaction: ({method, signTypeData}) =>
-    reviewAptosTransaction(method, signTypeData),
+  tezos_send: ({signTypeData, walletAddress}) =>
+    reviewTezosSend(signTypeData, walletAddress),
+  aptos_signTransaction: reviewAptosTransaction,
+  aptos_signAndSubmitTransaction: reviewAptosTransaction,
   polkadot_signTransaction: ({signTypeData, decoded}) =>
     reviewPolkadotTransaction(signTypeData, decoded),
 };
 
-export const reviewWalletConnectRequest = request => {
-  const reviewer = REVIEWERS[request?.method];
-  if (!reviewer) {
-    return null;
+const LEVELS = ['none', 'warn', 'danger'];
+
+// A message can be a sign-in text on every network, beside what the method's
+// own review says.
+const withSignIn = (review, signIn) => {
+  if (!review || !signIn) {
+    return review || signIn;
   }
+  return {
+    ...review,
+    level:
+      LEVELS[Math.max(...[review, signIn].map(r => LEVELS.indexOf(r.level)))],
+    reasons: [...signIn.reasons, ...review.reasons],
+    rows: [...signIn.rows, ...review.rows],
+  };
+};
+
+export const reviewWalletConnectRequest = request => {
   try {
-    const review = reviewer(request);
+    const review = withSignIn(
+      REVIEWERS[request?.method]?.(request),
+      request ? reviewSignInText(request) : null,
+    );
     return review ? {blocked: false, ...review} : null;
   } catch (e) {
     return {

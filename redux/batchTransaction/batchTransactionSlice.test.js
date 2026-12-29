@@ -80,6 +80,19 @@ describe('addBatchTransaction batch size', () => {
     });
   });
 
+  it('says so when the network of the coin cannot be loaded', async () => {
+    getNativeCoin.mockResolvedValue(null);
+
+    const action = await add([]);
+
+    expect(action.type).toBe(addBatchTransaction.rejected.type);
+    expect(showToast).toHaveBeenCalledWith({
+      type: 'errorToast',
+      title: 'Not added to batch',
+      message: 'This network could not be loaded. Please try again.',
+    });
+  });
+
   it('gives the reason a transfer was refused in the message', async () => {
     const reason =
       'The receiver is the address of the USDT token itself, not a wallet. Tokens sent there are lost.';
@@ -103,6 +116,24 @@ describe('addBatchTransaction batch size', () => {
 
     expect(action.payload.transaction.calls).toBe(CALL);
     expect(showToast).not.toHaveBeenCalled();
+  });
+
+  // The key of the account is taken from the wallet when the batch is sent.
+  it('keeps no key in the added transfer', async () => {
+    const action = await addBatchTransaction({
+      transactionId: 'new',
+      selectedCoin: {
+        chain_name: 'ethereum',
+        address: ADDRESS,
+        privateKey: `0x${'11'.repeat(32)}`,
+      },
+      transferData: {amount: '1'},
+    })(jest.fn(), () => ({batchTransaction: {transactions: {}}}), undefined);
+
+    expect(action.payload.transaction.coinInfo.address).toBe(ADDRESS);
+    expect(JSON.stringify(action.payload.transaction.coinInfo)).not.toMatch(
+      /11{10}|privateKey/,
+    );
   });
 
   it('counts only the batch the transfer joins', async () => {

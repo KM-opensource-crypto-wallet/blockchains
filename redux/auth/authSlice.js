@@ -1,8 +1,4 @@
 import {createAsyncThunk, createSlice} from '@reduxjs/toolkit';
-import {resetWallet} from '../wallets/walletsSlice';
-import {resetCurrentTransferData} from '../currentTransfer/currentTransferSlice';
-import {resetBatchTransactions} from '../batchTransaction/batchTransactionSlice';
-import {syncScheduledPaymentNotifications} from '../schedulePayment/schedulePaymentSlice';
 import {showToast} from 'utils/toast';
 
 // Wrong passwords in a row since the last successful sign-in (logInSuccess
@@ -13,6 +9,14 @@ import {showToast} from 'utils/toast';
 export const countFailedAttempts = attempts =>
   Array.isArray(attempts) ? attempts.length : 0;
 
+/**
+ * One more wrong password with "Wallet Reset on Failure" on. Answers
+ * `{isWipeDue: true}` when it was the last one: the app then removes everything
+ * (mobile wipeAccountAndRestart, web deleteAllData). Nothing is removed here,
+ * because that needs the install id and the connected sites. That takes a few
+ * seconds, so it is noted first (`isWipeDue`, saved): closing the app in that
+ * time gives no other guess, the next start goes on with the wipe.
+ */
 export const handleAttempts = createAsyncThunk(
   'auth/handleAttempts',
   async (payload, thunkAPI) => {
@@ -27,34 +31,14 @@ export const handleAttempts = createAsyncThunk(
       const failureCount = countFailedAttempts(attempts);
       const attemptsLeft = threshold - failureCount;
 
-      const navigation = payload?.navigation;
-      const router = payload?.router;
-
       if (attemptsLeft <= 0) {
+        thunkAPI.dispatch(setWipeDue());
         showToast({
           type: 'warningToast',
           title: 'Wallet Deleted',
           message: 'Too many failed login attempts',
         });
-        thunkAPI.dispatch(resetAttempts());
-        thunkAPI.dispatch(resetWallet());
-        // resetWallet wiped every scheduled payment; cancel every pending
-        // reminder that pointed at them.
-        await thunkAPI.dispatch(syncScheduledPaymentNotifications());
-        thunkAPI.dispatch(resetCurrentTransferData());
-        thunkAPI.dispatch(resetBatchTransactions());
-        thunkAPI.dispatch(logOutSuccess());
-        if (navigation) {
-          console.log('navigation reset');
-          navigation?.reset({
-            index: 0,
-            routes: [{name: 'CarouselCards'}],
-          });
-        } else if (router) {
-          router.replace('/');
-        }
-        thunkAPI.dispatch(loadingOff());
-        return {successful_deleted: true};
+        return {isWipeDue: true};
       } else {
         if (attemptsLeft === 1) {
           thunkAPI.dispatch(setLastAttempt(true));
@@ -68,7 +52,7 @@ export const handleAttempts = createAsyncThunk(
       }
       thunkAPI.dispatch(loadingOff());
     } catch (error) {
-      console.error('Error While deleting the wallet: ', error);
+      console.error('Error while counting a wrong password: ', error);
       thunkAPI.dispatch(loadingOff());
     }
   },
@@ -86,10 +70,10 @@ const initialState = {
   loading: false,
   error: null,
   fingerprintAuth: false,
-  lastUpdateCheckTimestamp: null,
   attempts: [],
   maxAttempt: 5,
   lastAttempt: false,
+  isWipeDue: false,
 };
 
 export const authSlice = createSlice({
@@ -136,9 +120,6 @@ export const authSlice = createSlice({
     loadingOff: state => {
       state.loading = false;
     },
-    setLastUpdateCheckTimestamp(state, {payload}) {
-      state.lastUpdateCheckTimestamp = payload;
-    },
     recordFailureAttempts: state => {
       if (!Array.isArray(state.attempts)) {
         state.attempts = [];
@@ -152,6 +133,10 @@ export const authSlice = createSlice({
     },
     setLastAttempt: (state, {payload}) => {
       state.lastAttempt = payload;
+    },
+    // Never taken back: only the wipe ends it, together with everything else.
+    setWipeDue: state => {
+      state.isWipeDue = true;
     },
   },
   extraReducers: builder => {
@@ -186,8 +171,8 @@ export const {
   fingerprintAuthOut,
   loadingOn,
   loadingOff,
-  setLastUpdateCheckTimestamp,
   recordFailureAttempts,
   resetAttempts,
   setLastAttempt,
+  setWipeDue,
 } = authSlice.actions;

@@ -6,6 +6,7 @@
  * the raw params. The SDK is required lazily so the modal bundle does not
  * load it for other chains.
  */
+import {decodeEvmCalldata} from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 
 const signerOf = params => params?.signerAccountId?.split(':')?.pop();
 
@@ -144,21 +145,25 @@ const toHex = bytes =>
   // eslint-disable-next-line no-undef
   `0x${Buffer.from(bytes ?? []).toString('hex')}`;
 
-// The account change as it stands in the bytes that get signed, or null. The
-// SDK does not read every field of it (hooks, a delegation address), so those
-// are only visible here. An empty object when nothing was decoded from bytes.
-const rawAccountUpdateOf = transaction => {
+// What the bytes that get signed hold (of a ScheduleCreate: what it
+// schedules), or null when nothing was decoded from bytes. The SDK does not
+// read every field.
+const rawBodyOf = transaction => {
   const bodyBytes = transaction?._signedTransactions?.list?.[0]?.bodyBytes;
   if (!bodyBytes?.length) {
-    return {};
+    return null;
   }
   const {proto} = require('@hiero-ledger/proto');
   const body = proto.TransactionBody.decode(bodyBytes);
-  return (
-    body.cryptoUpdateAccount ||
-    body.scheduleCreate?.scheduledTransactionBody?.cryptoUpdateAccount ||
-    null
-  );
+  return body.scheduleCreate?.scheduledTransactionBody ?? body;
+};
+
+// The account change as it stands in the bytes that get signed, or null. Some
+// of it (hooks, a delegation address) is only visible here. An empty object
+// when nothing was decoded from bytes.
+const rawAccountUpdateOf = transaction => {
+  const body = rawBodyOf(transaction);
+  return body ? body.cryptoUpdateAccount || null : {};
 };
 
 // On a decoded Transaction, as HederaChain signs it. Classes are matched with
@@ -244,6 +249,108 @@ const clip = text =>
     ? `${text.slice(0, MESSAGE_LIMIT)}… (${text.length} characters)`
     : text;
 
+const ENTITY_FIELDS = [
+  'accountNum',
+  'contractNum',
+  'tokenNum',
+  'topicNum',
+  'fileNum',
+  'scheduleNum',
+];
+// A field of the signed bytes as text: ids as 0.0.N, bytes as hex.
+const describeField = value => {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (value instanceof Uint8Array) {
+    return value.length ? toHex(value) : '(empty)';
+  }
+  if (Array.isArray(value)) {
+    return value.map(describeField).join(', ');
+  }
+  // A number of the protobuf library (low, high) writes itself as text.
+  if (typeof value !== 'object' || 'low' in value) {
+    return String(value);
+  }
+  const entity = ENTITY_FIELDS.find(field => value[field] != null);
+  if (entity) {
+    return [value.shardNum ?? 0, value.realmNum ?? 0, value[entity]].join('.');
+  }
+  const fields = Object.keys(value);
+  // A wrapped optional value.
+  if (fields.length === 1 && fields[0] === 'value') {
+    return describeField(value.value);
+  }
+  return `(${fields
+    .map(field => `${field}: ${describeField(value[field])}`)
+    .join(', ')})`;
+};
+
+// `transferAccountID` as "Transfer account ID".
+const toWords = field =>
+  field
+    .replace(/([a-z\d])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .replace(/ ([A-Z])(?=[a-z])/g, (_, letter) => ` ${letter.toLowerCase()}`)
+    .replace(/^./, letter => letter.toUpperCase());
+
+// Fields that hold an amount of HBAR in its smallest unit.
+const HBAR_FIELDS = ['initialBalance', 'maxGasAllowance'];
+
+// Everything a transaction of a type without a review of its own says.
+const reviewOtherType = (sdk, tx, body, result, raise) => {
+  const kind = tx._getTransactionDataCase?.() ?? null;
+  const data = body?.[kind] ?? (kind ? tx._makeTransactionData() : null) ?? {};
+  Object.keys(data).forEach(field => {
+    const text = describeField(data[field]);
+    const value =
+      text && HBAR_FIELDS.includes(field)
+        ? String(sdk.Hbar.fromTinybars(text))
+        : text;
+    if (value) {
+      result.rows.push({label: toWords(field), value: clip(value)});
+    }
+  });
+  raise(
+    'danger',
+    `This Hedera transaction type${
+      kind ? ` (${kind})` : ''
+    } is not checked by the wallet.`,
+  );
+};
+
+// The function of a contract call with its values, as far as the wallet knows
+// it, and the data itself.
+const reviewContractCall = (tx, body, result) => {
+  const data = toHex(tx.functionParameters);
+  const decoded = decodeEvmCalldata(data);
+  // The SDK drops a contract that is named by its EVM address.
+  const {evmAddress} = body?.contractCall?.contractID ?? {};
+  result.rows.push({
+    label: 'Contract',
+    value: evmAddress?.length ? toHex(evmAddress) : String(tx.contractId),
+  });
+  if (tx.payableAmount) {
+    result.rows.push({label: 'Also sends', value: String(tx.payableAmount)});
+  }
+  if (decoded.kind === 'empty') {
+    result.rows.push({label: 'Function', value: 'None'});
+  } else {
+    result.rows.push(
+      {
+        label: 'Function',
+        value: decoded.method ?? decoded.selector ?? 'Could not be read',
+      },
+      ...Object.entries(decoded.args ?? {}).map(([name, value]) => ({
+        label: name,
+        value: clip(typeof value === 'string' ? value : JSON.stringify(value)),
+      })),
+      {label: 'Function data', value: clip(data)},
+    );
+  }
+  result.rows.push({label: 'Gas limit', value: String(tx.gas ?? 'Not set')});
+};
+
 // A topic message: text as text, anything else as hex.
 const describeTopicMessage = message => {
   // eslint-disable-next-line no-undef
@@ -259,7 +366,7 @@ const describeTopicMessage = message => {
 // How many transactions one approval sends: the SDK splits a long message (or
 // file content), and signs and sends every part. A final (frozen) transaction
 // holds its parts already, any other is split when it is signed.
-const partsOf = tx =>
+export const partsOf = tx =>
   Math.max(
     tx._transactionIds?.list?.length || 1,
     typeof tx.getRequiredChunks === 'function' ? tx.getRequiredChunks() : 1,
@@ -387,7 +494,8 @@ export const getHederaMovedTokens = params => {
       tx instanceof sdk.ScheduleCreateTransaction
         ? scheduledTransactionOf(tx)
         : tx;
-    return moved instanceof sdk.TransferTransaction
+    return moved instanceof sdk.TransferTransaction ||
+      moved instanceof sdk.TokenAirdropTransaction
       ? [...new Set(movedTokensOf(moved))].slice(0, MAX_MOVED_TOKENS)
       : [];
   } catch (e) {
@@ -470,6 +578,7 @@ const reviewTokenFees = (sdk, tokenIds, tokenFees, {result, raise}) => {
 // only without a new key).
 const KNOWN_TRANSACTION_TYPES = [
   'TransferTransaction',
+  'TokenAirdropTransaction',
   'TokenAssociateTransaction',
   'TokenDissociateTransaction',
   'TopicMessageSubmitTransaction',
@@ -481,7 +590,7 @@ const reviewTransaction = (
   tx,
   result,
   raise,
-  {raw, tokenFees, parts, payer},
+  {raw, body, tokenFees, parts, payer},
 ) => {
   const takeover = getHederaTakeoverReason(tx);
   if (takeover) {
@@ -515,15 +624,13 @@ const reviewTransaction = (
       'This lets another account spend your HBAR, tokens or NFTs without asking again.',
     );
   } else if (tx instanceof sdk.AccountDeleteTransaction) {
+    result.rows.push({label: 'Account', value: String(tx.accountId)});
     raise(
       'danger',
       `This deletes the account and sends its balance to ${tx.transferAccountId}.`,
     );
   } else if (tx instanceof sdk.ContractExecuteTransaction) {
-    result.rows.push({label: 'Contract', value: String(tx.contractId)});
-    if (tx.payableAmount) {
-      result.rows.push({label: 'Also sends', value: String(tx.payableAmount)});
-    }
+    reviewContractCall(tx, body, result);
     raise(
       'danger',
       'This calls a smart contract the wallet cannot check. Only continue if you trust this site.',
@@ -533,11 +640,18 @@ const reviewTransaction = (
     if (scheduled && !(scheduled instanceof sdk.ScheduleCreateTransaction)) {
       reviewTransaction(sdk, scheduled, result, raise, {
         raw,
+        body,
         tokenFees,
         parts: 1,
         // Pays when it runs: the account named for it, or else the creator.
         payer: tx.payerAccountId ? String(tx.payerAccountId) : payer,
       });
+      if (scheduled.transactionMemo) {
+        result.rows.push({
+          label: 'Memo of the scheduled transaction',
+          value: clip(scheduled.transactionMemo),
+        });
+      }
     }
     raise(
       'danger',
@@ -550,18 +664,17 @@ const reviewTransaction = (
       'This adds your signature to a scheduled transaction the wallet cannot show. Only continue if you trust this site.',
     );
   } else if (!KNOWN_TRANSACTION_TYPES.some(name => tx instanceof sdk[name])) {
-    const kind =
-      typeof tx._getTransactionDataCase === 'function'
-        ? tx._getTransactionDataCase()
-        : null;
-    raise(
-      'danger',
-      `This Hedera transaction type${
-        kind ? ` (${kind})` : ''
-      } is not checked by the wallet.`,
-    );
-  } else if (tx instanceof sdk.TransferTransaction) {
-    if (tx.hbarTransfers.size) {
+    reviewOtherType(sdk, tx, body, result, raise);
+  } else if (
+    tx instanceof sdk.TransferTransaction ||
+    tx instanceof sdk.TokenAirdropTransaction
+  ) {
+    if (tx instanceof sdk.TokenAirdropTransaction) {
+      raise(
+        'warn',
+        'This is an airdrop: you also pay for adding the token to the account of a receiver who does not have it yet.',
+      );
+    } else if (tx.hbarTransfers.size) {
       result.rows.push({
         label: 'HBAR',
         value: [...tx.hbarTransfers]
@@ -659,6 +772,7 @@ export const reviewHederaRequest = (method, params, decoded) => {
     }
     reviewTransaction(sdk, tx, result, raise, {
       raw: rawAccountUpdateOf(tx),
+      body: rawBodyOf(tx),
       tokenFees: decoded?.tokenFees,
       parts,
       // Without an id of its own the signer becomes the payer.

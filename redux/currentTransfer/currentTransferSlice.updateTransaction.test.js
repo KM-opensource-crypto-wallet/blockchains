@@ -287,3 +287,26 @@ describe('quotes that arrive late', () => {
     expect(data.isSubmitting).toBe(false);
   });
 });
+
+describe('a network that could not be loaded', () => {
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    getNativeCoin.mockResolvedValue(null);
+  });
+  afterEach(() => {
+    console.error.mockRestore();
+  });
+
+  it.each([
+    ['fee', calculateEstimateFeeForPendingTransaction, 'pendingTransferData'],
+    ['payment', fetchTransactionData, 'updateTransactionData'],
+  ])('ends the loading of the %s with a reason', async (_, thunk, field) => {
+    const store = makeStore();
+    await store.dispatch(thunk({txHash: HASH, pendingTxHash: HASH}));
+    expect(store.getState().currentTransfer[field]).toMatchObject({
+      isLoading: false,
+      success: false,
+      error: 'This network could not be loaded. Please try again.',
+    });
+  });
+});

@@ -22,6 +22,16 @@ const BATCH_SIZE = 100;
 // Chunks share one socket and are demuxed by JSON-RPC id, so they can overlap.
 // Bounded because the public ElectrumX fallbacks rate-limit on concurrent cost.
 const MAX_INFLIGHT_CHUNKS = 4;
+// How long a server that failed is passed over. The first one is our own: a
+// single failure must not leave the addresses of the wallet with a public one.
+const SERVER_RETRY_MS = 5 * 60 * 1000;
+
+// Nothing was sent to a server. Phones word this in many ways, and some
+// sockets give the reason as a plain text, so it is marked where it happens.
+const notReachedError = reason =>
+  Object.assign(reason instanceof Error ? reason : new Error(String(reason)), {
+    notReached: true,
+  });
 
 export class ElectrumClient {
   constructor({servers, socketFactory} = {}) {
@@ -33,7 +43,8 @@ export class ElectrumClient {
     this.socketFactory = socketFactory;
     this.socket = null;
     this.connectPromise = null;
-    this.serverIndex = 0;
+    // When a server failed last. One that is not here has not.
+    this.failedAt = new Map();
     // The server the live socket is connected to (null while connecting or
     // disconnected). Its optional `maxBatch` caps JSON-RPC batch size: some
     // servers (electrs-esplora, MAX_ARRAY_BATCH = 20) drop the connection above
@@ -42,6 +53,9 @@ export class ElectrumClient {
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = '';
+    // How many pieces of data have arrived, from any server: tells a server
+    // that is slow with one answer from one that says nothing at all.
+    this.receivedCount = 0;
     // Per-client, not module-global: two clients in one process (mobile's
     // socket, the web server's) must not serve each other stale or poisoned
     // entries, and a long-lived server process must not grow one unbounded.
@@ -57,7 +71,11 @@ export class ElectrumClient {
       return this.connectPromise;
     }
     if (this.socket) {
-      return;
+      if (this.pending.size || this._serversInOrder()[0] === this.server) {
+        return;
+      }
+      // Nothing is under way, and a better server is worth another try.
+      this._teardown();
     }
     this.connectPromise = this._connectWithFailover().finally(() => {
       this.connectPromise = null;
@@ -65,10 +83,20 @@ export class ElectrumClient {
     return this.connectPromise;
   }
 
+  // The order of the app; those that failed a short time ago come last, the
+  // one that failed first before the others.
+  _serversInOrder() {
+    const now = Date.now();
+    const failed = server => {
+      const time = this.failedAt.get(server);
+      return time !== undefined && now - time < SERVER_RETRY_MS ? time : 0;
+    };
+    return [...this.servers].sort((a, b) => failed(a) - failed(b));
+  }
+
   async _connectWithFailover() {
     let lastError;
-    for (let attempt = 0; attempt < this.servers.length; attempt++) {
-      const server = this.servers[this.serverIndex % this.servers.length];
+    for (const server of this._serversInOrder()) {
       try {
         await this._connectTo(server);
         await this._send('server.version', ['dok-wallet', '1.4']);
@@ -77,10 +105,10 @@ export class ElectrumClient {
       } catch (e) {
         lastError = e;
         this._teardown(e);
-        this.serverIndex += 1;
+        this.failedAt.set(server, Date.now());
       }
     }
-    throw lastError || new Error('No electrum server reachable');
+    throw notReachedError(lastError || 'No electrum server reachable');
   }
 
   _connectTo(server) {
@@ -134,10 +162,9 @@ export class ElectrumClient {
     // A connected server that dies with requests outstanding failed us: move
     // on to the next one for the reconnect. An idle close (nothing pending)
     // is benign and must not rotate away from the preferred server, and a
-    // handshake failure is already advanced by _connectWithFailover (this.server
-    // is still null at that point, so it is not counted twice here).
+    // handshake failure is noted by _connectWithFailover.
     if (this.server && this.pending.size) {
-      this.serverIndex += 1;
+      this.failedAt.set(this.server, Date.now());
     }
     this.server = null;
     this.socket = null;
@@ -158,6 +185,7 @@ export class ElectrumClient {
   }
 
   _onData(chunk) {
+    this.receivedCount += 1;
     this.buffer += chunk.toString();
     let newlineIndex;
     while ((newlineIndex = this.buffer.indexOf('\n')) !== -1) {
@@ -198,10 +226,21 @@ export class ElectrumClient {
   }
 
   _registerRequest(id) {
+    const {socket, receivedCount} = this;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        const error = new Error('Electrum request timeout');
+        // Nothing has come from this server since the request: the connection
+        // is dead or the server hangs, and every next request would wait the
+        // same 20 seconds. Closing it rejects all that wait here, and the next
+        // request goes to the next server. A server that still answers others
+        // is kept.
+        if (this.socket === socket && this.receivedCount === receivedCount) {
+          this._teardown(error);
+          return;
+        }
         this.pending.delete(id);
-        reject(new Error('Electrum request timeout'));
+        reject(error);
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, {resolve, reject, timer});
     });
@@ -221,7 +260,7 @@ export class ElectrumClient {
 
   _send(method, params) {
     if (!this.socket) {
-      return Promise.reject(new Error('Electrum not connected'));
+      return Promise.reject(notReachedError('Electrum not connected'));
     }
     const id = this.nextId++;
     const promise = this._registerRequest(id);
@@ -251,7 +290,7 @@ export class ElectrumClient {
     }
     await this.connect();
     if (!this.socket) {
-      throw new Error('Electrum not connected');
+      throw notReachedError('Electrum not connected');
     }
     const payload = [];
     const promises = [];
@@ -345,6 +384,24 @@ export const addressToScripthash = address => {
   return Buffer.from(bitcoin.crypto.sha256(script)).reverse().toString('hex');
 };
 
+// Another answer than the asked one is no balance of 0 and no empty list: as an
+// error, the next source is asked and the coin is marked as not read.
+const wrongAnswer = () => new Error('Electrum gave an answer of another form');
+
+const requireSats = value => {
+  if (!Number.isFinite(value)) {
+    throw wrongAnswer();
+  }
+  return value;
+};
+
+const requireList = value => {
+  if (!Array.isArray(value)) {
+    throw wrongAnswer();
+  }
+  return value;
+};
+
 /**
  * Same response shape as DokApi 'get_bitcoin_balances':
  * {status, data: {totalBalance, deriveAddresses: [{...item, balance}]}}
@@ -359,8 +416,8 @@ const fetchBalances = async (client, {derive_addresses}) => {
   const results = await client.batchRequestChunked(calls);
   let totalBalance = 0;
   const deriveAddresses = items.map((item, i) => {
-    const confirmed = Number(results[i]?.confirmed) || 0;
-    const unconfirmed = Number(results[i]?.unconfirmed) || 0;
+    const confirmed = requireSats(results[i]?.confirmed);
+    const unconfirmed = requireSats(results[i]?.unconfirmed);
     const balance = Math.max(confirmed + unconfirmed, 0);
     totalBalance += balance;
     return {...item, balance: String(balance)};
@@ -384,7 +441,7 @@ const fetchUTXO = async (client, {derive_addresses}) => {
   const results = await client.batchRequestChunked(calls);
   const data = [];
   items.forEach((item, i) => {
-    (results[i] || []).forEach(utxo => {
+    requireList(results[i]).forEach(utxo => {
       data.push({
         transaction_hash: utxo.tx_hash,
         index: utxo.tx_pos,
@@ -690,7 +747,7 @@ const fetchTransactions = async (client, {address, derive_addresses}) => {
   );
   const heightByTxid = new Map();
   histories.forEach(history => {
-    (history || []).forEach(({tx_hash, height}) => {
+    requireList(history).forEach(({tx_hash, height}) => {
       const known = heightByTxid.get(tx_hash);
       if (known === undefined || height > known) {
         heightByTxid.set(tx_hash, height);
@@ -792,9 +849,9 @@ const fetchAddressUsage = async (client, {addresses}) => {
     const result = results[i];
     // A lone per-address error among successes means "history too large",
     // which implies the address is used.
-    usage[address] = Array.isArray(result)
-      ? result.length > 0
-      : !!result?.electrumError;
+    usage[address] = result?.electrumError
+      ? true
+      : requireList(result).length > 0;
   });
   return usage;
 };

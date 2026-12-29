@@ -9,7 +9,7 @@
 import {ethers, JsonRpcProvider, Transaction} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
 
-jest.mock('utils/toast', () => ({showToast: jest.fn()}), {virtual: true});
+jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 jest.mock('dok-wallet-blockchain-networks/service/evmServices', () => ({
   EvmServices: {},
 }));
@@ -126,6 +126,27 @@ describe('EVMChain send', () => {
     await expect(sendCoin()).rejects.toMatchObject({maybeSent: true});
   });
 
+  it('marks an approval whose answer was lost as maybe sent', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    const error = await EVMChain('ethereum')
+      .approve({
+        from: FROM,
+        privateKey: KEY,
+        contractAddress: TOKEN,
+        spenderAddress: TO,
+        amountInWei: 5n,
+        allowance: 0n,
+        nonce: 4,
+        estimateGas: 50000n,
+      })
+      .catch(e => e);
+    expect(error).toMatchObject({maybeSent: true, message: 'timeout'});
+    expect(error.txHash).toBe(signedTx().hash);
+  });
+
   it('does not mark a broadcast the node refused', async () => {
     node({balance: 2n * ETH});
     broadcast.mockRejectedValue(
@@ -136,6 +157,61 @@ describe('EVMChain send', () => {
     const error = await sendCoin().catch(e => e);
     expect(error).toBeInstanceOf(Error);
     expect(error.maybeSent).toBeUndefined();
+  });
+
+  it('is sent when the node took it but did not answer the block number asked beside it', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRestore();
+    const taken = [];
+    jest
+      .spyOn(JsonRpcProvider.prototype, '_perform')
+      .mockImplementation(async ({method, signedTransaction}) => {
+        if (method === 'broadcastTransaction') {
+          taken.push(Transaction.from(signedTransaction).hash);
+          return taken[0];
+        }
+        throw Object.assign(new Error('server response 429'), {
+          code: 'SERVER_ERROR',
+          response: {statusCode: 429},
+        });
+      });
+    const sent = await sendCoin({isMax: false});
+    expect(taken).toHaveLength(1);
+    expect(sent?.hash ?? sent).toBe(taken[0]);
+  });
+
+  // A made-up block number while it waits makes ethers go through every block
+  // since the first one, and the app stands still.
+  it('hears of a block number the node could not give while it waits', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRestore();
+    let isDown = false;
+    jest
+      .spyOn(JsonRpcProvider.prototype, '_perform')
+      .mockImplementation(async ({method, signedTransaction}) => {
+        if (isDown) {
+          throw Object.assign(new Error('server response 429'), {
+            code: 'SERVER_ERROR',
+          });
+        }
+        return method === 'broadcastTransaction'
+          ? Transaction.from(signedTransaction).hash
+          : 24000000;
+      });
+    const {provider} = await sendCoin({isMax: false});
+    isDown = true;
+    // ethers keeps an answer for 250 ms.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await expect(provider.getBlockNumber()).rejects.toThrow('429');
+  });
+
+  it('names the payment that may have been sent', async () => {
+    node({balance: 2n * ETH});
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    const error = await sendCoin().catch(e => e);
+    expect(error.txHash).toBe(signedTx().hash);
   });
 
   describe('premium and free nodes', () => {
@@ -309,6 +385,24 @@ describe('EVMChain sendToken', () => {
     expect(transferAmount()).toBe(1500000n);
   });
 
+  it('puts only an amount with the decimals of the token into a batch', async () => {
+    const createCall = decimals =>
+      EVMChain('ethereum').createTokenCall({
+        contractAddress: TOKEN,
+        toAddress: TO,
+        amount: '1.5',
+        decimals,
+      });
+    node({decimals: 6n});
+    const [target, value, data] = await createCall(6);
+    expect([target, value]).toEqual([TOKEN, '0']);
+    expect(BigInt(`0x${data.slice(-64)}`)).toBe(1500000n);
+    await expect(createCall(18)).rejects.toMatchObject({
+      userTitle: 'Transaction not sent',
+    });
+    await expect(createCall(undefined)).rejects.toThrow(/different decimals/);
+  });
+
   it.each([
     ['the contract reports other decimals', {decimals: 18n}, {}],
     [
@@ -322,5 +416,47 @@ describe('EVMChain sendToken', () => {
       userTitle: 'Transaction not sent',
     });
     expect(broadcast).not.toHaveBeenCalled();
+  });
+});
+
+describe('Remove Delegation', () => {
+  const revoke = () => EVMChain('ethereum').revokeDelegation({privateKey: KEY});
+  beforeEach(() => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    node();
+    mockFreeUrls = ['http://127.0.0.1:10'];
+  });
+  afterEach(() => {
+    mockFreeUrls = [];
+    jest.restoreAllMocks();
+  });
+
+  it('signs a transaction to the own account that takes the delegation away', async () => {
+    const {hash} = await revoke();
+    const tx = signedTx();
+    expect(hash).toBe(tx.hash);
+    expect(tx).toMatchObject({type: 4, from: FROM, to: FROM, nonce: 4});
+    expect(tx.value).toBe(0n);
+    expect(tx.gasLimit).toBe(50000n);
+    expect(tx.authorizationList).toHaveLength(1);
+    const [{address, nonce, chainId}] = tx.authorizationList;
+    expect(address).toBe(ethers.ZeroAddress);
+    // The payment itself takes the first number.
+    expect(nonce).toBe(5n);
+    expect(chainId).toBe(tx.chainId);
+  });
+
+  // It was signed anew for the next node: with the first one in a block by
+  // then, a second removal was paid for.
+  it('is signed once, and says that it may have been sent', async () => {
+    broadcast.mockRejectedValue(
+      Object.assign(new Error('timeout'), {code: 'TIMEOUT'}),
+    );
+    const error = await revoke().catch(e => e);
+    expect(error).toMatchObject({maybeSent: true});
+    const sent = broadcast.mock.calls.map(([raw]) => raw);
+    expect(sent.length).toBeGreaterThan(1);
+    expect(new Set(sent).size).toBe(1);
   });
 });

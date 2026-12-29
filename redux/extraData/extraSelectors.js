@@ -7,5 +7,3 @@ export const getPaymentData = state => state.extraData.paymentData;
 export const getIsWalletConnectInitialized = state =>
   state.extraData.isWalletConnectInitialized;
 export const getWCUri = state => state.extraData.wcUri;
-export const isNoUpdateAvailable = state =>
-  state.extraData.isUpdateAvailable === 'no';
