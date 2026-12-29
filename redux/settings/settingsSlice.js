@@ -8,7 +8,6 @@ const state = {
   },
   fingerprint: false,
   lockTime: 0,
-  chatsOptions: false,
   searchInHomeScreen: true,
   isWalletReset: false,
   isCustomDerivedChecked: false,
@@ -32,9 +31,6 @@ export const settingsSlice = createSlice({
     },
     updateFingerprint(state, {payload}) {
       state.fingerprint = payload;
-    },
-    updateChatOptions(state, {payload}) {
-      state.chatsOptions = payload;
     },
     updateSearchInHomeScreen(state, {payload}) {
       state.searchInHomeScreen = payload;
@@ -68,7 +64,6 @@ export const {
   updateSent,
   updateFingerprint,
   updateLockTime,
-  updateChatOptions,
   updateSearchInHomeScreen,
   setResetWallet,
   setWalletsSortOption,

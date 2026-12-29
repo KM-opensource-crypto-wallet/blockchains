@@ -737,15 +737,6 @@ export const AUTO_LOCK = [
   },
 ];
 
-export const getTimeOrDateAsPerToday = anotherDate => {
-  const date = dayjs();
-  const tempDate = dayjs(anotherDate);
-  if (date.isSame(tempDate, 'date')) {
-    return tempDate.format('HH:mm A');
-  }
-  return tempDate.format('DD/MM/YY');
-};
-
 export const getAddressDetailsUrl = (chain_name, type, address) => {
   const isEVM = isEVMChain(chain_name);
   if (isEVM) {
@@ -809,18 +800,6 @@ export const getAddressDetailsUrl = (chain_name, type, address) => {
   }
   return null;
 };
-
-export function isContainsURL(inputString, messageAllowUrls) {
-  const urlPattern =
-    /[-a-zA-Z0-9@:%_+.~#?&//=]{2,256}\.[a-z]{2,4}\b(\/[-a-zA-Z0-9@:%_+.~#?&/=]*)?/gi;
-  const array = inputString.match(urlPattern);
-  if (!array) {
-    return false;
-  }
-  return !array?.every(item =>
-    messageAllowUrls.some(subItem => item?.toLowerCase()?.startsWith(subItem)),
-  );
-}
 
 export const isValidDerivePath = path => {
   const maxDepth = 255; // TODO verify this!!
@@ -930,21 +909,6 @@ export function moveItem(arr, from, to) {
   tempArray.splice(toNumber, 0, f);
   return tempArray;
 }
-
-export const TABS_INFO = {
-  REQUESTS: {
-    title: 'What are ‘Requests’?',
-    message:
-      'When a new conversation is initiated by a peer Ethereum address, it appears in the ‘Requests’ tab. It stays there until you respond to the Ethereum address. Once you’ve replied, the conversation moves to the ‘Messages’ tab.\n' +
-      'From the Chat screen, you also have the option to block unknown addresses.\nPlease stay alert for potential fraudsters and scam messages.',
-  },
-  MESSAGES: {
-    title: 'What are ‘Messages’?',
-    message:
-      'When you initiate a new conversation or reply to an Ethereum address, these conversations are displayed in the ‘Messages’ tab. From the Chat screen, you also have the option to block unknown addresses.\n' +
-      'From the Chat screen, you also have the option to block unknown addresses.\nPlease stay alert for potential fraudsters and scam messages.',
-  },
-};
 
 export function formatExchangeArray(arr) {
   if (!Array.isArray(arr) || arr.length === 0) {

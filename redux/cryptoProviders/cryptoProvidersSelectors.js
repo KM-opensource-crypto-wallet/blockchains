@@ -41,8 +41,6 @@ export const getExchangeProviders = state =>
   state?.cryptoProvider?.exchangeProviders || '';
 export const getSellCryptoAllProviders = state =>
   state?.cryptoProvider?.sellCryptoProviders || EMPTY_ARRAY;
-export const getMessageAllowUrls = state =>
-  state?.cryptoProvider?.messageAllowUrls || EMPTY_ARRAY;
 
 export const getBitcoinFeeMultiplier = state =>
   state?.cryptoProvider?.bitcoin_fee_multiplier || EMPTY_OBJECT;

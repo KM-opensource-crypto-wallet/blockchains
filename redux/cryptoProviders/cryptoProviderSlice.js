@@ -28,7 +28,6 @@ const initialState = {
   // The user's own request for the providers of a country, while it runs.
   countryRequestId: null,
   areProvidersLoaded: false,
-  messageAllowUrls: [],
   // May this app be used? The text is shown instead of the app.
   disableMessage: '',
   // The text asks for an update, a newer version may go on.
@@ -86,9 +85,6 @@ export const fetchSupportedBuyCryptoCurrency = createAsyncThunk(
         ? data?.sellCryptoProviders
         : [],
       shownOTC: !!data?.shownOtc,
-      messageAllowUrls: Array.isArray(data?.messageAllowUrls)
-        ? data?.messageAllowUrls
-        : [],
       disableMessage: data?.disableMessage,
       isUpdateRequired: data?.update_required === true,
       google_analytics_key: data?.google_analytics_key,
@@ -227,7 +223,6 @@ export const cryptoProviderSlice = createSlice({
         state.providers = payload?.providers;
         state.sellCryptoProviders = payload?.sellCryptoProviders;
         state.shownOTC = payload?.shownOTC;
-        state.messageAllowUrls = payload?.messageAllowUrls;
         state.google_analytics_key = payload?.google_analytics_key?.toString();
         state.bitcoin_fee_multiplier = {
           ...state.bitcoin_fee_multiplier,
