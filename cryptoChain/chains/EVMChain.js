@@ -1855,7 +1855,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     getTokenTransferFee,
     isValidAddress: ({address}) => isReceiver(address),
     isValidName: async ({name}) => {
-      return validNameChain[chain_name]({name});
+      const address = await validNameChain[chain_name]({name});
+      return isReceiver(address) ? address : null;
     },
     getWallet: ({privateKey}) => {
       return new ethers.Wallet(privateKey);

@@ -70,6 +70,14 @@ describe('an address of zeros only', () => {
     expect(await chain().isValidAddress({address})).toBe(true);
   });
 
+  // The forms try a text that is no address as a name, and the lookup gives an
+  // address back as it is.
+  it('is not found as a name either', async () => {
+    const chain = EVMChain('ethereum');
+    expect(await chain.isValidName({name: ZERO})).toBe(null);
+    expect(await chain.isValidName({name: EVM_ADDRESS})).toBe(EVM_ADDRESS);
+  });
+
   it('still answers "not valid" for what is no address', async () => {
     for (const chain of [
       EVMChain('ethereum'),
