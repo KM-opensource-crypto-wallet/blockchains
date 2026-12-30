@@ -235,6 +235,7 @@ describe('calculateExchange deposit address', () => {
     ['no answer at all', {}],
     ['no deposit address', {amount: '1'}],
     ['a deposit address that is not an address', {depositAddress: '0x1234'}],
+    ['an address of zeros', {depositAddress: `0x${'0'.repeat(40)}`}],
   ])('stops an EVM swap with %s', async (_, data) => {
     const {result, update} = await run(undefined, {from: ETH_FROM, data});
     expect(result.payload).toMatch(
@@ -303,7 +304,11 @@ describe('calculateExchange deposit address', () => {
       data: {amount: '0.01', depositAddress: programAddress},
     });
     expect(good.update.toAddress).toBe(programAddress);
-    for (const depositAddress of ['not-base58!', programAddress.slice(0, 40)]) {
+    for (const depositAddress of [
+      'not-base58!',
+      programAddress.slice(0, 40),
+      '1'.repeat(32),
+    ]) {
       const bad = await run(undefined, {
         from: sol,
         data: {amount: '0.01', depositAddress},

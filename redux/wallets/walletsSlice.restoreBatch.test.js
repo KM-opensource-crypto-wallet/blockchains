@@ -148,6 +148,91 @@ describe('createWalletsBatch', () => {
     expect(newWallets.map(wallet => wallet.clientId)).toEqual(['w4']);
   });
 
+  // Only a token with a contract is paid as a token, all else moves the coin of
+  // the network: so what a coin is called comes from the coin list.
+  describe('the coins of a backup without a password', () => {
+    const USDT = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
+    const currencies = [
+      {_id: 'eth', symbol: 'ETH', name: 'Ethereum', type: 'coin', decimal: 18},
+      {
+        _id: 'usdt',
+        symbol: 'USDT',
+        name: 'Tether USD',
+        type: 'token',
+        contractAddress: USDT,
+        decimal: 6,
+      },
+    ].map(coin => ({...coin, chain_name: 'ethereum'}));
+    const restoreCoins = async coins => {
+      const action = await createWalletsBatch([
+        backupWallet('w1', {
+          fromLegacyBackup: true,
+          coins: coins.map(coin => ({chain_name: 'ethereum', ...coin})),
+        }),
+      ])(jest.fn(), () => ({...state, currency: {currencies}}), undefined);
+      return action.payload;
+    };
+    const usdt = {_id: 'usdt', symbol: 'USDT', name: 'Tether USD', decimal: 18};
+
+    it('leaves out a token without a contract', async () => {
+      const {newWallets, skippedCoins} = await restoreCoins([
+        {...usdt, type: 'token'},
+        {...usdt, type: 'token', contractAddress: ' '},
+      ]);
+      expect(newWallets[0].coins).toEqual([]);
+      expect(skippedCoins).toBe(2);
+    });
+
+    it.each([undefined, USDT])(
+      "calls the network's own coin by its own name (contract %s)",
+      async contractAddress => {
+        const {newWallets} = await restoreCoins([
+          {...usdt, type: 'coin', contractAddress},
+        ]);
+        expect(newWallets[0].coins).toHaveLength(1);
+        expect(newWallets[0].coins[0]).toMatchObject(currencies[0]);
+        expect(newWallets[0].coins[0].contractAddress).toBeUndefined();
+      },
+    );
+
+    it('takes a listed token as the list has it', async () => {
+      const {newWallets} = await restoreCoins([
+        {
+          ...usdt,
+          symbol: 'DAI',
+          type: 'token',
+          contractAddress: USDT.toLowerCase(),
+          isInWallet: false,
+        },
+      ]);
+      expect(newWallets[0].coins[0]).toMatchObject({
+        ...currencies[1],
+        isInWallet: false,
+      });
+    });
+
+    it('lists the same coin once, and keeps a token of the user', async () => {
+      const own = {
+        _id: 'mine',
+        symbol: 'MINE',
+        type: 'token',
+        contractAddress: OTHER,
+        decimal: 9,
+      };
+      const {newWallets, skippedCoins} = await restoreCoins([
+        {_id: 'eth', symbol: 'ETH', type: 'coin'},
+        {...usdt, type: 'coin'},
+        own,
+      ]);
+      expect(newWallets[0].coins.map(({symbol}) => symbol)).toEqual([
+        'ETH',
+        'MINE',
+      ]);
+      expect(newWallets[0].coins[1]).toMatchObject(own);
+      expect(skippedCoins).toBe(0);
+    });
+  });
+
   // The vault keeps the keys under the id of the wallet: two wallets with one
   // id, or an id that is a name every object has, would leave one without keys.
   describe('the ids of a backup', () => {
@@ -175,6 +260,32 @@ describe('createWalletsBatch', () => {
         expectAllKeysKept(newWallets);
       },
     );
+
+    // An older version could write one wallet twice; the first is the newest.
+    it.each([true, false])(
+      'takes a wallet that is in the backup twice once (without a password: %s)',
+      async fromLegacyBackup => {
+        const copy = extra => backupWallet('w1', {fromLegacyBackup, ...extra});
+        const key = {phrase: undefined, privateKey: 'k'};
+        const {newWallets, failedWallets} = await run([
+          copy({walletName: 'New name'}),
+          copy({walletName: 'Old name'}),
+          backupWallet('w2', {fromLegacyBackup, ...key}),
+          backupWallet('w2', {fromLegacyBackup, ...key}),
+        ]);
+        expect(newWallets.map(({walletName}) => walletName)).toEqual([
+          'New name',
+          'Wallet w2',
+        ]);
+        expect(newWallets.map(({clientId}) => clientId)).toEqual(['w1', 'w2']);
+        expect(failedWallets).toEqual([]);
+      },
+    );
+
+    it('keeps two wallets of one phrase that have ids of their own', async () => {
+      const {newWallets} = await run([backupWallet('w1'), backupWallet('w2')]);
+      expect(newWallets.map(({clientId}) => clientId)).toEqual(['w1', 'w2']);
+    });
 
     it.each(['__proto__', 'constructor', 'toString', 7, {}, ['w1'], ' ', ''])(
       'replaces an id that is none: %p',

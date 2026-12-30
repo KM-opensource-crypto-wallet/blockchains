@@ -126,7 +126,13 @@ describe('rebuildWalletFromSecret', () => {
         address: OTHER,
         chain_name: 'ethereum',
         coins: [
-          {_id: 'usdt', chain_name: 'ethereum', type: 'token', address: OTHER},
+          {
+            _id: 'usdt',
+            chain_name: 'ethereum',
+            type: 'token',
+            contractAddress: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
+            address: OTHER,
+          },
           {_id: 'eth', chain_name: 'ethereum', type: 'coin', address: OTHER},
         ],
       },

@@ -82,6 +82,7 @@ import {getSwapCoinKey} from 'dok-wallet-blockchain-networks/helper/exchangeHelp
 import {
   createWalletIds,
   rebuildWalletFromSecret,
+  withoutCopies,
 } from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 import {
   hiddenRestoreOptions,
@@ -909,7 +910,8 @@ export const createWalletsBatch = createAsyncThunk(
     const prepared = [];
     const failedWallets = [];
     let skippedCoins = 0;
-    for (const entry of walletsDataArray) {
+    const listedCoins = selectListedCoins(currentState);
+    for (const entry of withoutCopies(walletsDataArray)) {
       const {fromLegacyBackup, ...walletData} = entry || {};
       if (!fromLegacyBackup) {
         prepared.push(walletData);
@@ -918,6 +920,7 @@ export const createWalletsBatch = createAsyncThunk(
       const result = await rebuildWalletFromSecret(
         walletData,
         (phrase, coin, data) => getCoin(phrase, coin, null, data),
+        listedCoins,
       );
       if (!result.wallet) {
         failedWallets.push({clientId: walletData.clientId});

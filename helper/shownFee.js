@@ -7,8 +7,10 @@ export const FEE_ABOVE_SHOWN_MESSAGE =
 export const SITE_FEE_ABOVE_SHOWN_MESSAGE =
   'The network fee is now higher than the fee you confirmed. Nothing was sent. Ask the site to send the request again.';
 
-// A fee the user set is not asked for again until a preset is chosen.
-export const SWAP_FEE_ABOVE_SHOWN_MESSAGE = `${FEE_ABOVE_SHOWN_MESSAGE} If you set the fee yourself, choose "Recommended" first.`;
+// The swap page asks for the fee every 10 seconds, but not for one the user
+// set, until a preset is chosen.
+export const SWAP_FEE_ABOVE_SHOWN_MESSAGE =
+  'The network fee is now higher than the fee you confirmed. The new fee appears in about 10 seconds: check it and try again. If you set the fee yourself, choose "Recommended" first.';
 
 export const feeAboveShownError = (message = FEE_ABOVE_SHOWN_MESSAGE) =>
   Object.assign(new Error(message), {

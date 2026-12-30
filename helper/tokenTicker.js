@@ -13,7 +13,7 @@ import {isEVMChain} from 'dok-wallet-blockchain-networks/helper';
 const upper = value =>
   typeof value === 'string' ? value.trim().toUpperCase() : '';
 
-const sameContract = (a, b, chain_name) => {
+export const sameContract = (a, b, chain_name) => {
   if (typeof a !== 'string' || typeof b !== 'string') {
     return false;
   }

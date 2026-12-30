@@ -52,6 +52,7 @@ import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTrans
 import {ethers} from 'ethers';
 import bs58 from 'bs58';
 import {getOrderForm} from 'dok-wallet-blockchain-networks/helper/orderFunds';
+import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 // Permit2's IAllowanceTransfer.approve(token, spender, uint160 amount, uint48 expiration)
 // caps amount at uint160 max, so "unlimited" must use that ceiling on the permit2
@@ -188,7 +189,8 @@ const ADDRESS_CHECK_NEEDS_SESSION = new Set(['bitcoin_lightning']);
 const SOLANA_KEY_BYTES = 32;
 const isSolanaKey = address => {
   try {
-    return bs58.decode(address).length === SOLANA_KEY_BYTES;
+    const bytes = bs58.decode(address);
+    return bytes.length === SOLANA_KEY_BYTES && !isAllZero(bytes);
   } catch (e) {
     return false;
   }
@@ -202,7 +204,9 @@ const refuseInvalidDepositAddress = async (data, asset) => {
   const chainName = asset?.chain_name;
   let isValid = typeof address === 'string' && address.trim() !== '';
   if (isValid && isEVMChain(chainName)) {
-    isValid = ethers.isAddress(address);
+    isValid =
+      ethers.isAddress(address) &&
+      ethers.getAddress(address) !== ethers.ZeroAddress;
   } else if (isValid && chainName === 'solana' && asset?.type !== 'token') {
     isValid = isSolanaKey(address);
   } else if (isValid && !ADDRESS_CHECK_NEEDS_SESSION.has(chainName)) {
