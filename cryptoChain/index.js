@@ -11,6 +11,7 @@ import {
 } from 'dok-wallet-blockchain-networks/config/config';
 import {getPrivateKeyForCoinAddress} from 'dok-wallet-blockchain-networks/helper/coinKeyPair';
 import {refuseTokenRecipient} from 'dok-wallet-blockchain-networks/helper/tokenRecipient';
+import {refuseZeroReceiver} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 import {createWallet} from 'myWallet/wallet.service';
 import {APP_VERSION} from 'utils/common';
 import {logger} from 'services/logger';
@@ -289,8 +290,9 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
       await chain.getUTXOs({
         deriveAddresses: effectiveDeriveAddresses,
       }),
-    send: async payload =>
-      await chain.send({
+    send: async payload => {
+      refuseZeroReceiver({chain, to: payload?.to});
+      return await chain.send({
         from: wallet.address,
         privateKey: wallet.privateKey,
         chain_name: coin?.chain_name,
@@ -299,7 +301,8 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
         extendedPrivateKey:
           wallet.extendedPrivateKey || coin?.extendedPrivateKey,
         ...payload,
-      }),
+      });
+    },
     cancelTransaction: async payload =>
       await chain.cancelTransaction({
         from: wallet.address,
@@ -323,15 +326,17 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
         ...payload,
       }),
 
-    getEstimateFee: async payload =>
-      await chain.getEstimateFee({
+    getEstimateFee: async payload => {
+      refuseZeroReceiver({chain, to: payload?.toAddress});
+      return await chain.getEstimateFee({
         ...payload,
         privateKey: wallet.privateKey,
         chain_name: coin?.chain_name,
         deriveAddresses: effectiveDeriveAddresses,
         extendedPrivateKey:
           wallet.extendedPrivateKey || coin?.extendedPrivateKey,
-      }),
+      });
+    },
     waitForConfirmation: chain?.waitForConfirmation,
     getTransactions: async payload =>
       await chain?.getTransactions({

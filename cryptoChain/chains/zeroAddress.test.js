@@ -1,7 +1,9 @@
 /**
  * The account made of zeros only is a well-formed address on these networks,
  * but nobody has its key: what is sent there is lost. Every form asks
- * isValidAddress; EVM payments and batch calls refuse it once more.
+ * isValidAddress. A payment that passes no form (a saved one, a sale) is
+ * refused by the wrapper of all chains (refuseZeroReceiver), and EVM payments
+ * and batch calls refuse it once more.
  * Solana and Aptos are in SolanaChain.isTokenAccount.test.js and
  * AptosChain.token.test.js: their libraries need the node config.
  *
@@ -11,6 +13,7 @@ import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMCha
 import {TronChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain';
 import {StellarChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/StellarChain';
 import {TonChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TonChain';
+import {refuseZeroReceiver} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 // An ES module the test runner cannot load.
 jest.mock('stellar-hd-wallet', () => ({}));
@@ -46,6 +49,9 @@ describe('an address of zeros only', () => {
     ['TON raw', () => TonChain(), `0:${'0'.repeat(64)}`],
   ])('is refused as a receiver: %s', async (_, chain, address) => {
     expect(await chain().isValidAddress({address})).toBe(false);
+    expect(() => refuseZeroReceiver({chain: chain(), to: address})).toThrow(
+      /^The receiver is an address of zeros/,
+    );
   });
 
   it.each([
@@ -68,6 +74,7 @@ describe('an address of zeros only', () => {
     ],
   ])('leaves other addresses alone: %s', async (_, chain, address) => {
     expect(await chain().isValidAddress({address})).toBe(true);
+    refuseZeroReceiver({chain: chain(), to: address});
   });
 
   // The forms try a text that is no address as a name, and the lookup gives an
@@ -87,6 +94,9 @@ describe('an address of zeros only', () => {
     ]) {
       expect(await chain.isValidAddress({address: 'hello'})).toBe(false);
       expect(await chain.isValidAddress({address: undefined})).toBe(false);
+      // Not this check's matter: the chain says itself what is wrong.
+      refuseZeroReceiver({chain, to: 'hello'});
+      refuseZeroReceiver({chain, to: undefined});
     }
   });
 });

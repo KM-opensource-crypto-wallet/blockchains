@@ -22,7 +22,6 @@ import {
   requireAmount,
   requireHistory,
 } from 'dok-wallet-blockchain-networks/helper/requireHistory';
-import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 // The dApp's origin, as a browser wallet reports `application`.
 const toOrigin = url => {
@@ -37,6 +36,9 @@ let aptosSdk;
 const getAptosSdk = () => (aptosSdk ??= require('@aptos-labs/ts-sdk'));
 
 const APT_COIN = '0x1::aptos_coin::AptosCoin';
+
+// The library takes it with and without 0x, and with fewer digits.
+const isZeroAddress = ({address}) => /^(0x)?0+$/i.test(address);
 
 export const AptosChain = () => {
   let aptosProviderInstance;
@@ -228,13 +230,13 @@ export const AptosChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return !isAllZero(
-          getAptosSdk().AccountAddress.fromStringStrict(address).toUint8Array(),
-        );
+        getAptosSdk().AccountAddress.fromStringStrict(address);
+        return !isZeroAddress({address});
       } catch {
         return false;
       }
     },
+    isZeroAddress,
     isValidPrivateKey: async ({privateKey}) => {
       try {
         const {Ed25519PrivateKey} = getAptosSdk();

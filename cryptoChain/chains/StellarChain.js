@@ -250,6 +250,9 @@ const readXlmPayment = (operation, address, xlmEffects) => {
   }
 };
 
+const isZeroAddress = ({address}) =>
+  isAllZero(StrKey.decodeEd25519PublicKey(address));
+
 export const StellarChain = () => {
   let stellarProvider;
   try {
@@ -287,10 +290,10 @@ export const StellarChain = () => {
   return {
     isValidAddress: ({address}) => {
       return (
-        StrKey.isValidEd25519PublicKey(address) &&
-        !isAllZero(StrKey.decodeEd25519PublicKey(address))
+        StrKey.isValidEd25519PublicKey(address) && !isZeroAddress({address})
       );
     },
+    isZeroAddress,
     isValidPrivateKey: ({privateKey}) => {
       try {
         return StrKey.isValidEd25519SecretSeed(privateKey);

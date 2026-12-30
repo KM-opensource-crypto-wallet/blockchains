@@ -346,6 +346,8 @@ const getTransferTimeout = validUntil => {
   return expiry;
 };
 
+const isZeroAddress = ({address}) => isAllZero(Address.parse(address).hash);
+
 export const TonChain = () => {
   const tonProxyBase = buildRpcProxyUrl('ton');
   const tonEndpoint = tonProxyBase
@@ -362,11 +364,12 @@ export const TonChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return !isAllZero(Address.parse(address).hash);
+        return !isZeroAddress({address});
       } catch (e) {
         return false;
       }
     },
+    isZeroAddress,
     isSameAddress: isSameTonAddress,
     // Whether the address is a token account (jetton wallet) of anybody and
     // any token: only such a contract answers get_wallet_data. Without an

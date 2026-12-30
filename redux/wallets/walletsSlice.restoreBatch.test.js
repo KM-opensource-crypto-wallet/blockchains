@@ -228,6 +228,12 @@ describe('createWalletsBatch', () => {
       const wrong = await restoreCoins([{...usdt, ...polygon}]);
       expect(wrong.newWallets[0].coins).toEqual([]);
       expect(wrong.skippedCoins).toBe(1);
+      const noTokens = await restoreCoins([
+        {...usdt, chain_name: 'litecoin', type: 'coin'},
+        {...usdt, chain_name: 'cardano', type: 'coin'},
+      ]);
+      expect(noTokens.newWallets[0].coins).toEqual([]);
+      expect(noTokens.skippedCoins).toBe(2);
       const right = await restoreCoins([
         {_id: 'pol', symbol: 'Pol', ...polygon},
         {_id: 'ltc', symbol: 'LTC', chain_name: 'litecoin', type: 'coin'},

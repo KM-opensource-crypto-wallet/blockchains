@@ -83,10 +83,27 @@ export const withoutCopies = wallets =>
     );
   });
 
-// The ticker of the network's own coin, where the config names it.
+// The networks whose own coin the config does not name.
+const OWN_TICKERS = {
+  bitcoin_legacy: 'BTC',
+  bitcoin_segwit: 'BTC',
+  bitcoin_taproot: 'BTC',
+  bitcoin_lightning: 'BTC',
+  litecoin: 'LTC',
+  dogecoin: 'DOGE',
+  bitcoin_cash: 'BCH',
+  thorchain: 'RUNE',
+  cardano: 'ADA',
+  filecoin: 'FIL',
+  zcash: 'ZEC',
+};
+
+// The ticker of the network's own coin.
 const getOwnTicker = chain_name => {
   const {add_token, wallet_connect} = CHAIN_CONFIG[chain_name] ?? {};
-  return add_token?.chain_symbol ?? wallet_connect?.symbol;
+  return (
+    add_token?.chain_symbol ?? wallet_connect?.symbol ?? OWN_TICKERS[chain_name]
+  );
 };
 
 /**

@@ -4,6 +4,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/helper/restoreRebuild.test.js
  */
+import {CHAIN_CONFIG} from 'dok-wallet-blockchain-networks/config/config';
 import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 
 const PHRASE = 'test test test test test test test test test test test junk';
@@ -166,6 +167,22 @@ describe('rebuildWalletFromSecret', () => {
     expect(wallet.coins.map(coin => coin._id)).toEqual(['c']);
     expect(rebuiltCoins).toBe(1);
     expect(skippedCoins).toBe(2);
+  });
+
+  // Without the coin list only the ticker tells what a coin is.
+  it('knows the ticker of the own coin of every network', async () => {
+    const coins = Object.keys(CHAIN_CONFIG).map(chain_name => ({
+      _id: chain_name,
+      symbol: 'WRONG',
+      type: 'coin',
+      chain_name,
+    }));
+    const {wallet, skippedCoins} = await rebuildWalletFromSecret(
+      {phrase: PHRASE, coins},
+      deriveCoin,
+    );
+    expect(wallet.coins.map(coin => coin.chain_name)).toEqual([]);
+    expect(skippedCoins).toBe(coins.length);
   });
 
   it('gives no wallet for an entry without a phrase or a key', async () => {

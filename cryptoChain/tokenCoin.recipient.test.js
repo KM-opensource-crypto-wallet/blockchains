@@ -14,6 +14,7 @@ const mockChain = {
   createTokenCall: jest.fn(async () => 'CALL'),
   getEstimateFee: jest.fn(async () => ({fee: '1'})),
   send: jest.fn(async () => 'HASH'),
+  isZeroAddress: ({address}) => address === 'ZEROS',
 };
 jest.mock('dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain', () => ({
   EVMChain: () => mockChain,
@@ -85,4 +86,45 @@ describe('a token payment to the token itself', () => {
     ).resolves.toBe('CALL');
     expect(mockChain.getEstimateFeeForToken).toHaveBeenCalledTimes(1);
   });
+});
+
+// A payment saved by an older version, or the address of a sale, passes no
+// form: the last check is here, for all chains.
+describe('a payment to an address of zeros', () => {
+  const zeros = {
+    userTitle: 'Transaction not sent',
+    message: expect.stringMatching(/^The receiver is an address of zeros/),
+  };
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => console.error.mockRestore());
+
+  it.each(['coin', 'token'])(
+    'is refused by the estimate and by the send of a %s',
+    async type => {
+      const coin = await open(type);
+      await expect(
+        coin.getEstimateFee({toAddress: 'ZEROS', amount: '1'}),
+      ).rejects.toMatchObject(zeros);
+      await expect(coin.send({to: 'ZEROS', amount: '1'})).rejects.toMatchObject(
+        zeros,
+      );
+      ['getEstimateFee', 'getEstimateFeeForToken', 'send', 'sendToken'].forEach(
+        name => expect(mockChain[name]).not.toHaveBeenCalled(),
+      );
+    },
+  );
+
+  it.each(['coin', 'token'])(
+    'is not in the way of another payment of a %s',
+    async type => {
+      const coin = await open(type);
+      await expect(
+        coin.getEstimateFee({toAddress: FRIEND, amount: '1'}),
+      ).resolves.toEqual({fee: '1'});
+      await expect(coin.send({to: FRIEND, amount: '1'})).resolves.toBe('HASH');
+    },
+  );
 });

@@ -408,10 +408,13 @@ const INVALID_RECEIVER_MESSAGE =
   'The receiving address is missing or not valid. Nothing was sent.';
 // An address somebody can have the key of. The zero address is well-formed, but
 // what is sent there is lost.
+const isZeroAddress = address =>
+  ethers.isAddress(address) &&
+  ethers.getAddress(address) === ethers.ZeroAddress;
 const isReceiver = address =>
   typeof address === 'string' &&
   ethers.isAddress(address) &&
-  ethers.getAddress(address) !== ethers.ZeroAddress;
+  !isZeroAddress(address);
 const requireReceiver = address => {
   if (!isReceiver(address)) {
     throw notSentError(INVALID_RECEIVER_MESSAGE);
@@ -1854,6 +1857,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   return {
     getTokenTransferFee,
     isValidAddress: ({address}) => isReceiver(address),
+    isZeroAddress: ({address}) => isZeroAddress(address),
     isValidName: async ({name}) => {
       const address = await validNameChain[chain_name]({name});
       return isReceiver(address) ? address : null;

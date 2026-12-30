@@ -580,6 +580,9 @@ const ownStakeFilter = address => ({
   memcmp: {offset: STAKE_WITHDRAWER_OFFSET, bytes: address},
 });
 
+const isZeroAddress = ({address}) =>
+  isAllZero(new PublicKey(address).toBytes());
+
 export const SolanaChain = () => {
   const retryFunc = async (cb, defaultResponse) => {
     const rpcs = [
@@ -985,15 +988,13 @@ export const SolanaChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return (
-          PublicKey.isOnCurve(address) &&
-          !isAllZero(new PublicKey(address).toBytes())
-        );
+        return PublicKey.isOnCurve(address) && !isZeroAddress({address});
       } catch {
         // Not a Solana address at all.
         return false;
       }
     },
+    isZeroAddress,
     isValidPrivateKey: ({privateKey}) => {
       try {
         const secretKey = readSecretKey(privateKey);

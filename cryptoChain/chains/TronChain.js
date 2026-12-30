@@ -797,18 +797,18 @@ export const TronChain = () => {
     });
   };
 
+  // In hex, the network's prefix 41 and then the 20 bytes of the account.
+  const isZeroAddress = ({address}) =>
+    /^(0x)?410{40}$/i.test(defaultTronWeb().address.toHex(address));
+
   return {
     getIconName: async () => {
       return 'TRX';
     },
     isValidAddress: ({address}) => {
-      const tronWeb = defaultTronWeb();
-      // In hex, the network's prefix 41 and then the 20 bytes of the account.
-      return (
-        tronWeb.isAddress(address) &&
-        !/^(0x)?410{40}$/i.test(tronWeb.address.toHex(address))
-      );
+      return defaultTronWeb().isAddress(address) && !isZeroAddress({address});
     },
+    isZeroAddress,
     // Tron takes an address in base58 and in hex.
     isSameAddress: (first, second) => {
       try {

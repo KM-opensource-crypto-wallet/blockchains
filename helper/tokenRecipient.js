@@ -1,5 +1,6 @@
 import {getAddress, isAddress} from 'ethers';
 import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {refuseZeroReceiver} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 /*
  * A token sent to the token's own address, or on TON and Solana to somebody's
@@ -40,6 +41,7 @@ export const refuseTokenRecipient = async ({chain, token, to}) => {
   if (!to) {
     return;
   }
+  refuseZeroReceiver({chain, to});
   if (isTokenOwnAddress({chain, contractAddress: token?.contractAddress, to})) {
     throw notSentError(
       `The receiver is the address of the ${
