@@ -133,7 +133,13 @@ describe('rebuildWalletFromSecret', () => {
             contractAddress: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
             address: OTHER,
           },
-          {_id: 'eth', chain_name: 'ethereum', type: 'coin', address: OTHER},
+          {
+            _id: 'eth',
+            symbol: 'ETH',
+            chain_name: 'ethereum',
+            type: 'coin',
+            address: OTHER,
+          },
         ],
       },
       deriveCoin,
@@ -152,7 +158,7 @@ describe('rebuildWalletFromSecret', () => {
         coins: [
           {_id: 'a', chain_name: 'broken', address: OTHER},
           {_id: 'b', chain_name: 'empty', address: OTHER},
-          {_id: 'c', chain_name: 'ethereum', address: OTHER},
+          {_id: 'c', symbol: 'ETH', chain_name: 'ethereum', address: OTHER},
         ],
       },
       deriveCoin,

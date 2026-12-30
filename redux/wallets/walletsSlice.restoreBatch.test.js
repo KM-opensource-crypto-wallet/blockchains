@@ -72,7 +72,13 @@ const backupWallet = (clientId, extra = {}) => ({
   walletName: `Wallet ${clientId}`,
   phrase: 'test phrase',
   coins: [
-    {_id: 'eth', chain_name: 'ethereum', address: OTHER, privateKey: 'pk-x'},
+    {
+      _id: 'eth',
+      symbol: 'ETH',
+      chain_name: 'ethereum',
+      address: OTHER,
+      privateKey: 'pk-x',
+    },
   ],
   ...extra,
 });
@@ -162,7 +168,11 @@ describe('createWalletsBatch', () => {
         contractAddress: USDT,
         decimal: 6,
       },
-    ].map(coin => ({...coin, chain_name: 'ethereum'}));
+    ].map(coin => ({
+      ...coin,
+      chain_name: 'ethereum',
+      chain_display_name: 'Ethereum',
+    }));
     const restoreCoins = async coins => {
       const action = await createWalletsBatch([
         backupWallet('w1', {
@@ -202,6 +212,7 @@ describe('createWalletsBatch', () => {
           symbol: 'DAI',
           type: 'token',
           contractAddress: USDT.toLowerCase(),
+          chain_display_name: 'Tron',
           isInWallet: false,
         },
       ]);
@@ -209,6 +220,45 @@ describe('createWalletsBatch', () => {
         ...currencies[1],
         isInWallet: false,
       });
+    });
+
+    // The list can lack a network: not loaded yet, or taken off.
+    it("leaves out a coin that has not the ticker of its network's own coin", async () => {
+      const polygon = {chain_name: 'polygon', type: 'coin'};
+      const wrong = await restoreCoins([{...usdt, ...polygon}]);
+      expect(wrong.newWallets[0].coins).toEqual([]);
+      expect(wrong.skippedCoins).toBe(1);
+      const right = await restoreCoins([
+        {_id: 'pol', symbol: 'Pol', ...polygon},
+        {_id: 'ltc', symbol: 'LTC', chain_name: 'litecoin', type: 'coin'},
+      ]);
+      expect(right.newWallets[0].coins.map(({_id}) => _id)).toEqual([
+        'pol',
+        'ltc',
+      ]);
+      expect(right.skippedCoins).toBe(0);
+    });
+
+    // A refresh puts its answers back by id.
+    it('never gives two coins one id', async () => {
+      const token = (_id, digit) => ({
+        _id,
+        symbol: `T${digit}`,
+        type: 'token',
+        contractAddress: `0x${digit.repeat(40)}`,
+      });
+      const {newWallets} = await restoreCoins([
+        token('eth', '1'),
+        token('own', '2'),
+        token('own', '3'),
+        token(undefined, '4'),
+        {_id: 'eth', symbol: 'ETH', type: 'coin'},
+      ]);
+      const ids = newWallets[0].coins.map(({_id}) => _id);
+      expect(new Set(ids).size).toBe(5);
+      expect(ids.every(id => typeof id === 'string' && id)).toBe(true);
+      expect(ids[1]).toBe('own');
+      expect(ids[4]).toBe('eth');
     });
 
     it('lists the same coin once, and keeps a token of the user', async () => {

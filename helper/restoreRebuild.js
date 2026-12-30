@@ -7,7 +7,7 @@
  * address belongs to someone else, so deposits would go there. Such a
  * wallet keeps only its phrase or private key, its name and its coin list;
  * every address and key is worked out again from that secret, listed coins
- * take their name and decimals from the coin list, and nothing
+ * are described by the coin list, and nothing
  * else of the file is used (its hide settings would let the file's author
  * hide the wallet behind a code of their own).
  *
@@ -15,7 +15,12 @@
  * chain code builds it (cryptoChain getCoin); only its plain address and
  * key fields are kept.
  */
-import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
+import {v4} from 'uuid';
+import {CHAIN_CONFIG} from 'dok-wallet-blockchain-networks/config/config';
+import {
+  sanitizeCatalogCoin,
+  stripCoinKeyMaterial,
+} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {sameContract} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
 
 const DERIVED_FIELDS = [
@@ -33,8 +38,8 @@ const DERIVED_FIELDS = [
  * of its own ("__proto__"), would leave a wallet without keys: it gets a new
  * one from `makeId`.
  */
-export const createWalletIds = makeId => {
-  const used = new Set();
+export const createWalletIds = (makeId, taken = []) => {
+  const used = new Set(taken);
   return id => {
     const isUsable =
       typeof id === 'string' &&
@@ -78,44 +83,48 @@ export const withoutCopies = wallets =>
     );
   });
 
-// What the coin list says about a coin, and the backup must not change.
-const LISTED_FIELDS = [
-  '_id',
-  'symbol',
-  'name',
-  'icon',
-  'decimal',
-  'contractAddress',
-];
+// The ticker of the network's own coin, where the config names it.
+const getOwnTicker = chain_name => {
+  const {add_token, wallet_connect} = CHAIN_CONFIG[chain_name] ?? {};
+  return add_token?.chain_symbol ?? wallet_connect?.symbol;
+};
 
 /**
  * A coin of the backup as the coin list has it, or null. Only a token with a
  * contract is paid as a token; all else moves the network's own coin, whatever
  * the backup calls it. So a token without a contract is left out, and the
- * network's own coin and listed tokens take their name and decimals from the
- * list. A token that is not listed stays as it is.
+ * network's own coin and listed tokens are described by the list. Without an
+ * entry there, the own coin must at least have the ticker of its network, and
+ * a token of the user stays as it is. No two coins get one id: a refresh puts
+ * its answers back by id.
  */
-const readBackupCoin = (coin, listedCoins) => {
+const readBackupCoin = (coin, listedCoins, idOf) => {
   const {contractAddress, ...rest} = coin || {};
+  const {chain_name} = rest;
   const isToken = rest.type === 'token';
   if (isToken && !isSecret(contractAddress)) {
     return null;
   }
   const listed = listedCoins.find(
     item =>
-      item?.chain_name === rest.chain_name &&
+      item?.chain_name === chain_name &&
       (isToken
         ? item.type === 'token' &&
-          sameContract(item.contractAddress, contractAddress, rest.chain_name)
+          sameContract(item.contractAddress, contractAddress, chain_name)
         : item.type === 'coin'),
   );
-  const fields = isToken ? {contractAddress} : {};
-  LISTED_FIELDS.forEach(field => {
-    if (listed?.[field] !== undefined && listed[field] !== null) {
-      fields[field] = listed[field];
-    }
-  });
-  return {...rest, ...fields};
+  if (listed) {
+    return {...rest, ...sanitizeCatalogCoin(listed)};
+  }
+  const ownTicker = getOwnTicker(chain_name);
+  if (
+    !isToken &&
+    ownTicker &&
+    String(rest.symbol).toUpperCase() !== ownTicker.toUpperCase()
+  ) {
+    return null;
+  }
+  return {...rest, ...(isToken && {contractAddress}), _id: idOf(rest._id)};
 };
 
 // Plain copies only: a derived coin also carries functions and chain objects.
@@ -157,9 +166,17 @@ export const rebuildWalletFromSecret = async (
         }),
   };
   const rebuilt = [];
+  const idOf = createWalletIds(
+    v4,
+    listedCoins.map(item => item?._id),
+  );
   let skippedCoins = 0;
   for (const coin of coins) {
-    const definition = readBackupCoin(stripCoinKeyMaterial(coin), listedCoins);
+    const definition = readBackupCoin(
+      stripCoinKeyMaterial(coin),
+      listedCoins,
+      idOf,
+    );
     if (!definition) {
       skippedCoins += 1;
       continue;
