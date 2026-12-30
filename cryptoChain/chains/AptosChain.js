@@ -22,6 +22,7 @@ import {
   requireAmount,
   requireHistory,
 } from 'dok-wallet-blockchain-networks/helper/requireHistory';
+import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 // The dApp's origin, as a browser wallet reports `application`.
 const toOrigin = url => {
@@ -227,7 +228,9 @@ export const AptosChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return !!getAptosSdk().AccountAddress.fromStringStrict(address);
+        return !isAllZero(
+          getAptosSdk().AccountAddress.fromStringStrict(address).toUint8Array(),
+        );
       } catch {
         return false;
       }

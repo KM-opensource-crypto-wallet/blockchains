@@ -38,6 +38,7 @@ import {
   TOKEN_DECIMALS_CHANGED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
+import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 // Normalized external message hash (TEP-467): the stable identifier a wallet
 // can compute at broadcast time and later resolve to the on-chain transaction
@@ -361,7 +362,7 @@ export const TonChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return !!Address.parse(address);
+        return !isAllZero(Address.parse(address).hash);
       } catch (e) {
         return false;
       }

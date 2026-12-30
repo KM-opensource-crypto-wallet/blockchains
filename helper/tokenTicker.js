@@ -42,13 +42,8 @@ export const isTickerTakenByListedCoin = (coin, listedCoins) => {
   if (!sameTicker.length) {
     return false;
   }
-  return !sameTicker.some(
-    listed =>
-      (listed._id && listed._id === coin._id) ||
-      sameContract(
-        listed.contractAddress,
-        coin.contractAddress,
-        coin.chain_name,
-      ),
+  // Never by `_id`: only the contract says which token it is.
+  return !sameTicker.some(listed =>
+    sameContract(listed.contractAddress, coin.contractAddress, coin.chain_name),
   );
 };

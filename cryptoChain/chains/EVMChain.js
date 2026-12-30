@@ -74,6 +74,7 @@ import {
   describeBatchExecuteError,
 } from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 import {toTokenTransferFee} from 'dok-wallet-blockchain-networks/helper/tokenTransferFee';
+import {limitSwapGas} from 'dok-wallet-blockchain-networks/helper/shownFee';
 import contractABI from 'dok-wallet-blockchain-networks/abis/contractABI.json';
 import {EvmStakingProvider} from 'dok-wallet-blockchain-networks/service/stakingProvider';
 
@@ -405,6 +406,17 @@ const SWAP_TEST_RUN_UNANSWERED_MESSAGE =
 
 const INVALID_RECEIVER_MESSAGE =
   'The receiving address is missing or not valid. Nothing was sent.';
+// An address somebody can have the key of. The zero address is well-formed, but
+// what is sent there is lost.
+const isReceiver = address =>
+  typeof address === 'string' &&
+  ethers.isAddress(address) &&
+  ethers.getAddress(address) !== ethers.ZeroAddress;
+const requireReceiver = address => {
+  if (!isReceiver(address)) {
+    throw notSentError(INVALID_RECEIVER_MESSAGE);
+  }
+};
 const SEND_BALANCE_SHORT_MESSAGE =
   'Your balance no longer covers this amount and the network fee. Nothing was sent. Check the amount and try again.';
 const NETWORK_FEE_UP_MESSAGE =
@@ -1841,9 +1853,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
 
   return {
     getTokenTransferFee,
-    isValidAddress: ({address}) => {
-      return ethers.isAddress(address);
-    },
+    isValidAddress: ({address}) => isReceiver(address),
     isValidName: async ({name}) => {
       return validNameChain[chain_name]({name});
     },
@@ -2125,6 +2135,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     },
     createCall: async ({toAddress, amount, decimals}) => {
       try {
+        requireReceiver(toAddress);
         return [toAddress, convertToSmallAmount(amount, decimals ?? 18), '0x'];
       } catch (e) {
         console.error('Error in createCall', e);
@@ -2133,6 +2144,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     },
     createTokenCall: async ({contractAddress, toAddress, amount, decimals}) => {
       try {
+        requireReceiver(toAddress);
         await refuseChangedDecimals(contractAddress, decimals);
         const erc20Interface = new ethers.Interface(erc20Abi);
         const finalAmount = convertToSmallAmount(amount, decimals);
@@ -2893,9 +2905,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }) => {
       // Without a valid receiver the transaction would create a contract
       // with the amount in it.
-      if (typeof to !== 'string' || !ethers.isAddress(to)) {
-        throw notSentError(INVALID_RECEIVER_MESSAGE);
-      }
+      requireReceiver(to);
       try {
         const {builtTx: tx, isShort} = await retryFunc(async evmProvider => {
           let finalEstimateGas = estimateGas;
@@ -3067,15 +3077,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             Number(nonce) + 1,
             BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name],
           );
-          const tempOptions = {
-            type: 4,
-            authorizationList: [auth],
-          };
           let finalEstimateGas = estimateGas;
           if (typeof finalEstimateGas !== 'bigint') {
-            finalEstimateGas = await delegatedContract[
-              'execute((address,uint256,bytes)[])'
-            ].estimateGas(calls, tempOptions);
+            // Without `auth`: it goes only into the transaction that is sent.
+            finalEstimateGas = await estimateBatchGas(
+              evmProvider,
+              walletSigner.address,
+              calls,
+            );
           }
           let finalGasPrice = gasFee;
           let finalMaxPriorityFeePerGas = maxPriorityFeePerGas;
@@ -3136,6 +3145,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       nonce,
     }) => {
       try {
+        requireReceiver(to);
         await refuseChangedDecimals(contractAddress, decimal);
         const decimals = Number(decimal);
         const tx = await retryFunc(async evmProvider => {
@@ -4181,7 +4191,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 : notSentError(SWAP_TEST_RUN_UNANSWERED_MESSAGE);
             }
             // The send-time estimate is authoritative — the stored one can be
-            // up to a poll interval stale.
+            // up to a poll interval stale. It is held against the confirmed
+            // one below.
             finalEstimateGas = (BigInt(freshEstimate) * 140n) / 100n;
             finalTo = swapData.to || to;
             txValue = swapData.value;
@@ -4232,6 +4243,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           return builtTx;
         });
         if (swapData) {
+          // Outside retryFunc: no other node is asked for a lower number.
+          tx.gasLimit = limitSwapGas({
+            wanted: tx.gasLimit,
+            confirmed: estimateGas,
+          });
           // Only at signing: before the approval a token swap cannot run, and
           // the fee estimate is polled. Run with the gas limit and fees of
           // the transaction about to be signed.

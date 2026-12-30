@@ -79,7 +79,10 @@ import {
 import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
 import {getSwapCoinKey} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
-import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
+import {
+  createWalletIds,
+  rebuildWalletFromSecret,
+} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 import {
   hiddenRestoreOptions,
   rememberDeletedWalletId,
@@ -928,6 +931,7 @@ export const createWalletsBatch = createAsyncThunk(
     // wallet has it.
     const reservedNames = new Set([...visibleWalletNames]);
 
+    const walletIdOf = createWalletIds(v4);
     const newWallets = prepared.map(walletData => {
       let newWalletName = walletData.walletName;
 
@@ -942,7 +946,7 @@ export const createWalletsBatch = createAsyncThunk(
       return {
         ...walletData,
         walletName: newWalletName,
-        clientId: walletData.clientId || v4(),
+        clientId: walletIdOf(walletData.clientId),
         updateTimestamp: Date.now(),
         coinsSortOption: walletData.coinsSortOption || 'default',
         // Its rates can be of another currency than this app's.

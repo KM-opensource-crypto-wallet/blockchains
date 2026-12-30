@@ -26,6 +26,7 @@ import {
   isMaybeSent,
   markMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
+import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 // A payment is valid for this long after it is built (its time bound).
 const SEND_TIMEOUT_SECONDS = 30;
@@ -285,7 +286,10 @@ export const StellarChain = () => {
   };
   return {
     isValidAddress: ({address}) => {
-      return StrKey.isValidEd25519PublicKey(address);
+      return (
+        StrKey.isValidEd25519PublicKey(address) &&
+        !isAllZero(StrKey.decodeEd25519PublicKey(address))
+      );
     },
     isValidPrivateKey: ({privateKey}) => {
       try {

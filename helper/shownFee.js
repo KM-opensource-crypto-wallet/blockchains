@@ -24,3 +24,21 @@ export const refuseFeeAboveShown = ({fee, shown, margin = 0, message}) => {
     throw feeAboveShownError(message);
   }
 };
+
+/**
+ * The gas limit a swap is signed with. `wanted` is the need of now plus 40 %,
+ * `confirmed` the limit behind the fee on the screen (made the same way). It is
+ * never above the confirmed one; when that leaves less than 20 % over the need
+ * of now, the swap could run out of gas, so nothing is signed. Without a
+ * confirmed limit there is nothing to hold it against.
+ */
+export const limitSwapGas = ({wanted, confirmed}) => {
+  if (typeof confirmed !== 'bigint' || wanted <= confirmed) {
+    return wanted;
+  }
+  // confirmed >= wanted / 1.4 * 1.2, in whole numbers.
+  if (confirmed * 140n >= wanted * 120n) {
+    return confirmed;
+  }
+  throw feeAboveShownError();
+};

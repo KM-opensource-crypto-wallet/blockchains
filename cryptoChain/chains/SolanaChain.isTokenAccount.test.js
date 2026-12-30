@@ -69,3 +69,13 @@ it('asks the next node, and stops no payment when none answers', async () => {
   getAccountInfo.mockRejectedValue(new Error('timeout'));
   await expect(ask()).resolves.toBe(false);
 });
+
+// See zeroAddress.test.js: nobody has the key of the address of zeros.
+it('refuses the address of zeros as a receiver, and no other', () => {
+  const isValid = address => SolanaChain().isValidAddress({address});
+  expect(isValid(PublicKey.default.toBase58())).toBe(false);
+  expect(isValid('1'.repeat(32))).toBe(false);
+  expect(isValid(ADDRESS)).toBe(true);
+  expect(isValid('hello')).toBe(false);
+  expect(isValid(undefined)).toBe(false);
+});

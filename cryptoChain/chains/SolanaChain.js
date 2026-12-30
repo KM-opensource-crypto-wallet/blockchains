@@ -77,6 +77,7 @@ import {getStakingByChain} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {StakeWiz} from 'dok-wallet-blockchain-networks/service/stakeWiz';
 import {getStakeActivation} from '@anza-xyz/solana-rpc-get-stake-activation';
 import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
+import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 const defaultDeductionAmount = 20000n;
 
@@ -984,7 +985,10 @@ export const SolanaChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return PublicKey.isOnCurve(address);
+        return (
+          PublicKey.isOnCurve(address) &&
+          !isAllZero(new PublicKey(address).toBytes())
+        );
       } catch {
         // Not a Solana address at all.
         return false;

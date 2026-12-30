@@ -802,7 +802,12 @@ export const TronChain = () => {
       return 'TRX';
     },
     isValidAddress: ({address}) => {
-      return defaultTronWeb().isAddress(address);
+      const tronWeb = defaultTronWeb();
+      // In hex, the network's prefix 41 and then the 20 bytes of the account.
+      return (
+        tronWeb.isAddress(address) &&
+        !/^(0x)?410{40}$/i.test(tronWeb.address.toHex(address))
+      );
     },
     // Tron takes an address in base58 and in hex.
     isSameAddress: (first, second) => {

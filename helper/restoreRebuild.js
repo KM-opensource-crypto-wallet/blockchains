@@ -25,6 +25,26 @@ const DERIVED_FIELDS = [
   'extendedPrivateKey',
 ];
 
+/**
+ * The ids of wallets restored together. The vault keeps the keys of a wallet
+ * under its id, so an id that comes twice, or that every object has as a name
+ * of its own ("__proto__"), would leave a wallet without keys: it gets a new
+ * one from `makeId`.
+ */
+export const createWalletIds = makeId => {
+  const used = new Set();
+  return id => {
+    const isUsable =
+      typeof id === 'string' &&
+      id.trim() !== '' &&
+      !(id in {}) &&
+      !used.has(id);
+    const own = isUsable ? id : makeId();
+    used.add(own);
+    return own;
+  };
+};
+
 const isSecret = value => typeof value === 'string' && value.trim() !== '';
 
 // Plain copies only: a derived coin also carries functions and chain objects.

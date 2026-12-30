@@ -309,3 +309,13 @@ it('takes only a number for a balance', async () => {
     await expect(read()).rejects.toThrow('could not be read');
   }
 });
+
+// See zeroAddress.test.js: nobody has the key of the address of zeros.
+it('refuses the address of zeros as a receiver, and no other', () => {
+  const isValid = address => AptosChain().isValidAddress({address});
+  expect(isValid('0x0')).toBe(false);
+  expect(isValid(`0x${'0'.repeat(64)}`)).toBe(false);
+  expect(isValid(`0x${'a1b2c3d4'.repeat(8)}`)).toBe(true);
+  expect(isValid('hello')).toBe(false);
+  expect(isValid(undefined)).toBe(false);
+});

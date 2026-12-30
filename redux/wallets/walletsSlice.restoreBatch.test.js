@@ -52,6 +52,7 @@ import {
 
 const walletsReducer = walletsSlice.reducer;
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {extractVaultPayload} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
 
 const OTHER = '0x9999999999999999999999999999999999999999';
 const state = {wallets: {allWallets: [], maxWallet: 100}};
@@ -145,6 +146,61 @@ describe('createWalletsBatch', () => {
     ]);
     expect(failedWallets).toEqual([{clientId: 'w3'}]);
     expect(newWallets.map(wallet => wallet.clientId)).toEqual(['w4']);
+  });
+
+  // The vault keeps the keys under the id of the wallet: two wallets with one
+  // id, or an id that is a name every object has, would leave one without keys.
+  describe('the ids of a backup', () => {
+    const phraseOf = ({phrase}) => phrase;
+    const expectAllKeysKept = newWallets => {
+      const {wallets} = JSON.parse(
+        JSON.stringify(extractVaultPayload(newWallets)),
+      );
+      expect(Object.keys(wallets)).toHaveLength(newWallets.length);
+      newWallets.forEach(wallet => {
+        expect(wallets[wallet.clientId].phrase).toBe(phraseOf(wallet));
+      });
+    };
+
+    it.each([true, false])(
+      'gives the second of two wallets with one id its own (without a password: %s)',
+      async fromLegacyBackup => {
+        const {newWallets} = await run([
+          backupWallet('w1', {fromLegacyBackup, phrase: 'first'}),
+          backupWallet('w1', {fromLegacyBackup, phrase: 'second'}),
+        ]);
+        expect(newWallets.map(phraseOf)).toEqual(['first', 'second']);
+        expect(newWallets[0].clientId).toBe('w1');
+        expect(newWallets[1].clientId).not.toBe('w1');
+        expectAllKeysKept(newWallets);
+      },
+    );
+
+    it.each(['__proto__', 'constructor', 'toString', 7, {}, ['w1'], ' ', ''])(
+      'replaces an id that is none: %p',
+      async clientId => {
+        const {newWallets} = await run([
+          backupWallet(clientId, {
+            fromLegacyBackup: true,
+            walletName: 'A',
+            phrase: 'first',
+          }),
+          backupWallet('w2', {fromLegacyBackup: true, phrase: 'second'}),
+        ]);
+        expect(newWallets[0].clientId).toMatch(/^[0-9a-f-]{36}$/);
+        expect(newWallets[1].clientId).toBe('w2');
+        expectAllKeysKept(newWallets);
+      },
+    );
+
+    it('keeps every id the app itself has made', async () => {
+      const ids = [
+        '3f0c8a52-6d0e-4c0b-9b6a-0f5a4f1f7c11',
+        '9b2d7c1e-1f5b-4b7e-8a57-1c2d3e4f5a6b',
+      ];
+      const {newWallets} = await run(ids.map(id => backupWallet(id)));
+      expect(newWallets.map(({clientId}) => clientId)).toEqual(ids);
+    });
   });
 });
 

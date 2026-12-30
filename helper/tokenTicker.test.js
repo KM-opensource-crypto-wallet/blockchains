@@ -61,7 +61,7 @@ describe('isTickerTakenByListedCoin', () => {
     ).toBe(true);
   });
 
-  it('accepts the listed coin itself, by contract or by id', () => {
+  it('accepts the listed coin itself, by its contract', () => {
     expect(
       isTickerTakenByListedCoin(token({contractAddress: USDT_ETH}), listed),
     ).toBe(false);
@@ -71,10 +71,23 @@ describe('isTickerTakenByListedCoin', () => {
         listed,
       ),
     ).toBe(false);
-    expect(isTickerTakenByListedCoin(token({_id: 'a2'}), listed)).toBe(false);
     expect(
       isTickerTakenByListedCoin(
         token({chain_name: 'tron', contractAddress: USDT_TRON}),
+        listed,
+      ),
+    ).toBe(false);
+  });
+
+  // Only the contract says which token it is.
+  it('flags a token that has only the id of the listed coin', () => {
+    expect(isTickerTakenByListedCoin(token({_id: 'a2'}), listed)).toBe(true);
+    expect(
+      isTickerTakenByListedCoin(token({_id: 'a1', symbol: 'ETH'}), listed),
+    ).toBe(true);
+    expect(
+      isTickerTakenByListedCoin(
+        token({_id: 'a2', contractAddress: USDT_ETH}),
         listed,
       ),
     ).toBe(false);

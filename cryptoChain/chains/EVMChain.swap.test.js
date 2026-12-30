@@ -4,7 +4,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain.swap.test.js
  */
-import {JsonRpcProvider} from 'ethers';
+import {JsonRpcProvider, Transaction, Wallet} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
 import {
   getFreeRPCUrl,
@@ -461,6 +461,77 @@ describe('EVMChain swap checks', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  // The screen showed the fee of a gas limit; the node's need now is 200,000,
+  // which gives 280,000 with the usual 40 %.
+  describe('the gas limit the user confirmed', () => {
+    const KEY = `0x${'01'.repeat(32)}`;
+    const OWNER = new Wallet(KEY).address;
+    const swapWith = async estimateGas => {
+      // The run moves only the coin that was shown.
+      rpc(() => [
+        {
+          calls: [
+            {
+              status: '0x1',
+              logs: [
+                {
+                  ...transferLog(NATIVE_LOG, 10n ** 18n),
+                  topics: [
+                    TRANSFER_TOPIC,
+                    topicOf(OWNER),
+                    topicOf(`0x${'9'.repeat(40)}`),
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+      const broadcast = jest
+        .spyOn(JsonRpcProvider.prototype, 'broadcastTransaction')
+        .mockImplementation(async raw => ({hash: Transaction.from(raw).hash}));
+      const error = await EVMChain('ethereum')
+        .swap({
+          swapData: coinSwap,
+          from: OWNER,
+          amount: '1',
+          privateKey: KEY,
+          gasFee: 30000000000n,
+          maxPriorityFeePerGas: 1000000000n,
+          nonce: 1,
+          estimateGas,
+        })
+        .then(
+          () => null,
+          e => e,
+        );
+      const raw = broadcast.mock.calls[0]?.[0];
+      return {error, gasLimit: raw ? Transaction.from(raw).gasLimit : null};
+    };
+
+    it.each([
+      ['the need fell: the smaller limit', 400000n, 280000n],
+      ['the need is the same', 280000n, 280000n],
+      ['the need rose by 10 %: the confirmed limit', 254545n, 254545n],
+      ['the need rose by a sixth: still 20 % of room', 240000n, 240000n],
+      ['no limit was given: as before', undefined, 280000n],
+    ])('is never passed: %s', async (_, confirmed, signed) => {
+      const {error, gasLimit} = await swapWith(confirmed);
+      expect(error).toBeNull();
+      expect(gasLimit).toBe(signed);
+    });
+
+    it.each([239999n, 215384n, 100000n])(
+      'stops the swap when it leaves too little room: %s',
+      async confirmed => {
+        const {error, gasLimit} = await swapWith(confirmed);
+        expect(error).toMatchObject({userTitle: 'Network fee changed'});
+        expect(error.maybeSent).toBeFalsy();
+        expect(gasLimit).toBeNull();
+      },
+    );
   });
 
   describe('a gas estimate that fails', () => {
