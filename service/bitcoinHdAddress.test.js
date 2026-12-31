@@ -2,6 +2,7 @@ import {
   buildLegacyWindowPaths,
   deriveAddressRange,
   ensureStandardAddresses,
+  extendByGapLimit,
   getAccountBasePath,
   getDeriveAddressLabel,
   getLegacyWindowItems,
@@ -345,6 +346,133 @@ describe('ensureStandardAddresses', () => {
         accountKey: null,
       }),
     ).toBe(input);
+  });
+});
+
+// The next 20 after every used address are in the list, as other wallets with
+// the same phrase look for them.
+describe('extendByGapLimit', () => {
+  const at = (start, count = 1, chainIndex = 0) =>
+    deriveAddressRange({
+      chain_name: 'bitcoin',
+      accountKey: ZPUB,
+      chainIndex,
+      start,
+      count,
+    });
+  const range = (first, last) =>
+    Array.from({length: last - first + 1}, (_, i) => first + i);
+  const receive = at(0, 20);
+  const change = at(0, 20, 1);
+  const typedIn = index => ({...at(index)[0], privateKey: 'k', isCustom: true});
+  // `extra`: listed beside 0 to 19 of both rows. Returns what was added.
+  const add = ({extra = [], used, accountKey = ZPUB}) => {
+    const deriveAddresses = [...receive, ...change, ...extra];
+    const result = extendByGapLimit({
+      chain_name: 'bitcoin',
+      deriveAddresses,
+      accountKey,
+      usedAddresses: new Set(used.map(({address}) => address)),
+    });
+    // What was listed stays as it was, and in front.
+    expect(result.slice(0, deriveAddresses.length)).toEqual(deriveAddresses);
+    expect(result === deriveAddresses).toBe(
+      result.length === deriveAddresses.length,
+    );
+    const paths = result
+      .slice(deriveAddresses.length)
+      .map(({derivePath}) => derivePath);
+    expect(new Set(paths).size).toBe(paths.length);
+    const indexesOf = row =>
+      paths
+        .filter(path => path.startsWith(`m/84'/0'/0'/${row}/`))
+        .map(path => Number(path.split('/').pop()));
+    return {receive: indexesOf(0), change: indexesOf(1)};
+  };
+
+  it('adds the next 20 of the row that was used', () => {
+    expect(add({used: []})).toEqual({receive: [], change: []});
+    expect(add({used: [receive[0]]})).toEqual({
+      receive: [20],
+      change: [],
+    });
+    expect(add({used: [receive[3], receive[15], change[19]]})).toEqual({
+      receive: range(20, 35),
+      change: range(20, 39),
+    });
+  });
+
+  it.each([27, 1000])(
+    'does so also with no. %s, which the user typed in and never used',
+    index => {
+      const {receive: added} = add({
+        extra: [typedIn(index)],
+        used: [receive[15]],
+      });
+      expect(added).toEqual(range(20, 35).filter(item => item !== index));
+    },
+  );
+
+  it('goes on behind a typed-in one that was used', () => {
+    const extra = [typedIn(27)];
+    expect(add({extra, used: [receive[15], ...extra]}).receive).toEqual(
+      range(20, 47).filter(index => index !== 27),
+    );
+  });
+
+  // Not the hundreds between them: every refresh would ask for all of them.
+  it('leaves the space before a used one far out empty', () => {
+    const extra = [typedIn(300)];
+    expect(add({extra, used: [receive[15], ...extra]}).receive).toEqual([
+      ...range(20, 35),
+      ...range(301, 320),
+    ]);
+  });
+
+  it('ends at 500 addresses in a row', () => {
+    const extra = [typedIn(495), typedIn(1000)];
+    expect(add({extra, used: extra}).receive).toEqual(range(496, 499));
+  });
+
+  it('counts only addresses of the row itself', () => {
+    const extra = ["m/84'/0'/0'/0/5/0", "m/84'/0'/0'/0/5'", undefined].map(
+      (derivePath, i) => ({derivePath, address: `other ${i}`, isCustom: true}),
+    );
+    expect(add({extra, used: extra})).toEqual({receive: [], change: []});
+  });
+
+  it('adds nothing without the public key of the account', () => {
+    expect(add({used: receive, accountKey: null}).receive).toEqual([]);
+  });
+
+  it('finds money behind no. 19 when the user typed in no. 1000', async () => {
+    const [found] = at(25);
+    const used = [receive[15].address, found.address];
+    isAddressUsageScanAvailable.mockReturnValue(true);
+    fetchBitcoinAddressUsage.mockImplementation(async ({addresses}) =>
+      Object.fromEntries(addresses.map(item => [item, used.includes(item)])),
+    );
+    fetchBitcoinBalances.mockImplementation(async ({derive_addresses}) => ({
+      data: {
+        totalBalance: '7',
+        deriveAddresses: derive_addresses.map(item => ({
+          ...item,
+          balance: item.address === found.address ? '7' : '0',
+        })),
+      },
+    }));
+    const {deriveAddresses} = await BitcoinChain().getBalance({
+      address: FIRST_RECEIVE_ADDRESS,
+      chain_name: 'bitcoin',
+      extendedPublicKey: ZPUB,
+      deriveAddresses: [...receive, ...change, typedIn(1000)],
+      isLegacyScanDone: true,
+    });
+    expect(
+      deriveAddresses.find(({address}) => address === found.address),
+    ).toMatchObject({derivePath: "m/84'/0'/0'/0/25", balance: '7'});
+    // 20 beyond no. 25, and the one that was typed in.
+    expect(deriveAddresses).toHaveLength(46 + 20 + 1);
   });
 });
 
