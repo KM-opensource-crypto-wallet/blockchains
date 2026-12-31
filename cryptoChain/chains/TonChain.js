@@ -344,6 +344,9 @@ const getTransferTimeout = validUntil => {
     : Math.min(expiry, Math.floor(Date.now() / 1000) + MAX_VALID_SECONDS);
 };
 
+// What the first payment of a wallet may cost beside its amounts (0.05 TON).
+const FIRST_FEE_ROOM = 50000000n;
+
 // What a ton_sendMessage request costs, in nanotons: `problem` is 'balance'
 // when the wallet does not have that much. Null for a wallet that never paid:
 // its first payment sets its contract up, which can be estimated only with
@@ -365,7 +368,9 @@ const readSiteCost = async (client, address, request) => {
     return costOf(null);
   }
   if (state !== 'active') {
-    return null;
+    return request.messages.length > 1 && amount + FIRST_FEE_ROOM > balance
+      ? {...costOf(null), problem: 'balance'}
+      : null;
   }
   const {stack} = await client.runMethod(address, 'seqno');
   const transfer = WalletContractV4.create({
@@ -386,6 +391,9 @@ const readSiteCost = async (client, address, request) => {
 
 const SITE_BALANCE_MESSAGE =
   'The wallet does not have enough TON for this request and its network fee.';
+
+const SITE_UNCHECKED_MESSAGE =
+  'The request has several payments, and it could not be checked whether the wallet can pay all of them. Try again.';
 
 const isZeroAddress = ({address}) => isAllZero(Address.parse(address).hash);
 
@@ -541,11 +549,18 @@ export const TonChain = () => {
               shouldBounce(tonClient(), destination),
             ),
           ),
-          // No answer about the balance or the fee does not stop the payment.
-          readSiteCost(tonClient(), wallet.address, request).catch(() => null),
+          readSiteCost(tonClient(), wallet.address, request).catch(
+            () => undefined,
+          ),
         ]);
         if (cost?.problem) {
           throw notSent(SITE_BALANCE_MESSAGE);
+        }
+        // No answer about the balance or the fee does not stop one payment. Of
+        // several, the wallet contract would leave out those it cannot pay and
+        // make the others (SEND_MODE).
+        if (cost === undefined && request.messages.length > 1) {
+          throw notSent(SITE_UNCHECKED_MESSAGE);
         }
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();

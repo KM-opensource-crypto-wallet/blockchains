@@ -191,6 +191,43 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
       await paySite({messages: [{address: RECIPIENT, amount: '999990000'}]});
       expect(opened.send).toHaveBeenCalledTimes(1);
     });
+
+    // The wallet contract leaves out a payment it has no money for and makes
+    // the others, so the request would be done in part.
+    describe('and asks for several payments', () => {
+      const messages = [
+        {address: RECIPIENT, amount: '400000000'},
+        {address: NON_BOUNCEABLE, amount: '500000000'},
+      ];
+
+      it('is sent when all of them and the fee are covered', async () => {
+        await paySite({messages});
+        expect(opened.send).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(['balance', 'fee'])(
+        'is not sent without an answer about the %s',
+        async missing => {
+          if (missing === 'fee') {
+            TonClient.prototype.estimateExternalMessageFee.mockRejectedValue(
+              new Error('429'),
+            );
+          } else {
+            stateOf.mockImplementation(async address => {
+              if (address.equals(wallet.address)) {
+                throw new Error('429');
+              }
+              return {state: 'active', balance: 1n};
+            });
+          }
+          await expect(paySite({messages})).rejects.toMatchObject({
+            userTitle: 'Transaction not sent',
+            message: expect.stringMatching(/could not be checked/),
+          });
+          expect(opened.send).not.toHaveBeenCalled();
+        },
+      );
+    });
   });
 
   // TON Connect: a wallet on another network must not send.
@@ -310,6 +347,28 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
       expect(error.message).toMatch(/does not have enough TON/);
       expect(opened.send).not.toHaveBeenCalled();
     });
+
+    // Its fee cannot be estimated without the key.
+    it.each([
+      ['is not sent', 1949999999n, 0],
+      ['is sent', 1950000000n, 1],
+    ])(
+      '%s with several payments when %s nanotons are there',
+      async (_, balance, times) => {
+        states(async () => ({state: 'uninitialized', balance}));
+        const messages = [
+          {address: RECIPIENT, amount: '900000000'},
+          {address: NON_BOUNCEABLE, amount: '1000000000'},
+        ];
+        await TonChain()
+          .sendRawTransaction({
+            signTypeData: [request({messages})],
+            privateKey,
+          })
+          .catch(e => e);
+        expect(opened.send).toHaveBeenCalledTimes(times);
+      },
+    );
 
     it('sets the wallet up on the network', async () => {
       states(async () => ({state: 'uninitialized', balance: 1000000000n}));
@@ -547,6 +606,21 @@ describe('TonChain.send and the fee estimates', () => {
       });
       await expect(feeOf({})).resolves.toBeNull();
       expect(estimate).not.toHaveBeenCalled();
+    });
+
+    it('says when a wallet that never paid has no room for the fee of several payments', async () => {
+      const messages = [1, 2].map(() => ({
+        address: RECIPIENT,
+        amount: '1000000',
+      }));
+      const uninitialized = balance => ({state: 'uninitialized', balance});
+      contractState.mockResolvedValue(uninitialized(51999999n));
+      await expect(feeOf({messages})).resolves.toMatchObject({
+        feeUnits: null,
+        problem: 'balance',
+      });
+      contractState.mockResolvedValue(uninitialized(52000000n));
+      await expect(feeOf({messages})).resolves.toBeNull();
     });
 
     it('says when the wallet has less than the amounts and the fee', async () => {
