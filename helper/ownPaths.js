@@ -27,6 +27,24 @@ const LAST_FIRST_EXTRA_INDEX = 49;
 const STANDARD_PATH = /^(m(?:\/\d+'){3}\/[01]\/)(\d+)$/;
 const ZCASH_ACCOUNT = /^m\/44'\/1(33)?'\/0'\//;
 
+const isRowComplete = (allPaths, pathAt, first, last) => {
+  for (let index = first; index <= last; index++) {
+    if (!allPaths.has(pathAt(index))) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const hasExtraAddresses = (chain_name, allPaths) =>
+  !!EXTRA_ADDRESS_PATHS[chain_name] &&
+  isRowComplete(
+    allPaths,
+    EXTRA_ADDRESS_PATHS[chain_name],
+    1,
+    LAST_FIRST_EXTRA_INDEX,
+  );
+
 // Addresses the wallet lists or looks for by itself. It does so in a row
 // without a gap, so an address that stands alone was added by the user, also
 // when its path has the standard form.
@@ -34,20 +52,17 @@ const isListedAnyway = (chain_name, derivePath, allPaths) => {
   if (isLegacyWindowPath(chain_name, derivePath)) {
     return true;
   }
-  const isRowComplete = (pathAt, first, last) => {
-    for (let index = first; index <= last; index++) {
-      if (!allPaths.has(pathAt(index))) {
-        return false;
-      }
-    }
-    return true;
-  };
   const extraPath = EXTRA_ADDRESS_PATHS[chain_name];
   if (extraPath) {
     const index = getIndexFromDerivePath(derivePath, chain_name);
     return (
       derivePath === extraPath(index) &&
-      isRowComplete(extraPath, 1, Math.max(index, LAST_FIRST_EXTRA_INDEX))
+      isRowComplete(
+        allPaths,
+        extraPath,
+        1,
+        Math.max(index, LAST_FIRST_EXTRA_INDEX),
+      )
     );
   }
   const [, row, last] = STANDARD_PATH.exec(derivePath) ?? [];
@@ -57,13 +72,13 @@ const isListedAnyway = (chain_name, derivePath, allPaths) => {
   return (
     !!row &&
     isOwnAccount &&
-    isRowComplete(index => row + index, 0, Number(last))
+    isRowComplete(allPaths, index => row + index, 0, Number(last))
   );
 };
 
 const pickOwnPaths = (chain_name, items) => {
   const allPaths = new Set(items.map(item => item?.derivePath));
-  return items
+  const ownPaths = items
     .filter(
       item =>
         typeof item?.derivePath === 'string' &&
@@ -77,9 +92,15 @@ const pickOwnPaths = (chain_name, items) => {
       ...(address && {address}),
       ...(privateKey && {privateKey}),
     }));
+  return hasExtraAddresses(chain_name, allPaths)
+    ? [...ownPaths, {chain_name, isExtra: true}]
+    : ownPaths;
 };
 
-/** [{chain_name, derivePath, privateKey}] of a vault entry's `deriveKeys`. */
+/**
+ * [{chain_name, derivePath, privateKey}] of a vault entry's `deriveKeys`, and
+ * {chain_name, isExtra: true} where the switch for extra addresses was on.
+ */
 export const getOwnPathsOfVault = deriveKeys =>
   Object.entries(deriveKeys || {}).flatMap(([family, keys]) =>
     pickOwnPaths(
@@ -91,7 +112,7 @@ export const getOwnPathsOfVault = deriveKeys =>
     ),
   );
 
-/** [{chain_name, derivePath, address}] of the coins of a backup. */
+/** The same of the coins of a backup, with `address` in place of the key. */
 export const getOwnPathsOfCoins = coins => {
   const found = new Map();
   for (const coin of Array.isArray(coins) ? coins : []) {
@@ -100,12 +121,11 @@ export const getOwnPathsOfCoins = coins => {
         ? 'ethereum'
         : coin.chain_name;
       pickOwnPaths(chain_name, coin.deriveAddresses).forEach(
-        ({derivePath, address}) =>
-          found.set(`${chain_name} ${derivePath}`, {
-            chain_name,
-            derivePath,
-            address,
-          }),
+        ({derivePath, address, isExtra}) =>
+          found.set(
+            `${chain_name} ${derivePath}`,
+            isExtra ? {chain_name, isExtra} : {chain_name, derivePath, address},
+          ),
       );
     }
   }

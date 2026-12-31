@@ -153,6 +153,28 @@ describe('createWalletsBatch', () => {
       expect(missingAddresses).toEqual([]);
     });
 
+    it('are named when they are the extra ones', async () => {
+      const {missingAddresses} = await run([
+        backupWallet('w1', {
+          fromLegacyBackup: true,
+          coins: [
+            {
+              symbol: 'ETH',
+              chain_name: 'ethereum',
+              deriveAddresses: Array.from({length: 50}, (_, i) => ({
+                derivePath: `m/44'/60'/0'/${i}/0`,
+                address: OTHER,
+              })),
+            },
+          ],
+        }),
+      ]);
+      expect(addCustomDeriveAddressToWallet).not.toHaveBeenCalled();
+      expect(missingAddresses).toEqual([
+        {chain_name: 'ethereum', isExtra: true},
+      ]);
+    });
+
     it('stay out when it gives another one', async () => {
       const {newWallets, missingAddresses} = await restore({
         derivePath: PATH,

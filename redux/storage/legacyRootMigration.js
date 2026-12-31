@@ -68,26 +68,59 @@ export const parseLegacyRoot = (root, options = {}) => {
 const hasClientId = wallet =>
   !isPlainObject(wallet) || Boolean(wallet.clientId);
 
+const listOf = value => (Array.isArray(value) ? value : []);
+const addressesOf = wallet =>
+  listOf(wallet?.coins).flatMap(coin =>
+    [coin, ...listOf(coin?.deriveAddresses)]
+      .filter(item => item?.address)
+      .map(item => `${coin.chain_name} ${item.address}`),
+  );
+
+// Which of the `listed` wallets an old one without an id is: made in the same
+// way (phrase or private key) and with an address in common. The name can have
+// changed; it only decides between copies of one wallet.
+const findListedWallet = (wallet, listed) => {
+  const addresses = new Set(addressesOf(wallet));
+  const same = listed.filter(
+    item =>
+      !item?.isImportWalletWithPrivateKey ===
+        !wallet.isImportWalletWithPrivateKey &&
+      addressesOf(item).some(address => addresses.has(address)),
+  );
+  return same.find(item => item.walletName === wallet.walletName) ?? same[0];
+};
+
 /**
  * Wallets created before `clientId` existed only get one at runtime
  * (`walletsSlice.createClientIdIfNotExist`, dispatched after rehydrate). The
  * migration runs before the store exists and keys the vault by clientId, so it
  * has to assign the id itself, once, and use that same id for both the
  * stripped slice and the vault payload. Same generator as the reducer.
+ * `listed`: the wallets of today when the old storage is read again after the
+ * migration; they keep the ids they got then.
  * Returns `wallets` unchanged (same reference) when nothing is missing.
  */
-export const ensureWalletClientIds = wallets => {
+export const ensureWalletClientIds = (wallets, listed = []) => {
   if (!isPlainObject(wallets) || !Array.isArray(wallets.allWallets)) {
     return wallets;
   }
   if (wallets.allWallets.every(hasClientId)) {
     return wallets;
   }
+  const taken = new Set(wallets.allWallets.map(wallet => wallet?.clientId));
   return {
     ...wallets,
-    allWallets: wallets.allWallets.map(wallet =>
-      hasClientId(wallet) ? wallet : {...wallet, clientId: v4()},
-    ),
+    allWallets: wallets.allWallets.map(wallet => {
+      if (hasClientId(wallet)) {
+        return wallet;
+      }
+      const free = listed.filter(
+        item => item?.clientId && !taken.has(item.clientId),
+      );
+      const clientId = findListedWallet(wallet, free)?.clientId ?? v4();
+      taken.add(clientId);
+      return {...wallet, clientId};
+    }),
   };
 };
 
@@ -228,7 +261,7 @@ const countPayload = payload => {
  * in `slices` comes back (sanitized where needed); the caller decides which
  * are plain and which are sealed on its platform.
  */
-export const splitLegacyRoot = slices => {
+export const splitLegacyRoot = (slices, listed) => {
   if (!isPlainObject(slices)) {
     throw new Error('splitLegacyRoot: slices must be an object');
   }
@@ -236,7 +269,7 @@ export const splitLegacyRoot = slices => {
     typeof slices.auth?.password === 'string' ? slices.auth.password : '';
   // Ids first: fixCurrentWalletIndex and extractVaultPayload both key on them.
   const legacyWallets = fixCurrentWalletIndex(
-    ensureWalletClientIds(slices.wallets),
+    ensureWalletClientIds(slices.wallets, listed),
   );
   const vaultPayload = extractVaultPayload(legacyWallets?.allWallets || []);
   const sanitized = {};

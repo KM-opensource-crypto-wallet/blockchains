@@ -83,7 +83,8 @@ export const limitSiteFee = async ({
   }
   const field = tx.maxFeePerGas != null ? 'maxFeePerGas' : 'gasPrice';
   const shownL1Fee = BigInt(shown.l1FeeWei ?? 0);
-  const l1Fee = shownL1Fee > 0n ? (await getL1Fee()) ?? shownL1Fee : 0n;
+  // '0' off the rollups; null when the screen had no answer of a node.
+  const l1Fee = shown.l1FeeWei === '0' ? 0n : (await getL1Fee()) ?? shownL1Fee;
   const shownFee =
     BigInt(shown.gasLimit) * BigInt(shown.maxPriceWei) + shownL1Fee;
   // For the gas.

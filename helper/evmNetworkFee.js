@@ -21,6 +21,8 @@
  *   tipWei      – the tip that is part of it, null without EIP-1559;
  *   feeWei      – the likely fee: gas used (the estimate, at most the limit)
  *                 x the likely price, plus the L1 fee;
+ *   l1FeeWei    – that L1 fee, null when it is unknown: then it is in no
+ *                 number here;
  *   maxFeeWei   – gas limit x max price plus the L1 fee, what the node needs
  *                 the balance to cover;
  *   totalWei    – value + maxFeeWei;
@@ -94,7 +96,8 @@ export const computeEvmNetworkFee = ({
     }
     const gasUsed = needed !== null && needed < gasLimit ? needed : gasLimit;
     const valueWei = big(tx.value) ?? 0n;
-    const l1Fee = big(l1FeeWei) ?? 0n;
+    const knownL1Fee = big(l1FeeWei);
+    const l1Fee = knownL1Fee ?? 0n;
     const maxFeeWei = gasLimit * maxPriceWei + l1Fee;
     const totalWei = valueWei + maxFeeWei;
     const balance = big(balanceWei);
@@ -111,7 +114,7 @@ export const computeEvmNetworkFee = ({
       maxPriceWei: String(maxPriceWei),
       tipWei: tip === null ? null : String(tip),
       feeWei: String(gasUsed * priceWei + l1Fee),
-      l1FeeWei: String(l1Fee),
+      l1FeeWei: knownL1Fee === null ? null : String(knownL1Fee),
       maxFeeWei: String(maxFeeWei),
       valueWei: String(valueWei),
       totalWei: String(totalWei),

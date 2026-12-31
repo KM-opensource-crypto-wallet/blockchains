@@ -274,6 +274,34 @@ describe.each(['eth_sendTransaction', 'eth_signTransaction'])(
         },
       );
 
+      // 30000 gas at 3 gwei, set by the site: the screen says 90000 gwei.
+      describe('when the screen had no answer of a node', () => {
+        const approveUnread = l1 => {
+          Object.assign(mockNode, {l1: l1 && l1 * GWEI});
+          return approve({
+            method,
+            chainName: 'optimism',
+            isShown: false,
+            site: {gas: '0x7530', gasPrice: '0xb2d05e00'},
+          });
+        };
+        it('may come on top as far as the limit goes', async () => {
+          const {signed, shownFee} = await approveUnread(9000n);
+          expect(shownFee.l1FeeWei).toBeNull();
+          expect(maxFeeOf(signed)).toBe(90000n * GWEI);
+        });
+        it('is refused above it', async () => {
+          await expect(approveUnread(9001n)).rejects.toThrow(
+            SITE_FEE_ABOVE_SHOWN_MESSAGE,
+          );
+          expect(mockNode.sent).toEqual([]);
+        });
+        it('does not stop a payment when it is still unknown', async () => {
+          const {signed} = await approveUnread(null);
+          expect(maxFeeOf(signed)).toBe(90000n * GWEI);
+        });
+      });
+
       it('counts the L1 fee of the screen when there is no new one', async () => {
         const {signed} = await approveOnRollup({l1: null});
         expect(signed.maxFeePerGas).toBe(3n * GWEI);

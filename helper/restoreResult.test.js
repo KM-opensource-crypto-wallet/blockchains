@@ -66,4 +66,17 @@ describe('getMissingAddressesNote', () => {
       "4 addresses with their own path are missing. Add them again (m/44'/60'/1'/0/0, m/44'/60'/2'/0/0 and 2 more).",
     );
   });
+
+  it('says where the extra addresses are switched on again', () => {
+    const extra = [
+      {chain_name: 'ethereum', isExtra: true},
+      {chain_name: 'tron', isExtra: true},
+    ];
+    const note =
+      'The extra addresses are off. To see and use coins on them, switch them on under Settings, EVM, SOL & TRX Addresses.';
+    expect(getMissingAddressesNote(extra)).toBe(note);
+    expect(getMissingAddressesNote([...extra, at(1)])).toBe(
+      `1 address with its own path is missing. Add it again (m/44'/60'/1'/0/0). ${note}`,
+    );
+  });
 });

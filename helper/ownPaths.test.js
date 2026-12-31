@@ -48,7 +48,12 @@ describe('getOwnPathsOfVault', () => {
     for (let i = 0; i < 100; i++) {
       keys[pathOf(i)] = `k${i}`;
     }
-    expect(pathsOf(getOwnPathsOfVault({[family]: keys}))).toEqual([own]);
+    const chain_name = family === 'evm' ? 'ethereum' : family;
+    expect(getOwnPathsOfVault({[family]: keys})).toEqual([
+      {chain_name, derivePath: own, privateKey: 'own'},
+      // Named, so that the user can switch them on again.
+      {chain_name, isExtra: true},
+    ]);
     // One of them alone was typed in.
     expect(pathsOf(getOwnPathsOfVault({[family]: {[pathOf(7)]: 'k'}}))).toEqual(
       [pathOf(7)],
@@ -75,8 +80,9 @@ describe('getOwnPathsOfVault', () => {
     for (let i = 0; i < 50; i++) {
       keys[`m/44'/60'/0'/${i}/0`] = `k${i}`;
     }
-    expect(pathsOf(getOwnPathsOfVault({evm: keys}))).toEqual([
-      "m/44'/60'/0'/70/0",
+    expect(getOwnPathsOfVault({evm: keys})).toEqual([
+      expect.objectContaining({derivePath: "m/44'/60'/0'/70/0"}),
+      {chain_name: 'ethereum', isExtra: true},
     ]);
   });
 
@@ -103,6 +109,19 @@ describe('getOwnPathsOfCoins', () => {
     ).toEqual([
       {chain_name: 'ethereum', derivePath: own.derivePath, address: '0xA'},
     ]);
+  });
+
+  it('says once that there were extra addresses', () => {
+    const deriveAddresses = Array.from({length: 50}, (_, i) => ({
+      derivePath: `m/44'/60'/0'/${i}/0`,
+      address: `0x${i}`,
+    }));
+    expect(
+      getOwnPathsOfCoins([
+        {chain_name: 'ethereum', deriveAddresses},
+        {chain_name: 'polygon', deriveAddresses},
+      ]),
+    ).toEqual([{chain_name: 'ethereum', isExtra: true}]);
   });
 
   it('takes one the user added also where the wallet has its own', () => {

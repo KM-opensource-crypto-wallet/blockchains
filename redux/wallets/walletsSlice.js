@@ -250,11 +250,16 @@ const addAccount = (coin, chain_name, account) => {
 
 // Adds the addresses with a path of the user's own (helper/ownPaths) to the
 // coins of a wallet that is made again. `missing`: those that gave another
-// address or key, or whose coin the wallet does not have.
+// address or key, or whose coin the wallet does not have, and the extra
+// addresses, which the user switches on again.
 const addOwnAddresses = async (coins, phrase, ownPaths) => {
   let result = coins;
   const missing = [];
   for (const saved of ownPaths) {
+    if (saved.isExtra) {
+      missing.push(saved);
+      continue;
+    }
     const {chain_name, derivePath} = saved;
     let account = null;
     try {

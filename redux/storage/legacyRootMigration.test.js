@@ -471,6 +471,89 @@ describe('legacyRootMigration', () => {
       expect(wallets.allWallets[1].clientId).toBeUndefined();
     });
 
+    // Read again later: every time it would get another id.
+    describe('takes the id the wallet has by now', () => {
+      const coinsAt = (address, extra) => [
+        {chain_name: 'ethereum', address, ...extra},
+      ];
+      const idsOf = (old, listed) =>
+        Object.fromEntries(
+          Object.entries(
+            splitLegacyRoot({wallets: {allWallets: old}}, listed).vaultPayload
+              .wallets,
+          ).map(([id, entry]) => [id, entry.phrase || entry.privateKey]),
+        );
+
+      it('by an address both have, not by the name', () => {
+        expect(
+          idsOf(
+            [
+              {walletName: 'Old', phrase: 'a', coins: coinsAt('0xa')},
+              {walletName: 'Other', phrase: 'b', coins: coinsAt('0xb')},
+              {clientId: 'w3', phrase: 'c', coins: coinsAt('0xc')},
+            ],
+            [
+              {clientId: 'w2', walletName: 'Old', coins: coinsAt('0xb')},
+              {
+                clientId: 'w1',
+                walletName: 'New name',
+                // Another address is chosen now.
+                coins: coinsAt('0xa9', {deriveAddresses: [{address: '0xa'}]}),
+              },
+              {clientId: 'w3', walletName: 'Third', coins: coinsAt('0xc')},
+            ],
+          ),
+        ).toEqual({w1: 'a', w2: 'b', w3: 'c'});
+      });
+
+      it('never the one of another kind, network or wallet', () => {
+        const old = [
+          {walletName: 'Old', phrase: 'a', coins: coinsAt('0xa')},
+          {walletName: 'Old', phrase: 'a', coins: coinsAt('0xa')},
+        ];
+        const ids = Object.keys(
+          idsOf(old, [
+            {clientId: 'w1', coins: coinsAt('0xa')},
+            {
+              clientId: 'w2',
+              walletName: 'Old',
+              isImportWalletWithPrivateKey: true,
+              coins: coinsAt('0xa'),
+            },
+            {clientId: 'w3', coins: [{chain_name: 'tron', address: '0xa'}]},
+            {clientId: 'w4', coins: coinsAt(undefined)},
+            null,
+          ]),
+        );
+        expect(ids).toHaveLength(2);
+        expect(ids[0]).toBe('w1');
+        expect(ids[1]).toMatch(UUID_RE);
+      });
+
+      it('between two with the same phrase, by the name', () => {
+        const at = (clientId, walletName) => ({
+          clientId,
+          walletName,
+          coins: coinsAt('0xa'),
+        });
+        expect(
+          idsOf(
+            [{walletName: 'Second', phrase: 'a', coins: coinsAt('0xa')}],
+            [at('w1', 'First'), at('w2', 'Second')],
+          ),
+        ).toEqual({w2: 'a'});
+      });
+    });
+
+    it('takes no harm from coins it cannot read', () => {
+      const wallets = [
+        {phrase: 'a', coins: [null, {address: '0xa', deriveAddresses: {}}]},
+        {phrase: 'b', coins: {}},
+      ];
+      const {vaultPayload} = splitLegacyRoot({wallets: {allWallets: wallets}});
+      expect(Object.keys(vaultPayload.wallets)).toHaveLength(2);
+    });
+
     it('splitLegacyRoot gives the slice, the vault payload and legacyWallets the same new id', () => {
       const {
         slices,
