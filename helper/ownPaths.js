@@ -46,7 +46,8 @@ const hasExtraAddresses = (chain_name, allPaths) =>
 // without a gap, so an address that stands alone was added by the user, also
 // when its path has the standard form. It makes 20 of each row with their keys.
 // A Bitcoin row goes on, 20 beyond the last used address, but the wallet makes
-// these from the public key (extendByGapLimit): one with a key was typed in.
+// these from the public key (extendByGapLimit). One with a key was typed in, or
+// picked as the address to show (setSelectedDeriveAddress).
 const isListedAnyway = (chain_name, {derivePath, privateKey}, allPaths) => {
   if (isLegacyWindowPath(chain_name, derivePath)) {
     return true;
