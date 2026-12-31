@@ -234,7 +234,7 @@ const addAccount = (coin, chain_name, account) => {
     return coin;
   }
   const deriveAddresses = Array.isArray(coin?.deriveAddresses)
-    ? [...coin?.deriveAddresses]
+    ? [...coin.deriveAddresses]
     : [];
   if (!deriveAddresses.length) {
     deriveAddresses.push({
