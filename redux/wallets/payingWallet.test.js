@@ -10,6 +10,7 @@ import {
   findPayingWallet,
   getBalanceForNativeCoin,
   PAYING_WALLET_MISSING_MESSAGE,
+  requirePayingWallet,
   selectNativeBalance,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 
@@ -71,6 +72,29 @@ describe('findPayingWallet', () => {
     expect(() =>
       findPayingWallet(stateOf([open, hidden]), other.coins[0], named),
     ).toThrow(PAYING_WALLET_MISSING_MESSAGE);
+  });
+});
+
+// Signed by the open wallet, a payment would come from another account.
+describe('requirePayingWallet', () => {
+  it.each([
+    ['that held the coin', null],
+    ['that is named', {clientId: 'other', coins: other.coins}],
+  ])('refuses a deleted wallet %s', (_, named) => {
+    const pay = wallets => () =>
+      requirePayingWallet(stateOf(wallets), other.coins[0], named);
+    expect(pay([open, other])().clientId).toBe('other');
+    expect(pay([open])).toThrow(PAYING_WALLET_MISSING_MESSAGE);
+    expect(pay([open, hidden])).toThrow(PAYING_WALLET_MISSING_MESSAGE);
+  });
+
+  it('finds the wallet when another address of the coin was picked since', () => {
+    const moved = wallet('moved', [
+      eth({address: '0xnew', deriveAddresses: [{address: TWO}]}),
+    ]);
+    expect(
+      requirePayingWallet(stateOf([open, moved]), other.coins[0]).clientId,
+    ).toBe('moved');
   });
 });
 

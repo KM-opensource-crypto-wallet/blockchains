@@ -1,0 +1,120 @@
+/*
+ * Addresses the user added with a derivation path of their own, for a wallet
+ * that is made again from its phrase: only the path is taken over, address and
+ * key are worked out again from the phrase and compared with the saved ones.
+ */
+import {
+  getIndexFromDerivePath,
+  isEVMChain,
+  isValidDerivePath,
+} from 'dok-wallet-blockchain-networks/helper';
+import {
+  getStandardChainItems,
+  isKnownBitcoinChain,
+  isLegacyWindowPath,
+} from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
+
+// What the switch for extra addresses adds, 50 at a time. The user can switch
+// it on again.
+const EXTRA_ADDRESS_PATHS = {
+  ethereum: index => `m/44'/60'/0'/${index}/0`,
+  tron: index => `m/44'/195'/0'/${index}/0`,
+  solana: index => `m/44'/501'/${index}'`,
+};
+const FIRST_EXTRA_INDEXES = Array.from({length: 49}, (_, i) => i + 1);
+
+const ZCASH_STANDARD_PATH = /^m\/44'\/1(33)?'\/0'\/[01]\/\d+$/;
+
+// Addresses the wallet lists or looks for by itself.
+const isListedAnyway = (chain_name, derivePath, allPaths) => {
+  if (isKnownBitcoinChain(chain_name)) {
+    return (
+      getStandardChainItems(chain_name, [{derivePath}]).length > 0 ||
+      isLegacyWindowPath(chain_name, derivePath)
+    );
+  }
+  if (chain_name === 'zcash') {
+    return ZCASH_STANDARD_PATH.test(derivePath);
+  }
+  const extraPath = EXTRA_ADDRESS_PATHS[chain_name];
+  return (
+    !!extraPath &&
+    derivePath === extraPath(getIndexFromDerivePath(derivePath, chain_name)) &&
+    FIRST_EXTRA_INDEXES.every(index => allPaths.has(extraPath(index)))
+  );
+};
+
+const pickOwnPaths = (chain_name, items) => {
+  const allPaths = new Set(items.map(item => item?.derivePath));
+  return items
+    .filter(
+      item =>
+        typeof item?.derivePath === 'string' &&
+        isValidDerivePath(item.derivePath) &&
+        (item.isCustom ||
+          !isListedAnyway(chain_name, item.derivePath, allPaths)),
+    )
+    .map(({derivePath, address, privateKey}) => ({
+      chain_name,
+      derivePath,
+      ...(address && {address}),
+      ...(privateKey && {privateKey}),
+    }));
+};
+
+/** [{chain_name, derivePath, privateKey}] of a vault entry's `deriveKeys`. */
+export const getOwnPathsOfVault = deriveKeys =>
+  Object.entries(deriveKeys || {}).flatMap(([family, keys]) =>
+    pickOwnPaths(
+      family === 'evm' ? 'ethereum' : family,
+      Object.entries(keys || {}).map(([derivePath, privateKey]) => ({
+        derivePath,
+        privateKey,
+      })),
+    ),
+  );
+
+/** [{chain_name, derivePath, address}] of the coins of a backup. */
+export const getOwnPathsOfCoins = coins => {
+  const found = new Map();
+  for (const coin of Array.isArray(coins) ? coins : []) {
+    if (Array.isArray(coin?.deriveAddresses)) {
+      const chain_name = isEVMChain(coin.chain_name)
+        ? 'ethereum'
+        : coin.chain_name;
+      pickOwnPaths(chain_name, coin.deriveAddresses).forEach(
+        ({derivePath, address}) =>
+          found.set(`${chain_name} ${derivePath}`, {
+            chain_name,
+            derivePath,
+            address,
+          }),
+      );
+    }
+  }
+  return [...found.values()];
+};
+
+const HEX_KEY = /^(0x)?[0-9a-f]{64}$/i;
+const plainKey = key =>
+  HEX_KEY.test(key) ? key.replace(/^0x/i, '').toLowerCase() : key;
+
+/**
+ * Whether `account`, worked out from the phrase, is the saved one. `saved` has
+ * its key (vault) or its address (backup). Older versions wrote some keys in
+ * another form; those cannot be compared as text and count as the same.
+ */
+export const isSameAccount = (saved, account) => {
+  if (!account?.address || !account?.privateKey) {
+    return false;
+  }
+  if (saved.privateKey) {
+    return (
+      HEX_KEY.test(saved.privateKey) !== HEX_KEY.test(account.privateKey) ||
+      plainKey(saved.privateKey) === plainKey(account.privateKey)
+    );
+  }
+  return isEVMChain(saved.chain_name)
+    ? saved.address?.toLowerCase?.() === account.address.toLowerCase()
+    : saved.address === account.address;
+};

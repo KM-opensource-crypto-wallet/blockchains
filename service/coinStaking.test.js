@@ -7,6 +7,7 @@
 import {
   getRewardCoin,
   getStakingNotice,
+  getUnstakingNote,
   loadStaking,
   loadStakingBalance,
 } from 'dok-wallet-blockchain-networks/service/coinStaking';
@@ -181,4 +182,11 @@ describe('getRewardCoin', () => {
       getRewardCoin({symbol, amount: '2'}, {symbol: 'USDC', currencyRate: 2}),
     ).toEqual(expected);
   });
+});
+
+it('names the providers that pay out an unstaking later', () => {
+  expect(getUnstakingNote('Maple')).toMatch(/^Maple pays this out later/);
+  ['Aave', 'Compound', 'Spark', 'Morpho', 'Fluid', '', undefined].forEach(
+    name => expect(getUnstakingNote(name)).toBe(''),
+  );
 });

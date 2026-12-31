@@ -25,7 +25,7 @@ import {
   TransactionResponse,
   TransferTransaction,
 } from '@hiero-ledger/sdk';
-import {proto} from '@hiero-ledger/proto';
+import {proto, Writer} from '@hiero-ledger/proto';
 import {Buffer} from 'buffer';
 import {HederaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/HederaChain';
 import {HEDERA} from 'dok-wallet-blockchain-networks/service/Hedera';
@@ -287,6 +287,67 @@ describe('hedera_signAndExecuteTransaction → sendRawTransaction', () => {
         privateKey,
       }),
     ).rejects.toThrow(/paid by different accounts/);
+    expect(executeSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a receiver with an address and a number', async () => {
+    executeSpy.mockImplementation(async () => {
+      throw new Error('must not execute');
+    });
+    const field = (number, bytes) =>
+      new Writer()
+        .uint32(number * 8 + 2)
+        .bytes(bytes)
+        .finish();
+    const {signedTransactionBytes} = proto.TransactionList.decode(
+      frozenTransfer().toBytes(),
+    ).transactionList[0];
+    const body = proto.TransactionBody.decode(
+      proto.SignedTransaction.decode(signedTransactionBytes).bodyBytes,
+    );
+    const {accountAmounts} = body.cryptoTransfer.transfers;
+    delete body.cryptoTransfer;
+    const transfers = accountAmounts.map(item =>
+      field(1, proto.AccountAmount.encode(item).finish()),
+    );
+    transfers.push(
+      field(
+        1,
+        Buffer.concat([
+          field(
+            1,
+            Buffer.concat([
+              proto.AccountID.encode({alias: Buffer.alloc(20, 7)}).finish(),
+              proto.AccountID.encode({accountNum: 6666}).finish(),
+            ]),
+          ),
+          proto.AccountAmount.encode({amount: 0}).finish(),
+        ]),
+      ),
+    );
+    const bodyBytes = Buffer.concat([
+      proto.TransactionBody.encode(body).finish(),
+      field(14, field(1, Buffer.concat(transfers))),
+    ]);
+    await expect(
+      HederaChain().sendRawTransaction({
+        signTypeData: {
+          signerAccountId: SIGNER,
+          transactionList: b64(
+            proto.TransactionList.encode({
+              transactionList: [
+                {
+                  signedTransactionBytes: proto.SignedTransaction.encode({
+                    bodyBytes,
+                  }).finish(),
+                },
+              ],
+            }).finish(),
+          ),
+        },
+        privateKey,
+      }),
+    ).rejects.toThrow(/can be read in two ways/);
     expect(executeSpy).not.toHaveBeenCalled();
   });
 

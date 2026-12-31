@@ -46,6 +46,7 @@ import {
   WALLET_CONNECT_INVALID_PARAMS_CODE,
 } from 'dok-wallet-blockchain-networks/helper/walletConnectParams';
 import {normalizeWalletConnectPeer} from 'dok-wallet-blockchain-networks/helper/walletConnectPeer';
+import {getSiteErrorMessage} from 'dok-wallet-blockchain-networks/helper/walletConnectCoin';
 
 let walletConnectSubscribe = false;
 
@@ -768,7 +769,7 @@ export const subscribeWalletConnectEvent = () => {
               jsonrpc: '2.0',
               error: {
                 code: -32603,
-                message: e?.message || 'Internal error',
+                message: getSiteErrorMessage(e, 'Internal error'),
                 data: {method: request?.method, chainId: params?.chainId},
               },
             },

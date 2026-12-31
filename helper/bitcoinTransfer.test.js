@@ -64,6 +64,10 @@ describe('readBitcoinTransfer', () => {
     ['not an address', 'bc1qnope'],
     ['Bitcoin Cash', `bitcoincash:${LEGACY}`],
     ['a testnet address', 'tb1qvux25709r4uw6rzc8wyl7wwecjdhrx0873q8sh'],
+    [
+      'a SegWit version not in use yet',
+      bitcoin.address.toBech32(pubkey.subarray(1), 2, 'bc'),
+    ],
   ])('refuses a receiver that is %s', (_, recipientAddress) => {
     expect(read({recipientAddress, amount: '1500'}).error).toBe('recipient');
   });

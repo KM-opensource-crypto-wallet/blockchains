@@ -58,6 +58,40 @@ describe('reviewTonTransaction', () => {
     expect(r.reasons).toContain(TON_TEST_ADDRESS_MESSAGE);
   });
 
+  describe('a request the wallet does not send', () => {
+    const now = Math.floor(Date.now() / 1000);
+    const review = fields =>
+      reviewTonTransaction([
+        {messages: [{address: RECIPIENT, amount: '1'}], ...fields},
+      ]);
+
+    it.each([
+      ['has expired', {valid_until: now - 1}, /has expired/],
+      ['has expired (ms)', {valid_until: (now - 1) * 1000}, /has expired/],
+      ['has an end nobody can read', {valid_until: 'soon'}, /until when/],
+      ['is for the test network', {network: '-3'}, /another TON network/],
+      ['is for it, as a chain id', {network: 'ton:-3'}, /another TON network/],
+    ])('is one that %s', (_, fields, reason) => {
+      const r = review(fields);
+      expect(r.blocked).toBe(true);
+      expect(r.level).toBe('danger');
+      expect(r.reasons).toEqual([expect.stringMatching(reason)]);
+      // What it asks for is still shown.
+      expect(row(r, 'Sends')).toBe(`0.000000001 TON to ${RECIPIENT}`);
+    });
+
+    it.each([
+      [{valid_until: now + 300}],
+      [{valid_until: (now + 300) * 1000}],
+      [{valid_until: null, network: null}],
+      [{network: '-239'}],
+      [{network: -239}],
+      [{network: 'ton:-239'}],
+    ])('is not %p', fields => {
+      expect(review(fields)).toMatchObject({level: 'none', blocked: false});
+    });
+  });
+
   it('reads a bare request object as well as the list form', () => {
     const r = reviewTonTransaction({
       messages: [{address: RECIPIENT, amount: 1}],
@@ -370,6 +404,16 @@ describe('reviewTonSignData', () => {
     expect(row(r, 'Signed for')).toBe('app.example.com');
     expect(row(r, 'Text')).toBe('Confirm action');
     expect(r.level).toBe('none');
+  });
+
+  it('blocks a signature for another network', () => {
+    const context = {verifyContext: verified('https://app.example.com')};
+    const other = reviewTonSignData([{...text, network: '-3'}], context);
+    expect(other).toMatchObject({blocked: true, level: 'danger'});
+    expect(row(other, 'Text')).toBe('Confirm action');
+    expect(
+      reviewTonSignData([{...text, network: '-239'}], context),
+    ).toMatchObject({blocked: false, level: 'none'});
   });
 
   it('warns when the site is only what the request claims', () => {

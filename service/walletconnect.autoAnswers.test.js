@@ -584,4 +584,24 @@ describe('onSessionRequest: wallet_getCallsStatus', () => {
       message: 'bad response (status=502)',
     });
   });
+
+  it('does not name the server the user has set in that answer', async () => {
+    const id = newBatchId();
+    recordIssuedBatch({
+      topic: 'topic-1',
+      chainId: ETH_KEY,
+      id,
+      walletClientId: 'client1',
+    });
+    mockGetBatchCallsStatus.mockRejectedValueOnce(
+      new Error('no answer (requestUrl="https://node.test/v2/MYPAIDAPIKEY")'),
+    );
+
+    await pollStatus(id);
+
+    expect(lastResponse().error).toMatchObject({
+      code: -32603,
+      message: 'Internal error',
+    });
+  });
 });

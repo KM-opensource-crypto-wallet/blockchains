@@ -264,8 +264,32 @@ const assetName = asset => {
   if (!asset || asset.isNative?.()) {
     return 'XLM';
   }
+  if (asset.assetA) {
+    return `Pool shares of ${assetName(asset.assetA)} and ${assetName(
+      asset.assetB,
+    )}`;
+  }
   return asset.code ? `${asset.code} (issuer ${asset.issuer})` : String(asset);
 };
+
+// The coins of a pool. A deposit and a withdrawal hold only its id, which is
+// the hash of the two coins; a trust line for its shares holds the coins.
+const poolCoinsOf = (op, operations) => {
+  const line = operations.find(
+    ({type, line: shares}) =>
+      type === 'changeTrust' &&
+      shares?.assetA &&
+      String(shares) === `liquidity_pool:${op.liquidityPoolId}`,
+  )?.line;
+  return line ? [line.assetA, line.assetB].map(assetName) : null;
+};
+// Both amounts of a pool with their coins.
+const describePoolAmounts = (amountA, amountB, coins) =>
+  coins
+    ? `${amountA} ${coins[0]} and ${amountB} ${coins[1]}`
+    : `${amountA} and ${amountB}`;
+const UNNAMED_POOL_REASON =
+  'The wallet cannot tell which two coins this pool holds, because the request does not name them.';
 
 // Who a path payment pays: the paying account itself when it is a swap.
 const receiverOf = (op, transaction) => {
@@ -779,22 +803,48 @@ export const reviewStellarTransaction = (
                 )} at ${op.price} each`,
         });
         break;
-      case 'liquidityPoolDeposit':
-        result.rows.push({
-          label: 'Deposits into pool',
-          value: `up to ${op.maxAmountA} and ${op.maxAmountB} (pool ${shortId(
-            op.liquidityPoolId,
-          )})`,
-        });
+      case 'liquidityPoolDeposit': {
+        const coins = poolCoinsOf(op, operations);
+        result.rows.push(
+          {
+            label: 'Deposits into pool',
+            value: `up to ${describePoolAmounts(
+              op.maxAmountA,
+              op.maxAmountB,
+              coins,
+            )} (pool ${shortId(op.liquidityPoolId)})`,
+          },
+          {
+            label: 'At a price between',
+            value: `${op.minPrice} and ${op.maxPrice}${
+              coins ? ` ${coins[0]} for 1 ${coins[1]}` : ''
+            }`,
+          },
+        );
+        if (!coins) {
+          raise('danger', UNNAMED_POOL_REASON);
+        }
         break;
-      case 'liquidityPoolWithdraw':
-        result.rows.push({
-          label: 'Withdraws from pool',
-          value: `${op.amount} pool shares (pool ${shortId(
-            op.liquidityPoolId,
-          )})`,
-        });
+      }
+      case 'liquidityPoolWithdraw': {
+        const coins = poolCoinsOf(op, operations);
+        result.rows.push(
+          {
+            label: 'Withdraws from pool',
+            value: `${op.amount} pool shares (pool ${shortId(
+              op.liquidityPoolId,
+            )})`,
+          },
+          {
+            label: 'Pays out at least',
+            value: describePoolAmounts(op.minAmountA, op.minAmountB, coins),
+          },
+        );
+        if (!coins) {
+          raise('danger', UNNAMED_POOL_REASON);
+        }
         break;
+      }
       case 'changeTrust':
         result.rows.push({
           label: 'Trust line',

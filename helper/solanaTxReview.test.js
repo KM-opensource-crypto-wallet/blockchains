@@ -492,7 +492,51 @@ describe('reviewSolanaRequest', () => {
     ]);
     expect(r.level).toBe('danger');
     expect(r.blocked).toBe(false);
-    expect(row(r, 'System instruction')).toBe('#5');
+    expect(row(r, 'Sends')).toBe(
+      `1 SOL of ${tokenAccount.toBase58()} to ${other.toBase58()}`,
+    );
+  });
+
+  it('names the accounts of a transfer with a seed', () => {
+    const r = review([
+      SystemProgram.transfer({
+        fromPubkey: tokenAccount,
+        basePubkey: wallet.publicKey,
+        toPubkey: other,
+        lamports: 2500000000,
+        seed: 'x',
+        programId: SystemProgram.programId,
+      }),
+    ]);
+    expect(r).toMatchObject({level: 'danger', blocked: false});
+    expect(row(r, 'Sends')).toBe(
+      `2.5 SOL of ${tokenAccount.toBase58()} to ${other.toBase58()}`,
+    );
+  });
+
+  it('names the new holder of a nonce account', () => {
+    const r = review([
+      SystemProgram.nonceAuthorize({
+        noncePubkey: tokenAccount,
+        authorizedPubkey: wallet.publicKey,
+        newAuthorizedPubkey: other,
+      }),
+    ]);
+    expect(r).toMatchObject({level: 'danger', blocked: false});
+    expect(row(r, 'Nonce account')).toBe(tokenAccount.toBase58());
+    expect(row(r, 'New holder')).toBe(other.toBase58());
+  });
+
+  it('shows the number of a System instruction it does not know', () => {
+    const r = review([
+      new TransactionInstruction({
+        programId: SystemProgram.programId,
+        keys: [{pubkey: wallet.publicKey, isSigner: true, isWritable: true}],
+        data: Buffer.from([99, 0, 0, 0]),
+      }),
+    ]);
+    expect(r.level).toBe('danger');
+    expect(row(r, 'System instruction')).toBe('#99');
   });
 
   it('leaves SOL sent to the wallet without a warning', () => {
@@ -624,6 +668,29 @@ describe('reviewSolanaRequest', () => {
       expect(getSolanaTakeoverReason(tx, WALLET)).toMatch(
         /assigns your wallet/,
       );
+    }
+  });
+
+  it('blocks turning the wallet account into one for data', () => {
+    const allocate = accountPubkey =>
+      SystemProgram.allocate({accountPubkey, space: 1});
+    const withSeed = accountPubkey =>
+      SystemProgram.allocate({
+        accountPubkey,
+        basePubkey: wallet.publicKey,
+        seed: 'x',
+        space: 1,
+        programId: SystemProgram.programId,
+      });
+    for (const build of [allocate, withSeed]) {
+      const tx = txBase64([build(wallet.publicKey)]);
+      const r = reviewSolanaRequest({transaction: tx}, WALLET);
+      expect(r).toMatchObject({level: 'danger', blocked: true});
+      expect(getSolanaTakeoverReason(tx, WALLET)).toMatch(/one for data/);
+      // Another account of the site is not the wallet's.
+      expect(
+        getSolanaTakeoverReason(txBase64([build(tokenAccount)]), WALLET),
+      ).toBeNull();
     }
   });
 

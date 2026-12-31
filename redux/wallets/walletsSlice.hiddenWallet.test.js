@@ -72,7 +72,11 @@ import {
   extractVaultPayload,
   stripWalletSecrets,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
-import {fetchCoinByChainAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {
+  fetchCoinByChainAPI,
+  fetchCurrenciesAPI,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {addCustomDeriveAddressToWallet} from 'myWallet/wallet.service';
 import {hashSecretCode} from 'utils/hideWallet';
 
 const HEX = '0x' + '7'.repeat(64);
@@ -401,6 +405,41 @@ describe('hidden wallet thunks', () => {
     expect(listed[0].isHiddenPlaceholder).toBeUndefined();
     // What the user did after the first one stays: it is hidden.
     expect(listed[0].hideSettings.isHidden).toBe(true);
+  });
+
+  it('a restored hidden wallet gets the addresses with a path of the user back', async () => {
+    const PATH = "m/44'/60'/7'/0/0";
+    const account = {address: '0x7', privateKey: 'pk-7', derivePath: PATH};
+    const hideSettings = await checkValues('abcde');
+    await sealWallet(
+      'h',
+      {phrase: 'words', deriveKeys: {evm: {[PATH]: 'pk-7'}}},
+      'abcde',
+    );
+    closeWallet('h');
+    fetchCurrenciesAPI.mockResolvedValueOnce({
+      data: {
+        data: [
+          {_id: 'eth', chain_name: 'ethereum', symbol: 'ETH', type: 'coin'},
+        ],
+      },
+    });
+    addCustomDeriveAddressToWallet.mockResolvedValueOnce({account});
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+    ]);
+    store.dispatch(
+      addHiddenWalletPlaceholders({wallets: [{clientId: 'h', hideSettings}]}),
+    );
+    await store
+      .dispatch(revealHiddenWallet({clientId: 'h', code: 'abcde'}))
+      .unwrap();
+    expect(
+      store.getState().wallets.allWallets[1].coins[0].deriveAddresses,
+    ).toEqual([
+      {address: '0xrebuilt', privateKey: 'pk'},
+      {...account, isCustom: true},
+    ]);
   });
 
   describe('a balance refresh that ends after its wallet was hidden', () => {

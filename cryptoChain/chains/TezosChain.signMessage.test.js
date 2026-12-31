@@ -400,6 +400,71 @@ describe('TezosChain.send', () => {
         expect(await sendForSite(count)).toEqual({operationHash: 'op1'});
       });
 
+      // A contract that gets a payment can write more storage by then.
+      describe('with the fee of the request screen', () => {
+        const transfers = [];
+        const estimate = {
+          suggestedFeeMutez: 400,
+          burnFeeMutez: 250,
+          gasLimit: 170,
+          storageLimit: 1,
+        };
+        beforeEach(() => {
+          transfers.length = 0;
+          injectOperation.mockResolvedValue('op1');
+          const batch = {
+            withTransfer: transfer => transfers.push(transfer) && batch,
+            send: async () => ({hash: 'op1'}),
+          };
+          jest
+            .spyOn(TezosToolkit.prototype, 'contract', 'get')
+            .mockReturnValue({
+              transfer: async transfer =>
+                transfers.push(transfer) && {hash: 'op1'},
+              batch: () => batch,
+            });
+          jest
+            .spyOn(TezosToolkit.prototype, 'estimate', 'get')
+            .mockReturnValue({
+              transfer: async () => estimate,
+              batch: async items => items.map(() => estimate),
+            });
+        });
+        const pay = (count, shownFeeUnits) =>
+          TezosChain().sendRawTransaction({
+            signTypeData: {operations: Array(count).fill(operationOf(TO))},
+            privateKey,
+            shownFeeUnits,
+          });
+
+        it.each([
+          [1, '650'],
+          [2, '1300'],
+        ])('signs it as it is (%s payments)', async (count, shown) => {
+          await expect(pay(count, shown)).resolves.toEqual({
+            operationHash: 'op1',
+          });
+          expect(transfers).toHaveLength(count);
+          expect(transfers[0]).toMatchObject({
+            to: TO,
+            fee: 400,
+            gasLimit: 170,
+            storageLimit: 1,
+          });
+        });
+
+        it.each([1, 2])(
+          'signs nothing when it is higher now (%s payments)',
+          async count => {
+            await expect(pay(count, '400')).rejects.toMatchObject({
+              userTitle: 'Network fee changed',
+              message: expect.stringMatching(/Ask the site/),
+            });
+            expect(transfers).toEqual([]);
+          },
+        );
+      });
+
       it.each([1, 2])(
         'may have been sent when the answer was lost (%s payments)',
         async count => {

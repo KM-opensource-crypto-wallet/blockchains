@@ -116,13 +116,31 @@ export const readSolTransfer = (item, address) => {
   return own && {...own, transactionType: 'regular'};
 };
 
+const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+
+// How much more of the token the wallet holds after the transaction, or null
+// when the node lists no balance of it.
+const readGain = ({preTokenBalances, postTokenBalances}, mint, address) => {
+  const amounts = list =>
+    (list || [])
+      .filter(balance => balance?.mint === mint && balance.owner === address)
+      .map(({uiTokenAmount}) => uiTokenAmount?.amount);
+  const after = amounts(postTokenBalances);
+  const before = amounts(preTokenBalances);
+  return after.length && ![...after, ...before].includes(undefined)
+    ? BigInt(sum(after)) - BigInt(sum(before))
+    : null;
+};
+
 /**
  * The page of a token: {from, to, amount} of `mint`, or null. One payment can
- * take the tokens from several accounts of the sender.
+ * take the tokens from several accounts of the sender. A token of the newer
+ * program can keep a fee of what is sent: a received payment is what arrived.
  */
 export const readTokenTransfer = (item, mint, address) => {
   const {accountKeys = [], instructions = []} = messageOf(item);
-  const {preTokenBalances, postTokenBalances} = item?.meta || {};
+  const meta = item?.meta || {};
+  const {preTokenBalances, postTokenBalances} = meta;
   const balanceOf = (account, lists) =>
     account &&
     lists
@@ -133,9 +151,11 @@ export const readTokenTransfer = (item, mint, address) => {
       );
   const parts = instructions
     .filter(({parsed} = {}) =>
-      ['transfer', 'transferChecked'].includes(parsed?.type),
+      ['transfer', 'transferChecked', 'transferCheckedWithFee'].includes(
+        parsed?.type,
+      ),
     )
-    .map(({parsed: {info}}) => {
+    .map(({programId, parsed: {info}}) => {
       const amount = info?.amount ?? info?.tokenAmount?.amount;
       const source = balanceOf(info?.source, [
         preTokenBalances,
@@ -147,6 +167,7 @@ export const readTokenTransfer = (item, mint, address) => {
       ]);
       return {
         amount,
+        canHaveFee: programId?.toString() === TOKEN_2022_PROGRAM,
         // A plain transfer does not name its mint; the token balances the node
         // lists for the transaction do.
         mint: info?.mint || source?.mint || destination?.mint,
@@ -160,5 +181,13 @@ export const readTokenTransfer = (item, mint, address) => {
       };
     })
     .filter(part => part.amount != null && part.mint === mint);
-  return sumOwnTransfers(parts, address);
+  const own = sumOwnTransfers(parts, address);
+  const isReceived = own?.to === address && own.from !== address;
+  const gain =
+    isReceived && !meta.err && parts.some(({canHaveFee}) => canHaveFee)
+      ? readGain(meta, mint, address)
+      : null;
+  return gain !== null && gain >= 0n && gain < BigInt(own.amount)
+    ? {...own, amount: gain.toString()}
+    : own;
 };

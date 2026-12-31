@@ -10,6 +10,7 @@ import {
   AccountUpdateTransaction,
   ContractCallQuery,
   ContractCreateTransaction,
+  ContractDeleteTransaction,
   ContractExecuteTransaction,
   ContractId,
   CustomFeeLimit,
@@ -29,12 +30,13 @@ import {
   TransactionId,
   TransferTransaction,
 } from '@hiero-ledger/sdk';
-import {proto} from '@hiero-ledger/proto';
+import {proto, Writer} from '@hiero-ledger/proto';
 import {Buffer} from 'buffer';
 import {
   describeHederaRequest,
   getHederaMovedTokens,
   getHederaTakeoverReason,
+  getHederaUnclearReason,
   reviewHederaRequest,
 } from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
 
@@ -778,6 +780,279 @@ describe('reviewHederaRequest (hedera_signAndExecuteTransaction)', () => {
         transactionList: 'AAAA',
       }).level,
     ).toBe('danger');
+  });
+});
+
+describe('a request that says one thing only', () => {
+  const EVM_ADDRESS = `0x${'4e'.repeat(20)}`;
+  const send = () =>
+    new TransferTransaction()
+      .addHbarTransfer('0.0.1234', new Hbar(-3))
+      .addHbarTransfer('0.0.3', new Hbar(3));
+  const final = tx =>
+    tx
+      .setTransactionId(TransactionId.generate('0.0.1234'))
+      .setNodeAccountIds([new AccountId(3), new AccountId(4)])
+      .setMaxTransactionFee(new Hbar(2))
+      .freeze();
+  const review = transactionList =>
+    reviewHederaRequest(
+      'hedera_signAndExecuteTransaction',
+      {signerAccountId: SIGNER, transactionList: b64(transactionList)},
+      {tokenFees: {'0.0.777': {}, '0.0.778': {}}},
+    );
+  const UNCLEAR = /can be read in two ways/;
+
+  // A final transaction with these bytes in place of its transfer.
+  const withBody = (...parts) => {
+    const {signedTransactionBytes} = proto.TransactionList.decode(
+      final(send()).toBytes(),
+    ).transactionList[0];
+    const body = proto.TransactionBody.decode(
+      proto.SignedTransaction.decode(signedTransactionBytes).bodyBytes,
+    );
+    delete body.cryptoTransfer;
+    const bodyBytes = Buffer.concat([
+      proto.TransactionBody.encode(body).finish(),
+      ...parts,
+    ]);
+    return proto.TransactionList.encode({
+      transactionList: [
+        {
+          signedTransactionBytes: proto.SignedTransaction.encode({
+            bodyBytes,
+          }).finish(),
+        },
+      ],
+    }).finish();
+  };
+  const field = (number, bytes) =>
+    new Writer()
+      .uint32(number * 8 + 2)
+      .bytes(bytes)
+      .finish();
+  const amount = (id, value) =>
+    field(
+      1,
+      Buffer.concat([
+        field(1, id),
+        new Writer().uint32(16).sint64(value).finish(),
+      ]),
+    );
+  const idOf = id => proto.AccountID.encode(id).finish();
+  const NUMBER = idOf({accountNum: 6666});
+  const ADDRESS = idOf({alias: Buffer.from('4e'.repeat(20), 'hex')});
+  const hbarTo = receiver =>
+    field(
+      14,
+      field(
+        1,
+        Buffer.concat([
+          amount(idOf({accountNum: 1234}), -5),
+          amount(receiver, 5),
+        ]),
+      ),
+    );
+  const tokenTo = receiver =>
+    field(
+      14,
+      field(
+        2,
+        Buffer.concat([
+          field(1, proto.TokenID.encode({tokenNum: 777}).finish()),
+          Buffer.concat([
+            field(2, amount(idOf({accountNum: 1234}), -5).slice(2)),
+            field(2, amount(receiver, 5).slice(2)),
+          ]),
+        ]),
+      ),
+    );
+  const associate = field(
+    40,
+    proto.TokenAssociateTransactionBody.encode({
+      account: {accountNum: 1234},
+      tokens: [{tokenNum: 777}],
+    }).finish(),
+  );
+
+  it.each([
+    ['a number', NUMBER, '0.0.6666: 5 tℏ'],
+    ['an address', ADDRESS, `0.0.${'4e'.repeat(20)}: 5 tℏ`],
+  ])('takes a receiver named by %s', (_name, receiver, shown) => {
+    const r = review(withBody(hbarTo(receiver)));
+    expect(r).toMatchObject({level: 'none', blocked: false});
+    expect(r.rows[0].value).toContain(shown);
+  });
+
+  it.each([
+    ['an address and a number', hbarTo(Buffer.concat([ADDRESS, NUMBER]))],
+    ['a number and an address', hbarTo(Buffer.concat([NUMBER, ADDRESS]))],
+    ['both, for a token', tokenTo(Buffer.concat([ADDRESS, NUMBER]))],
+    [
+      'a key that is two keys',
+      hbarTo(
+        idOf({
+          alias: proto.Key.encode({
+            ed25519: Buffer.alloc(32, 7),
+            ECDSASecp256k1: PrivateKey.generateECDSA().publicKey.toBytesRaw(),
+          }).finish(),
+        }),
+      ),
+    ],
+  ])('is blocked when an account is named by %s', (_name, data) => {
+    const r = review(withBody(data));
+    expect(r).toMatchObject({level: 'danger', blocked: true});
+    expect(r.reasons.join(' ')).toMatch(UNCLEAR);
+  });
+
+  it.each([
+    ['two actions', [hbarTo(NUMBER), associate]],
+    [
+      'two actions, one of them twice',
+      [hbarTo(NUMBER), associate, hbarTo(NUMBER)],
+    ],
+    ['one action twice', [associate, associate]],
+    [
+      'a field the wallet does not know',
+      [associate, field(900, Buffer.from('x'))],
+    ],
+  ])('is blocked when it has %s', (_name, parts) => {
+    const r = review(withBody(...parts));
+    expect(r).toMatchObject({level: 'danger', blocked: true});
+    expect(r.reasons.join(' ')).toMatch(UNCLEAR);
+  });
+
+  it('is blocked before it is final too', () => {
+    const {cryptoTransfer} = proto.TransactionBody.decode(
+      hbarTo(Buffer.concat([NUMBER, ADDRESS])),
+    );
+    const r = review(
+      proto.TransactionList.encode({
+        transactionList: [
+          {bodyBytes: proto.TransactionBody.encode({cryptoTransfer}).finish()},
+        ],
+      }).finish(),
+    );
+    expect(r).toMatchObject({level: 'danger', blocked: true});
+    expect(r.reasons.join(' ')).toMatch(UNCLEAR);
+  });
+
+  const evmAccount = AccountId.fromEvmAddress(0, 0, EVM_ADDRESS);
+  const evmContract = ContractId.fromEvmAddress(0, 0, EVM_ADDRESS);
+  const {publicKey} = PrivateKey.fromStringECDSA('22'.repeat(32));
+  it.each([
+    [
+      'transfer of HBAR, tokens and NFTs',
+      () =>
+        send()
+          .addHbarTransfer('0.0.1234', new Hbar(-3))
+          .addHbarTransfer(evmAccount, new Hbar(1))
+          .addHbarTransfer(publicKey.toAccountId(0, 0), new Hbar(1))
+          .addHbarTransfer(
+            PrivateKey.generateED25519().publicKey.toAccountId(0, 0),
+            new Hbar(1),
+          )
+          .addTokenTransferWithDecimals('0.0.777', '0.0.1234', -5, 2)
+          .addTokenTransferWithDecimals('0.0.777', evmAccount, 5, 2)
+          .addNftTransfer('0.0.778', 1, '0.0.1234', evmAccount),
+    ],
+    [
+      'airdrop',
+      () =>
+        new TokenAirdropTransaction()
+          .addTokenTransfer('0.0.777', '0.0.1234', -10)
+          .addTokenTransfer('0.0.777', evmAccount, 10),
+    ],
+    [
+      'call of a contract named by its number',
+      () =>
+        new ContractExecuteTransaction()
+          .setContractId('0.0.55')
+          .setGas(100000)
+          .setPayableAmount(new Hbar(0)),
+    ],
+    [
+      'call of a contract named by its address',
+      () =>
+        new ContractExecuteTransaction()
+          .setContractId(evmContract)
+          .setGas(100000)
+          .setFunctionParameters(Buffer.from('d0e30db0', 'hex')),
+    ],
+    [
+      'allowance',
+      () =>
+        new AccountAllowanceApproveTransaction()
+          .approveHbarAllowance('0.0.1234', evmAccount, new Hbar(1))
+          .approveTokenAllowance('0.0.777', '0.0.1234', '0.0.9', 10),
+    ],
+    [
+      'change of settings back to 0',
+      () =>
+        new AccountUpdateTransaction()
+          .setAccountId('0.0.1234')
+          .setAccountMemo('')
+          .setStakedNodeId(0)
+          .setDeclineStakingReward(false)
+          .setMaxAutomaticTokenAssociations(-1),
+    ],
+    [
+      'association',
+      () =>
+        new TokenAssociateTransaction()
+          .setAccountId('0.0.1234')
+          .setTokenIds(['0.0.777', '0.0.778']),
+    ],
+    [
+      'long message with a fee limit',
+      () =>
+        new TopicMessageSubmitTransaction()
+          .setTopicId('0.0.42')
+          .setMessage('A'.repeat(3000))
+          .addCustomFeeLimit(
+            new CustomFeeLimit()
+              .setAccountId('0.0.1234')
+              .setFees([
+                new CustomFixedFee()
+                  .setAmount(7)
+                  .setDenominatingTokenId('0.0.9'),
+              ]),
+          ),
+    ],
+    [
+      'scheduled transfer',
+      () =>
+        new ScheduleCreateTransaction()
+          .setScheduledTransaction(
+            send()
+              .addHbarTransfer('0.0.1234', new Hbar(-1))
+              .addHbarTransfer(evmAccount, new Hbar(1)),
+          )
+          .setPayerAccountId(AccountId.fromString('0.0.1234')),
+    ],
+    [
+      'burn',
+      () =>
+        new TokenBurnTransaction().setTokenId('0.0.777').setSerials([1, 300]),
+    ],
+  ])('takes a normal %s, open and final', (_name, build) => {
+    [build(), final(build())].forEach(tx => {
+      const bytes = tx.toBytes();
+      expect(getHederaUnclearReason(Transaction.fromBytes(bytes))).toBeNull();
+      expect(review(bytes).blocked).toBe(false);
+    });
+  });
+
+  it('shows the address of a contract in a type it does not check', () => {
+    const r = review(
+      final(
+        new ContractDeleteTransaction()
+          .setContractId(evmContract)
+          .setTransferAccountId('0.0.1234'),
+      ).toBytes(),
+    );
+    expect(r).toMatchObject({level: 'danger', blocked: false});
+    expect(r.rows[0].value).toContain(EVM_ADDRESS);
   });
 });
 

@@ -1,0 +1,124 @@
+import {
+  getOwnPathsOfCoins,
+  getOwnPathsOfVault,
+  isSameAccount,
+} from 'dok-wallet-blockchain-networks/helper/ownPaths';
+
+const pathsOf = list => list.map(({derivePath}) => derivePath);
+
+describe('getOwnPathsOfVault', () => {
+  it('finds the paths the user typed in, and only those', () => {
+    const found = getOwnPathsOfVault({
+      evm: {"m/44'/60'/0'/0/7": 'a', '0xdefault': 'b'},
+      solana: {"m/44'/501'/3'/0'": 'c'},
+      bitcoin: {
+        "m/84'/0'/0'/0/0": 'd',
+        "m/84'/0'/0'/1/25": 'e',
+        "m/84'/0'/0'/5/0": 'f',
+        "m/84'/0'/5'/0/0": 'g',
+      },
+      bitcoin_taproot: {"m/86'/0'/0'/0/3": 'h', "m/86'/0'/1'/0/0": 'i'},
+      zcash: {"m/44'/133'/0'/1/4": 'j', "m/44'/133'/2'/0/0": 'k'},
+    });
+    expect(found).toEqual([
+      {chain_name: 'ethereum', derivePath: "m/44'/60'/0'/0/7", privateKey: 'a'},
+      {chain_name: 'solana', derivePath: "m/44'/501'/3'/0'", privateKey: 'c'},
+      {chain_name: 'bitcoin', derivePath: "m/84'/0'/5'/0/0", privateKey: 'g'},
+      {
+        chain_name: 'bitcoin_taproot',
+        derivePath: "m/86'/0'/1'/0/0",
+        privateKey: 'i',
+      },
+      {chain_name: 'zcash', derivePath: "m/44'/133'/2'/0/0", privateKey: 'k'},
+    ]);
+  });
+
+  // The switch for extra addresses adds 50 at once, and does so again.
+  it.each([
+    ['evm', i => `m/44'/60'/0'/${i}/0`],
+    ['tron', i => `m/44'/195'/0'/${i}/0`],
+    ['solana', i => `m/44'/501'/${i}'`],
+  ])('leaves out the extra addresses of %s', (family, pathOf) => {
+    const own = "m/44'/9'/9'/0/0";
+    const keys = {[own]: 'own'};
+    for (let i = 0; i < 100; i++) {
+      keys[pathOf(i)] = `k${i}`;
+    }
+    expect(pathsOf(getOwnPathsOfVault({[family]: keys}))).toEqual([own]);
+    // One of them alone was typed in.
+    expect(pathsOf(getOwnPathsOfVault({[family]: {[pathOf(7)]: 'k'}}))).toEqual(
+      [pathOf(7)],
+    );
+  });
+
+  it('finds none in an entry without them', () => {
+    expect(getOwnPathsOfVault(undefined)).toEqual([]);
+    expect(getOwnPathsOfVault({evm: {}})).toEqual([]);
+  });
+});
+
+describe('getOwnPathsOfCoins', () => {
+  it('finds each path once, also when several networks share it', () => {
+    const own = {
+      derivePath: "m/44'/60'/2'/0/0",
+      address: '0xA',
+      privateKey: 'x',
+    };
+    expect(
+      getOwnPathsOfCoins([
+        {chain_name: 'ethereum', deriveAddresses: [{address: '0x0'}, own]},
+        {chain_name: 'polygon', deriveAddresses: [own]},
+        {chain_name: 'litecoin'},
+        null,
+      ]),
+    ).toEqual([
+      {chain_name: 'ethereum', derivePath: own.derivePath, address: '0xA'},
+    ]);
+  });
+
+  it('takes one the user added also where the wallet has its own', () => {
+    const at = extra => ({
+      derivePath: "m/84'/0'/0'/0/300",
+      address: 'bc1q',
+      ...extra,
+    });
+    const find = item =>
+      getOwnPathsOfCoins([{chain_name: 'bitcoin', deriveAddresses: [item]}]);
+    expect(find(at({isCustom: true}))).toHaveLength(1);
+    expect(find(at())).toEqual([]);
+  });
+});
+
+describe('isSameAccount', () => {
+  const key = 'AB'.repeat(32);
+  it.each([
+    ['the same key, written in another way', {privateKey: key}, true],
+    ['another key', {privateKey: `0x${'cd'.repeat(32)}`}, false],
+    ['a key in another form', {privateKey: '5KJvsngHeMpm884wtkJNzQ'}, true],
+    ['the same address, written in another way', {address: '0xAbC'}, true],
+    ['another address', {address: '0xdef'}, false],
+    ['no address', {address: undefined}, false],
+  ])('%s', (_name, saved, expected) => {
+    expect(
+      isSameAccount(
+        {chain_name: 'ethereum', ...saved},
+        {address: '0xabc', privateKey: `0x${key.toLowerCase()}`},
+      ),
+    ).toBe(expected);
+  });
+
+  it('compares the letters of other networks exactly', () => {
+    expect(
+      isSameAccount(
+        {chain_name: 'solana', address: 'So1'},
+        {address: 'so1', privateKey: 'k'},
+      ),
+    ).toBe(false);
+  });
+
+  it('is no account without an address or a key', () => {
+    const saved = {chain_name: 'ethereum', privateKey: 'k'};
+    expect(isSameAccount(saved, undefined)).toBe(false);
+    expect(isSameAccount(saved, {address: '0xabc'})).toBe(false);
+  });
+});

@@ -51,7 +51,10 @@ import {
 import {getTransferData} from 'dok-wallet-blockchain-networks/redux/currentTransfer/currentTransferSelector';
 import {ethers} from 'ethers';
 import bs58 from 'bs58';
-import {getOrderForm} from 'dok-wallet-blockchain-networks/helper/orderFunds';
+import {
+  getChangedOrderProblem,
+  getOrderForm,
+} from 'dok-wallet-blockchain-networks/helper/orderFunds';
 import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 // Permit2's IAllowanceTransfer.approve(token, spender, uint160 amount, uint48 expiration)
@@ -763,6 +766,21 @@ export const calculateExchange = createAsyncThunk(
     }
   },
 );
+
+// Whether the payment to confirm is still the order of this swap. An approval
+// takes its time, and the user can have opened another payment meanwhile.
+export const checkSwapOrder = () => (_, getState) => {
+  const state = getState();
+  if (!getChangedOrderProblem(getTransferData(state), getExchange(state))) {
+    return true;
+  }
+  showToast({
+    type: 'warningToast',
+    title: 'Swap not opened',
+    message: 'Something else was opened meanwhile. Press Next again to swap.',
+  });
+  return false;
+};
 
 // The SINGLE owner of the exchange fee estimate. The Exchange screen fires
 // it (without awaiting) right before navigating to Transfer — after any

@@ -58,6 +58,55 @@ const readAmount = amount => {
   }
 };
 
+// The networks of TON Connect, as sites write them.
+const NETWORK_NAMES = IS_SANDBOX ? ['-3', 'testnet'] : ['-239', 'mainnet'];
+
+/**
+ * Why the wallet does not send or sign for the network a request names, or
+ * null. Screen and signer both ask it.
+ */
+export const getTonNetworkReason = ({network} = {}) => {
+  const name = String(network ?? '')
+    .replace(/^ton:/, '')
+    .toLowerCase();
+  return !name || NETWORK_NAMES.includes(name)
+    ? null
+    : 'This request is for another TON network than the one this wallet uses.';
+};
+
+/**
+ * TON Connect sendTransaction `valid_until` is a unix timestamp in seconds
+ * ("reject if older"). It becomes the wallet contract's 32-bit valid_until,
+ * so a value that cannot fit that field is treated as milliseconds, which
+ * some dApps send. Returns the seconds, undefined when the request has none
+ * and null when it cannot be read.
+ */
+export const readTonExpiry = validUntil => {
+  if (validUntil === undefined || validUntil === null) {
+    return undefined;
+  }
+  const expiry = Number(validUntil);
+  if (!Number.isFinite(expiry) || expiry <= 0) {
+    return null;
+  }
+  return Math.floor(expiry > 0xffffffff ? expiry / 1000 : expiry);
+};
+
+/**
+ * Why a ton_sendMessage request is not sent, whatever it pays, or null.
+ * Screen and signer both ask it.
+ */
+export const getTonRefusalReason = request => {
+  const expiry = readTonExpiry(request?.valid_until);
+  if (expiry === null) {
+    return 'The wallet cannot read until when this request is valid.';
+  }
+  if (expiry !== undefined && expiry <= Math.floor(Date.now() / 1000)) {
+    return 'This request has expired. Ask the site for a new one.';
+  }
+  return getTonNetworkReason(request);
+};
+
 const readAddress = address => {
   try {
     return Address.parse(String(address)).toString();
@@ -284,6 +333,11 @@ export const reviewTonTransaction = (
       raise('danger', 'This TON request could not be read.');
       return result;
     }
+    const refusal = getTonRefusalReason(request);
+    if (refusal) {
+      raise('danger', refusal);
+      result.blocked = true;
+    }
     let total = 0n;
     messages.forEach((message, index) => {
       const label = name =>
@@ -376,6 +430,11 @@ export const reviewTonSignData = (
   };
   try {
     const data = firstOf(signTypeData);
+    const refusal = getTonNetworkReason(data);
+    if (refusal) {
+      raise('danger', refusal);
+      result.blocked = true;
+    }
     const {origin, verified} = getTonSignDataOrigin({verifyContext, peerUrl});
     // The same reading of the origin as the signer, so this is what is signed.
     const host = getTonDomainFromUrl(origin);

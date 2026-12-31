@@ -193,6 +193,20 @@ describe('addBatchTransaction batch size', () => {
       expect(batchState(store).addsInFlight).toEqual({});
     });
 
+    // The form stays open while a node is asked for the token.
+    it('adds a transfer once when its button is pressed twice', async () => {
+      const store = makeStore([]);
+      const [first, second] = await Promise.all([
+        addTo(store, 'a'),
+        addTo(store, 'a'),
+      ]);
+
+      expect(first.meta.requestStatus).toBe('fulfilled');
+      expect(second.payload).toBe('Transaction already added');
+      expect(batchState(store).transactions.w1).toHaveLength(1);
+      expect(Object.values(batchState(store).pendingAmounts)).toEqual(['1']);
+    });
+
     it.each([
       ['fails', () => getNativeCoin.mockRejectedValueOnce(new Error('down'))],
       ['finds no native coin', () => getNativeCoin.mockResolvedValueOnce(null)],

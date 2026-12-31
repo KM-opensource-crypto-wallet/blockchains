@@ -6,6 +6,7 @@
  */
 import ECPairFactory from 'ecpair';
 import ecc from '@bitcoinerlab/secp256k1';
+import {bech32, bech32m} from 'bech32';
 import * as bitcoin from 'bitcoinjs-lib';
 import {BitcoinChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/BitcoinChain';
 import {
@@ -162,6 +163,34 @@ beforeEach(() => {
 afterEach(() => {
   console.error.mockRestore();
   console.warn.mockRestore();
+});
+
+describe('the receiver', () => {
+  const testAddress = (version, size) =>
+    (version ? bech32m : bech32).encode('tb', [
+      version,
+      // eslint-disable-next-line no-undef
+      ...bech32.toWords(Buffer.alloc(size, 7)),
+    ]);
+
+  it('can be a Taproot address', async () => {
+    arrange([[A, 100000]]);
+    const to = testAddress(1, 32);
+    await expect(send({amount: '0.0005', to})).resolves.toBe('txid-1');
+    expect(sent().outs[0]).toBe(50000);
+  });
+
+  it('is refused in a SegWit version that is not in use yet', async () => {
+    arrange([[A, 100000]]);
+    const to = testAddress(2, 32);
+    await expect(send({amount: '0.0005', to})).resolves.toBeUndefined();
+    await expect(
+      BitcoinChain().getEstimateFee(
+        payment({amount: '0.0005', to, toAddress: to}),
+      ),
+    ).rejects.toThrow(/not a Bitcoin address/);
+    expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
+  });
 });
 
 describe('a rest too small to send', () => {

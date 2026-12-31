@@ -5,9 +5,11 @@
  * can sell items from the wallet, so they are summarised and graded like the
  * approvals in evmTxReview: unlimited → danger, bounded → warn (an amount that
  * cannot be read counts as unlimited). A domain chain other than the session
- * chain is danger too. A Safe transaction and a 1inch / CoW order are read and
- * danger, like a marketplace order. Typed data of a kind the wallet does not
- * know is danger, with every signed field listed. A row with `asset`
+ * chain is danger too, and so is a permit that names no chain. The domain is
+ * read like the message: only what its type declares is signed. A Safe
+ * transaction and a 1inch / CoW order are read and danger, like a marketplace
+ * order. Typed data of a kind the wallet does not know is danger, with every
+ * signed field listed. A row with `asset`
  * ({contract, amount}) is a token amount in its smallest unit, which the
  * screen shows in whole units for a token of the wallet. A param that cannot
  * be read is blocked:
@@ -39,6 +41,16 @@ const TRANSFER_AUTHORIZATION_TYPES = [
   'TransferWithAuthorization',
   'ReceiveWithAuthorization',
 ];
+// Signatures for the token whose contract the domain names.
+const TOKEN_CONTRACT_TYPES = ['Permit', ...TRANSFER_AUTHORIZATION_TYPES];
+// Signatures that let someone move tokens.
+const TOKEN_MOVE_TYPES = [
+  ...TOKEN_CONTRACT_TYPES,
+  ...PERMIT2_ALLOWANCE_TYPES,
+  ...PERMIT2_TRANSFER_TYPES,
+  ...PERMIT2_BATCH_TRANSFER_TYPES,
+];
+const NOT_NAMED = 'not named';
 const V1_VALUE_LIMIT = 200;
 const FIELD_ROW_LIMIT = 40;
 const ZERO_ADDRESS = /^0x0{40}$/i;
@@ -221,6 +233,10 @@ const signedFields = (data, primaryType) => {
     ? signedValue(types, primaryType, message)
     : Object.create(null);
 };
+
+/** The domain as it is signed: only the fields its type declares. */
+export const signedDomainOf = data =>
+  signedFields({types: data.types, message: data.domain}, 'EIP712Domain');
 
 const sameAddress = (a, b) =>
   typeof a === 'string' &&
@@ -655,7 +671,7 @@ const reviewSafeTransaction = (
   {result, raise, knownTokens},
 ) => {
   result.kind = 'safeTransaction';
-  const safe = String(domain.verifyingContract);
+  const safe = String(domain.verifyingContract ?? NOT_NAMED);
   const data = message.data === undefined ? '0x' : String(message.data);
   const isDelegateCall = toBigInt(message.operation) !== 0n;
   const decoded = decodeEvmCalldata(data);
@@ -752,7 +768,7 @@ export const reviewEvmTypedData = (
     );
     return result;
   }
-  const domain = data.domain || {};
+  const domain = signedDomainOf(data);
   const primaryType = data.primaryType;
   const message = signedFields(data, primaryType);
 
@@ -769,12 +785,26 @@ export const reviewEvmTypedData = (
       `This signature is for chain ${domainChain}, but the site is connected on chain ${sessionChain}.`,
     );
   }
+  if (domainChain === null) {
+    result.rows.push({label: 'Signature chain', value: NOT_NAMED});
+    if (TOKEN_MOVE_TYPES.includes(primaryType)) {
+      raise(
+        'danger',
+        'This signature does not name its network, so it can count on another one too.',
+      );
+    }
+  }
+  if (TOKEN_CONTRACT_TYPES.includes(primaryType) && !domain.verifyingContract) {
+    raise(
+      'danger',
+      'This signature does not name the contract of the token, so the wallet cannot tell which token it is for.',
+    );
+  }
 
   const swapOrder = readSwapOrder(primaryType, message);
   const bulkOrders = readBulkOrders(data, message);
-  const tokenLabel = domain.name
-    ? `${domain.name} (${domain.verifyingContract})`
-    : domain.verifyingContract;
+  const contract = domain.verifyingContract ?? `contract ${NOT_NAMED}`;
+  const tokenLabel = domain.name ? `${domain.name} (${contract})` : contract;
   // `until`: EIP-2612 / DAI allowances last until revoked (their deadline only
   // limits when the signature can be used); Permit2 allowances expire.
   const gradeAllowance = (spender, unlimited, until) =>

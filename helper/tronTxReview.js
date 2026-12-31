@@ -14,6 +14,7 @@ import {
   describeTime,
   PERMIT2_ENDS_AT_ONCE,
 } from 'dok-wallet-blockchain-networks/helper/describeTime';
+import {AMOUNT_OR_TOKEN_ID} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 import {memoRow} from 'dok-wallet-blockchain-networks/helper/memoRow';
 import {
   UNKNOWN_TOKEN_NOTE,
@@ -356,7 +357,7 @@ const fieldRows = (type, value) => {
 };
 
 // What the approvals of all kinds say about their amount.
-const raiseAllowance = (spender, amount, raise, isMore) => {
+const raiseAllowance = (spender, amount, raise, {isMore, mayBeNft} = {}) => {
   if (isUnlimitedAmount(amount)) {
     raise(
       'danger',
@@ -365,9 +366,11 @@ const raiseAllowance = (spender, amount, raise, isMore) => {
   } else if (amount > 0n) {
     raise(
       'warn',
-      `Lets ${spender} spend this amount of the token on your behalf${
-        isMore ? ', on top of what it may spend already' : ''
-      }.`,
+      mayBeNft
+        ? `Lets ${spender} spend this amount of the token, or transfer this NFT, on your behalf.`
+        : `Lets ${spender} spend this amount of the token on your behalf${
+            isMore ? ', on top of what it may spend already' : ''
+          }.`,
     );
   }
 };
@@ -566,17 +569,22 @@ export const reviewTronTransaction = (tx, walletAddress, knownTokens) => {
             ...(isUnlimitedAmount(amount) ? {} : assetOf(amount)),
           },
         );
-        raiseAllowance(party, amount, raise, true);
+        raiseAllowance(party, amount, raise, {isMore: true});
         if (!isKnownToken) {
           raise('warn', UNKNOWN_TOKEN_NOTE);
         }
       } else if (isApprove) {
+        // TRC-20 and TRC-721 share this call: a contract that is not a token
+        // of the wallet may be an NFT collection.
         const spender = party;
         result.rows.push(
           {label: 'Spender', value: spender},
-          {label: 'Amount', value: describeAllowance(amount)},
+          {
+            label: isKnownToken ? 'Amount' : AMOUNT_OR_TOKEN_ID,
+            value: describeAllowance(amount),
+          },
         );
-        raiseAllowance(spender, amount, raise);
+        raiseAllowance(spender, amount, raise, {mayBeNft: !isKnownToken});
         if (amount === 0n) {
           // The same call on an NFT contract gives access to NFT number 0.
           raise(
@@ -616,7 +624,7 @@ export const reviewTronTransaction = (tx, walletAddress, knownTokens) => {
             {label: 'To', value: spender},
             ...(allowed === null
               ? []
-              : [{label: 'Amount / Token ID', value: allowed.toString()}]),
+              : [{label: AMOUNT_OR_TOKEN_ID, value: allowed.toString()}]),
           );
         } else if (selector === SET_APPROVAL_FOR_ALL && party && amount) {
           result.rows.push({label: 'Operator', value: party});

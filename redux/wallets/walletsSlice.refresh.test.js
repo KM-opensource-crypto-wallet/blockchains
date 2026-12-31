@@ -36,6 +36,7 @@ jest.mock('utils/scheduledPaymentNotifications', () => ({
 }));
 
 import {configureStore} from '@reduxjs/toolkit';
+import {getOrderForm} from 'dok-wallet-blockchain-networks/helper/orderFunds';
 import {MainNavigation} from 'utils/navigation';
 import {
   addToken,
@@ -78,14 +79,17 @@ const walletOf = owner => ({
   selectedCoin: 'eth',
 });
 
-const makeStore = (wallets = [walletOf('main'), walletOf('savings')]) =>
+const makeStore = (
+  wallets = [walletOf('main'), walletOf('savings')],
+  transferData = {},
+) =>
   configureStore({
     reducer: {
       wallets: walletsSlice.reducer,
       settings: settingsSlice.reducer,
       currency: (state = {currencies: []}) => state,
       customRpc: (state = {}) => state,
-      currentTransfer: (state = {transferData: {}}) => state,
+      currentTransfer: (state = {transferData}) => state,
     },
     middleware: gdm => gdm({serializableCheck: false, immutableCheck: false}),
     preloadedState: {
@@ -154,7 +158,10 @@ describe.each([['TransactionList'], ['TransactionDetails'], ['Home']])(
     ])(
       'refreshes the wallet that paid, not the open one: %s',
       async (_, payment, isNamed) => {
-        const store = makeStore();
+        const store = makeStore(
+          undefined,
+          payment.isExchange ? {orderForm: getOrderForm()} : {},
+        );
         const [mainEth, savingsEth] = ['main', 'savings'].map(id =>
           pairOf(coinOf(store, id, 'eth')),
         );

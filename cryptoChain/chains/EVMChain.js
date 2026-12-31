@@ -18,6 +18,7 @@ import {
   isPendingPaymentRecord,
   isSamePendingPayment,
   isSettledBy,
+  getLocallySignedEvmTransaction,
   rememberLocallySignedEvmTransaction,
 } from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 import {
@@ -59,6 +60,7 @@ import {
   markMaybeSent,
   notSentError,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
+  TOKEN_NOT_MOVED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {logger} from 'services/logger';
 import {
@@ -74,7 +76,11 @@ import {
   describeBatchExecuteError,
 } from 'dok-wallet-blockchain-networks/helper/evmCalldata';
 import {toTokenTransferFee} from 'dok-wallet-blockchain-networks/helper/tokenTransferFee';
-import {limitSwapGas} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {
+  limitSiteFee,
+  limitSwapGas,
+} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {serverNameOf} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
 import contractABI from 'dok-wallet-blockchain-networks/abis/contractABI.json';
 import {EvmStakingProvider} from 'dok-wallet-blockchain-networks/service/stakingProvider';
 
@@ -115,6 +121,13 @@ const STAKE_FUNCTION_KEYWORDS = [
   'deposit',
   'approve',
 ];
+
+// A name as "pay.alice.bnb": up to ten parts, the last one starts with no digit
+// (0.0.1234 is an account). The services that look names up get nothing else,
+// because anything can be typed or pasted into the field of the receiver.
+const MAX_NAME_LENGTH = 255;
+const NAME_RE =
+  /^(?:[^\s.,;:@/\\?#&=]{1,63}\.){1,9}[^\s\d.,;:@/\\?#&=][^\s.,;:@/\\?#&=]{0,62}$/;
 
 const NFT_TRANSFER_SELECTORS = new Set([
   '0x42842e0e', // ERC721 safeTransferFrom(address,address,uint256)
@@ -271,6 +284,7 @@ function decodeBatchTotalAmount(input) {
 }
 
 const TRANSFER_SELECTOR = '0xa9059cbb'; // transfer(address,uint256)
+const BALANCE_OF_SELECTOR = '0x70a08231'; // balanceOf(address)
 // Transfer(address,address,uint256)
 const TRANSFER_EVENT =
   '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
@@ -956,6 +970,57 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }
   };
 
+  // Some token contracts answer "false" instead of failing: the transaction
+  // succeeds and nothing moves. Certain only when the token wrote no transfer
+  // out of the sender's account and its balance did not fall in that block. A
+  // token without such an event still moves the balance, and a balance nobody
+  // can read says nothing. `sent`: {from, to, data} of the transaction.
+  const didTokenStay = async (sent, receipt) => {
+    const {from, to: token, data} = sent ?? {};
+    // transfer(address,uint256) of more than 0, and nothing else.
+    if (
+      !data?.toLowerCase().startsWith(TRANSFER_SELECTOR) ||
+      data.length !== 138 ||
+      /^0*$/.test(data.slice(74)) ||
+      !Array.isArray(receipt?.logs)
+    ) {
+      return false;
+    }
+    const own = from.slice(-40).toLowerCase();
+    const hasLeft = receipt.logs.some(
+      log =>
+        log?.address?.toLowerCase() === token.toLowerCase() &&
+        log.topics?.[0] === TRANSFER_EVENT &&
+        // Old tokens write all fields into the data.
+        (
+          log.topics[1]?.slice(-40) ?? log.data?.slice(26, 66)
+        )?.toLowerCase() === own &&
+        !/^0x0*$/.test(log.data),
+    );
+    if (hasLeft) {
+      return false;
+    }
+    const block = Number(receipt.blockNumber);
+    for (const url of allRpcUrls) {
+      try {
+        const provider = createRpcProvider(url);
+        const [before, after] = await Promise.all(
+          [block - 1, block].map(blockTag =>
+            provider.call({
+              to: token,
+              data: `${BALANCE_OF_SELECTOR}${own.padStart(64, '0')}`,
+              blockTag,
+            }),
+          ),
+        );
+        return BigInt(after) >= BigInt(before);
+      } catch (e) {
+        console.warn('A token balance could not be read', e?.shortMessage);
+      }
+    }
+    return false;
+  };
+
   // The amount is scaled by the decimals the wallet shows the token with. A
   // contract that now reports others would make the same number mean a
   // different amount, so nothing is signed or put into a batch.
@@ -1147,10 +1212,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
               to: toAddress,
             };
             if (receipt) {
-              done.push({
-                ...row,
-                status: Number(receipt.status) === 0 ? 'FAIL' : 'SUCCESS',
-              });
+              const isFailed =
+                Number(receipt.status) === 0 ||
+                (await didTokenStay(source, receipt));
+              done.push({...row, status: isFailed ? 'FAIL' : 'SUCCESS'});
               continue;
             }
             waiting.push({
@@ -1207,7 +1272,12 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       try {
         return await cb(allRpcUrls[i]);
       } catch (e) {
-        console.error('Error for EVM rpc', allRpcUrls[i], 'Errors:', e);
+        console.error(
+          'Error for EVM rpc',
+          serverNameOf(allRpcUrls[i]),
+          'Errors:',
+          e,
+        );
         if (isSwapBlockingError(e?.message) || e?.isPoolRefusal) {
           // A swap simulation revert is deterministic — retrying it on the
           // next RPC only repeats the estimateGas call, and a later RPC's
@@ -1247,14 +1317,47 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   const retryFunc = (cb, defaultResponse) =>
     retryWithUrls(url => cb(createRpcProvider(url)), defaultResponse);
 
-  const createSendTransaction = async (wallet, tx) => {
+  // A site's transaction, filled in for signing: see limitSiteFee. Undefined
+  // `shownFee`: not the request of a site.
+  const keepToShownFee = async (populated, {shownFee, isGasSet}) =>
+    shownFee === undefined
+      ? populated
+      : limitSiteFee({
+          tx: populated,
+          shown: shownFee,
+          isGasSet,
+          // The tip and the highest base fee of the next block (12.5 % up).
+          getNeededPrice: async () => {
+            const feeData = await retryFunc(evmProvider =>
+              evmProvider.getFeeData(),
+            );
+            if (
+              populated.maxFeePerGas == null ||
+              feeData?.maxFeePerGas == null ||
+              feeData?.maxPriorityFeePerGas == null
+            ) {
+              return BigInt(populated.maxFeePerGas ?? populated.gasPrice);
+            }
+            const baseFee =
+              (feeData.maxFeePerGas - feeData.maxPriorityFeePerGas) / 2n;
+            return (
+              (baseFee * 1125n) / 1000n +
+              BigInt(populated.maxPriorityFeePerGas ?? 0)
+            );
+          },
+        });
+
+  const createSendTransaction = async (wallet, tx, siteFee = {}) => {
     // Populate and sign ONCE so every RPC receives byte-identical raw bytes.
     // Signing per-RPC lets each endpoint resolve its own pending nonce when
     // the caller left it unset — a lagging node then signs a divergent
     // sibling tx, and the hash returned here may belong to the sibling that
     // never mines instead of the one that does.
-    const populated = await retryFunc(async evmProvider =>
-      wallet.connect(evmProvider).populateTransaction(tx),
+    const populated = await keepToShownFee(
+      await retryFunc(async evmProvider =>
+        wallet.connect(evmProvider).populateTransaction(tx),
+      ),
+      siteFee,
     );
     const signedRaw = await wallet.signTransaction(populated);
     const canonicalHash = Transaction.from(signedRaw).hash;
@@ -1859,6 +1962,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     isValidAddress: ({address}) => isReceiver(address),
     isZeroAddress: ({address}) => isZeroAddress(address),
     isValidName: async ({name}) => {
+      if (!NAME_RE.test(name) || name.length > MAX_NAME_LENGTH) {
+        return null;
+      }
       const address = await validNameChain[chain_name]({name});
       return isReceiver(address) ? address : null;
     },
@@ -2453,6 +2559,10 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           : isBatchTx
           ? decodeBatchTotalAmount(tx.data)
           : tx.value.toString();
+        const isNotMoved =
+          !!erc20Transfer &&
+          status === 'SUCCESS' &&
+          (await didTokenStay(tx, receipt));
         return {
           data: {
             link: tx.hash,
@@ -2468,7 +2578,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             gasUsed: receipt?.gasUsed
               ? `0x${receipt.gasUsed.toString(16)}`
               : null,
-            status,
+            status: isNotMoved ? 'FAILED' : status,
           },
         };
       } catch (e) {
@@ -2677,31 +2787,41 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     // transactionData is the canonical allow-listed tx the user reviewed
     // (helper/evmTxReview, re-derived from the store by the walletConnect
     // thunk); only its fields reach the signer, with chainId and the EIP-1559
-    // fees carried through. KIML-002.
-    signRawTransaction: async ({payload, privateKey}) =>
-      retryFunc(async evmProvider => {
-        try {
-          const walletSigner = new ethers.Wallet(privateKey).connect(
-            evmProvider,
-          );
-          // Populate first so the raw tx handed back to the dApp is
-          // broadcastable (nonce / gas / chainId filled in when the request
-          // left them out); explicit fields from the request are kept.
-          const populated = await walletSigner.populateTransaction(
-            toEthersTransactionRequest(payload?.transactionData || {}),
-          );
-          return await walletSigner.signTransaction(populated);
-        } catch (e) {
-          const {reason} = await errorDecoder.decode(e);
-          console.error('Error in sign raw ether transaction', reason);
-          throw e;
-        }
-      }),
-    sendRawTransaction: async ({payload, privateKey}) => {
+    // fees carried through. KIML-002. `shownFee`: the highest fee of the
+    // request screen, null when it had none.
+    signRawTransaction: async ({payload, privateKey, shownFee}) => {
       try {
+        const wallet = new ethers.Wallet(privateKey);
+        const request = toEthersTransactionRequest(
+          payload?.transactionData || {},
+        );
+        // Populate first so the raw tx handed back to the dApp is
+        // broadcastable (nonce / gas / chainId filled in when the request
+        // left them out); explicit fields from the request are kept.
+        const populated = await retryFunc(async evmProvider =>
+          wallet.connect(evmProvider).populateTransaction(request),
+        );
+        return await wallet.signTransaction(
+          await keepToShownFee(populated, {
+            shownFee,
+            isGasSet: request.gasLimit != null,
+          }),
+        );
+      } catch (e) {
+        const {reason} = await errorDecoder.decode(e);
+        console.error('Error in sign raw ether transaction', reason);
+        throw e;
+      }
+    },
+    sendRawTransaction: async ({payload, privateKey, shownFee}) => {
+      try {
+        const request = toEthersTransactionRequest(
+          payload?.transactionData || {},
+        );
         const res = await createSendTransaction(
           new ethers.Wallet(privateKey),
-          toEthersTransactionRequest(payload?.transactionData || {}),
+          request,
+          {shownFee, isGasSet: request.gasLimit != null},
         );
         // eth_sendTransaction's JSON-RPC result is the 32-byte tx hash.
         // createSendTransaction resolves an ethers TransactionResponse on the
@@ -3064,6 +3184,8 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       feesType,
       maxPriorityFeePerGas,
       nonce,
+      // WalletConnect only: the highest fee of the request screen.
+      shownFee,
     }) => {
       try {
         const tx = await retryFunc(async evmProvider => {
@@ -3121,7 +3243,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             'execute((address,uint256,bytes)[])'
           ].populateTransaction(calls, options);
         });
-        return await createSendTransaction(new ethers.Wallet(privateKey), tx);
+        return await createSendTransaction(new ethers.Wallet(privateKey), tx, {
+          shownFee,
+        });
       } catch (e) {
         console.error('Error in send ether batch transaction', e);
         // A refusal written for the user, or a batch that may have been
@@ -3250,8 +3374,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           throw e;
         }
       }, 'not_found_latest_nonce'),
-    // Resolves to the receipt, {status:'failed', hash} for an on-chain revert,
-    // or 'pending' — but 'pending' only once the whole `retries × interval`
+    // Resolves to the receipt, {status:'failed', hash} for an on-chain revert
+    // (with a `message` when a token payment moved nothing, didTokenStay), or
+    // 'pending' — but 'pending' only once the whole `retries × interval`
     // budget is spent. A transient RPC failure (proxy 5xx/429, network blip)
     // while observing the tx is retried within the budget, never reported as
     // "took too long": the send flow shows that verdict to the user.
@@ -3260,13 +3385,21 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       retries = 15,
       interval = 5000,
     }) => {
-      const normalizeResult = result => {
+      const normalizeResult = async result => {
         if (
           result &&
           typeof result === 'object' &&
           (result.status === 0 || result.status === 0n)
         ) {
           return {status: 'failed', hash: result.hash || null};
+        }
+        const signed = getLocallySignedEvmTransaction(result?.hash);
+        if (await didTokenStay(signed, result)) {
+          return {
+            status: 'failed',
+            hash: result.hash,
+            message: TOKEN_NOT_MOVED_MESSAGE,
+          };
         }
         return result;
       };
@@ -3301,7 +3434,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
             });
           }
           // Tx was sped up (higher gas) — replacement confirmed successfully
-          return normalizeResult(e?.receipt) || 'pending';
+          return (await normalizeResult(e?.receipt)) || 'pending';
         }
         // Confirmed on-chain revert — return as failure, don't keep polling.
         if (e?.code === 'CALL_EXCEPTION' && e?.receipt) {

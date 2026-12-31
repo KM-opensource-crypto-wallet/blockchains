@@ -8,6 +8,7 @@ import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
 import {toUtf8String} from 'ethers';
 import {ensureEccInit} from 'dok-wallet-blockchain-networks/service/bitcoinEcc';
+import {isUnusedSegwitAddress} from 'dok-wallet-blockchain-networks/helper/segwitAddress';
 import {isPrintable} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 import {
   formatBtc,
@@ -23,7 +24,12 @@ const firstOf = data => (Array.isArray(data) ? data[0] : data);
 // ':' first: the address library also reads prefixed Bitcoin Cash addresses
 // and would build a Bitcoin output for the same key hash.
 const isAddressOn = (address, network) => {
-  if (typeof address !== 'string' || !address || address.includes(':')) {
+  if (
+    typeof address !== 'string' ||
+    !address ||
+    address.includes(':') ||
+    isUnusedSegwitAddress(address)
+  ) {
     return false;
   }
   try {

@@ -44,9 +44,10 @@ const initialState = {
   balances: {},
   isValid: true,
   invalid_reason: '',
-  // requestId -> batch key of every addBatchTransaction still running, so
-  // concurrent additions count each other against BATCH_MAX_CALLS. Set by the
-  // pending action, cleared by fulfilled/rejected; reset on rehydrate.
+  // requestId -> {batchKey, transactionId} of every addBatchTransaction still
+  // running, so concurrent additions count each other against BATCH_MAX_CALLS
+  // and one transfer is never added twice. Set by the pending action, cleared
+  // by fulfilled/rejected; reset on rehydrate.
   addsInFlight: {},
 };
 
@@ -247,8 +248,13 @@ export const addBatchTransaction = createAsyncThunk(
       // Check if adding this transaction would exceed the limit of 3
       const existingTransactions =
         currentState.batchTransaction.transactions[wallet_id] || [];
+      const othersInFlight = Object.entries(
+        currentState.batchTransaction.addsInFlight || {},
+      )
+        .filter(([requestId]) => requestId !== thunkAPI.requestId)
+        .map(([, addition]) => addition);
       if (
-        existingTransactions?.find(
+        [...existingTransactions, ...othersInFlight].some(
           item => item?.transactionId === payload?.transactionId,
         )
       ) {
@@ -276,18 +282,13 @@ export const addBatchTransaction = createAsyncThunk(
       // in one tick, before the first await, so two concurrent additions can
       // never both take the last place.
       const batchKey = getBatchKey(wallet_id, selectedCoin);
-      const othersInFlight = Object.entries(
-        currentState.batchTransaction.addsInFlight || {},
-      ).filter(
-        ([requestId, key]) =>
-          requestId !== thunkAPI.requestId && key === batchKey,
-      ).length;
       const sameBatchCount =
         existingTransactions.filter(
           item =>
             item?.coinInfo?.chain_name === chain_name &&
             item?.coinInfo?.address === selectedCoin?.address,
-        ).length + othersInFlight;
+        ).length +
+        othersInFlight.filter(item => item?.batchKey === batchKey).length;
       if (sameBatchCount >= BATCH_MAX_CALLS) {
         showToast({
           type: 'errorToast',
@@ -373,6 +374,7 @@ export const addBatchTransaction = createAsyncThunk(
         selectCurrentWallet(getState())?.clientId,
         arg?.selectedCoin,
       ),
+      transactionId: arg?.transactionId,
     }),
   },
 );
@@ -538,7 +540,10 @@ export const batchTransactionSlice = createSlice({
       })
       .addCase(addBatchTransaction.pending, (state, {meta}) => {
         state.addsInFlight ??= {};
-        state.addsInFlight[meta.requestId] = meta.batchKey;
+        state.addsInFlight[meta.requestId] = {
+          batchKey: meta.batchKey,
+          transactionId: meta.transactionId,
+        };
       })
       .addCase(addBatchTransaction.rejected, (state, {meta}) => {
         delete state.addsInFlight?.[meta.requestId];

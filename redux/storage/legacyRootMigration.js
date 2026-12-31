@@ -280,6 +280,33 @@ export const splitLegacyRoot = slices => {
   };
 };
 
+const collectStrings = (value, found = new Set()) => {
+  if (typeof value === 'string') {
+    found.add(value);
+  } else if (value !== null && typeof value === 'object') {
+    Object.values(value).forEach(item => collectStrings(item, found));
+  }
+  return found;
+};
+
+/**
+ * Whether the vault holds a phrase, key or code that the legacy wallets do not
+ * have: it was used since the migration, and made again from the legacy blob it
+ * would lose them. What an unfinished migration left holds nothing new. Values
+ * only: wallets from before clientId get another id at every try. `legacyWallets`
+ * as splitLegacyRoot returns it.
+ */
+export const isVaultNewerThanLegacy = (vaultPayload, legacyWallets) => {
+  // The migration never seals a wallet with its code.
+  if (Object.keys(vaultPayload?.sealed || {}).length) {
+    return true;
+  }
+  const known = collectStrings(legacyWallets);
+  return [...collectStrings(vaultPayload?.wallets)].some(
+    value => !known.has(value),
+  );
+};
+
 /** Serialize a slice the way redux-persist's persistoid does (field-wise). */
 export const buildPersistEnvelope = (
   sliceState,

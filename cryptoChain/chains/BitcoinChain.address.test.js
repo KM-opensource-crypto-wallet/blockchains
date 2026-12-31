@@ -7,6 +7,7 @@
  */
 import ECPairFactory from 'ecpair';
 import ecc from '@bitcoinerlab/secp256k1';
+import {bech32, bech32m} from 'bech32';
 import * as bitcoin from 'bitcoinjs-lib';
 import {
   BitcoinChain,
@@ -76,6 +77,56 @@ describe('Bitcoin recipient addresses', () => {
     expect(isValid(CASH.toUpperCase())).toBe(false);
     for (const prefix of ['bchtest', 'bchreg', 'anything']) {
       expect(isValid(`${prefix}:${CASH.split(':')[1]}`)).toBe(false);
+    }
+  });
+
+  // A SegWit address of a version, with the length and check of its choice.
+  const segwitAddress = (version, size, {prefix = 'bc', code} = {}) =>
+    (code ?? (version ? bech32m : bech32)).encode(prefix, [
+      version,
+      // eslint-disable-next-line no-undef
+      ...bech32.toWords(Buffer.alloc(size, 7)),
+    ]);
+
+  it('accepts the two SegWit versions in use, in both cases', () => {
+    for (const address of [
+      segwitAddress(0, 20),
+      segwitAddress(0, 32),
+      segwitAddress(1, 32),
+    ]) {
+      expect(isValid(address)).toBe(true);
+      expect(isValid(address.toUpperCase())).toBe(true);
+    }
+  });
+
+  it('refuses a SegWit version that is not in use yet', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    for (let version = 2; version <= 16; version++) {
+      for (const size of [2, 20, 32, 40]) {
+        const address = segwitAddress(version, size);
+        // The library takes it.
+        expect(() =>
+          bitcoin.address.toOutputScript(address, network),
+        ).not.toThrow();
+        expect(isValid(address)).toBe(false);
+        expect(isValid(address.toUpperCase())).toBe(false);
+        expect(isPlainBitcoinAddress(address)).toBe(false);
+      }
+    }
+    warn.mockRestore();
+  });
+
+  it('refuses a wrong length, check or network', () => {
+    for (const address of [
+      segwitAddress(0, 21),
+      segwitAddress(1, 2),
+      segwitAddress(1, 20),
+      segwitAddress(0, 20, {code: bech32m}),
+      segwitAddress(1, 32, {code: bech32}),
+      segwitAddress(0, 20, {prefix: 'tb'}),
+      segwitAddress(0, 20, {prefix: 'ltc'}),
+    ]) {
+      expect(isValid(address)).toBe(false);
     }
   });
 

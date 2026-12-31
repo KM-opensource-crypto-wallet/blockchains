@@ -52,6 +52,7 @@ import {
 
 const walletsReducer = walletsSlice.reducer;
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
+import {addCustomDeriveAddressToWallet} from 'myWallet/wallet.service';
 import {extractVaultPayload} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
 
 const OTHER = '0x9999999999999999999999999999999999999999';
@@ -103,6 +104,66 @@ describe('createWalletsBatch', () => {
     const {newWallets} = await run([backupWallet('w2')]);
     expect(newWallets[0].coins[0].address).toBe(OTHER);
     expect(getCoin).not.toHaveBeenCalled();
+  });
+
+  // Only the path of the backup is used.
+  describe('addresses with a path of their own, from a backup without a password', () => {
+    const PATH = "m/44'/60'/7'/0/0";
+    const account = {
+      address: '0xAbC7',
+      privateKey: 'pk-7-from-phrase',
+      derivePath: PATH,
+    };
+    const restore = item =>
+      run([
+        backupWallet('w1', {
+          fromLegacyBackup: true,
+          coins: [
+            {
+              symbol: 'ETH',
+              chain_name: 'ethereum',
+              deriveAddresses: [{address: OTHER}, {isCustom: true, ...item}],
+            },
+          ],
+        }),
+      ]);
+    beforeEach(() =>
+      addCustomDeriveAddressToWallet.mockResolvedValue({account}),
+    );
+    afterEach(() => addCustomDeriveAddressToWallet.mockReset());
+
+    it('come back when the phrase gives the same address', async () => {
+      const {newWallets, missingAddresses} = await restore({
+        derivePath: PATH,
+        address: '0xabc7',
+        privateKey: 'pk-x',
+      });
+      expect(addCustomDeriveAddressToWallet).toHaveBeenCalledWith(
+        'ethereum',
+        'test phrase',
+        PATH,
+      );
+      expect(newWallets[0].coins[0].deriveAddresses).toEqual([
+        {
+          address: 'ethereum-from-phrase',
+          privateKey: 'pk-ethereum-from-phrase',
+        },
+        {...account, isCustom: true},
+      ]);
+      expect(missingAddresses).toEqual([]);
+    });
+
+    it('stay out when it gives another one', async () => {
+      const {newWallets, missingAddresses} = await restore({
+        derivePath: PATH,
+        address: OTHER,
+      });
+      expect(JSON.stringify(newWallets)).not.toContain(OTHER);
+      expect(newWallets[0].coins[0].deriveAddresses).toEqual([]);
+      expect(missingAddresses).toEqual([
+        {chain_name: 'ethereum', derivePath: PATH},
+      ]);
+    });
   });
 
   it('drops the rates of the backup: its currency can be another one', async () => {

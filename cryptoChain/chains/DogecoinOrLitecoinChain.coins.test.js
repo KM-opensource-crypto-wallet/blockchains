@@ -9,7 +9,7 @@
 import ECPairFactory from 'ecpair';
 import ecc from '@bitcoinerlab/secp256k1';
 import * as bitcoin from 'bitcoinjs-lib';
-import {bech32} from 'bech32';
+import {bech32, bech32m} from 'bech32';
 import {config} from 'dok-wallet-blockchain-networks/config/config';
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
 import {DogecoinOrLitecoinChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/DogecoinOrLitecoinChain';
@@ -369,6 +369,48 @@ describe('addresses', () => {
     expect(
       isValid('litecoin', bech32.encode('ltc', [0, ...bech32.toWords(hash)])),
     ).toBe(true);
+  });
+});
+
+describe('a Litecoin SegWit address', () => {
+  const ltc = (version, size) =>
+    (version ? bech32m : bech32).encode('ltc', [
+      version,
+      // eslint-disable-next-line no-undef
+      ...bech32.toWords(Buffer.alloc(size, 7)),
+    ]);
+  const isValid = address =>
+    DogecoinOrLitecoinChain('litecoin').isValidAddress({address});
+
+  it('is taken in the versions in use', async () => {
+    bitcoin.initEccLib(ecc);
+    [ltc(0, 20), ltc(0, 32), ltc(1, 32)].forEach(address =>
+      expect(isValid(address)).toBe(true),
+    );
+    arrange('litecoin', [100000]);
+    await DogecoinOrLitecoinChain('litecoin').send({
+      ...payment('litecoin', '0.0005', '0.00001'),
+      to: ltc(1, 32),
+    });
+    expect(sent().outs[0]).toBe(50000);
+  });
+
+  it('is refused in a version that is not in use yet', async () => {
+    [2, 8, 9, 16].forEach(version =>
+      expect(isValid(ltc(version, 32))).toBe(false),
+    );
+    arrange('litecoin', [100000]);
+    const unused = {
+      ...payment('litecoin', '0.0005', '0.00001'),
+      to: ltc(2, 32),
+      toAddress: ltc(2, 32),
+    };
+    const chain = DogecoinOrLitecoinChain('litecoin');
+    await expect(chain.send(unused)).rejects.toThrow(/not a Litecoin address/);
+    await expect(chain.getEstimateFee(unused)).rejects.toThrow(
+      /not a Litecoin address/,
+    );
+    expect(BitcoinFork.createTransaction).not.toHaveBeenCalled();
   });
 });
 

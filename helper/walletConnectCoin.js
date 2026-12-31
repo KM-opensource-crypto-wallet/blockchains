@@ -4,6 +4,7 @@
  * react-native imports so they can be unit tested in a node environment.
  */
 
+import {isPhrase} from 'dok-wallet-blockchain-networks/helper/secretForms';
 import {isMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 const WALLET_CONNECT_GENERIC_ERROR_CODE = 5000;
@@ -48,6 +49,26 @@ export const getWalletConnectExecutor = (chain, chainId) =>
     ? chain.evm
     : chain;
 
+// Libraries repeat in their errors what they were given, such as a whole
+// transaction or the address of the user's own server. A long run of letters and
+// digits is never part of a sentence.
+const MAX_SITE_MESSAGE_LENGTH = 300;
+const CARRIES_DATA_RE = /:\/\/|value=|(?=[a-z]*\d)[a-z\d]{20,}/i;
+const isSentence = text =>
+  typeof text === 'string' &&
+  text.length > 0 &&
+  text.length <= MAX_SITE_MESSAGE_LENGTH &&
+  !CARRIES_DATA_RE.test(text) &&
+  !isPhrase([text]);
+
+/**
+ * What a site may read of an error. The short sentence of the library (ethers)
+ * comes first, because the message holds all details. The whole error stays in
+ * our own log.
+ */
+export const getSiteErrorMessage = (error, fallbackMessage) =>
+  [error?.shortMessage, error?.message].find(isSentence) ?? fallbackMessage;
+
 /**
  * JSON-RPC error for a failed request. Chains attach `jsonRpcError` when the
  * protocol defines a specific error (HIP-820 code 9000 with the node status);
@@ -66,14 +87,15 @@ export const toWalletConnectError = (
       code: specific.code,
       message:
         maybeSentMessage ||
-        specific.message ||
-        error?.message ||
-        fallbackMessage,
+        getSiteErrorMessage(
+          specific.message ? specific : error,
+          fallbackMessage,
+        ),
       ...(specific.data !== undefined && {data: specific.data}),
     };
   }
   return {
     code: WALLET_CONNECT_GENERIC_ERROR_CODE,
-    message: maybeSentMessage || error?.message || fallbackMessage,
+    message: maybeSentMessage || getSiteErrorMessage(error, fallbackMessage),
   };
 };

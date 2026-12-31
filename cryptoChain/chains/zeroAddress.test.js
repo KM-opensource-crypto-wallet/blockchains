@@ -9,6 +9,7 @@
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/zeroAddress.test.js
  */
+import {JsonRpcProvider} from 'ethers';
 import {EVMChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain';
 import {TronChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain';
 import {StellarChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/StellarChain';
@@ -77,12 +78,14 @@ describe('an address of zeros only', () => {
     refuseZeroReceiver({chain: chain(), to: address});
   });
 
-  // The forms try a text that is no address as a name, and the lookup gives an
-  // address back as it is.
-  it('is not found as a name either', async () => {
+  // A name can be set to any address by its owner.
+  it('is not found by a name either', async () => {
+    const lookup = jest.spyOn(JsonRpcProvider.prototype, 'resolveName');
     const chain = EVMChain('ethereum');
-    expect(await chain.isValidName({name: ZERO})).toBe(null);
-    expect(await chain.isValidName({name: EVM_ADDRESS})).toBe(EVM_ADDRESS);
+    lookup.mockResolvedValue(ZERO);
+    expect(await chain.isValidName({name: 'pay.alice.eth'})).toBe(null);
+    lookup.mockResolvedValue(EVM_ADDRESS);
+    expect(await chain.isValidName({name: 'pay.alice.eth'})).toBe(EVM_ADDRESS);
   });
 
   it('still answers "not valid" for what is no address', async () => {

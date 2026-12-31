@@ -14,6 +14,7 @@
  * gets a row of its own (FIELD_LABELS, FLAGS), and fields the ledger format
  * does not have are named as not signed: the signer leaves them out.
  */
+import BigNumber from 'bignumber.js';
 import {DEFAULT_DEFINITIONS, decode, encode} from 'ripple-binary-codec';
 import {deriveAddress} from 'ripple-keypairs';
 import {memoRow} from 'dok-wallet-blockchain-networks/helper/memoRow';
@@ -558,6 +559,15 @@ const UINT_LIMITS = {UInt8: 0xff, UInt16: 0xffff, UInt32: 0xffffffff};
 // Null there means that the wallet fills it in.
 const MAY_BE_NULL = ['Fee', 'Account'];
 
+// The amount of a token: a decimal number, as the ledger itself writes it also
+// with a power of ten ('1e-7'). The signer would read '0x10' as 16.
+const TOKEN_VALUE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d{1,2})?$/i;
+const isExactTokenAmount = amount =>
+  amount.mpt_issuance_id === undefined
+    ? ['string', 'number'].includes(typeof amount.value) &&
+      TOKEN_VALUE.test(String(amount.value))
+    : typeof amount.value === 'string' && /^\d+$/.test(amount.value);
+
 // The signer reads a number or a hex text up to the first character that does
 // not belong to it and drops the rest, and one version of the library reads an
 // amount of '5e9' as 5000 XRP. Such a value is never signed.
@@ -568,6 +578,9 @@ const isExactValue = ([name, value]) => {
   }
   if (value === null) {
     return !type || MAY_BE_NULL.includes(name);
+  }
+  if (type === 'Amount' && typeof value === 'object') {
+    return isExactTokenAmount(value);
   }
   const limit = UINT_LIMITS[type];
   if (typeof value === 'object') {
@@ -713,7 +726,7 @@ const describeAmount = amount => {
   }
   return amount?.mpt_issuance_id !== undefined
     ? `${amount.value} (smallest unit) of ${describeAsset(amount)}`
-    : `${amount?.value} ${describeAsset(amount)}`;
+    : `${new BigNumber(amount?.value).toFixed()} ${describeAsset(amount)}`;
 };
 
 const isAmountLike = value =>

@@ -23,6 +23,10 @@ export const NETWORK_NOT_AVAILABLE_MESSAGE =
 export const TOKEN_DECIMALS_CHANGED_MESSAGE =
   'This token now reports different decimals from the ones the wallet shows, so the amount cannot be sent as shown. Nothing was sent.';
 
+/** The transaction succeeded, but the token contract moved nothing. */
+export const TOKEN_NOT_MOVED_MESSAGE =
+  'The network took the transaction, but the token did not move: its contract refused the payment. You still have your tokens. Only the network fee was paid.';
+
 /** A refusal before signing, shown to the user as it is. */
 export const notSentError = message =>
   Object.assign(new Error(message), {userTitle: NOT_SENT_TITLE});

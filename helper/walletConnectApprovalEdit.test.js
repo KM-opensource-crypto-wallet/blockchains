@@ -200,6 +200,22 @@ describe('findEditableApproval', () => {
     ).toEqual(expected);
   });
 
+  it('offers no edit for a Permit whose token contract is not signed', () => {
+    const {types} = PERMIT;
+    const signTypeData = {
+      ...PERMIT,
+      types: {
+        ...types,
+        EIP712Domain: types.EIP712Domain.filter(
+          ({name}) => name !== 'verifyingContract',
+        ),
+      },
+    };
+    expect(
+      findEditableApproval({method: 'eth_signTypedData_v4', signTypeData}),
+    ).toBeNull();
+  });
+
   it('finds a Permit2 PermitSingle with the uint160 bound', () => {
     expect(findEditableApproval(typedRequest(PERMIT_SINGLE))).toEqual({
       kind: 'permit2',

@@ -18,7 +18,10 @@
  * txID stale: rebuildTronTransaction (helper/tronTxRebuild) recomputes them.
  */
 import {ethers} from 'ethers';
-import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  parseEvmTypedDataParam,
+  signedDomainOf,
+} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
   readTronCallData,
   toTronAddress,
@@ -118,7 +121,8 @@ const findTypedApproval = signTypeData => {
   if (!parsed || parsed.version !== 'V4') {
     return null;
   }
-  const {types, primaryType, domain, message} = parsed.data;
+  const {types, primaryType, message} = parsed.data;
+  const domain = signedDomainOf(parsed.data);
   if (!isPlainObject(message)) {
     return null;
   }
@@ -128,7 +132,7 @@ const findTypedApproval = signTypeData => {
       declaredType(types, 'Permit', 'allowed') === null &&
       declaredType(types, 'Permit', 'value') === 'uint256' &&
       declaredType(types, 'Permit', 'spender') === 'address' &&
-      isAddress(domain?.verifyingContract) &&
+      isAddress(domain.verifyingContract) &&
       isAddress(message.spender) &&
       amount !== null &&
       amount > 0n;

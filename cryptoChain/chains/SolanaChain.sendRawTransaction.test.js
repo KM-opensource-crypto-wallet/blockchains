@@ -367,9 +367,21 @@ describe('SolanaChain swap checks', () => {
       ],
       [
         'has a System instruction it cannot read',
-        [SystemProgram.allocate({accountPubkey: wallet.publicKey, space: 1})],
+        [
+          SystemProgram.nonceAuthorize({
+            noncePubkey: recipient,
+            authorizedPubkey: wallet.publicKey,
+            newAuthorizedPubkey: recipient,
+          }),
+        ],
         solSwap,
         /stopped: it has a System instruction for your wallet/,
+      ],
+      [
+        'turns the wallet account into one for data',
+        [SystemProgram.allocate({accountPubkey: wallet.publicKey, space: 1})],
+        solSwap,
+        /stopped: this request turns your wallet account into one for data/,
       ],
       [
         'has an amount it cannot read',

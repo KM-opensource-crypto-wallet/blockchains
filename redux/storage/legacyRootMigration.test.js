@@ -2,6 +2,7 @@ import {
   buildPersistEnvelope,
   ensureWalletClientIds,
   fixCurrentWalletIndex,
+  isVaultNewerThanLegacy,
   normalizePathPattern,
   parseLegacyRoot,
   parsePersistEnvelope,
@@ -264,6 +265,62 @@ describe('legacyRootMigration', () => {
         },
       });
       expect(() => assertNoSecrets(out)).not.toThrow();
+    });
+  });
+
+  describe('isVaultNewerThanLegacy', () => {
+    const migrated = () => splitLegacyRoot(legacySlices());
+    const check = change => {
+      const {vaultPayload, legacyWallets: old} = migrated();
+      const payload = JSON.parse(JSON.stringify(vaultPayload));
+      change(payload);
+      return isVaultNewerThanLegacy(payload, old);
+    };
+
+    it.each([
+      ['as the migration wrote it', () => {}],
+      ['without wallets', payload => (payload.wallets = {})],
+      ['without one of the wallets', payload => delete payload.wallets.w1],
+      [
+        'with another id for a wallet from before ids',
+        payload => {
+          payload.wallets.other = payload.wallets.w1;
+          delete payload.wallets.w1;
+        },
+      ],
+    ])('no: %s', (_name, change) => {
+      expect(check(change)).toBe(false);
+    });
+
+    it.each([
+      [
+        'a new wallet',
+        payload => (payload.wallets.w3 = {phrase: 'zoo zoo wrong'}),
+      ],
+      [
+        'the key of a new address',
+        payload =>
+          (payload.wallets.w1.deriveKeys = {evm: {"m/44'/60'/0'/0/9": HEX(9)}}),
+      ],
+      [
+        'a code to hide a wallet',
+        payload => (payload.wallets.w1.hideSettings = {secretCode: '4711'}),
+      ],
+      [
+        'a wallet sealed with its code',
+        payload => {
+          payload.sealed = {w1: {wrap: '{}', blob: '{}'}};
+          delete payload.wallets.w1;
+        },
+      ],
+    ])('yes: %s', (_name, change) => {
+      expect(check(change)).toBe(true);
+    });
+
+    it('no for a vault that was never written', () => {
+      expect(isVaultNewerThanLegacy(null, migrated().legacyWallets)).toBe(
+        false,
+      );
     });
   });
 

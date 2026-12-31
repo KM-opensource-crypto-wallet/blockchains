@@ -7,6 +7,7 @@ import {
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
+import {serverNameOf} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
 import {getFreeRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {FilScan} from 'dok-wallet-blockchain-networks/service/filScan';
 import {
@@ -59,7 +60,12 @@ export const FilecoinChain = chain_name => {
         const wallet = new LotusWalletProvider(lotusClient);
         return await cb({wallet, lotusClient});
       } catch (e) {
-        console.log('Error for filecoin rpc', allRpcUrls[i], 'Errors:', e);
+        console.log(
+          'Error for filecoin rpc',
+          serverNameOf(allRpcUrls[i]),
+          'Errors:',
+          e,
+        );
         if (i === allRpcUrls.length - 1) {
           if (defaultResponse) {
             return defaultResponse;
@@ -100,6 +106,10 @@ export const FilecoinChain = chain_name => {
     },
     isValidPrivateKey: async ({privateKey}) => {
       try {
+        // The library makes an address of a longer or shorter text too.
+        if (!/^(0x)?[0-9a-f]{64}$/i.test(privateKey)) {
+          return false;
+        }
         const generatedKeypair = await FilecoinChain(
           chain_name,
         ).createWalletByPrivateKey({privateKey});

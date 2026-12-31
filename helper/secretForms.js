@@ -40,9 +40,18 @@ export const KEY_FORM = [
   '(?:\\d{1,3}\\s*,\\s*){31,}\\d{1,3}',
   '(?:\\\\{0,31}"\\d{1,2}\\\\{0,31}"\\s*:\\s*\\d{1,3}\\s*,\\s*){31,}\\\\{0,31}"\\d{1,2}\\\\{0,31}"\\s*:\\s*\\d{1,3}',
 ].join('|');
+// A hex key that is damaged or written in pieces.
+export const DAMAGED_HEX_FORM = [
+  // Mistyped. An address is shorter.
+  `0[xX](?=${HEX}*[g-zG-Z])[0-9A-Za-z]{44,}`,
+  // With spaces, colons or line breaks in it. A first piece as long as an
+  // address is one.
+  `(?:0[xX])?(?=[\\d\\s:]{0,130}[a-fA-F])(?=${HEX}{2,39}[\\s:])${HEX}(?:[\\s:]{0,2}${HEX}){61,}`,
+].join('|');
 // Keys that look like a hash as well: 32 or 64 bytes as hex, with the 00 / ED
 // in front that XRP adds, or as base64 (THORChain).
 export const HASH_LIKE_KEY_FORM = [
+  DAMAGED_HEX_FORM,
   `(?:0[xX])?(?:00|[eE][dD])?${HEX}{64}(?:${HEX}{64})?`,
   '[A-Za-z0-9+/]{43}=',
   '[A-Za-z0-9+/]{86}==',
@@ -117,6 +126,9 @@ const MAX_GAP = 12;
 // inside JSON: there the other fields lie between, and a field name is no word.
 const MAX_GAP_IN_LIST = 60;
 const FIELD_NAME_END = /^\w{0,8}\\{0,15}["']\s{0,3}:/;
+// The same for `true` and `false`, which are words of a phrase only in quotes.
+const FLAG = /^(?:true|false)$/;
+const FLAG_END = /^\s{0,3}[,}\]]/;
 // Many lists say "success" or "token" in every entry. A phrase hardly ever has
 // fewer different words than this.
 const MIN_DIFFERENT_WORDS = 8;
@@ -129,6 +141,7 @@ const hideRuns = (text, replacement, isInList) => {
       new Set(hits.map(({value}) => value)).size >= MIN_DIFFERENT_WORDS);
   const pattern = /[a-zA-Z]{3,}/g;
   let recent = [];
+  let lastEnd = 0;
   let found = null;
   let out = '';
   let done = 0;
@@ -151,9 +164,16 @@ const hideRuns = (text, replacement, isInList) => {
       value,
       isHit: PHRASE_WORDS.has(value),
     };
-    const previous = recent[recent.length - 1];
-    if (previous && word.start - previous.end > maxGap) {
+    if (word.start - lastEnd > maxGap) {
       recent = [];
+    }
+    lastEnd = end;
+    if (
+      isInList &&
+      FLAG.test(value) &&
+      FLAG_END.test(text.slice(end, end + 5))
+    ) {
+      continue;
     }
     recent.push(word);
     if (recent.length > PHRASE_WINDOW) {

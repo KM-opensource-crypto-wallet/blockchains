@@ -28,11 +28,14 @@ jest.mock('dok-wallet-blockchain-networks/service/wallet.service', () => ({
 jest.mock('services/logger', () => ({captureError: jest.fn()}));
 jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
+import {getOrderForm} from 'dok-wallet-blockchain-networks/helper/orderFunds';
 import {createExchange} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {getChain} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {getNativeCoin} from 'dok-wallet-blockchain-networks/service/wallet.service';
+import {showToast} from 'utils/toast';
 import {
   calculateExchange,
+  checkSwapOrder,
   fetchSwapMaxAmount,
 } from 'dok-wallet-blockchain-networks/redux/exchange/exchangeSlice';
 
@@ -172,6 +175,36 @@ describe('the order', () => {
     expect(refused.error).toBe('Invalid Custom Address');
     getChain.mockReturnValue({isValidAddress: async () => true});
     expect((await order({exchange: custom})).kept).toBeDefined();
+  });
+});
+
+describe('the order before its confirm page opens', () => {
+  const exchange = {
+    selectedFromAsset: TETHER,
+    selectedToAsset: ETH,
+    selectedFromWallet: {clientId: 'w1'},
+    amountFrom: '1000',
+    amountTo: '0.5',
+  };
+  const check = transferData =>
+    checkSwapOrder()(jest.fn(), () => ({
+      exchange,
+      currentTransfer: {transferData},
+    }));
+  beforeEach(() => showToast.mockClear());
+
+  it('is still the one of the swap', () => {
+    expect(check({orderForm: getOrderForm(exchange)})).toBe(true);
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('was replaced by another payment while the approval waited', () => {
+    expect(check({toAddress: OTHER, currentCoin: TETHER, amount: '5'})).toBe(
+      false,
+    );
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({title: 'Swap not opened'}),
+    );
   });
 });
 

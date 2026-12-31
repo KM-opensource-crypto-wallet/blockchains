@@ -8,6 +8,7 @@ import * as bitcoin from 'bitcoinjs-lib';
 import {Buffer} from 'buffer';
 import {ensureEccInit} from 'dok-wallet-blockchain-networks/service/bitcoinEcc';
 import {isSameBitcoinAddress} from 'dok-wallet-blockchain-networks/helper/bitcoinAccount';
+import {isUnusedSegwitAddress} from 'dok-wallet-blockchain-networks/helper/segwitAddress';
 import {memoRow} from 'dok-wallet-blockchain-networks/helper/memoRow';
 
 const MAINNET_GENESIS = '000000000019d6689c085ae165831e93';
@@ -495,7 +496,20 @@ export const reviewPsbt = (
     moves: pairReasons.length ? {...moves, complete: false} : moves,
     fee: fee.fee,
   };
-  const feeReasons = [...(fee.reason ? [fee.reason] : []), ...pairReasons];
+  const unusedOutput = psbt.txOutputs.findIndex(output =>
+    isUnusedSegwitAddress(addressOf(output.script, network)),
+  );
+  const feeReasons = [
+    ...(unusedOutput === -1
+      ? []
+      : [
+          `Output ${
+            unusedOutput + 1
+          } pays to a type of address that is not in use yet. Coins sent there can be lost.`,
+        ]),
+    ...(fee.reason ? [fee.reason] : []),
+    ...pairReasons,
+  ];
   if (inputError || unsafe) {
     return {
       level: 'danger',

@@ -1,4 +1,7 @@
-import {getRestoreToast} from 'dok-wallet-blockchain-networks/helper/restoreResult';
+import {
+  getMissingAddressesNote,
+  getRestoreToast,
+} from 'dok-wallet-blockchain-networks/helper/restoreResult';
 
 describe('getRestoreToast', () => {
   it('says "complete" only when everything came back', () => {
@@ -36,5 +39,31 @@ describe('getRestoreToast', () => {
     expect(toast.type).toBe('warningToast');
     expect(toast.message).toContain('1 coin could not be added.');
     expect(toast.message).toContain('Back up again');
+  });
+
+  it('names an address with its own path that did not come back', () => {
+    const toast = getRestoreToast({
+      restored: 1,
+      missingAddresses: [{derivePath: "m/44'/60'/7'/0/0"}],
+    });
+    expect(toast).toMatchObject({
+      type: 'warningToast',
+      title: 'Restored in part',
+      message: expect.stringContaining("m/44'/60'/7'/0/0"),
+    });
+  });
+});
+
+describe('getMissingAddressesNote', () => {
+  const at = n => ({derivePath: `m/44'/60'/${n}'/0/0`});
+  it('names the paths, so that they can be added again', () => {
+    expect(getMissingAddressesNote([])).toBe('');
+    expect(getMissingAddressesNote(undefined)).toBe('');
+    expect(getMissingAddressesNote([at(1)])).toBe(
+      "1 address with its own path is missing. Add it again (m/44'/60'/1'/0/0).",
+    );
+    expect(getMissingAddressesNote([at(1), at(2), at(3), at(4)])).toBe(
+      "4 addresses with their own path are missing. Add them again (m/44'/60'/1'/0/0, m/44'/60'/2'/0/0 and 2 more).",
+    );
   });
 });

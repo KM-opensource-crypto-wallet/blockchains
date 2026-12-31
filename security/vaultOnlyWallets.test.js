@@ -127,12 +127,27 @@ describe('buildRestorePlan', () => {
         },
       ],
       hidden: [{clientId: 's', hideSettings: {secretCodeHash: 's'}}],
+      kept: {},
       skipped: 1,
     });
   });
 
+  it('gives back the entries it cannot rebuild but that hold a key', () => {
+    const noNetwork = {privateKey: 'k', coins: {}};
+    const noPhrase = {coins: {solana_SOL: {privateKey: 's'}}};
+    expect(
+      buildRestorePlan({
+        wallets: {a: {phrase: 'p'}, b: noNetwork, c: noPhrase, d: {coins: {}}},
+      }),
+    ).toMatchObject({
+      plan: [{phrase: 'p'}],
+      kept: {b: noNetwork, c: noPhrase},
+      skipped: 3,
+    });
+  });
+
   it('finds nothing in an empty vault', () => {
-    const nothing = {plan: [], hidden: [], skipped: 0};
+    const nothing = {plan: [], hidden: [], kept: {}, skipped: 0};
     expect(buildRestorePlan({wallets: {}})).toEqual(nothing);
     expect(buildRestorePlan(null)).toEqual(nothing);
   });

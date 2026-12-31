@@ -11,6 +11,7 @@ import {
 } from 'dok-wallet-blockchain-networks/helper';
 import {BitcoinFork} from 'dok-wallet-blockchain-networks/service/bitcoinFork/bitcoinFork';
 import {Mempool} from 'dok-wallet-blockchain-networks/service/bitcoinFork/mempool';
+import {isUnusedSegwitAddress} from 'dok-wallet-blockchain-networks/helper/segwitAddress';
 import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
 import {getPaymentSize} from 'dok-wallet-blockchain-networks/helper/bitcoinNetworkFee';
 import {
@@ -109,7 +110,7 @@ export const DogecoinOrLitecoinChain = chain_name => {
           convertAddress(address, chain_name),
           network,
         );
-        return true;
+        return !isUnusedSegwitAddress(address);
       } catch (e) {
         return false;
       }
@@ -333,6 +334,9 @@ const buildUTXO = async ({
   feesType,
   sendsAll,
 }) => {
+  if (isUnusedSegwitAddress(toAddress)) {
+    throw notSentError('The recipient is not a Litecoin address.');
+  }
   let vSize = virtualSize;
   let createdTx;
   let fees;

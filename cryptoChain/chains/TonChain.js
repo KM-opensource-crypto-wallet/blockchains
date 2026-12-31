@@ -31,7 +31,12 @@ import {
   rpcSessionAdapter,
 } from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
 import {TonScan} from 'dok-wallet-blockchain-networks/service/tonScan';
-import {TON_TEST_ADDRESS_MESSAGE} from 'dok-wallet-blockchain-networks/helper/tonTxReview';
+import {
+  getTonNetworkReason,
+  getTonRefusalReason,
+  readTonExpiry,
+  TON_TEST_ADDRESS_MESSAGE,
+} from 'dok-wallet-blockchain-networks/helper/tonTxReview';
 import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {
   broadcastStep,
@@ -317,34 +322,69 @@ const buildSiteMessages = (request, bounces = []) =>
     }),
   );
 
+// How the wallet contract sends a payment: the fee comes from the wallet, and
+// a message it cannot send is left out. Without the second flag the contract
+// would keep its seqno then, and the same signed payment could run later.
+const SEND_MODE = SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS;
+
 // The network's figure in nanotons for a payment, with a little room.
 const sumTonFees = fees => {
   const {fwd_fee, in_fwd_fee, gas_fee, storage_fee} = fees.source_fees;
   return fwd_fee + in_fwd_fee + gas_fee + storage_fee + 15000;
 };
 
-// TON Connect sendTransaction `valid_until` is a unix timestamp in seconds
-// ("reject if older"). It becomes the wallet contract's 32-bit valid_until,
-// so a value that cannot fit that field is treated as milliseconds, which
-// some dApps send. Returns the absolute expiry to use as the transfer
-// timeout, or undefined when the request has none.
+// Until when a site's payment is valid (unix seconds): as long as the site
+// says, but no longer than this. Undefined keeps the library's 60 s.
+const MAX_VALID_SECONDS = 300;
 const getTransferTimeout = validUntil => {
-  if (validUntil === undefined || validUntil === null) {
-    return undefined;
-  }
-  let expiry = Number(validUntil);
-  if (!Number.isFinite(expiry) || expiry <= 0) {
-    throw new Error(`Invalid ton_sendMessage valid_until: ${validUntil}`);
-  }
-  if (expiry > 0xffffffff) {
-    expiry = expiry / 1000;
-  }
-  expiry = Math.floor(expiry);
-  if (expiry <= Math.floor(Date.now() / 1000)) {
-    throw new Error('ton_sendMessage request expired: valid_until has passed');
-  }
-  return expiry;
+  const expiry = readTonExpiry(validUntil);
+  return expiry === undefined
+    ? undefined
+    : Math.min(expiry, Math.floor(Date.now() / 1000) + MAX_VALID_SECONDS);
 };
+
+// What a ton_sendMessage request costs, in nanotons: `problem` is 'balance'
+// when the wallet does not have that much. Null for a wallet that never paid:
+// its first payment sets its contract up, which can be estimated only with
+// its key. No keys here.
+const readSiteCost = async (client, address, request) => {
+  const {state, balance} = await client.getContractState(address);
+  const amount = request.messages.reduce(
+    (sum, message) => sum + BigInt(message.amount),
+    0n,
+  );
+  const costOf = fee => ({
+    feeUnits: fee === null ? null : String(fee),
+    totalUnits: String(amount + BigInt(fee ?? 0)),
+    balanceUnits: String(balance),
+    // Without the fee the amount alone has to leave something for it.
+    problem: amount + BigInt(fee ?? 1) > balance ? 'balance' : null,
+  });
+  if (costOf(null).problem) {
+    return costOf(null);
+  }
+  if (state !== 'active') {
+    return null;
+  }
+  const {stack} = await client.runMethod(address, 'seqno');
+  const transfer = WalletContractV4.create({
+    publicKey: ESTIMATE_SECRET_KEY.subarray(32),
+    workchain: 0,
+  }).createTransfer({
+    sendMode: SEND_MODE,
+    secretKey: ESTIMATE_SECRET_KEY,
+    seqno: stack.readNumber(),
+    messages: buildSiteMessages(request),
+  });
+  const fees = await client.estimateExternalMessageFee(address, {
+    body: transfer,
+    ignoreSignature: true,
+  });
+  return costOf(sumTonFees(fees));
+};
+
+const SITE_BALANCE_MESSAGE =
+  'The wallet does not have enough TON for this request and its network fee.';
 
 const isZeroAddress = ({address}) => isAllZero(Address.parse(address).hash);
 
@@ -438,36 +478,15 @@ export const TonChain = () => {
       const ton_getStateInit = stateInitCell.toBoc().toString('base64');
       return {ton_getPublicKey, ton_getStateInit};
     },
-    // The network fee of a ton_sendMessage request in nanotons, as {feeUnits}.
-    // Null for a request without messages and for a wallet that never paid:
-    // its first payment sets its contract up, which can be estimated only with
-    // its key. No keys here.
+    // What a ton_sendMessage request costs (readSiteCost), null for one without
+    // messages.
     estimateWalletConnectFee: async ({signTypeData, account}) => {
       const request = Array.isArray(signTypeData)
         ? signTypeData[0]
         : signTypeData;
-      const address = Address.parse(account);
-      if (
-        !request?.messages?.length ||
-        !(await tonClient().isContractDeployed(address))
-      ) {
-        return null;
-      }
-      const {stack} = await tonClient().runMethod(address, 'seqno');
-      const transfer = WalletContractV4.create({
-        publicKey: ESTIMATE_SECRET_KEY.subarray(32),
-        workchain: 0,
-      }).createTransfer({
-        sendMode: SendMode.PAY_GAS_SEPARATELY,
-        secretKey: ESTIMATE_SECRET_KEY,
-        seqno: stack.readNumber(),
-        messages: buildSiteMessages(request),
-      });
-      const fees = await tonClient().estimateExternalMessageFee(address, {
-        body: transfer,
-        ignoreSignature: true,
-      });
-      return {feeUnits: String(sumTonFees(fees))};
+      return request?.messages?.length
+        ? readSiteCost(tonClient(), Address.parse(account), request)
+        : null;
     },
     sendRawTransaction: async ({signTypeData, privateKey}) => {
       try {
@@ -481,7 +500,11 @@ export const TonChain = () => {
             'Invalid ton_sendMessage request: messages are required',
           );
         }
-        // Reject expired requests before touching the network or seqno.
+        // Before touching the network or seqno.
+        const refusal = getTonRefusalReason(request);
+        if (refusal) {
+          throw notSent(refusal);
+        }
         const timeout = getTransferTimeout(request.valid_until);
         // eslint-disable-next-line no-undef
         const keyPair = keyPairFromSeed(Buffer.from(privateKey, 'hex'));
@@ -511,16 +534,23 @@ export const TonChain = () => {
         const destinations = request.messages.map(msg =>
           readTonDestination(msg.address),
         );
-        const bounces = await Promise.all(
-          destinations.map(destination =>
-            shouldBounce(tonClient(), destination),
+        const [bounces, cost] = await Promise.all([
+          Promise.all(
+            destinations.map(destination =>
+              shouldBounce(tonClient(), destination),
+            ),
           ),
-        );
+          // No answer about the balance or the fee does not stop the payment.
+          readSiteCost(tonClient(), wallet.address, request).catch(() => null),
+        ]);
+        if (cost?.problem) {
+          throw notSent(SITE_BALANCE_MESSAGE);
+        }
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
         const messages = buildSiteMessages(request, bounces);
         const transfer = walletContract.createTransfer({
-          sendMode: SendMode.PAY_GAS_SEPARATELY,
+          sendMode: SEND_MODE,
           secretKey: keyPair.secretKey,
           seqno,
           messages,
@@ -553,6 +583,10 @@ export const TonChain = () => {
           publicKey: keyPair.publicKey,
           workchain: 0,
         });
+        const refusal = getTonNetworkReason(data);
+        if (refusal) {
+          throw new Error(refusal);
+        }
         const timestamp = Math.floor(Date.now() / 1000);
         const parsedDomain = getTonDomainFromUrl(requestOrigin || domain);
         // Spec: when `from` is set the wallet MUST NOT sign from another
@@ -662,7 +696,7 @@ export const TonChain = () => {
         const walletContract = tonClient().open(wallet);
         const seqno = await walletContract.getSeqno();
         const transfer = walletContract.createTransfer({
-          sendMode: SendMode.PAY_GAS_SEPARATELY,
+          sendMode: SEND_MODE,
           secretKey: ESTIMATE_SECRET_KEY,
           seqno,
           messages: [
@@ -726,6 +760,7 @@ export const TonChain = () => {
 
         // Send it
         const transfer = walletContract.createTransfer({
+          sendMode: SEND_MODE,
           seqno,
           secretKey: ESTIMATE_SECRET_KEY,
           messages: [
@@ -820,7 +855,9 @@ export const TonChain = () => {
         const item = transactions[0];
         const executionFailed =
           item?.description?.compute_ph?.success === false ||
-          item?.description?.action?.success === false;
+          item?.description?.action?.success === false ||
+          // A payment that never left the wallet.
+          (!item?.in_msg?.source && item?.out_msgs?.length === 0);
         const outcome = executionFailed ? 'FAILED' : 'SUCCESS';
         // A payment of ours that came back: the bounce is written at the
         // receiver, so our own list is asked for the money. The same for a
@@ -954,9 +991,7 @@ export const TonChain = () => {
         const seqno = await walletContract.getSeqno();
 
         const transfer = walletContract.createTransfer({
-          sendMode: sendsAll
-            ? SendMode.CARRY_ALL_REMAINING_BALANCE
-            : SendMode.PAY_GAS_SEPARATELY,
+          sendMode: sendsAll ? SendMode.CARRY_ALL_REMAINING_BALANCE : SEND_MODE,
           secretKey: keyPair.secretKey,
           seqno,
           messages: [
@@ -1023,6 +1058,7 @@ export const TonChain = () => {
 
         // Send it
         const transfer = walletContract.createTransfer({
+          sendMode: SEND_MODE,
           seqno,
           secretKey: keyPair.secretKey,
           messages: [
@@ -1035,7 +1071,7 @@ export const TonChain = () => {
         });
         const hash = getNormalizedExtMessageHash(wallet.address, transfer);
         await broadcastTransfer(tonClient(), {wallet, seqno, transfer, hash});
-        return {hash, seqno, walletContract};
+        return {hash, seqno, walletContract, isToken: true};
       } catch (e) {
         console.error('Error in send ton transaction', e);
         throw e;
@@ -1043,7 +1079,8 @@ export const TonChain = () => {
     },
     // `transaction.seqno` is the seqno the send was signed with (0 for the
     // first send of a new wallet). The wallet keeps it until the network has
-    // processed the transfer, then moves to the next one.
+    // processed the transfer, then moves to the next one, also when the money
+    // could not be sent. That is a failure only when the index says so.
     waitForConfirmation: async ({transaction}) => {
       if (
         typeof transaction?.seqno !== 'number' ||
@@ -1060,8 +1097,16 @@ export const TonChain = () => {
             const currentSeqno = await transaction?.walletContract?.getSeqno();
 
             if (currentSeqno > transaction?.seqno) {
-              clearInterval(timer);
-              return resolve(true);
+              const outcome = transaction.hash
+                ? await TonScan.getPaymentOutcome({
+                    msgHash: transaction.hash,
+                    isToken: !!transaction.isToken,
+                  }).catch(() => null)
+                : 'sent';
+              if (outcome || numberOfRetries >= 5) {
+                clearInterval(timer);
+                resolve(outcome === 'failed' ? {status: 'failed'} : true);
+              }
             } else if (numberOfRetries >= 5) {
               // At least: a slow answer can come back after the next check
               // has already counted itself.

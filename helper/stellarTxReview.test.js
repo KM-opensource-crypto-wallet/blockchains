@@ -10,6 +10,7 @@ import {
   Address,
   Asset,
   Claimant,
+  getLiquidityPoolId,
   Keypair,
   LiquidityPoolAsset,
   LiquidityPoolFeeV18,
@@ -725,26 +726,95 @@ describe('reviewStellarTransaction amounts and fee', () => {
     expect(row(removed, 'Offer')).toBe('removes offer 77');
   });
 
-  it('shows a trust line limit and pool deposits', () => {
+  it('shows a trust line limit', () => {
     const r = reviewStellarTransaction(
-      xdrOf(
-        Operation.changeTrust({asset: USDC, limit: '1000'}),
-        Operation.liquidityPoolDeposit({
-          liquidityPoolId: 'ab'.repeat(32),
-          maxAmountA: '5',
-          maxAmountB: '7',
-          minPrice: '1',
-          maxPrice: '2',
-        }),
-      ),
+      xdrOf(Operation.changeTrust({asset: USDC, limit: '1000'})),
     );
     expect(row(r, 'Trust line')).toBe(
       `USDC (issuer ${other}), limit 1000.0000000`,
     );
-    expect(row(r, 'Deposits into pool')).toBe(
-      'up to 5.0000000 and 7.0000000 (pool abababab…abababab)',
-    );
     expect(r.level).toBe('none');
+  });
+
+  describe('liquidity pools', () => {
+    const pool = new LiquidityPoolAsset(
+      Asset.native(),
+      USDC,
+      LiquidityPoolFeeV18,
+    );
+    const liquidityPoolId = getLiquidityPoolId(
+      'constant_product',
+      pool.getLiquidityPoolParameters(),
+    ).toString('hex');
+    const shortPool = `${liquidityPoolId.slice(0, 8)}…${liquidityPoolId.slice(
+      -8,
+    )}`;
+    const deposit = Operation.liquidityPoolDeposit({
+      liquidityPoolId,
+      maxAmountA: '5000',
+      maxAmountB: '1',
+      minPrice: '0.5',
+      maxPrice: '8000',
+    });
+    const withdraw = Operation.liquidityPoolWithdraw({
+      liquidityPoolId,
+      amount: '70',
+      minAmountA: '4000',
+      minAmountB: '0',
+    });
+    const UNNAMED = /cannot tell which two coins/;
+
+    it('names both coins when the request has the trust line of the pool', () => {
+      const r = reviewStellarTransaction(
+        xdrOf(Operation.changeTrust({asset: pool, limit: '100'}), deposit),
+      );
+      expect(row(r, 'Trust line')).toBe(
+        `Pool shares of XLM and USDC (issuer ${other}), limit 100.0000000`,
+      );
+      expect(row(r, 'Deposits into pool')).toBe(
+        `up to 5000.0000000 XLM and 1.0000000 USDC (issuer ${other}) (pool ${shortPool})`,
+      );
+      expect(row(r, 'At a price between')).toBe(
+        `0.5 and 8000 XLM for 1 USDC (issuer ${other})`,
+      );
+      expect(r.level).toBe('none');
+    });
+
+    it('names them for a withdrawal that also closes the trust line', () => {
+      const r = reviewStellarTransaction(
+        xdrOf(withdraw, Operation.changeTrust({asset: pool, limit: '0'})),
+      );
+      expect(row(r, 'Withdraws from pool')).toBe(
+        `70.0000000 pool shares (pool ${shortPool})`,
+      );
+      expect(row(r, 'Pays out at least')).toBe(
+        `4000.0000000 XLM and 0.0000000 USDC (issuer ${other})`,
+      );
+      expect(r.level).toBe('none');
+    });
+
+    it.each([
+      ['a deposit', deposit, 'Deposits into pool', 'up to 5000.0000000 and 1'],
+      ['a withdrawal', withdraw, 'Pays out at least', '4000.0000000 and 0.0'],
+    ])('needs the tick for %s without the coins', (_name, op, label, text) => {
+      // The trust line of another pool, or of one coin, does not name them.
+      const otherPool = new LiquidityPoolAsset(
+        USDC,
+        new Asset('ZZZ', other),
+        LiquidityPoolFeeV18,
+      );
+      [
+        [op],
+        [Operation.changeTrust({asset: otherPool}), op],
+        [Operation.changeTrust({asset: USDC}), op],
+      ].forEach(operations => {
+        const r = reviewStellarTransaction(xdrOf(...operations));
+        expect(row(r, label)).toContain(text);
+        expect(r.level).toBe('danger');
+        expect(r.blocked).toBe(false);
+        expect(r.reasons.join(' ')).toMatch(UNNAMED);
+      });
+    });
   });
 
   it('warns when the account sponsors another account’s reserves', () => {

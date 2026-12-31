@@ -272,7 +272,10 @@ const describeField = value => {
   if (typeof value !== 'object' || 'low' in value) {
     return String(value);
   }
-  const entity = ENTITY_FIELDS.find(field => value[field] != null);
+  // The number beside the address of a contract is 0.
+  const entity =
+    !value.evmAddress?.length &&
+    ENTITY_FIELDS.find(field => value[field] != null);
   if (entity) {
     return [value.shardNum ?? 0, value.realmNum ?? 0, value[entity]].join('.');
   }
@@ -380,6 +383,62 @@ export const getHederaMixedPayersReason = tx =>
     .size > 1
     ? 'The parts of this request are paid by different accounts.'
     : null;
+
+// Whether a message has two members of one choice, for example an account with
+// a number and an address: it is not clear then which one counts. A number of 0
+// beside an address is how the SDK writes a contract id.
+const hasTwoOfOneChoice = (proto, value) => {
+  if (Array.isArray(value)) {
+    return value.some(item => hasTwoOfOneChoice(proto, item));
+  }
+  if (!value || typeof value !== 'object' || value instanceof Uint8Array) {
+    return false;
+  }
+  // The proto library has a getter for each choice: the name of the member
+  // that was set last.
+  const type = Object.getPrototypeOf(value);
+  const choices = Object.entries(Object.getOwnPropertyDescriptors(type));
+  const isDoubled = choices.some(([choice, {get}]) => {
+    if (!get || !value[choice]) {
+      return false;
+    }
+    const rest = Object.assign(Object.create(type), value);
+    delete rest[value[choice]];
+    return rest[choice] && String(rest[rest[choice]]) !== '0';
+  });
+  return (
+    isDoubled ||
+    // An account named by its key: the key stands in the alias as bytes.
+    (value instanceof proto.AccountID &&
+      value.alias?.length > 0 &&
+      value.alias.length !== 20 &&
+      !isReadOneWay(proto, proto.Key, value.alias)) ||
+    Object.values(value).some(item => hasTwoOfOneChoice(proto, item))
+  );
+};
+// Written again, a message gives the same bytes only when it has no field
+// twice and none that is unknown.
+const isReadOneWay = (proto, type, bytes) => {
+  const message = type.decode(bytes);
+  return (
+    toHex(type.encode(message).finish()) === toHex(bytes) &&
+    !hasTwoOfOneChoice(proto, message)
+  );
+};
+/**
+ * The screen reads the bytes that get signed, so these must say one thing only.
+ */
+export const getHederaUnclearReason = tx => {
+  const {proto} = require('@hiero-ledger/proto');
+  // A transaction that is not final yet has its body in the first list.
+  return [...tx._transactions.list, ...tx._signedTransactions.list].some(
+    ({bodyBytes}) =>
+      bodyBytes?.length &&
+      !isReadOneWay(proto, proto.TransactionBody, bodyBytes),
+  )
+    ? 'This request can be read in two ways, or has parts the wallet does not know.'
+    : null;
+};
 
 // Of a final transaction the SDK gives the text of the first part only.
 const isFirstPartOnly = (tx, parts) => parts > 1 && tx.isFrozen();
@@ -755,10 +814,11 @@ export const reviewHederaRequest = (method, params, decoded) => {
   try {
     const sdk = require('@hiero-ledger/sdk');
     const tx = sdk.Transaction.fromBytes(fromBase64(params.transactionList));
-    const mixedPayers = getHederaMixedPayersReason(tx);
-    if (mixedPayers) {
+    const refusal =
+      getHederaMixedPayersReason(tx) || getHederaUnclearReason(tx);
+    if (refusal) {
       result.blocked = true;
-      raise('danger', mixedPayers);
+      raise('danger', refusal);
     }
     const parts = partsOf(tx);
     if (parts > 1) {

@@ -38,7 +38,10 @@
  */
 import BigNumber from 'bignumber.js';
 import {markHiddenCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
-import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  parseEvmTypedDataParam,
+  signedDomainOf,
+} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
   readTronAmount,
   readTronCallData,
@@ -850,14 +853,13 @@ const typedDataToken = signTypeData => {
     return null;
   }
   const {primaryType} = parsed.data;
-  // A site can also send null for these.
-  const domain = parsed.data.domain || {};
+  // A site can also send null for it.
   const message = parsed.data.message || {};
   switch (primaryType) {
     case 'Permit':
     case 'TransferWithAuthorization':
     case 'ReceiveWithAuthorization':
-      return domain.verifyingContract || null;
+      return signedDomainOf(parsed.data).verifyingContract || null;
     case 'PermitSingle':
       return message?.details?.token || null;
     case 'PermitTransferFrom':
@@ -915,6 +917,9 @@ const reviewRowsDetails = (input, chain) => {
   const rows = reviewRows.map((row, index) => {
     if (token && row.label === 'Token') {
       return tokenRow(token, chain);
+    }
+    if (token && row.label === AMOUNT_OR_TOKEN_ID) {
+      return tokenAmountRow(row.value, info);
     }
     if (token && row.label === 'Amount') {
       const value = String(row.value);
@@ -1082,7 +1087,8 @@ const isSignOnly = ({method, signTypeData}) => {
 };
 
 // Networks whose fee is only shown: they refuse a transaction that cannot pay
-// it, so nothing is lost by one.
+// it, so nothing is lost by one. TON takes it, charges the fee and sends
+// nothing, so its answer also says when the wallet cannot pay.
 const SHOWN_FEES = {
   aptos_signTransaction: {chain: 'aptos', decimals: 8},
   aptos_signAndSubmitTransaction: {chain: 'aptos', decimals: 8},
@@ -1138,6 +1144,20 @@ const evmFeeOf = (input, answer) => {
   return answer?.state === 'ready' && answer.fee
     ? computeEvmNetworkFee({tx, ...answer.fee})
     : computeEvmNetworkFee({tx});
+};
+
+/**
+ * The highest EVM fee on the card, {gasLimit, maxPriceWei}, for the signer:
+ * it works the fee out again (helper/shownFee `limitSiteFee`). Null when the
+ * card had none. `input` as for getWalletConnectNetworkFeeGate.
+ */
+export const getShownEvmFee = input => {
+  const answer = networkFeeFor(input);
+  const fee =
+    feeChainOf(input.method) === 'evm' && answer
+      ? evmFeeOf(input, answer)
+      : null;
+  return fee && {gasLimit: fee.gasLimit, maxPriceWei: fee.maxPriceWei};
 };
 
 // 'balance' in every chain's fee problems: the wallet cannot pay the fee.
@@ -1311,11 +1331,14 @@ const bitcoinFeeView = ({fee}) =>
   );
 
 const shownFeeView = (method, {fee}) =>
-  view(
-    'ready',
-    coinAmount(fee.feeUnits, SHOWN_FEES[method].decimals),
-    'Estimate',
-  );
+  fee.feeUnits === null
+    ? view('ready', null, 'Could not be worked out', fee.problem)
+    : view(
+        'ready',
+        coinAmount(fee.feeUnits, SHOWN_FEES[method].decimals),
+        'Estimate',
+        fee.problem || null,
+      );
 
 const FEE_VIEWS = {
   tron: tronFeeView,
@@ -1451,6 +1474,26 @@ const solanaFeeWarning = answer =>
       }
     : null;
 
+const tonFeeWarning = ({state, fee}) => {
+  if (state !== 'ready' || fee?.problem !== BALANCE_PROBLEM) {
+    return null;
+  }
+  const {decimals} = SHOWN_FEES.ton_sendMessage;
+  return {
+    level: 'danger',
+    reason: `Not enough TON: this request needs ${coinAmount(
+      fee.totalUnits,
+      decimals,
+    )} TON ${
+      fee.feeUnits === null ? 'and the network fee' : 'with its network fee'
+    }, and this wallet has ${coinAmount(
+      fee.balanceUnits,
+      decimals,
+      false,
+    )} TON.`,
+  };
+};
+
 const bitcoinFeeWarning = (answer, feeView) => {
   if (feeView.state !== 'ready') {
     return {level: 'warn', reason: BITCOIN_FEE_UNKNOWN_REASON};
@@ -1488,6 +1531,9 @@ const readNetworkFeeWarning = input => {
   }
   if (chain === 'evm') {
     return evmFeeWarning(input, answer, input.nativeCoin?.chain_symbol || '');
+  }
+  if (chain === 'ton') {
+    return tonFeeWarning(answer);
   }
   return chain === 'solana' ? solanaFeeWarning(answer) : null;
 };

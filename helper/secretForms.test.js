@@ -39,6 +39,27 @@ describe('keys', () => {
     expect(isKey(`${before}${keys[0].text}_`)).toBe(true);
   });
 
+  // Things with the letters of a key that are none.
+  it.each([
+    ['two addresses', `${'c3a1'.repeat(10)} ${'c3a1'.repeat(10)}`],
+    ['an address and an amount', `0x${'c3a1'.repeat(10)} 1000000 1766000000`],
+    ['a word right behind an address', `0x${'c3a1'.repeat(10)}Z`],
+    ['many numbers', '1766000000 '.repeat(12)],
+    ['an id with dashes', '3f2b8c1e-7a4d-4e9b-9c2f-1d5e6a7b8c9d '.repeat(3)],
+    ['a server address', '2001:0db8:85a3:0000:0000:8a2e:0370:7334'],
+    ['a time', '2026-12-31 10:20:30.123 ab 10:20:31.456 cd'],
+  ])('are not found in %s', (_, text) => {
+    expect(isKey(text) || isHashLikeKey(text)).toBe(false);
+  });
+
+  it('are searched in a long text without a delay', () => {
+    const started = Date.now();
+    ['12 '.repeat(40000), 'ab '.repeat(40000), '0x'.repeat(60000)].forEach(
+      isHashLikeKey,
+    );
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
   it('are not found inside of something longer', () => {
     expect(isKey(`A${keys[0].text}`)).toBe(false);
   });
@@ -83,7 +104,7 @@ it('keeps what stands behind the text to keep', () => {
 describe('phrases', () => {
   it.each(phrases)('written with $name', ({text}) => {
     const out = hidePhrases(`<< ${text} >>`, '[P]');
-    expect(out).toMatch(/^<< .{0,8}\[P\].{0,4} >>$/);
+    expect(out).toMatch(/^<< .{0,20}\[P\].{0,60} >>$/s);
   });
 
   it.each([

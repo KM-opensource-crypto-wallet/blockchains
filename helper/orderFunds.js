@@ -42,10 +42,22 @@ export const getOrderForm = exchange =>
   ].join('|');
 
 /**
- * The confirm page shows the swap form, but pays to the address of the order.
- * In a browser the form can be changed behind it (Back, then Forward).
+ * The confirm page of a swap shows the swap form, but pays to the address of the
+ * order. In a browser the form can be changed behind it (Back, then Forward),
+ * and another payment opened meanwhile replaces the order: it has no form.
+ * The other way round, a swap can replace the payment of any other page.
  */
-export const getChangedOrderProblem = (transferData, exchange) =>
-  transferData?.orderForm && transferData.orderForm !== getOrderForm(exchange)
+export const getChangedOrderProblem = (
+  transferData,
+  exchange,
+  isSwapPage = true,
+) => {
+  if (!isSwapPage) {
+    return transferData?.orderForm
+      ? 'A swap was started after this payment. Go back and enter the payment again.'
+      : '';
+  }
+  return transferData?.orderForm !== getOrderForm(exchange)
     ? 'The swap was changed after this order was made. Go back and press Next again.'
     : '';
+};

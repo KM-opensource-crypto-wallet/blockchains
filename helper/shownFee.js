@@ -1,4 +1,5 @@
 import BigNumber from 'bignumber.js';
+import {HIGH_GAS_LIMIT} from 'dok-wallet-blockchain-networks/helper/evmTxReview';
 
 export const FEE_ABOVE_SHOWN_MESSAGE =
   'The network fee is now higher than the fee you confirmed. Check the new fee and try again.';
@@ -6,6 +7,9 @@ export const FEE_ABOVE_SHOWN_MESSAGE =
 // The same for a payment a site asked for: its request is over then.
 export const SITE_FEE_ABOVE_SHOWN_MESSAGE =
   'The network fee is now higher than the fee you confirmed. Nothing was sent. Ask the site to send the request again.';
+
+export const SITE_FEE_NOT_SHOWN_MESSAGE =
+  'This transaction needs far more gas than most, and its network fee could not be shown. Nothing was sent. Ask the site to send the request again.';
 
 // The swap page asks for the fee every 10 seconds, but not for one the user
 // set, until a preset is chosen.
@@ -46,4 +50,33 @@ export const limitSwapGas = ({wanted, confirmed}) => {
     return confirmed;
   }
   throw feeAboveShownError(SWAP_FEE_ABOVE_SHOWN_MESSAGE);
+};
+
+/**
+ * An EVM transaction a site asked for, filled in by the wallet when it signs:
+ * its fee may be at most 10 % above the highest one of the request screen
+ * (`shown`: {gasLimit, maxPriceWei}, null when there was none). A price above
+ * that is lowered as long as it still gets the transaction into the next
+ * block (`getNeededPrice`), else nothing is signed. `isGasSet`: the gas limit
+ * came with the request, so the screen named it.
+ */
+export const limitSiteFee = async ({tx, shown, isGasSet, getNeededPrice}) => {
+  const gasLimit = BigInt(tx.gasLimit);
+  if (!shown) {
+    if (!isGasSet && gasLimit > HIGH_GAS_LIMIT) {
+      throw feeAboveShownError(SITE_FEE_NOT_SHOWN_MESSAGE);
+    }
+    return tx;
+  }
+  const field = tx.maxFeePerGas != null ? 'maxFeePerGas' : 'gasPrice';
+  const most =
+    (BigInt(shown.gasLimit) * BigInt(shown.maxPriceWei) * 110n) / 100n;
+  if (gasLimit * BigInt(tx[field]) <= most) {
+    return tx;
+  }
+  const mostPrice = most / gasLimit;
+  if ((await getNeededPrice()) > mostPrice) {
+    throw feeAboveShownError(SITE_FEE_ABOVE_SHOWN_MESSAGE);
+  }
+  return {...tx, [field]: mostPrice};
 };

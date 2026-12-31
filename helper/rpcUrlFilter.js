@@ -11,6 +11,20 @@ const ENCRYPTED_LINK = /^(https|wss):\/\/[^\s/?#]+/i;
 export const isEncryptedNodeUrl = value =>
   typeof value === 'string' && ENCRYPTED_LINK.test(value.trim());
 
+const HOST =
+  /^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#\s]*@)?(\[[0-9a-f:.]+\]|[\w.-]+)(:\d+)?(?=[/?#]|$)/i;
+const KEY_IN_HOST = /^(?=[^.]*\d)[\w-]{24,}(?=\.)/;
+
+/**
+ * Host and port of a server, for the logs. The rest of an address can hold the
+ * key or the password of the user who added the server.
+ */
+export const serverNameOf = url => {
+  const [, host, port = ''] =
+    (typeof url === 'string' && url.trim().match(HOST)) || [];
+  return host ? `${host.replace(KEY_IN_HOST, '…')}${port}` : 'unknown server';
+};
+
 /**
  * The entries of a backend node list that may replace built-in ones:
  * an https/wss address, a list of them (others are dropped from the list),

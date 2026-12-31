@@ -8,6 +8,7 @@
  */
 import {TronWeb, utils} from 'tronweb';
 import {TronChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TronChain';
+import {approvalErrorToast} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {rpcSessionAdapter} from 'dok-wallet-blockchain-networks/rpcUrls/rpcSession';
 
 jest.mock('dok-wallet-blockchain-networks/rpcUrls/rpcUrls', () => ({
@@ -96,7 +97,10 @@ describe('Tron fee limits', () => {
           response: {status: 429},
         });
       }
-      const data = body.data ?? `a9059cbb${body.parameter}`;
+      const selector = /^approve/.test(body.function_selector)
+        ? '095ea7b3'
+        : 'a9059cbb';
+      const data = body.data ?? `${selector}${body.parameter}`;
       if (path.includes('getchainparameters')) {
         return answers(PARAMETERS);
       }
@@ -134,6 +138,9 @@ describe('Tron fee limits', () => {
             callValue: body.call_value,
           }),
         });
+      }
+      if (path.includes('gettransactioninfobyid') && node.receipt) {
+        return answers({id: body.value, receipt: node.receipt});
       }
       if (path.includes('broadcast')) {
         sent.push(body);
@@ -301,7 +308,8 @@ describe('Tron fee limits', () => {
     it('is never signed above the "Max Fee" on the screen', async () => {
       // 25 TRX, times three.
       node.energy = 250000;
-      await send('30');
+      // waitForConfirmation then looks at what the token contract did.
+      await expect(send('30')).resolves.toMatchObject({isToken: true});
       expect(signedLimit()).toBe(30000000);
     });
 
@@ -317,6 +325,49 @@ describe('Tron fee limits', () => {
       node.noTestRun = true;
       await send('30');
       expect(signedLimit()).toBe(30000000);
+    });
+  });
+
+  describe('an approval that is sent', () => {
+    const approve = async receipt => {
+      node.receipt = receipt;
+      jest.useFakeTimers();
+      try {
+        const result = TronChain()
+          .approve({
+            from: ME,
+            spenderAddress: OTHER,
+            contractAddress: ROUTER,
+            amountInWei: 5n,
+            privateKey: KEY,
+          })
+          .catch(e => e);
+        await jest.advanceTimersByTimeAsync(60000);
+        return await result;
+      } finally {
+        jest.useRealTimers();
+      }
+    };
+
+    it('may still arrive when it is in no block after 45 s', async () => {
+      const error = await approve(undefined);
+      expect(sent).toHaveLength(1);
+      expect(error).toMatchObject({maybeSent: true, txHash: sent[0].txID});
+      expect(approvalErrorToast(error)).toMatchObject({
+        title: 'Approval not confirmed',
+      });
+    });
+
+    it('failed when the network says so', async () => {
+      const error = await approve({result: 'OUT_OF_ENERGY'});
+      expect(error.message).toMatch(/OUT_OF_ENERGY/);
+      expect(error.maybeSent).toBeUndefined();
+    });
+
+    it('is done once it is in a block', async () => {
+      await expect(approve({result: 'SUCCESS'})).resolves.toMatchObject({
+        confirmTransaction: {result: true},
+      });
     });
   });
 
