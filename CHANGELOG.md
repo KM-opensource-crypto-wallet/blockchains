@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## 2026-12
 
 ### Added
-- Error reporting setting in the settings slice: `errorReporting` (`null` until the user chooses), `setErrorReporting` and `getErrorReporting`, used by the consent prompt and the Settings switch in both apps ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
+- Error reporting setting in the settings slice: `errorReporting` (`null` until the user chooses), `setErrorReporting` and `getErrorReporting`, used by the consent prompt and the Settings switch in both apps ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)). Removed again in [#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138).
 - Security policy (`SECURITY.md`) describing how the shared code protects keys and transactions and how to report a vulnerability privately; the bug bounty (at least $100 for a critical issue that can lose user funds) and a guide to reporting issues are in the README ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
 - Issue templates for bug reports, feature requests and general issues ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
 - Cardano data through Koios ([#120](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/120)).
@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - GPL-3.0-only license ([#121](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/121)).
 
 ### Changed
+- BugfenderSDK, which the apps no longer use, removed from the exception in the license ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Bug bounty rewards are set by severity: $100 critical, $50 high, $20 medium, nothing for low. Issues that need a rare condition (an approved malicious dApp, a dishonest third party, someone with access to the device, an uncommon setup) are rated Low; an issue is rewarded once; rewards are paid in stablecoins. Applies to reports from 18 December 2026 ([#128](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/128)).
 - Wallet coins pick up name, icon and order changes from the coin catalog when coins are synced ([#121](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/121)).
 - The license exception for the WalletConnect / Reown SDK names exactly the packages it covers ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
@@ -36,16 +37,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A payment a connected site asks for on an EVM network or Tezos costs at most 10 % more than the highest fee on the screen (Tezos: at least 0.0001 XTZ more is allowed), otherwise nothing is signed. A tip that is higher than the one on the screen stays when it fits into this limit, otherwise it is lowered, never below the one on the screen. On rollups the limit includes the L1 data fee at the moment of signing. Without a fee on the screen there is nothing to compare ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - "Add to batch" adds a payment once, also when it is pressed twice ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - A payment of a wallet that was deleted meanwhile is not sent ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- Connected sites, Hedera: a request that can be read in two ways, or has parts the wallet does not know, is refused ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- Connected sites on Hedera, Solana, TON and EVM networks: more requests are refused or need "I understand" ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- Connected sites: a request that cannot be read is shown as such and can only be rejected: `buildWalletConnectRequestView` answers with `isUnreadable` instead of an error ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- `isListedByWallet` says which Bitcoin addresses the wallet lists by itself, and `getCopyablePrivateKey` gives the key of every address of the wallet and completes a Filecoin key ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites, Stellar: a pool deposit or withdrawal shows its two amounts, the price range and the least that is paid out, and names the coins when the request does; otherwise it needs "I understand" ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- Connected sites, Solana: a request that turns the wallet account into one for data, and a message that can be a transaction, are refused ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- Connected sites, EVM networks: a permit that does not name its network or its token contract needs "I understand". A permit that names its network in the salt counts as naming it ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites, EVM networks: the network fee on Polygon is worked out from the base fee of the newest block ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites, Tron: an approval on an unknown contract says that it can be for an NFT ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites, XRP: token amounts are read as decimal numbers only and shown in plain digits ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Bitcoin, Litecoin and Lightning: addresses of a SegWit version that is not in use yet are refused ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Solana: a received token that keeps a fee shows the amount that arrived, also when the wallet sent some of it on in the same transaction ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- Connected sites, TON: a request that has expired or is for another network is refused before it is signed, and so is one that is more than the wallet can pay, when the network tells balance and fee ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites get a short sentence when something fails, without technical details ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - A token payment on EVM networks, Tron and TON that the token contract refused is shown as failed when that is certain. A TON payment without an answer stays "pending" ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Private keys for Tron and Filecoin must be complete: 64 hex characters. A Filecoin key that an older version showed without its zeros gets a message that says how to complete it ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).

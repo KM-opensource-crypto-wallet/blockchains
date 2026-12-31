@@ -384,6 +384,28 @@ export const withReportedBalances = (ownItems, reportedItems) => {
   );
 };
 
+/**
+ * True for an address the wallet lists by itself: receive and change, and those
+ * of the old scheme until they were checked once. Deleted, it would be back
+ * with the next refresh, so nobody is offered to delete it.
+ */
+export const isListedByWallet = (coin, item) => {
+  if (
+    !isKnownBitcoinChain(coin?.chain_name) ||
+    !coin.extendedPublicKey ||
+    item?.isCustom
+  ) {
+    return false;
+  }
+  if (isLegacyWindowPath(coin.chain_name, item?.derivePath)) {
+    return !coin.isLegacyScanDone;
+  }
+  return (
+    getStandardChainItems(coin.chain_name, [item]).length > 0 &&
+    parsePathTail(item.derivePath).addressIndex < MAX_ADDRESSES_PER_CHAIN
+  );
+};
+
 /** True when the path sits on the internal/change chain (…/1/i). */
 export const isInternalChainAddress = (chain_name, derivePath) =>
   typeof derivePath === 'string' &&

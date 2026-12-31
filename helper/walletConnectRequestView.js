@@ -23,9 +23,10 @@
  *
  * Nothing here decides what is signed or how risky a request is: the warning
  * is the existing reviews' levels and reasons, and `needsAcknowledgement` /
- * `blocked` are passed through from the screen (`gate`). The one wording
- * change: once a preview is ready, the unknown-call reason says the balance
- * changes come from a simulation.
+ * `blocked` are passed through from the screen (`gate`). Only a request that
+ * cannot be shown (`isUnreadable`) is always blocked. The one wording change:
+ * once a preview is ready, the unknown-call reason says the balance changes
+ * come from a simulation.
  *
  * Assets: a simulation's balance changes when it is ready; otherwise (still
  * loading, not available on the network, the nodes failed, or the transaction
@@ -37,6 +38,7 @@
  * request's review and is never a simulation.
  */
 import BigNumber from 'bignumber.js';
+import {captureError} from 'services/logger';
 import {markHiddenCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
 import {
   parseEvmTypedDataParam,
@@ -847,7 +849,13 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
 };
 
 // The token a typed-data signature is about, when there is exactly one.
+// A site can put anything into these fields: only a text can be an address.
 const typedDataToken = signTypeData => {
+  const token = readTypedDataToken(signTypeData);
+  return typeof token === 'string' && token ? token : null;
+};
+
+const readTypedDataToken = signTypeData => {
   const parsed = parseEvmTypedDataParam(signTypeData);
   if (!parsed || parsed.version !== 'V4') {
     return null;
@@ -859,14 +867,14 @@ const typedDataToken = signTypeData => {
     case 'Permit':
     case 'TransferWithAuthorization':
     case 'ReceiveWithAuthorization':
-      return signedDomainOf(parsed.data).verifyingContract || null;
+      return signedDomainOf(parsed.data).verifyingContract;
     case 'PermitSingle':
-      return message?.details?.token || null;
+      return message?.details?.token;
     case 'PermitTransferFrom':
     case 'PermitWitnessTransferFrom':
       return Array.isArray(message?.permitted)
         ? null
-        : message?.permitted?.token || null;
+        : message?.permitted?.token;
     default:
       return null;
   }
@@ -1646,7 +1654,53 @@ const onOneLine = ({first, more, ...rest}) => {
   return {...rest, first: clean(first), more: clean(more)};
 };
 
+export const UNREADABLE_REQUEST_REASON =
+  'This request could not be read, so it cannot be confirmed.';
+
+// A site decides what is in a request. One the wallet cannot show can only be
+// rejected; without this the whole page would be gone instead.
+const unreadableView = input => {
+  const orNull = build => {
+    try {
+      return build();
+    } catch {
+      return null;
+    }
+  };
+  return {
+    title: 'Request',
+    assets: NO_ASSETS,
+    details: {
+      first: [
+        orNull(() => siteRow(input.peer, input.transactionData?.verifyContext)),
+        orNull(() => fromRow(input.nativeCoin?.address, input.signerName)),
+        orNull(() => networkRow(input.nativeCoin)),
+      ].filter(Boolean),
+      more: [],
+    },
+    calls: [],
+    warning: {level: 'danger', reasons: [UNREADABLE_REQUEST_REASON]},
+    needsAcknowledgement: false,
+    blocked: true,
+    isUnreadable: true,
+    raw: orNull(() => rawOf(input)) ?? '',
+    canEditFees: false,
+    networkFee: null,
+    nativeRate: null,
+  };
+};
+
+/** Never throws: the windows build it while they render. */
 export const buildWalletConnectRequestView = input => {
+  try {
+    return buildView(input);
+  } catch (error) {
+    captureError(error, {tags: {area: 'walletconnect', op: 'request_view'}});
+    return unreadableView(input ?? {});
+  }
+};
+
+const buildView = input => {
   const chain = createChainContext(input);
   const {method, evmReview, batchReview, nativeCoin, signerName} = input;
   const site = siteRow(input.peer, input.transactionData?.verifyContext);
