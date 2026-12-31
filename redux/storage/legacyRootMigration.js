@@ -83,8 +83,8 @@ const findListedWallet = (wallet, listed) => {
   const addresses = new Set(addressesOf(wallet));
   const same = listed.filter(
     item =>
-      !item?.isImportWalletWithPrivateKey ===
-        !wallet.isImportWalletWithPrivateKey &&
+      Boolean(item?.isImportWalletWithPrivateKey) ===
+        Boolean(wallet.isImportWalletWithPrivateKey) &&
       addressesOf(item).some(address => addresses.has(address)),
   );
   return same.find(item => item.walletName === wallet.walletName) ?? same[0];

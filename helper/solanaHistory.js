@@ -117,6 +117,8 @@ export const readSolTransfer = (item, address) => {
 };
 
 const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+// `paymentType` of a payment that went out (helper/transactionDetails).
+const SENT = 0;
 
 // How much more of the token the wallet holds after the transaction, or null
 // when the node lists no balance of it.
@@ -204,5 +206,10 @@ export const readTokenTransfer = (item, mint, address) => {
     parts.filter(({to}) => to !== address),
     address,
   );
-  return sent ? {...sent, amount: (-gain).toString()} : own;
+  // Nobody else was paid: the fee of a move between its own accounts, or
+  // another step took them. From and to this wallet would read as received.
+  return {
+    ...(sent ?? {from: address, to: address, paymentType: SENT}),
+    amount: (-gain).toString(),
+  };
 };

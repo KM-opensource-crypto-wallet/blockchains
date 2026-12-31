@@ -741,6 +741,10 @@ export const createWallet = createAsyncThunk(
         ...walletData.hideSettings,
         isHidden: Boolean(walletData.staysHidden),
       };
+      // Nothing may say now that it exists: revealHiddenWallet shows them.
+      if (walletData.staysHidden && ownAddresses.missing.length) {
+        newStoreWallet.missingAddresses = ownAddresses.missing;
+      }
     }
     if (!walletData.replace) {
       if (allWallets.length === 0 && !newStoreWallet.walletName) {
@@ -840,7 +844,8 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
           )
           .unwrap();
         rebuilt += 1;
-        // Nothing on the screen says that a hidden wallet exists.
+        // Nothing on the screen says that a hidden wallet exists: its own are
+        // shown when it is revealed.
         if (!hiddenOptions) {
           missingAddresses.push(...result.missingAddresses);
         }
@@ -976,6 +981,8 @@ export const revealHiddenWallet = createAsyncThunk(
       refuseIfLocked();
     }
     dispatch(setWalletRevealed({clientId, isHidden: false}));
+    // Rebuilt while it was hidden, when nothing could be said about them.
+    showMissingAddresses(listed?.missingAddresses);
   },
 );
 
@@ -4759,6 +4766,8 @@ export const walletsSlice = createSlice({
         currentWallet.hideSettings.isHidden = isHidden;
         if (isHidden) {
           reassignCurrentWalletIfHiddenState(state);
+        } else {
+          delete currentWallet.missingAddresses;
         }
       }
     },

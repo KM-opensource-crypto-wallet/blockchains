@@ -45,6 +45,10 @@ import {
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {hasVisibleWallet} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {
+  hiddenRestoreOptions,
+  restoreItemOfVaultEntry,
+} from 'dok-wallet-blockchain-networks/security/vaultOnlyWallets';
 import {settingsSlice} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {
@@ -275,6 +279,30 @@ describe('an address the user added with a path of their own', () => {
     await recover(store, {L: entryOf('lost', {hideSettings: CODE})});
     expect(store.getState().wallets.allWallets).toHaveLength(2);
     expect(showToast).not.toHaveBeenCalled();
+    // Its code shows it (walletsSlice.hiddenWallet.test.js).
+    expect(store.getState().wallets.allWallets[1].missingAddresses).toEqual([
+      {chain_name: 'ethereum', derivePath: OWN},
+    ]);
+  });
+
+  it('is kept for later only by a wallet that stays hidden', async () => {
+    addCustomDeriveAddressToWallet.mockRejectedValue(new Error('native'));
+    const store = makeStore([wallet('A')]);
+    // "Restore wallets saved on this device" makes them like this.
+    await store
+      .dispatch(
+        createWallet({
+          ...restoreItemOfVaultEntry(entryOf('one')),
+          ...hiddenRestoreOptions('H', {hideSettings: CODE}),
+          walletName: 'Restored wallet',
+          isVaultRestore: true,
+        }),
+      )
+      .unwrap();
+    await recover(store, {L: entryOf('two')});
+    const [, hidden, shown] = store.getState().wallets.allWallets;
+    expect(hidden.missingAddresses).toHaveLength(1);
+    expect(shown).not.toHaveProperty('missingAddresses');
   });
 });
 
