@@ -8,7 +8,6 @@ import {CHAIN_CONFIG} from 'dok-wallet-blockchain-networks/config/config';
 import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 
 const PHRASE = 'test test test test test test test test test test test junk';
-const MINE = '0x1111111111111111111111111111111111111111';
 const OTHER = '0x9999999999999999999999999999999999999999';
 
 // Derives a predictable address per chain, like the chain code would.
@@ -169,11 +168,14 @@ describe('rebuildWalletFromSecret', () => {
     expect(skippedCoins).toBe(2);
   });
 
-  // Without the coin list only the ticker tells what a coin is.
+  // Without the coin list the network says what a coin is: an old ticker
+  // (MATIC) must not cost the user the coin, a wrong one is not shown.
   it('knows the ticker of the own coin of every network', async () => {
     const coins = Object.keys(CHAIN_CONFIG).map(chain_name => ({
       _id: chain_name,
       symbol: 'WRONG',
+      name: 'Wrong coin',
+      icon: 'https://wrong.test/icon.png',
       type: 'coin',
       chain_name,
     }));
@@ -181,8 +183,44 @@ describe('rebuildWalletFromSecret', () => {
       {phrase: PHRASE, coins},
       deriveCoin,
     );
-    expect(wallet.coins.map(coin => coin.chain_name)).toEqual([]);
-    expect(skippedCoins).toBe(coins.length);
+    expect(wallet.coins).toHaveLength(coins.length);
+    expect(skippedCoins).toBe(0);
+    expect(JSON.stringify(wallet.coins)).not.toMatch(/wrong/i);
+    wallet.coins.forEach(({symbol}) => expect(symbol).toMatch(/^[A-Z]{3,5}$/));
+    expect(
+      wallet.coins.find(({chain_name}) => chain_name === 'polygon').symbol,
+    ).toBe('POL');
+  });
+
+  it('lists a token once, however its contract is written', async () => {
+    const tokens = [
+      ['ethereum', '0xDAC17F958D2ee523a2206206994597C13D831ec7'],
+      ['ethereum', '0xdac17f958d2ee523a2206206994597c13d831ec7'],
+      ['ton', 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs'],
+      ['ton', 'UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p'],
+      // Another network: letter case counts there.
+      ['tron', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'],
+      ['tron', 'tr7nhqjekqxgtci8q8zy4pl8otszgjlj6t'],
+    ].map(([chain_name, contractAddress], index) => ({
+      _id: `t${index}`,
+      symbol: 'USDT',
+      type: 'token',
+      chain_name,
+      contractAddress,
+    }));
+    const own = {_id: 'e', symbol: 'ETH', type: 'coin', chain_name: 'ethereum'};
+    const {wallet, skippedCoins} = await rebuildWalletFromSecret(
+      {phrase: PHRASE, coins: [own, ...tokens, {...own, _id: 'e2'}]},
+      deriveCoin,
+    );
+    expect(wallet.coins.map(({_id}) => _id)).toEqual([
+      'e',
+      't0',
+      't2',
+      't4',
+      't5',
+    ]);
+    expect(skippedCoins).toBe(0);
   });
 
   it('gives no wallet for an entry without a phrase or a key', async () => {

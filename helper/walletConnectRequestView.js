@@ -1147,7 +1147,7 @@ const evmFeeOf = (input, answer) => {
 };
 
 /**
- * The highest EVM fee on the card, {gasLimit, maxPriceWei}, for the signer:
+ * The highest EVM fee on the card, {gasLimit, maxPriceWei, tipWei}, for the signer:
  * it works the fee out again (helper/shownFee `limitSiteFee`). Null when the
  * card had none. `input` as for getWalletConnectNetworkFeeGate.
  */
@@ -1157,7 +1157,13 @@ export const getShownEvmFee = input => {
     feeChainOf(input.method) === 'evm' && answer
       ? evmFeeOf(input, answer)
       : null;
-  return fee && {gasLimit: fee.gasLimit, maxPriceWei: fee.maxPriceWei};
+  return (
+    fee && {
+      gasLimit: fee.gasLimit,
+      maxPriceWei: fee.maxPriceWei,
+      tipWei: fee.tipWei,
+    }
+  );
 };
 
 // 'balance' in every chain's fee problems: the wallet cannot pay the fee.

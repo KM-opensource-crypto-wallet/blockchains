@@ -4,11 +4,12 @@ import {
 } from 'dok-wallet-blockchain-networks/helper/evmNetworkFee';
 
 const GWEI = 1000000000n;
-// ethers' getFeeData: maxFeePerGas = 2 x base fee (30 gwei) + tip (2 gwei).
+// maxFeePerGas = 2 x base fee (30 gwei) + tip (2 gwei).
 const network = {
   gasPrice: String(30n * GWEI),
   maxFeePerGas: String(62n * GWEI),
   maxPriorityFeePerGas: String(2n * GWEI),
+  baseFeePerGas: String(30n * GWEI),
 };
 const ONE_ETH = 10n ** 18n;
 const base = {from: '0x2222', to: '0x1111', data: '0x', value: '0x0'};
@@ -27,6 +28,7 @@ describe('computeEvmNetworkFee', () => {
       gasNeeded: '46000',
       priceWei: String(32n * GWEI),
       maxPriceWei: String(62n * GWEI),
+      tipWei: String(2n * GWEI),
       feeWei: String(46000n * 32n * GWEI),
       maxFeeWei: String(46000n * 62n * GWEI),
       valueWei: '0',
@@ -68,6 +70,7 @@ describe('computeEvmNetworkFee', () => {
       balanceWei: String(ONE_ETH),
     });
     expect(fee.priceWei).toBe(String(5n * GWEI));
+    expect(fee.tipWei).toBeNull();
     expect(fee.feeWei).toBe(String(21000n * 5n * GWEI));
     expect(fee.maxFeeWei).toBe(String(21000n * 5n * GWEI));
   });
@@ -92,6 +95,27 @@ describe('computeEvmNetworkFee', () => {
     });
     expect(fee.priceWei).toBe(String(33n * GWEI));
     expect(fee.maxPriceWei).toBe(String(62n * GWEI));
+    expect(fee.tipWei).toBe(String(3n * GWEI));
+  });
+
+  // Polygon's gas station has another margin in its max fee than ethers.
+  it('takes the base fee it is given, never one worked out from the max fee', () => {
+    const fee = computeEvmNetworkFee({
+      tx: base,
+      gasNeeded: '21000',
+      ...network,
+      maxFeePerGas: String(47n * GWEI),
+      balanceWei: null,
+    });
+    expect(fee.priceWei).toBe(String(32n * GWEI));
+    const unknown = computeEvmNetworkFee({
+      tx: base,
+      gasNeeded: '21000',
+      ...network,
+      baseFeePerGas: null,
+      balanceWei: null,
+    });
+    expect(unknown.priceWei).toBe(String(62n * GWEI));
   });
 
   it("caps the likely price at the site's max fee", () => {

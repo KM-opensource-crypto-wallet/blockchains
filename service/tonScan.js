@@ -109,8 +109,8 @@ export const TonScan = {
     }
   },
   // What became of a payment of ours the wallet contract has processed:
-  // 'failed' when it never left the wallet or, for a token (`isToken`), when
-  // the wallet's own token account refused it, else 'sent'. Null while the
+  // 'failed' when it never left the wallet, 'refused' when the wallet's own
+  // token account (`isToken`) did not pass it on, else 'sent'. Null while the
   // index does not know yet, or gives no answer.
   getPaymentOutcome: async ({msgHash, isToken}) => {
     const res = await TonScan.getTransactionsByMessage({msgHash});
@@ -142,7 +142,7 @@ export const TonScan = {
       )?.description?.aborted;
       return typeof isAborted === 'boolean'
         ? isAborted
-          ? 'failed'
+          ? 'refused'
           : 'sent'
         : null;
     } catch (e) {

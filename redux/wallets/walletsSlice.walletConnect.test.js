@@ -214,6 +214,41 @@ describe('walletConnect thunk: review binding for EVM transactions', () => {
     );
   });
 
+  it.each([
+    ['the fee that was on the screen', '1420'],
+    ['no fee when the screen had none', undefined],
+  ])('gives the signer of a Tezos request %s', async (_name, shownFeeUnits) => {
+    const tezos = {
+      ...coin,
+      _id: 'xtz',
+      chain_name: 'tezos',
+      symbol: 'XTZ',
+      address: 'tz1-own',
+    };
+    store = configureMockStore([thunk])({
+      ...makeState(null),
+      wallets: {
+        allWallets: [{...wallet, coins: [tezos], selectedCoin: 'xtz'}],
+        currentWalletClientId: 'client1',
+      },
+    });
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'tezos',
+          chainId: 'tezos:mainnet',
+          method: 'tezos_send',
+          walletAddress: 'tz1-own',
+          shownFeeUnits,
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).toHaveBeenCalledTimes(1);
+    expect(executor.sendRawTransaction.mock.calls[0][0].shownFeeUnits).toBe(
+      shownFeeUnits,
+    );
+  });
+
   it('tells the user and the site that it may have been sent when the answer was lost', async () => {
     const {tx, digest} = reviewed();
     executor.sendRawTransaction.mockRejectedValueOnce(

@@ -235,6 +235,16 @@ describe('import of a private key', () => {
   // The start of '{"Type":"secp256k1", …' in hex.
   const lotusExport = `7b2254797065223a22736563703235366b31222c${key}`;
 
+  // The web wallet used to leave out zeros at the start of a key.
+  it('says what is wrong with a short key', () => {
+    const problemOf = privateKey => chain.getPrivateKeyProblem({privateKey});
+    expect(problemOf(key.slice(2))).toMatch(/put zeros in front of it/);
+    expect(problemOf(`0x${key.slice(4)}`)).toMatch(/put zeros in front of it/);
+    for (const other of [key, `0x${key}`, lotusExport, key.slice(1), '', 'x']) {
+      expect(problemOf(other)).toBeNull();
+    }
+  });
+
   it.each([
     ['64 characters', key],
     ['with 0x', `0x${key}`],

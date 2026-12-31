@@ -65,6 +65,26 @@ it.each(['vitalik.eth', 'pay.vitalik.eth', 'name.xyz', '_test.eth'])(
   },
 );
 
+// The answer comes from a server: it must be an address that can receive.
+it.each([
+  ['a text', 'not found'],
+  ['an address with a character missing', ADDRESS.slice(0, -1)],
+  ['the address of zeros', `0x${'0'.repeat(40)}`],
+  ['another type', {address: ADDRESS}],
+  ['nothing', undefined],
+])('takes no answer that is %s', async (_, address) => {
+  axios.get.mockResolvedValue({data: {address}});
+  mockResolveName.mockResolvedValue(address);
+  expect(
+    await EVMChain('binance_smart_chain').isValidName({name: 'alice.bnb'}),
+  ).toBeNull();
+  expect(
+    await EVMChain('ethereum').isValidName({name: 'vitalik.eth'}),
+  ).toBeNull();
+  expect(axios.get).toHaveBeenCalledTimes(1);
+  expect(mockResolveName).toHaveBeenCalledTimes(1);
+});
+
 describe.each(['binance_smart_chain', 'ethereum'])('%s', chain_name => {
   it.each([
     ['a phrase', PHRASE],

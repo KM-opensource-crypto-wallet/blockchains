@@ -284,17 +284,21 @@ describe('createWalletsBatch', () => {
     });
 
     // The list can lack a network: not loaded yet, or taken off.
-    it("leaves out a coin that has not the ticker of its network's own coin", async () => {
+    it("calls a network's own coin by the ticker of the network", async () => {
       const polygon = {chain_name: 'polygon', type: 'coin'};
-      const wrong = await restoreCoins([{...usdt, ...polygon}]);
-      expect(wrong.newWallets[0].coins).toEqual([]);
-      expect(wrong.skippedCoins).toBe(1);
-      const noTokens = await restoreCoins([
+      const {newWallets, skippedCoins} = await restoreCoins([
+        {_id: 'old', symbol: 'MATIC', name: 'Polygon Matic', ...polygon},
         {...usdt, chain_name: 'litecoin', type: 'coin'},
         {...usdt, chain_name: 'cardano', type: 'coin'},
       ]);
-      expect(noTokens.newWallets[0].coins).toEqual([]);
-      expect(noTokens.skippedCoins).toBe(2);
+      expect(
+        newWallets[0].coins.map(({symbol, name}) => [symbol, name]),
+      ).toEqual([
+        ['POL', 'POL'],
+        ['LTC', 'LTC'],
+        ['ADA', 'ADA'],
+      ]);
+      expect(skippedCoins).toBe(0);
       const right = await restoreCoins([
         {_id: 'pol', symbol: 'Pol', ...polygon},
         {_id: 'ltc', symbol: 'LTC', chain_name: 'litecoin', type: 'coin'},
@@ -398,6 +402,65 @@ describe('createWalletsBatch', () => {
         expect(failedWallets).toEqual([]);
       },
     );
+
+    it.each([true, false])(
+      'keeps what only one of the two has (without a password: %s)',
+      async fromLegacyBackup => {
+        const coin = extra => ({
+          _id: extra.symbol,
+          chain_name: 'ethereum',
+          type: 'coin',
+          address: 'a',
+          privateKey: 'k',
+          ...extra,
+        });
+        const token = digit =>
+          coin({
+            symbol: `T${digit}`,
+            type: 'token',
+            contractAddress: `0x${digit.repeat(40)}`,
+          });
+        const copy = coins => backupWallet('w1', {fromLegacyBackup, coins});
+        const {newWallets} = await run([
+          copy([coin({symbol: 'ETH'}), token('1')]),
+          copy([
+            token('1'),
+            token('2'),
+            coin({symbol: 'ETH'}),
+            coin({symbol: 'BTC', chain_name: 'bitcoin'}),
+          ]),
+        ]);
+        expect(newWallets).toHaveLength(1);
+        expect(newWallets[0].coins.map(({symbol}) => symbol)).toEqual([
+          'ETH',
+          'T1',
+          'T2',
+          'BTC',
+        ]);
+      },
+    );
+
+    it('keeps the addresses that only one of the two has', async () => {
+      const at = address => ({address, derivePath: address, privateKey: 'k'});
+      const copy = deriveAddresses =>
+        backupWallet('w1', {
+          coins: [
+            {
+              _id: 'eth',
+              symbol: 'ETH',
+              chain_name: 'ethereum',
+              deriveAddresses,
+            },
+          ],
+        });
+      const {newWallets} = await run([
+        copy([at('first'), at('new')]),
+        copy([at('first'), at('old')]),
+      ]);
+      expect(
+        newWallets[0].coins[0].deriveAddresses.map(({address}) => address),
+      ).toEqual(['first', 'new', 'old']);
+    });
 
     it('keeps two wallets of one phrase that have ids of their own', async () => {
       const {newWallets} = await run([backupWallet('w1'), backupWallet('w2')]);

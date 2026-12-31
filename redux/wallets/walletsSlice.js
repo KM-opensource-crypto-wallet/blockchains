@@ -82,7 +82,7 @@ import {getSwapCoinKey} from 'dok-wallet-blockchain-networks/helper/exchangeHelp
 import {
   createWalletIds,
   rebuildWalletFromSecret,
-  withoutCopies,
+  joinCopies,
 } from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 import {getMissingAddressesNote} from 'dok-wallet-blockchain-networks/helper/restoreResult';
 import {
@@ -999,7 +999,7 @@ export const createWalletsBatch = createAsyncThunk(
     const missingAddresses = [];
     let skippedCoins = 0;
     const listedCoins = selectListedCoins(currentState);
-    for (const entry of withoutCopies(walletsDataArray)) {
+    for (const entry of joinCopies(walletsDataArray)) {
       const {fromLegacyBackup, ...walletData} = entry || {};
       if (!fromLegacyBackup) {
         prepared.push(walletData);

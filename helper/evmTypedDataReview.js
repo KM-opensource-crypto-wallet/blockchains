@@ -238,6 +238,15 @@ const signedFields = (data, primaryType) => {
 export const signedDomainOf = data =>
   signedFields({types: data.types, message: data.domain}, 'EIP712Domain');
 
+// The bridged tokens of Polygon sign their chain id as the salt of the domain
+// (bytes32), without a chainId. Any other salt is far above every chain id.
+const chainOfSalt = salt => {
+  const number = /^0x[0-9a-f]{64}$/i.test(salt) ? BigInt(salt) : 0n;
+  return number > 0n && number <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? number
+    : null;
+};
+
 const sameAddress = (a, b) =>
   typeof a === 'string' &&
   typeof b === 'string' &&
@@ -773,7 +782,7 @@ export const reviewEvmTypedData = (
   const message = signedFields(data, primaryType);
 
   const sessionChain = toBigInt(String(chainId || '').split(':')[1]);
-  const domainChain = toBigInt(domain.chainId);
+  const domainChain = toBigInt(domain.chainId) ?? chainOfSalt(domain.salt);
   if (
     sessionChain !== null &&
     domainChain !== null &&

@@ -15,6 +15,10 @@ const HOST =
   /^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#\s]*@)?(\[[0-9a-f:.]+\]|[\w.-]+)(:\d+)?(?=[/?#]|$)/i;
 const KEY_IN_HOST = /^(?=[^.]*\d)[\w-]{24,}(?=\.)/;
 
+/** `host` without the key that some servers have as its first part. */
+export const hideKeyInHost = (host, mark = '…') =>
+  host.replace(KEY_IN_HOST, mark);
+
 /**
  * Host and port of a server, for the logs. The rest of an address can hold the
  * key or the password of the user who added the server.
@@ -22,7 +26,7 @@ const KEY_IN_HOST = /^(?=[^.]*\d)[\w-]{24,}(?=\.)/;
 export const serverNameOf = url => {
   const [, host, port = ''] =
     (typeof url === 'string' && url.trim().match(HOST)) || [];
-  return host ? `${host.replace(KEY_IN_HOST, '…')}${port}` : 'unknown server';
+  return host ? `${hideKeyInHost(host)}${port}` : 'unknown server';
 };
 
 /**

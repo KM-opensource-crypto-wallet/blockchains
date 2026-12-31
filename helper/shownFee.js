@@ -55,12 +55,14 @@ export const limitSwapGas = ({wanted, confirmed}) => {
 /**
  * An EVM transaction a site asked for, filled in by the wallet when it signs:
  * its fee may be at most 10 % above the highest one of the request screen
- * (`shown`: {gasLimit, maxPriceWei}, null when there was none). A price above
- * that is lowered as long as it still gets the transaction into the next
- * block (`getNeededPrice`), else nothing is signed. `isGasSet`: the gas limit
- * came with the request, so the screen named it.
+ * (`shown`: {gasLimit, maxPriceWei, tipWei}, null when there was none). A price
+ * above that is lowered as long as it still gets the transaction into the next
+ * block: it must hold the highest base fee of that block (`getNextBaseFee`,
+ * null when unknown) and the tip, which may come down to the one that was
+ * shown. Else nothing is signed. `isGasSet`: the gas limit came with the
+ * request, so the screen named it.
  */
-export const limitSiteFee = async ({tx, shown, isGasSet, getNeededPrice}) => {
+export const limitSiteFee = async ({tx, shown, isGasSet, getNextBaseFee}) => {
   const gasLimit = BigInt(tx.gasLimit);
   if (!shown) {
     if (!isGasSet && gasLimit > HIGH_GAS_LIMIT) {
@@ -75,8 +77,18 @@ export const limitSiteFee = async ({tx, shown, isGasSet, getNeededPrice}) => {
     return tx;
   }
   const mostPrice = most / gasLimit;
-  if ((await getNeededPrice()) > mostPrice) {
-    throw feeAboveShownError(SITE_FEE_ABOVE_SHOWN_MESSAGE);
+  const nextBaseFee = field === 'maxFeePerGas' ? await getNextBaseFee() : null;
+  if (nextBaseFee != null) {
+    const tip = BigInt(tx.maxPriorityFeePerGas ?? 0);
+    const shownTip = BigInt(shown.tipWei ?? tip);
+    const room = mostPrice - nextBaseFee;
+    if (room >= tip || room >= shownTip) {
+      return {
+        ...tx,
+        maxFeePerGas: mostPrice,
+        maxPriorityFeePerGas: room < tip ? room : tip,
+      };
+    }
   }
-  return {...tx, [field]: mostPrice};
+  throw feeAboveShownError(SITE_FEE_ABOVE_SHOWN_MESSAGE);
 };

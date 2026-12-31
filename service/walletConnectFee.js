@@ -12,9 +12,9 @@ import {isEvmFeeSetBySite} from 'dok-wallet-blockchain-networks/helper/evmTxRevi
 export const WALLET_CONNECT_FEE_ESTIMATE_TIMEOUT_MS = 6000;
 
 /**
- * Resolves {gasLimit, gasPrice, maxFeePerGas, maxPriorityFeePerGas} (decimal
- * strings or null), or null when the site set no price, the chain is unknown,
- * no node answered or the time limit passed. Never rejects.
+ * Resolves {gasLimit, gasPrice, maxFeePerGas, maxPriorityFeePerGas,
+ * baseFeePerGas} (decimal strings or null), or null when the site set no price,
+ * the chain is unknown, no node answered or the time limit passed. Never rejects.
  */
 export const fetchEvmWalletConnectFeeEstimate = async ({
   chain_name,

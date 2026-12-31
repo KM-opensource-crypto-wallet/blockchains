@@ -63,25 +63,63 @@ const secretOf = wallet => {
     : null;
 };
 
+const listOf = value => (Array.isArray(value) ? value : []);
+
+const isSameCoinOf = (a, b) =>
+  a?.chain_name === b?.chain_name &&
+  (a?.type === 'token') === (b?.type === 'token') &&
+  (a?.type !== 'token' ||
+    sameContract(a.contractAddress, b.contractAddress, a.chain_name));
+
+// The coins of `first`, then what only `second` has: whole coins, and in a coin
+// both have, addresses.
+const joinCoins = (first, second) => {
+  const joined = [...listOf(first)];
+  for (const coin of listOf(second)) {
+    const index = joined.findIndex(item => isSameCoinOf(item, coin));
+    const known = listOf(joined[index]?.deriveAddresses);
+    const added = listOf(coin?.deriveAddresses).filter(
+      item => !known.some(({address} = {}) => address === item?.address),
+    );
+    if (index === -1) {
+      joined.push(coin);
+    } else if (added.length) {
+      joined[index] = {
+        ...joined[index],
+        deriveAddresses: [...known, ...added],
+      };
+    }
+  }
+  return joined;
+};
+
 /**
  * Older versions could write one wallet into the backup twice (same id, same
- * phrase or key). Only the first is kept: a new backup updates that one.
+ * phrase or key), each time with the coins it had then. It comes back once: as
+ * the first, which a new backup updates, with the coins and addresses that only
+ * the other has.
  */
-export const withoutCopies = wallets =>
-  wallets.filter((wallet, index) => {
+export const joinCopies = wallets =>
+  wallets.reduce((joined, wallet) => {
     const secret = secretOf(wallet);
-    return !(
-      secret &&
-      wallet.clientId &&
-      wallets
-        .slice(0, index)
-        .some(
-          earlier =>
-            earlier?.clientId === wallet.clientId &&
-            secretOf(earlier) === secret,
-        )
-    );
-  });
+    const index =
+      secret && wallet.clientId
+        ? joined.findIndex(
+            earlier =>
+              earlier?.clientId === wallet.clientId &&
+              secretOf(earlier) === secret,
+          )
+        : -1;
+    if (index === -1) {
+      joined.push(wallet);
+    } else {
+      joined[index] = {
+        ...joined[index],
+        coins: joinCoins(joined[index].coins, wallet.coins),
+      };
+    }
+    return joined;
+  }, []);
 
 // The networks whose own coin the config does not name.
 const OWN_TICKERS = {
@@ -111,9 +149,9 @@ const getOwnTicker = chain_name => {
  * contract is paid as a token; all else moves the network's own coin, whatever
  * the backup calls it. So a token without a contract is left out, and the
  * network's own coin and listed tokens are described by the list. Without an
- * entry there, the own coin must at least have the ticker of its network, and
- * a token of the user stays as it is. No two coins get one id: a refresh puts
- * its answers back by id.
+ * entry there, an own coin with another ticker (an old one, or a wrong one)
+ * gets the ticker of its network, and a token of the user stays as it is. No
+ * two coins get one id: a refresh puts its answers back by id.
  */
 const readBackupCoin = (coin, listedCoins, idOf) => {
   const {contractAddress, ...rest} = coin || {};
@@ -133,15 +171,20 @@ const readBackupCoin = (coin, listedCoins, idOf) => {
   if (listed) {
     return {...rest, ...sanitizeCatalogCoin(listed)};
   }
-  const ownTicker = getOwnTicker(chain_name);
-  if (
-    !isToken &&
-    ownTicker &&
-    String(rest.symbol).toUpperCase() !== ownTicker.toUpperCase()
-  ) {
-    return null;
-  }
-  return {...rest, ...(isToken && {contractAddress}), _id: idOf(rest._id)};
+  const ownTicker = isToken ? null : getOwnTicker(chain_name);
+  const hasOtherTicker =
+    ownTicker && String(rest.symbol).toUpperCase() !== ownTicker.toUpperCase();
+  return {
+    ...rest,
+    ...(isToken && {contractAddress}),
+    // Its name and icon belong to the ticker it had.
+    ...(hasOtherTicker && {
+      symbol: ownTicker,
+      name: ownTicker,
+      icon: undefined,
+    }),
+    _id: idOf(rest._id),
+  };
 };
 
 // Plain copies only: a derived coin also carries functions and chain objects.
@@ -198,13 +241,7 @@ export const rebuildWalletFromSecret = async (
       skippedCoins += 1;
       continue;
     }
-    if (
-      rebuilt.some(
-        other =>
-          other.chain_name === definition.chain_name &&
-          other.contractAddress === definition.contractAddress,
-      )
-    ) {
+    if (rebuilt.some(other => isSameCoinOf(other, definition))) {
       continue;
     }
     try {

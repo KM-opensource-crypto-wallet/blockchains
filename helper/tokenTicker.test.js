@@ -4,7 +4,10 @@
  *
  *   npx jest dok-wallet-blockchain-networks/helper/tokenTicker.test.js
  */
-import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
+import {
+  isTickerTakenByListedCoin,
+  sameContract,
+} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
 
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   isEVMChain: chain => ['ethereum', 'binance_smart_chain'].includes(chain),
@@ -30,6 +33,31 @@ const token = change => ({
   chain_name: 'ethereum',
   contractAddress: '0x1111111111111111111111111111111111111111',
   ...change,
+});
+
+describe('sameContract', () => {
+  // USDT on TON, as the list, a wallet and the explorer write it.
+  const FORMS = [
+    'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs',
+    'UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p',
+    '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe',
+  ];
+
+  it('knows a TON account in each of its forms', () => {
+    FORMS.forEach(a =>
+      FORMS.forEach(b => expect(sameContract(a, b, 'ton')).toBe(true)),
+    );
+    const other = `0:${'11'.repeat(32)}`;
+    expect(sameContract(FORMS[0], other, 'ton')).toBe(false);
+    expect(sameContract('not an address', FORMS[0], 'ton')).toBe(false);
+    expect(sameContract('one text', ' one text ', 'ton')).toBe(true);
+  });
+
+  it('compares the letters exactly, but not on EVM networks', () => {
+    expect(sameContract('0xAb', '0xaB', 'ethereum')).toBe(true);
+    expect(sameContract('TAb', 'TaB', 'tron')).toBe(false);
+    expect(sameContract(undefined, undefined, 'ton')).toBe(false);
+  });
 });
 
 describe('isTickerTakenByListedCoin', () => {

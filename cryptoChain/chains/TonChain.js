@@ -41,6 +41,7 @@ import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
 import {
   broadcastStep,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
+  TOKEN_NOT_MOVED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
 import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
@@ -1080,7 +1081,8 @@ export const TonChain = () => {
     // `transaction.seqno` is the seqno the send was signed with (0 for the
     // first send of a new wallet). The wallet keeps it until the network has
     // processed the transfer, then moves to the next one, also when the money
-    // could not be sent. That is a failure only when the index says so.
+    // could not be sent. Whether it was is what the index says; without its
+    // answer the payment stays pending.
     waitForConfirmation: async ({transaction}) => {
       if (
         typeof transaction?.seqno !== 'number' ||
@@ -1105,7 +1107,15 @@ export const TonChain = () => {
                 : 'sent';
               if (outcome || numberOfRetries >= 5) {
                 clearInterval(timer);
-                resolve(outcome === 'failed' ? {status: 'failed'} : true);
+                resolve(
+                  outcome === 'refused'
+                    ? {status: 'failed', message: TOKEN_NOT_MOVED_MESSAGE}
+                    : outcome === 'failed'
+                    ? {status: 'failed'}
+                    : outcome
+                    ? true
+                    : 'pending',
+                );
               }
             } else if (numberOfRetries >= 5) {
               // At least: a slow answer can come back after the next check

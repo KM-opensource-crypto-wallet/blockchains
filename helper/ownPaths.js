@@ -21,26 +21,43 @@ const EXTRA_ADDRESS_PATHS = {
   tron: index => `m/44'/195'/0'/${index}/0`,
   solana: index => `m/44'/501'/${index}'`,
 };
-const FIRST_EXTRA_INDEXES = Array.from({length: 49}, (_, i) => i + 1);
+const LAST_FIRST_EXTRA_INDEX = 49;
 
-const ZCASH_STANDARD_PATH = /^m\/44'\/1(33)?'\/0'\/[01]\/\d+$/;
+// The receive and change addresses of an account: the row, and the index in it.
+const STANDARD_PATH = /^(m(?:\/\d+'){3}\/[01]\/)(\d+)$/;
+const ZCASH_ACCOUNT = /^m\/44'\/1(33)?'\/0'\//;
 
-// Addresses the wallet lists or looks for by itself.
+// Addresses the wallet lists or looks for by itself. It does so in a row
+// without a gap, so an address that stands alone was added by the user, also
+// when its path has the standard form.
 const isListedAnyway = (chain_name, derivePath, allPaths) => {
-  if (isKnownBitcoinChain(chain_name)) {
+  if (isLegacyWindowPath(chain_name, derivePath)) {
+    return true;
+  }
+  const isRowComplete = (pathAt, first, last) => {
+    for (let index = first; index <= last; index++) {
+      if (!allPaths.has(pathAt(index))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const extraPath = EXTRA_ADDRESS_PATHS[chain_name];
+  if (extraPath) {
+    const index = getIndexFromDerivePath(derivePath, chain_name);
     return (
-      getStandardChainItems(chain_name, [{derivePath}]).length > 0 ||
-      isLegacyWindowPath(chain_name, derivePath)
+      derivePath === extraPath(index) &&
+      isRowComplete(extraPath, 1, Math.max(index, LAST_FIRST_EXTRA_INDEX))
     );
   }
-  if (chain_name === 'zcash') {
-    return ZCASH_STANDARD_PATH.test(derivePath);
-  }
-  const extraPath = EXTRA_ADDRESS_PATHS[chain_name];
+  const [, row, last] = STANDARD_PATH.exec(derivePath) ?? [];
+  const isOwnAccount = isKnownBitcoinChain(chain_name)
+    ? getStandardChainItems(chain_name, [{derivePath}]).length > 0
+    : chain_name === 'zcash' && ZCASH_ACCOUNT.test(derivePath);
   return (
-    !!extraPath &&
-    derivePath === extraPath(getIndexFromDerivePath(derivePath, chain_name)) &&
-    FIRST_EXTRA_INDEXES.every(index => allPaths.has(extraPath(index)))
+    !!row &&
+    isOwnAccount &&
+    isRowComplete(index => row + index, 0, Number(last))
   );
 };
 

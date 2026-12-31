@@ -1795,6 +1795,7 @@ describe('EVM network fee', () => {
         gasPrice: String(30n * GWEI),
         maxFeePerGas: String(62n * GWEI),
         maxPriorityFeePerGas: String(2n * GWEI),
+        baseFeePerGas: String(30n * GWEI),
       }),
     );
     expect(view.networkFee).toMatchObject({
@@ -2156,6 +2157,7 @@ describe('network fee of a request that is only signed', () => {
       gasPrice: '3000000000',
       maxFeePerGas: '6000000000',
       maxPriorityFeePerGas: '1000000000',
+      baseFeePerGas: '2500000000',
       balanceWei: '1500000000000000000',
     };
     const noteOf = method =>

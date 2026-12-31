@@ -7,18 +7,22 @@ import {
 const pathsOf = list => list.map(({derivePath}) => derivePath);
 
 describe('getOwnPathsOfVault', () => {
+  // The addresses 0 to 19 of an account, as every wallet has them.
+  const rowOf = (row, length = 20) =>
+    Object.fromEntries(Array.from({length}, (_, i) => [row + i, `k${i}`]));
+
   it('finds the paths the user typed in, and only those', () => {
     const found = getOwnPathsOfVault({
       evm: {"m/44'/60'/0'/0/7": 'a', '0xdefault': 'b'},
       solana: {"m/44'/501'/3'/0'": 'c'},
       bitcoin: {
-        "m/84'/0'/0'/0/0": 'd',
-        "m/84'/0'/0'/1/25": 'e',
+        ...rowOf("m/84'/0'/0'/0/"),
+        ...rowOf("m/84'/0'/0'/1/", 45),
         "m/84'/0'/0'/5/0": 'f',
         "m/84'/0'/5'/0/0": 'g',
       },
-      bitcoin_taproot: {"m/86'/0'/0'/0/3": 'h', "m/86'/0'/1'/0/0": 'i'},
-      zcash: {"m/44'/133'/0'/1/4": 'j', "m/44'/133'/2'/0/0": 'k'},
+      bitcoin_taproot: {...rowOf("m/86'/0'/0'/0/"), "m/86'/0'/1'/0/0": 'i'},
+      zcash: {...rowOf("m/44'/133'/0'/1/"), "m/44'/133'/2'/0/0": 'k'},
     });
     expect(found).toEqual([
       {chain_name: 'ethereum', derivePath: "m/44'/60'/0'/0/7", privateKey: 'a'},
@@ -51,6 +55,31 @@ describe('getOwnPathsOfVault', () => {
     );
   });
 
+  // The wallet makes its own in a row, so this one it would not make again.
+  it.each([
+    ['bitcoin', "m/84'/0'/0'/0/", "m/84'/0'/0'/0/1000"],
+    ['bitcoin', "m/84'/0'/0'/1/", "m/84'/0'/0'/1/21"],
+    ['bitcoin', "m/84'/0'/0'/0/", "m/84'/0'/0'/0/5'"],
+    ['bitcoin', "m/84'/0'/0'/0/", "m/84'/0'/0'/0/5/0"],
+    ['zcash', "m/44'/133'/0'/0/", "m/44'/133'/0'/0/500"],
+  ])(
+    'finds one of %s that stands alone after %s0 to 19: %s',
+    (chain, row, own) => {
+      const keys = {...rowOf(row), [own]: 'own'};
+      expect(pathsOf(getOwnPathsOfVault({[chain]: keys}))).toEqual([own]);
+    },
+  );
+
+  it('finds one of an EVM network behind the extra addresses', () => {
+    const keys = {"m/44'/60'/0'/70/0": 'own'};
+    for (let i = 0; i < 50; i++) {
+      keys[`m/44'/60'/0'/${i}/0`] = `k${i}`;
+    }
+    expect(pathsOf(getOwnPathsOfVault({evm: keys}))).toEqual([
+      "m/44'/60'/0'/70/0",
+    ]);
+  });
+
   it('finds none in an entry without them', () => {
     expect(getOwnPathsOfVault(undefined)).toEqual([]);
     expect(getOwnPathsOfVault({evm: {}})).toEqual([]);
@@ -78,7 +107,7 @@ describe('getOwnPathsOfCoins', () => {
 
   it('takes one the user added also where the wallet has its own', () => {
     const at = extra => ({
-      derivePath: "m/84'/0'/0'/0/300",
+      derivePath: "m/84'/0'/0'/0/0",
       address: 'bc1q',
       ...extra,
     });

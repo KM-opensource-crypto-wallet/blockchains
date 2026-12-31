@@ -372,7 +372,7 @@ describe('reviewEvmTypedData', () => {
       }));
       return reviewEvmTypedData(JSON.stringify(data), {chainId: 'eip155:1'});
     };
-    const SALT = `0x${'89'.padStart(64, '0')}`;
+    const saltOf = chain => `0x${chain.toString(16).padStart(64, '0')}`;
     const KINDS = [
       ['Permit', PERMIT],
       ['PermitSingle', permit2],
@@ -392,7 +392,12 @@ describe('reviewEvmTypedData', () => {
     it.each(KINDS)('is danger when %s names no network', (type, message) => {
       const cases = [
         [{chainId: undefined}, ['verifyingContract']],
-        [{chainId: undefined, salt: SALT}, ['verifyingContract', 'salt']],
+        [
+          {chainId: undefined, salt: `0x${'ab'.repeat(32)}`},
+          ['verifyingContract', 'salt'],
+        ],
+        [{chainId: undefined, salt: saltOf(0)}, ['verifyingContract', 'salt']],
+        [{chainId: undefined, salt: saltOf(1)}, ['verifyingContract']],
         // Given, but not among the signed fields.
         [{chainId: 1}, ['verifyingContract']],
         [{chainId: 137}, ['verifyingContract']],
@@ -410,6 +415,24 @@ describe('reviewEvmTypedData', () => {
           'This signature does not name its network, so it can count on another one too.',
         );
       }
+    });
+
+    // As the bridged tokens of Polygon do it.
+    it.each(KINDS)('reads the network of %s from the salt', (type, message) => {
+      const reviewOf = chain =>
+        reviewWith(
+          type,
+          message,
+          {verifyingContract: TOKEN, chainId: undefined, salt: saltOf(chain)},
+          ['verifyingContract', 'salt'],
+        );
+      expect(reviewOf(1).level).toBe('warn');
+      expect(row(reviewOf(1), 'Signature chain')).toBeUndefined();
+      expect(reviewOf(137).level).toBe('danger');
+      expect(row(reviewOf(137), 'Signature chain')).toBe('137');
+      expect(reviewOf(137).reasons).toContain(
+        'This signature is for chain 137, but the site is connected on chain 1.',
+      );
     });
 
     it('does not name a token contract that is not signed', () => {

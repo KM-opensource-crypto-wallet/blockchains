@@ -745,6 +745,28 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       return maxPriorityFeePerGas;
     }
   }
+
+  // The base fee of the latest block, 0n when it is not known or the chain has
+  // none. ethers reports maxFeePerGas as `2 * baseFee + tip`, so it needs no
+  // call of its own, but not on Polygon: there the figures come from its gas
+  // station, which adds another margin. Without the block the whole rest is
+  // taken there, which is never too little.
+  const readBaseFee = async (evmProvider, feeData) => {
+    if (
+      feeData?.maxFeePerGas == null ||
+      feeData?.maxPriorityFeePerGas == null
+    ) {
+      return 0n;
+    }
+    const aboveTip =
+      BigInt(feeData.maxFeePerGas) - BigInt(feeData.maxPriorityFeePerGas);
+    if (chain_name !== 'polygon') {
+      return aboveTip / 2n;
+    }
+    const block = await evmProvider.getBlock('latest').catch(() => null);
+    return block?.baseFeePerGas ?? aboveTip;
+  };
+
   const getEtherGasPrice = async (feesType, evmProvider) => {
     let resp;
     if (!IS_SANDBOX && !FEES_BY_RPC_CHAINS.includes(chain_name)) {
@@ -800,24 +822,11 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
       );
     }
 
-    // ethers derives feeData.maxFeePerGas as `2 * baseFee + priorityFee`, so
-    // the latest base fee is recoverable exactly without another RPC call.
-    // Null on legacy chains and on chains whose base fee is 0 (opBNB).
-    let baseFeePerGas = 0n;
-    if (
-      feeData?.maxFeePerGas != null &&
-      feeData?.maxPriorityFeePerGas != null
-    ) {
-      baseFeePerGas =
-        (BigInt(feeData.maxFeePerGas) - BigInt(feeData.maxPriorityFeePerGas)) /
-        2n;
-    }
-
     return {
       gasPrice: finalGasPrice,
       feesOptions,
       maxPriorityFeePerGas,
-      baseFeePerGas,
+      baseFeePerGas: await readBaseFee(evmProvider, feeData),
     };
   };
 
@@ -1326,25 +1335,14 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           tx: populated,
           shown: shownFee,
           isGasSet,
-          // The tip and the highest base fee of the next block (12.5 % up).
-          getNeededPrice: async () => {
-            const feeData = await retryFunc(evmProvider =>
-              evmProvider.getFeeData(),
-            );
-            if (
-              populated.maxFeePerGas == null ||
-              feeData?.maxFeePerGas == null ||
-              feeData?.maxPriorityFeePerGas == null
-            ) {
-              return BigInt(populated.maxFeePerGas ?? populated.gasPrice);
-            }
-            const baseFee =
-              (feeData.maxFeePerGas - feeData.maxPriorityFeePerGas) / 2n;
-            return (
-              (baseFee * 1125n) / 1000n +
-              BigInt(populated.maxPriorityFeePerGas ?? 0)
-            );
-          },
+          // 12.5 % above the one of now. Null when the node gives none.
+          getNextBaseFee: () =>
+            retryFunc(async evmProvider => {
+              const feeData = await evmProvider.getFeeData();
+              return feeData?.maxFeePerGas == null
+                ? null
+                : ((await readBaseFee(evmProvider, feeData)) * 1125n) / 1000n;
+            }),
         });
 
   const createSendTransaction = async (wallet, tx, siteFee = {}) => {
@@ -2874,6 +2872,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),
           maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          baseFeePerGas: text(
+            (await readBaseFee(evmProvider, feeData)) || null,
+          ),
           nonce: text(nonce),
         };
       }, null),
@@ -2912,6 +2913,9 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),
           maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          baseFeePerGas: text(
+            (await readBaseFee(evmProvider, feeData)) || null,
+          ),
           balanceWei: text(balance),
         };
       }, null),
@@ -2949,6 +2953,7 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           gasPrice: text(feeData?.gasPrice),
           maxFeePerGas: text(feeData?.maxFeePerGas),
           maxPriorityFeePerGas: text(feeData?.maxPriorityFeePerGas),
+          baseFeePerGas: text(price.baseFeePerGas || null),
           balanceWei: text(balance),
           signer: isEip1559NotSupported(chain_name)
             ? {gasLimit, gasPrice: text(price.gasPrice)}

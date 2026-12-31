@@ -15,13 +15,19 @@ import {getShownEvmFee} from 'dok-wallet-blockchain-networks/helper/walletConnec
 import {SITE_FEE_ABOVE_SHOWN_MESSAGE} from 'dok-wallet-blockchain-networks/helper/shownFee';
 
 const GWEI = 10n ** 9n;
-const mockNode = {gas: 23000n, base: 10n ** 9n, sent: []};
+const mockNode = {gas: 23000n, base: 10n ** 9n, tip: 10n ** 9n, sent: []};
 jest.mock('ethers', () => {
   const real = jest.requireActual('ethers');
   const hex = value => `0x${BigInt(value).toString(16)}`;
   class JsonRpcProvider extends real.JsonRpcProvider {
     constructor() {
       super('http://node.test', 1, {staticNetwork: real.Network.from(1)});
+    }
+    async getFeeData() {
+      const feeData = await super.getFeeData();
+      return mockNode.station
+        ? {...feeData, maxFeePerGas: mockNode.station()}
+        : feeData;
     }
     async send(method, params) {
       switch (method) {
@@ -37,7 +43,7 @@ jest.mock('ethers', () => {
         case 'eth_gasPrice':
           return hex(mockNode.base * 2n);
         case 'eth_maxPriorityFeePerGas':
-          return hex(10n ** 9n);
+          return hex(mockNode.tip);
         case 'eth_getTransactionCount':
           return '0x5';
         case 'eth_getBalance':
@@ -90,7 +96,13 @@ const SITE = '0x1111111111111111111111111111111111111111';
 
 beforeEach(() => {
   jest.spyOn(console, 'error').mockImplementation(() => {});
-  Object.assign(mockNode, {gas: 23000n, base: GWEI, sent: []});
+  Object.assign(mockNode, {
+    gas: 23000n,
+    base: GWEI,
+    tip: GWEI,
+    station: undefined,
+    sent: [],
+  });
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -102,10 +114,11 @@ const approve = async ({
   later = {},
   method = 'eth_sendTransaction',
   isShown = true,
+  chainName = 'ethereum',
 }) => {
   const params = {from: FROM, to: SITE, value: '0x38d7ea4c68000', ...site};
   const evmReview = reviewEvmWalletConnectTx(params, {chainId: 1});
-  const chain = EVMChain('ethereum');
+  const chain = EVMChain(chainName);
   const fee = isShown
     ? await chain.estimateWalletConnectFee({tx: evmReview.tx})
     : null;
@@ -136,6 +149,7 @@ describe.each(['eth_sendTransaction', 'eth_signTransaction'])(
       expect(shownFee).toEqual({
         gasLimit: '23000',
         maxPriceWei: String(3n * GWEI),
+        tipWei: String(GWEI),
       });
       expect(signed.gasLimit).toBe(23000n);
       expect(signed.maxFeePerGas).toBe(3n * GWEI);
@@ -153,6 +167,64 @@ describe.each(['eth_sendTransaction', 'eth_signTransaction'])(
       // Still enough for the next block: base fee up 12.5 %, and the tip.
       expect(signed.maxFeePerGas).toBeGreaterThan(
         (GWEI * 14n * 1125n) / 10000n + GWEI,
+      );
+    });
+
+    // Where the tip is most of the price, the suggested one often moves by more
+    // than 10 %. The one that was shown is still enough.
+    it('comes back to the tip on the screen when only the suggested one rose', async () => {
+      Object.assign(mockNode, {base: GWEI / 100n, tip: GWEI});
+      const {signed, shownFee} = await approve({
+        method,
+        later: {tip: (GWEI * 15n) / 10n},
+      });
+      const mostPrice = (BigInt(shownFee.maxPriceWei) * 110n) / 100n;
+      expect(signed.maxFeePerGas).toBe(mostPrice);
+      expect(signed.maxPriorityFeePerGas).toBeGreaterThanOrEqual(GWEI);
+      expect(signed.maxPriorityFeePerGas).toBeLessThan((GWEI * 15n) / 10n);
+      // The highest base fee of the next block still fits under the price.
+      expect(
+        signed.maxPriorityFeePerGas + ((GWEI / 100n) * 1125n) / 1000n,
+      ).toBeLessThanOrEqual(signed.maxFeePerGas);
+    });
+
+    it('keeps the tip the site set', async () => {
+      const tip = (GWEI * 3n) / 2n;
+      const site = {maxPriorityFeePerGas: `0x${tip.toString(16)}`};
+      const {signed} = await approve({
+        method,
+        site,
+        later: {base: (GWEI * 12n) / 10n},
+      });
+      expect(signed.maxFeePerGas).toBe((GWEI * 33n) / 10n);
+      expect(signed.maxPriorityFeePerGas).toBe(tip);
+      // It does not fit under the price any more.
+      Object.assign(mockNode, {base: GWEI});
+      await expect(
+        approve({method, site, later: {base: GWEI * 2n}}),
+      ).rejects.toThrow(SITE_FEE_ABOVE_SHOWN_MESSAGE);
+    });
+
+    // Its gas station gives 1.5 x the base fee + tip, where ethers has 2 x.
+    it('is held against the real base fee on Polygon', async () => {
+      const station = () => (mockNode.base * 15n) / 10n + mockNode.tip;
+      Object.assign(mockNode, {base: 200n * GWEI, tip: 25n * GWEI, station});
+      // A price below the next block's base fee would leave it waiting.
+      await expect(
+        approve({
+          method,
+          chainName: 'polygon',
+          later: {base: 370n * GWEI},
+        }),
+      ).rejects.toThrow(SITE_FEE_ABOVE_SHOWN_MESSAGE);
+      Object.assign(mockNode, {base: 200n * GWEI});
+      const {signed} = await approve({
+        method,
+        chainName: 'polygon',
+        later: {base: 260n * GWEI},
+      });
+      expect(signed.maxFeePerGas).toBeGreaterThanOrEqual(
+        (260n * GWEI * 1125n) / 1000n + signed.maxPriorityFeePerGas,
       );
     });
 

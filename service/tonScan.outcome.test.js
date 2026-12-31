@@ -57,13 +57,13 @@ it('is sent when the money left the wallet', async () => {
   expect(TonScanAPI.get).toHaveBeenCalledTimes(1);
 });
 
-it('is a failure when the token account refused the payment', async () => {
+it('is refused when the token account did not pass it on', async () => {
   await expect(
     outcomeOf({
       isToken: true,
       account: [atTokenAccount({description: {aborted: true}})],
     }),
-  ).resolves.toBe('failed');
+  ).resolves.toBe('refused');
   expect(TonScanAPI.get).toHaveBeenLastCalledWith(
     '/api/v3/transactions',
     expect.objectContaining({

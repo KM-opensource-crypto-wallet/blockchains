@@ -8,7 +8,8 @@
  * overrides applied; the network figures from
  * EVMChain.estimateWalletConnectFee: `gasNeeded` (the node's gas estimate,
  * null when it reverted), `gasPrice`, `maxFeePerGas`, `maxPriorityFeePerGas`
- * (ethers getFeeData), `balanceWei` (null when unknown) and `l1FeeWei`, what a
+ * (ethers getFeeData), `baseFeePerGas` (null when unknown), `balanceWei`
+ * (null when unknown) and `l1FeeWei`, what a
  * rollup charges on top for the bytes, whatever the gas price is. Numbers are
  * decimal or 0x strings.
  *
@@ -17,6 +18,7 @@
  *   priceWei    – the likely price per gas: the gas price, or for EIP-1559
  *                 base fee + tip, at most the max fee;
  *   maxPriceWei – the most it can be charged per gas;
+ *   tipWei      – the tip that is part of it, null without EIP-1559;
  *   feeWei      – the likely fee: gas used (the estimate, at most the limit)
  *                 x the likely price, plus the L1 fee;
  *   maxFeeWei   – gas limit x max price plus the L1 fee, what the node needs
@@ -56,6 +58,7 @@ export const computeEvmNetworkFee = ({
   gasPrice,
   maxFeePerGas,
   maxPriorityFeePerGas,
+  baseFeePerGas,
   balanceWei,
   l1FeeWei,
 }) => {
@@ -71,19 +74,14 @@ export const computeEvmNetworkFee = ({
     const networkTip = big(maxPriorityFeePerGas);
     let priceWei;
     let maxPriceWei;
+    let tip = null;
     if (isLegacy(tx, networkMaxFee)) {
       priceWei = big(tx.gasPrice) ?? networkPrice;
       maxPriceWei = priceWei;
     } else {
       maxPriceWei = big(tx.maxFeePerGas) ?? networkMaxFee;
-      const tip = big(tx.maxPriorityFeePerGas) ?? networkTip;
-      // ethers reports maxFeePerGas as 2 x base fee + tip.
-      const baseFee =
-        networkMaxFee !== null &&
-        networkTip !== null &&
-        networkMaxFee > networkTip
-          ? (networkMaxFee - networkTip) / 2n
-          : null;
+      tip = big(tx.maxPriorityFeePerGas) ?? networkTip;
+      const baseFee = big(baseFeePerGas);
       priceWei =
         maxPriceWei !== null && baseFee !== null && tip !== null
           ? baseFee + tip < maxPriceWei
@@ -111,6 +109,7 @@ export const computeEvmNetworkFee = ({
       gasNeeded: needed === null ? null : String(needed),
       priceWei: String(priceWei),
       maxPriceWei: String(maxPriceWei),
+      tipWei: tip === null ? null : String(tip),
       feeWei: String(gasUsed * priceWei + l1Fee),
       maxFeeWei: String(maxFeeWei),
       valueWei: String(valueWei),

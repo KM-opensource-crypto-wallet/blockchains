@@ -27,6 +27,7 @@ import {keyPairFromSeed} from '@ton/crypto';
 import {TonChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/TonChain';
 import {convertToSmallAmount} from 'dok-wallet-blockchain-networks/helper';
 import {TonScan} from 'dok-wallet-blockchain-networks/service/tonScan';
+import {TOKEN_NOT_MOVED_MESSAGE} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   convertToSmallAmount: jest.fn(),
@@ -1602,19 +1603,33 @@ describe('TonChain.waitForConfirmation', () => {
       });
     });
 
-    it('is a success when it left, and when nobody knows more', async () => {
-      outcomes('sent');
-      const left = wait(SEQNO, [SEQNO + 1], {hash: HASH});
+    it('says that the token did not move when its account refused it', async () => {
+      outcomes('refused');
+      const {result} = wait(SEQNO, [SEQNO + 1], {hash: HASH, isToken: true});
       await jest.advanceTimersByTimeAsync(10000);
-      await expect(left.result).resolves.toBe(true);
+      await expect(result).resolves.toEqual({
+        status: 'failed',
+        message: TOKEN_NOT_MOVED_MESSAGE,
+      });
+    });
+
+    it('is a success when it left the wallet', async () => {
+      outcomes('sent');
+      const {result} = wait(SEQNO, [SEQNO + 1], {hash: HASH});
+      await jest.advanceTimersByTimeAsync(10000);
+      await expect(result).resolves.toBe(true);
+    });
+
+    // The seqno alone does not say that anything was paid.
+    it('stays pending when nobody knows more', async () => {
       outcomes();
       const unknown = wait(SEQNO, [SEQNO + 1], {hash: HASH});
       await jest.advanceTimersByTimeAsync(5 * 10000);
-      await expect(unknown.result).resolves.toBe(true);
+      await expect(unknown.result).resolves.toBe('pending');
       TonScan.getPaymentOutcome = jest.fn().mockRejectedValue(new Error('429'));
       const silent = wait(SEQNO, [SEQNO + 1], {hash: HASH});
       await jest.advanceTimersByTimeAsync(5 * 10000);
-      await expect(silent.result).resolves.toBe(true);
+      await expect(silent.result).resolves.toBe('pending');
     });
   });
 
