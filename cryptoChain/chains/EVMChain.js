@@ -501,6 +501,8 @@ const SIMULATE_UNSUPPORTED_URLS = new Set();
 // How long a swap waits for the nodes' simulation before it goes on with the
 // call checks only.
 const SIMULATION_TIMEOUT_MS = 8000;
+// The same for the check whether a token moved at all.
+const TOKEN_STAY_TIMEOUT_MS = 8000;
 // How long one node has for itself. After that the next one is asked too, so
 // a node that does not answer cannot use up the time of all.
 const SIMULATION_NODE_TURN_MS = 3000;
@@ -979,11 +981,37 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     }
   };
 
+  // Whether the token answers "false" to this transfer on the state before the
+  // block, and the sender's balance did not fall in it. The balance alone is no
+  // proof: another payment in the same block can bring as much back.
+  const isTransferRefused = async ({from, to, data}, own, block) => {
+    for (const url of allRpcUrls) {
+      try {
+        const provider = createRpcProvider(url);
+        const balanceAt = blockTag =>
+          provider.call({
+            to,
+            data: `${BALANCE_OF_SELECTOR}${own.padStart(64, '0')}`,
+            blockTag,
+          });
+        const [before, after, answer] = await Promise.all([
+          balanceAt(block - 1),
+          balanceAt(block),
+          provider.call({from, to, data, blockTag: block - 1}),
+        ]);
+        return BigInt(after) >= BigInt(before) && /^0x0{64}$/.test(answer);
+      } catch (e) {
+        console.warn('A token balance could not be read', e?.shortMessage);
+      }
+    }
+    return false;
+  };
+
   // Some token contracts answer "false" instead of failing: the transaction
   // succeeds and nothing moves. Certain only when the token wrote no transfer
-  // out of the sender's account and its balance did not fall in that block. A
-  // token without such an event still moves the balance, and a balance nobody
-  // can read says nothing. `sent`: {from, to, data} of the transaction.
+  // out of the sender's account and isTransferRefused says so. Without an
+  // answer in 8 s the payment counts as sent, as its receipt says. `sent`:
+  // {from, to, data} of the transaction.
   const didTokenStay = async (sent, receipt) => {
     const {from, to: token, data} = sent ?? {};
     // transfer(address,uint256) of more than 0, and nothing else.
@@ -1009,25 +1037,17 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
     if (hasLeft) {
       return false;
     }
-    const block = Number(receipt.blockNumber);
-    for (const url of allRpcUrls) {
-      try {
-        const provider = createRpcProvider(url);
-        const [before, after] = await Promise.all(
-          [block - 1, block].map(blockTag =>
-            provider.call({
-              to: token,
-              data: `${BALANCE_OF_SELECTOR}${own.padStart(64, '0')}`,
-              blockTag,
-            }),
-          ),
-        );
-        return BigInt(after) >= BigInt(before);
-      } catch (e) {
-        console.warn('A token balance could not be read', e?.shortMessage);
-      }
+    let timer;
+    try {
+      return await Promise.race([
+        isTransferRefused(sent, own, Number(receipt.blockNumber)),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(false), TOKEN_STAY_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
-    return false;
   };
 
   // The amount is scaled by the decimals the wallet shows the token with. A

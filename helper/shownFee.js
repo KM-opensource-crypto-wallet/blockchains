@@ -60,7 +60,9 @@ export const limitSwapGas = ({wanted, confirmed}) => {
  * block: it must hold the highest base fee of that block (`getNextBaseFee`,
  * null when unknown) and the tip, which may come down to the one that was
  * shown. Else nothing is signed. `isGasSet`: the gas limit came with the
- * request, so the screen named it.
+ * request, so the screen named it. Not counted: the L1 data fee of a rollup. A
+ * site cannot raise it, no field of the transaction limits it, and it moves by
+ * more than 10 % within minutes.
  */
 export const limitSiteFee = async ({tx, shown, isGasSet, getNextBaseFee}) => {
   const gasLimit = BigInt(tx.gasLimit);

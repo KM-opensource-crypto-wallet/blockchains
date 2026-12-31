@@ -126,8 +126,10 @@ const MAX_GAP = 12;
 // inside JSON: there the other fields lie between, and a field name is no word.
 const MAX_GAP_IN_LIST = 60;
 const FIELD_NAME_END = /^\w{0,8}\\{0,15}["']\s{0,3}:/;
-// The same for `true` and `false`, which are words of a phrase only in quotes.
+// `true` and `false` are words of a phrase too. Only as the value of a field,
+// `"ok":true,`, they are none; "12: true" is a word with its number.
 const FLAG = /^(?:true|false)$/;
+const FLAG_START = /["'a-z_]\s{0,3}:\s{0,3}$/i;
 const FLAG_END = /^\s{0,3}[,}\]]/;
 // Many lists say "success" or "token" in every entry. A phrase hardly ever has
 // fewer different words than this.
@@ -171,6 +173,7 @@ const hideRuns = (text, replacement, isInList) => {
     if (
       isInList &&
       FLAG.test(value) &&
+      FLAG_START.test(text.slice(Math.max(0, match.index - 8), match.index)) &&
       FLAG_END.test(text.slice(end, end + 5))
     ) {
       continue;

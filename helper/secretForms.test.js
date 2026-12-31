@@ -8,6 +8,7 @@ import {
   createFormFilter,
   createFormTest,
   hidePhrases,
+  isPhrase,
 } from './secretForms';
 
 // Made-up keys, in the forms in which wallets and libraries write them.
@@ -123,6 +124,20 @@ describe('phrases', () => {
     });
   });
 
+  // "true" and "false" are words of a phrase too.
+  it.each([
+    ['a list', w => w.join(', ')],
+    ['wide gaps', w => w.join(`,${' '.repeat(20)}`)],
+    ['numbers', w => w.map((word, i) => `${i + 1}: ${word}`).join(',\n')],
+    ['a list without quotes', w => `[${w.join(',')}]`],
+  ])('hides one with "true" and "false" in it: %s', (_, write) => {
+    const words = 'true false abandon ability able about above absent absorb';
+    const phrase = `${words} abstract absurd abuse`.split(' ');
+    const out = hidePhrases(write(phrase), '[P]');
+    expect(phrase.filter(word => out.includes(word))).toEqual([]);
+    expect(isPhrase(phrase.map(word => `${word},`))).toBe(true);
+  });
+
   it('hides two of them', () => {
     const {text} = phrases[0];
     expect(
@@ -135,6 +150,7 @@ describe('phrases', () => {
     '{"type":"coin","name":"Bitcoin","status":"error","reason":"timeout"}',
     'abandon ability able about above absent absorb abstract absurd abuse',
     JSON.stringify(Array(12).fill({status: 'success', type: 'coin', ok: true})),
+    '{ ability: true, able: false, about: true, above: true, absent: false }',
   ])('leaves "%s" alone', text => {
     expect(hidePhrases(text, '[P]')).toBe(text);
   });

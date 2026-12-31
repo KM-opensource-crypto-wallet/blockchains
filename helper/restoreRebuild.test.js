@@ -5,7 +5,10 @@
  *   npx jest dok-wallet-blockchain-networks/helper/restoreRebuild.test.js
  */
 import {CHAIN_CONFIG} from 'dok-wallet-blockchain-networks/config/config';
-import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
+import {
+  readBackupWallets,
+  rebuildWalletFromSecret,
+} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
 
 const PHRASE = 'test test test test test test test test test test test junk';
 const OTHER = '0x9999999999999999999999999999999999999999';
@@ -192,6 +195,78 @@ describe('rebuildWalletFromSecret', () => {
     ).toBe('POL');
   });
 
+  // The decimals too: they turn the balance into the number on the screen.
+  it('knows the decimals of the own coin of every network', async () => {
+    const coins = Object.keys(CHAIN_CONFIG).map(chain_name => ({
+      _id: chain_name,
+      symbol: 'WRONG',
+      type: 'coin',
+      chain_name,
+      decimal: 3,
+    }));
+    const {wallet} = await rebuildWalletFromSecret(
+      {phrase: PHRASE, coins},
+      deriveCoin,
+    );
+    const others = {
+      tron: 6,
+      solana: 9,
+      bitcoin: 8,
+      bitcoin_legacy: 8,
+      bitcoin_segwit: 8,
+      bitcoin_taproot: 8,
+      bitcoin_lightning: 8,
+      litecoin: 8,
+      dogecoin: 8,
+      bitcoin_cash: 8,
+      cosmos: 6,
+      polkadot: 10,
+      tezos: 6,
+      thorchain: 8,
+      stellar: 7,
+      ripple: 6,
+      ton: 9,
+      aptos: 8,
+      hedera: 8,
+      cardano: 6,
+      filecoin: 18,
+      zcash: 8,
+    };
+    expect(
+      Object.fromEntries(
+        wallet.coins.map(({chain_name, decimal}) => [chain_name, decimal]),
+      ),
+    ).toEqual(
+      Object.fromEntries(
+        Object.entries(CHAIN_CONFIG).map(([chain_name, {is_evm}]) => [
+          chain_name,
+          is_evm ? 18 : others[chain_name],
+        ]),
+      ),
+    );
+  });
+
+  // Nobody but the user knows the decimals of a token that is not listed.
+  it('keeps the decimals of a token of the user', async () => {
+    const {wallet} = await rebuildWalletFromSecret(
+      {
+        phrase: PHRASE,
+        coins: [
+          {
+            _id: 't',
+            symbol: 'MINE',
+            type: 'token',
+            chain_name: 'ethereum',
+            contractAddress: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
+            decimal: 6,
+          },
+        ],
+      },
+      deriveCoin,
+    );
+    expect(wallet.coins[0].decimal).toBe(6);
+  });
+
   it('lists a token once, however its contract is written', async () => {
     const tokens = [
       ['ethereum', '0xDAC17F958D2ee523a2206206994597C13D831ec7'],
@@ -228,5 +303,86 @@ describe('rebuildWalletFromSecret', () => {
       rebuildWalletFromSecret({clientId: 'w3', coins: [{}, {}]}, deriveCoin),
     ).resolves.toEqual({wallet: null, rebuiltCoins: 0, skippedCoins: 2});
     expect(deriveCoin).not.toHaveBeenCalled();
+  });
+});
+
+// The restore page goes by id, so every wallet it lists needs its own.
+describe('readBackupWallets', () => {
+  const A = {clientId: 'x', walletName: 'A', phrase: 'a'};
+  const B = {clientId: 'x', walletName: 'B', phrase: 'b'};
+  const read = (wallets, existing) => {
+    let count = 0;
+    return readBackupWallets(wallets, existing, () => `new${++count}`);
+  };
+  const idsOf = (wallets, existing) =>
+    read(wallets, existing).map(
+      ({walletName, clientId}) => `${walletName}:${clientId}`,
+    );
+  const C = {clientId: 'c', walletName: 'C', phrase: 'c'};
+
+  it('leaves wallets with their own ids as they are', () => {
+    expect(read([A, C], [{...C, phrase: undefined}])).toEqual([A, C]);
+    expect(read([], [])).toEqual([]);
+    expect(read(undefined, undefined)).toEqual([]);
+  });
+
+  it.each([
+    ['none of them is here', [], ['A:x', 'B:new1']],
+    ['the first is here', [A], ['A:x', 'B:new1']],
+    ['the second is here, with the id', [B], ['A:new1', 'B:x']],
+    ['both are here', [A, {...B, clientId: 'y'}], ['A:x', 'B:y']],
+    ['the first was deleted', [{...B, clientId: 'y'}], ['A:x', 'B:y']],
+    // Its phrase is not in memory: offered again, never held back.
+    [
+      'the one with the id is hidden',
+      [{clientId: 'x', hideSettings: {isHidden: true}}],
+      ['A:new1', 'B:new2'],
+    ],
+  ])('two with one id, when %s', (_name, existing, expected) => {
+    expect(idsOf([A, B], existing)).toEqual(expected);
+  });
+
+  it('gives one without an id its own, or the one it has here', () => {
+    const wallets = ['a', 'b'].map(phrase => ({walletName: phrase, phrase}));
+    expect(idsOf(wallets, [{...B, clientId: 'y'}])).toEqual(['a:new1', 'b:y']);
+  });
+
+  it('knows a wallet with a private key by key and network', () => {
+    const key = {clientId: 'x', privateKey: 'k', chain_name: 'ethereum'};
+    const wallets = [{...key, walletName: 'E'}, {...A}];
+    expect(idsOf(wallets, [{...key, clientId: 'y'}])).toEqual(['E:y', 'A:x']);
+    expect(
+      idsOf(wallets, [{...key, clientId: 'y', chain_name: 'tron'}]),
+    ).toEqual(['E:x', 'A:new1']);
+  });
+
+  it('a backup made after such a restore lists the wallet once', () => {
+    // The file keeps the old entry, and gets the wallet under its new id.
+    const eth = {chain_name: 'ethereum', type: 'coin'};
+    const btc = {chain_name: 'bitcoin', type: 'coin'};
+    const [, second, ...rest] = read([
+      A,
+      {...B, coins: [eth]},
+      {...B, clientId: 'y', coins: [btc]},
+    ]);
+    expect(second).toEqual({...B, clientId: 'y', coins: [eth, btc]});
+    expect(rest).toEqual([]);
+  });
+
+  // A file that somebody changed, or an old one: the rest still comes back.
+  it('joins copies with empty entries in their lists', () => {
+    const copy = (...deriveAddresses) => ({
+      ...A,
+      coins: [null, {chain_name: 'ethereum', type: 'coin', deriveAddresses}],
+    });
+    const [joined, ...rest] = read([
+      copy(null, {address: 'a'}),
+      copy(null, {address: 'b'}, 'c'),
+    ]);
+    expect(rest).toEqual([]);
+    expect(joined.coins[1].deriveAddresses).toEqual([
+      {address: 'a'},
+      {address: 'b'},
+    ]);
   });
 });

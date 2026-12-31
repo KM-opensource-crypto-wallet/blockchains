@@ -1,7 +1,8 @@
 /**
  * EVMChain: a token contract that refuses a payment without failing. The
- * transaction succeeds, but no Transfer event leaves the account and its
- * balance stays. That payment counts as failed, and only that one.
+ * transaction succeeds, but no Transfer event leaves the account, its balance
+ * stays, and the token answers "false" to the same transfer. That payment
+ * counts as failed, and only that one.
  *
  *   npx jest dok-wallet-blockchain-networks/cryptoChain/chains/EVMChain.tokenNotMoved.test.js
  */
@@ -81,10 +82,12 @@ const event = (overrides = {}) => ({
   ...overrides,
 });
 
-// The balance before the payment's block and in it.
+// The balance before the payment's block and in it, and what the token answers
+// to the same transfer before that block.
 const nodeSays = ({
   logs = [],
   balances = [9000n, 9000n],
+  answer = word(0n),
   tx = {},
   status = 1,
 }) => {
@@ -96,8 +99,15 @@ const nodeSays = ({
     getBlock: async () => ({timestamp: 1700000000}),
     confirmations: async () => 3,
   };
-  const call = jest.fn(async ({to, data, blockTag}) => {
+  const call = jest.fn(async ({from, to, data, blockTag}) => {
     expect(to).toBe(TOKEN);
+    if (data === sent.data) {
+      expect({from, blockTag}).toEqual({from: FROM, blockTag: 99});
+      if (answer instanceof Error) {
+        throw answer;
+      }
+      return answer;
+    }
     expect(data).toBe(
       `0x70a08231${'0'.repeat(24)}${FROM.slice(2).toLowerCase()}`,
     );
@@ -224,6 +234,16 @@ it.each([
     {logs: [event({address: OTHER_TOKEN})], balances: [9000n, 4000n]},
   ],
   ['a token without events, when no node knows the balances', {balances: null}],
+  // Another payment in the same block brought at least as much back.
+  [
+    'a token without events that was paid back in the same block',
+    {answer: word(1n)},
+  ],
+  [
+    'a token without events or an answer, with more coming in than going out',
+    {balances: [9000n, 12000n], answer: '0x'},
+  ],
+  ['a transfer no node can repeat', {answer: new Error('execution reverted')}],
   ['a receipt without a list of events', {logs: null}],
   ['a payment of 0', {tx: {data: callOf('transfer', RECEIVER, 0n)}}],
   ['an approval', {tx: {data: callOf('approve', RECEIVER, 5000n)}}],
@@ -239,6 +259,21 @@ it('asks for no balance when the event is there', async () => {
   const node = nodeSays({logs: [event()]});
   await wait(node);
   expect(node.call).not.toHaveBeenCalled();
+});
+
+it('does not wait long for the balances', async () => {
+  const node = nodeSays({});
+  node.call.mockImplementation(() => new Promise(() => {}));
+  jest.useFakeTimers();
+  try {
+    const result = wait(node);
+    await jest.advanceTimersByTimeAsync(8000);
+    await expect(
+      Promise.race([result, Promise.resolve('still waiting')]),
+    ).resolves.toMatchObject({hash: HASH, status: 1});
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 // Only what this app signed itself is known to be such a payment.

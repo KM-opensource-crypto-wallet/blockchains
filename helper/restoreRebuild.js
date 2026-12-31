@@ -71,15 +71,18 @@ const isSameCoinOf = (a, b) =>
   (a?.type !== 'token' ||
     sameContract(a.contractAddress, b.contractAddress, a.chain_name));
 
+const isAddress = item => item !== null && typeof item === 'object';
+
 // The coins of `first`, then what only `second` has: whole coins, and in a coin
 // both have, addresses.
 const joinCoins = (first, second) => {
   const joined = [...listOf(first)];
   for (const coin of listOf(second)) {
     const index = joined.findIndex(item => isSameCoinOf(item, coin));
-    const known = listOf(joined[index]?.deriveAddresses);
+    const known = listOf(joined[index]?.deriveAddresses).filter(isAddress);
     const added = listOf(coin?.deriveAddresses).filter(
-      item => !known.some(({address} = {}) => address === item?.address),
+      item =>
+        isAddress(item) && !known.some(({address}) => address === item.address),
     );
     if (index === -1) {
       joined.push(coin);
@@ -121,6 +124,41 @@ export const joinCopies = wallets =>
     return joined;
   }, []);
 
+/**
+ * The wallets of a backup, each with an id of its own: the restore page picks
+ * them, and says which ones are already here, by id. An id that comes once
+ * stays. Of the wallets that share one, or have none, one whose phrase or key
+ * is known (`existing`: the wallets in the app) gets the id it has there; so one
+ * that was deleted can be restored although the other is still here. The first
+ * of the others keeps the id when nobody has it.
+ */
+export const readBackupWallets = (wallets, existing = [], makeId = v4) => {
+  const entries = joinCopies(listOf(wallets));
+  const isOwnId = ({clientId}) =>
+    isSecret(clientId) &&
+    entries.filter(item => item.clientId === clientId).length === 1;
+  const unique = entries.filter(isOwnId);
+  const knownIds = new Map(
+    [...unique, ...listOf(existing)]
+      .filter(wallet => secretOf(wallet) && wallet.clientId)
+      .map(wallet => [secretOf(wallet), wallet.clientId]),
+  );
+  const idOf = createWalletIds(
+    makeId,
+    [...unique, ...listOf(existing)].map(wallet => wallet?.clientId),
+  );
+  return joinCopies(
+    entries.map(entry =>
+      isOwnId(entry)
+        ? entry
+        : {
+            ...entry,
+            clientId: knownIds.get(secretOf(entry)) ?? idOf(entry.clientId),
+          },
+    ),
+  );
+};
+
 // The networks whose own coin the config does not name.
 const OWN_TICKERS = {
   bitcoin_legacy: 'BTC',
@@ -144,14 +182,44 @@ const getOwnTicker = chain_name => {
   );
 };
 
+// The decimals of the network's own coin. EVM networks: always 18.
+const OWN_DECIMALS = {
+  bitcoin: 8,
+  bitcoin_legacy: 8,
+  bitcoin_segwit: 8,
+  bitcoin_taproot: 8,
+  bitcoin_lightning: 8,
+  litecoin: 8,
+  dogecoin: 8,
+  bitcoin_cash: 8,
+  tron: 6,
+  solana: 9,
+  cosmos: 6,
+  polkadot: 10,
+  tezos: 6,
+  thorchain: 8,
+  stellar: 7,
+  ripple: 6,
+  ton: 9,
+  aptos: 8,
+  hedera: 8,
+  cardano: 6,
+  filecoin: 18,
+  zcash: 8,
+};
+
+const getOwnDecimal = chain_name =>
+  CHAIN_CONFIG[chain_name]?.is_evm ? 18 : OWN_DECIMALS[chain_name];
+
 /**
  * A coin of the backup as the coin list has it, or null. Only a token with a
  * contract is paid as a token; all else moves the network's own coin, whatever
  * the backup calls it. So a token without a contract is left out, and the
  * network's own coin and listed tokens are described by the list. Without an
  * entry there, an own coin with another ticker (an old one, or a wrong one)
- * gets the ticker of its network, and a token of the user stays as it is. No
- * two coins get one id: a refresh puts its answers back by id.
+ * gets the ticker of its network. Its decimals come from the network too: they
+ * turn the balance into the number on the screen. A token of the user stays as
+ * it is. No two coins get one id: a refresh puts its answers back by id.
  */
 const readBackupCoin = (coin, listedCoins, idOf) => {
   const {contractAddress, ...rest} = coin || {};
@@ -172,11 +240,13 @@ const readBackupCoin = (coin, listedCoins, idOf) => {
     return {...rest, ...sanitizeCatalogCoin(listed)};
   }
   const ownTicker = isToken ? null : getOwnTicker(chain_name);
+  const ownDecimal = isToken ? null : getOwnDecimal(chain_name);
   const hasOtherTicker =
     ownTicker && String(rest.symbol).toUpperCase() !== ownTicker.toUpperCase();
   return {
     ...rest,
     ...(isToken && {contractAddress}),
+    ...(ownDecimal && {decimal: ownDecimal}),
     // Its name and icon belong to the ticker it had.
     ...(hasOtherTicker && {
       symbol: ownTicker,

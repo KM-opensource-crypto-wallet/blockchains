@@ -187,7 +187,16 @@ export const readTokenTransfer = (item, mint, address) => {
     isReceived && !meta.err && parts.some(({canHaveFee}) => canHaveFee)
       ? readGain(meta, mint, address)
       : null;
-  return gain !== null && gain >= 0n && gain < BigInt(own.amount)
-    ? {...own, amount: gain.toString()}
-    : own;
+  if (gain === null || gain >= BigInt(own.amount)) {
+    return own;
+  }
+  if (gain >= 0n) {
+    return {...own, amount: gain.toString()};
+  }
+  // It sent less than came in, but more than arrived after the fee.
+  const sent = sumOwnTransfers(
+    parts.filter(({to}) => to !== address),
+    address,
+  );
+  return sent ? {...sent, amount: (-gain).toString()} : own;
 };

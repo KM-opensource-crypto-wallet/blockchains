@@ -8,6 +8,7 @@ jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 import {showToast} from 'utils/toast';
 import {
   canOpenOtherWallets,
+  findKeysInOldStorage,
   leaveWalletsWithoutKeys,
 } from 'dok-wallet-blockchain-networks/security/walletsWithoutKeys';
 
@@ -28,6 +29,67 @@ describe('canOpenOtherWallets', () => {
     ],
   ])('%s', (_name, payload, expected) => {
     expect(canOpenOtherWallets(['x'], payload)).toBe(expected);
+  });
+});
+
+describe('findKeysInOldStorage', () => {
+  const old = {phrase: 'm', coins: {ethereum_ETH: {privateKey: '0x1'}}};
+  const listed = {clientId: 'x', walletName: 'Main'};
+  const find = (payload, oldEntry, wallet = listed) =>
+    findKeysInOldStorage({
+      missing: ['x'],
+      allWallets: [wallet],
+      payload,
+      oldPayload: {wallets: {x: oldEntry, other: {phrase: 'n'}}},
+    });
+
+  it('gives the keys of the wallets without them, and of no other', () => {
+    expect(find({wallets: {}}, old)).toEqual({x: old});
+    expect(find(undefined, {privateKey: '0x2'})).toEqual({
+      x: {privateKey: '0x2'},
+    });
+  });
+
+  it('an empty entry in the vault takes nothing away', () => {
+    const empty = {coins: {}, deriveKeys: {}, chainExisting: {}};
+    expect(find({wallets: {x: empty}}, old)).toEqual({x: old});
+  });
+
+  it.each([
+    ['the old storage does not have the wallet', {}, undefined],
+    ['it has no phrase or key there either', {}, {coins: old.coins}],
+    // They are there and could not be put back: never written over.
+    ['the vault has its keys', {wallets: {x: {phrase: 'new'}}}, old],
+    ['the vault has them sealed', {sealed: {x: {}}}, old],
+  ])('gives nothing when %s', (_name, payload, oldEntry) => {
+    expect(find(payload, oldEntry)).toEqual({});
+  });
+
+  it('nothing was read', () => {
+    expect(
+      findKeysInOldStorage({missing: ['x'], allWallets: undefined}),
+    ).toEqual({});
+  });
+
+  describe('the code of a hidden wallet', () => {
+    const oldCode = {secretCodeHash: 'old'};
+    const hidden = {...listed, hideSettings: {isHidden: true}};
+    const coded = {...old, hideSettings: oldCode};
+
+    it('comes back with the keys', () => {
+      expect(find({}, coded, hidden)).toEqual({x: coded});
+    });
+
+    it('stays the newer one', () => {
+      const newer = {hideSettings: {secretCodeHash: 'new'}};
+      expect(find({wallets: {x: newer}}, coded, hidden)).toEqual({
+        x: {...old, ...newer},
+      });
+    });
+
+    it('does not come back when the wallet is not hidden any more', () => {
+      expect(find({}, coded)).toEqual({x: old});
+    });
   });
 });
 

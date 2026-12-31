@@ -106,6 +106,31 @@ describe('a token that keeps a fee', () => {
     expect(amountFor(OTHER)).toBe('1000');
   });
 
+  // 1000 come in and `sent` go out, and the token keeps 100 of what comes in.
+  it.each([
+    ['less than arrived', '850', '550', {from: OTHER, to: ME, amount: '50'}],
+    ['more than arrived', '950', '450', {from: ME, to: OTHER, amount: '50'}],
+    ['what arrived', '900', '500', {from: OTHER, to: ME, amount: '0'}],
+  ])('counts the fee when this wallet sent %s', (_, sent, after, row) => {
+    const item = payment({after});
+    const {instructions} = item.transaction.message;
+    const [{parsed, ...rest}] = instructions;
+    instructions.push({
+      ...rest,
+      parsed: {
+        ...parsed,
+        info: {
+          ...parsed.info,
+          source: 'MyAccount',
+          destination: 'OtherAccount',
+          authority: ME,
+          tokenAmount: {amount: sent},
+        },
+      },
+    });
+    expect(readTokenTransfer(item, MINT, ME)).toEqual(row);
+  });
+
   it('keeps the amount where no fee can be seen', () => {
     // Without a fee, a classic token, and a payment that failed.
     expect(amountFor(ME, {after: '1500'})).toBe('1000');
@@ -113,6 +138,8 @@ describe('a token that keeps a fee', () => {
     expect(amountFor(ME, {after: '500', err: {}})).toBe('1000');
     // More arrived in other steps, or the node gives no balances.
     expect(amountFor(ME, {after: '9500'})).toBe('1000');
+    // Less than before, although this wallet sent nothing here.
+    expect(amountFor(ME, {after: '300'})).toBe('1000');
     const item = payment();
     item.meta.postTokenBalances[1].uiTokenAmount = undefined;
     expect(readTokenTransfer(item, MINT, ME).amount).toBe('1000');
