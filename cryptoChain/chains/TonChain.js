@@ -334,6 +334,23 @@ const sumTonFees = fees => {
   return fwd_fee + in_fwd_fee + gas_fee + storage_fee + 15000;
 };
 
+// What the network takes for `transfer`, signed with the key above. The first
+// payment of a wallet (`isFirst`) also sets its contract up, which costs more.
+// Only then: with a contract of its own the network would price the payment
+// against this data. The key in it changes no fee.
+const estimateTransferFee = async (client, address, {transfer, isFirst}) => {
+  const {init} = WalletContractV4.create({
+    publicKey: ESTIMATE_SECRET_KEY.subarray(32),
+    workchain: 0,
+  });
+  const fees = await client.estimateExternalMessageFee(address, {
+    body: transfer,
+    ignoreSignature: true,
+    ...(isFirst && {initCode: init.code, initData: init.data}),
+  });
+  return sumTonFees(fees);
+};
+
 // Until when a site's payment is valid (unix seconds): as long as the site
 // says, but no longer than this. Undefined keeps the library's 60 s.
 const MAX_VALID_SECONDS = 300;
@@ -344,13 +361,9 @@ const getTransferTimeout = validUntil => {
     : Math.min(expiry, Math.floor(Date.now() / 1000) + MAX_VALID_SECONDS);
 };
 
-// What the first payment of a wallet may cost beside its amounts (0.05 TON).
-const FIRST_FEE_ROOM = 50000000n;
-
 // What a ton_sendMessage request costs, in nanotons: `problem` is 'balance'
-// when the wallet does not have that much. Null for a wallet that never paid:
-// its first payment sets its contract up, which can be estimated only with
-// its key. No keys here.
+// when the wallet does not have that much. The network prices every payment of
+// the request, also those the balance is too low for. No keys here.
 const readSiteCost = async (client, address, request) => {
   const {state, balance} = await client.getContractState(address);
   const amount = request.messages.reduce(
@@ -367,26 +380,22 @@ const readSiteCost = async (client, address, request) => {
   if (costOf(null).problem) {
     return costOf(null);
   }
-  if (state !== 'active') {
-    return request.messages.length > 1 && amount + FIRST_FEE_ROOM > balance
-      ? {...costOf(null), problem: 'balance'}
-      : null;
-  }
-  const {stack} = await client.runMethod(address, 'seqno');
+  const isFirst = state !== 'active';
+  const seqno = isFirst
+    ? 0
+    : (await client.runMethod(address, 'seqno')).stack.readNumber();
   const transfer = WalletContractV4.create({
     publicKey: ESTIMATE_SECRET_KEY.subarray(32),
     workchain: 0,
   }).createTransfer({
     sendMode: SEND_MODE,
     secretKey: ESTIMATE_SECRET_KEY,
-    seqno: stack.readNumber(),
+    seqno,
     messages: buildSiteMessages(request),
   });
-  const fees = await client.estimateExternalMessageFee(address, {
-    body: transfer,
-    ignoreSignature: true,
-  });
-  return costOf(sumTonFees(fees));
+  return costOf(
+    await estimateTransferFee(client, address, {transfer, isFirst}),
+  );
 };
 
 const SITE_BALANCE_MESSAGE =
@@ -726,11 +735,10 @@ export const TonChain = () => {
             }),
           ],
         });
-        const fees = await tonClient().estimateExternalMessageFee(
-          wallet.address,
-          {body: transfer, ignoreSignature: true},
-        );
-        const total = sumTonFees(fees);
+        const total = await estimateTransferFee(tonClient(), wallet.address, {
+          transfer,
+          isFirst: seqno === 0,
+        });
         return {
           fee: parseBalance(total?.toString(), 9),
           transactionFee: parseBalance(total?.toString(), 9),
@@ -790,11 +798,11 @@ export const TonChain = () => {
           ],
         });
         transfer.hash();
-        const fees = await tonClient().estimateExternalMessageFee(
-          wallet.address,
-          {body: transfer, ignoreSignature: true},
-        );
-        const total = sumTonFees(fees) + 200000000;
+        const fee = await estimateTransferFee(tonClient(), wallet.address, {
+          transfer,
+          isFirst: seqno === 0,
+        });
+        const total = fee + 200000000;
         return {
           fee: parseBalance(total?.toString(), 9),
           transactionFee: parseBalance(total?.toString(), 9),

@@ -3,29 +3,54 @@ const count = (number, word) => `${number} ${word}${number === 1 ? '' : 's'}`;
 const EXTRA_ADDRESSES_NOTE =
   'The extra addresses are off. To see and use coins on them, switch them on under Settings, EVM, SOL & TRX Addresses.';
 
+// 'bitcoin_taproot' -> 'Bitcoin Taproot'
+const getNetworkName = chain_name =>
+  String(chain_name ?? '')
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, letter => letter.toUpperCase());
+
+// 'Ethereum m/1, m/2 in Savings; Solana m/3 in Savings'
+const namePaths = missing => {
+  const groups = new Map();
+  missing.forEach(({chain_name, derivePath, walletName}) => {
+    const key = JSON.stringify([chain_name, walletName]);
+    const group = groups.get(key) ?? {chain_name, walletName, paths: []};
+    group.paths.push(derivePath);
+    groups.set(key, group);
+  });
+  return [...groups.values()]
+    .map(({chain_name, walletName, paths}) =>
+      [
+        getNetworkName(chain_name),
+        paths.join(', '),
+        walletName && `in ${walletName}`,
+      ]
+        .filter(Boolean)
+        .join(' '),
+    )
+    .join('; ');
+};
+
 const getMissingPathsNote = paths => {
   if (!paths.length) {
     return '';
   }
-  const named = paths.join(', ');
+  const named = namePaths(paths);
   return paths.length === 1
     ? `1 address with its own path is missing. Add it again (${named}).`
     : `${paths.length} addresses with their own path are missing. Add them again (${named}).`;
 };
 
 /**
- * For the user: which addresses (`missing`, from helper/ownPaths) are not back;
- * '' when all are. It is shown once and nothing else names the paths, so show it
- * with `autoHide: false`, and last: the phone cuts a message that is very long.
+ * For the user: which addresses (`missing`, from helper/ownPaths, with the
+ * `walletName` of each) are not back; '' when all are. Nothing else names the
+ * paths, so show it with `autoHide: false`, and last: the phone cuts a message
+ * that is very long.
  */
 export const getMissingAddressesNote = missing =>
   [
     missing?.some(({isExtra}) => isExtra) && EXTRA_ADDRESSES_NOTE,
-    getMissingPathsNote(
-      (missing || [])
-        .filter(({isExtra}) => !isExtra)
-        .map(({derivePath}) => derivePath),
-    ),
+    getMissingPathsNote((missing || []).filter(({isExtra}) => !isExtra)),
   ]
     .filter(Boolean)
     .join(' ');

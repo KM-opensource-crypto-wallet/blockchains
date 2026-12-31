@@ -253,15 +253,27 @@ describe('hidden wallet thunks', () => {
       expect(showToast).toHaveBeenCalledTimes(1);
       expect(showToast.mock.calls[0][0]).toMatchObject({
         type: 'warningToast',
-        message: expect.stringContaining("m/44'/60'/7'/0/0"),
+        message: expect.stringContaining(
+          "Ethereum m/44'/60'/7'/0/0 in Savings",
+        ),
         // It closes with the wallet (security/vaultSync).
         props: {walletClientId: 'b'},
       });
-      expect(listed()).not.toHaveProperty('missingAddresses');
 
+      // The wallet hid itself before the message was read: it comes again.
+      store.dispatch(setWalletRevealed({clientId: 'b', isHidden: true}));
+      // Too late: the message is gone already.
+      showToast.mock.calls[0][0].onDismiss();
+      expect(listed().missingAddresses).toHaveLength(1);
+      await reveal('code12');
+      expect(showToast).toHaveBeenCalledTimes(2);
+
+      // Closed by the user: that was the last time.
+      showToast.mock.calls[1][0].onDismiss();
+      expect(listed()).not.toHaveProperty('missingAddresses');
       store.dispatch(setWalletRevealed({clientId: 'b', isHidden: true}));
       await reveal('code12');
-      expect(showToast).toHaveBeenCalledTimes(1);
+      expect(showToast).toHaveBeenCalledTimes(2);
     },
   );
 

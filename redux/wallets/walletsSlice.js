@@ -288,15 +288,24 @@ const addOwnAddresses = async (coins, phrase, ownPaths) => {
   return {coins: result, missing};
 };
 
-// `walletClientId`: a wallet that can hide itself. The message closes with it.
-const showMissingAddresses = (missing, walletClientId) => {
+// The same path can be used in several wallets.
+const withWalletName = (missing, walletName) =>
+  (missing || []).map(item => ({...item, walletName}));
+
+// `walletClientId`: a wallet that can hide itself. The message closes with it,
+// and the wallet keeps what it says until the user has closed it.
+const showMissingAddresses = (missing, {walletClientId, dispatch} = {}) => {
   if (missing?.length) {
     showToast({
       type: 'warningToast',
       title: 'Addresses to add again',
       message: getMissingAddressesNote(missing),
       autoHide: false,
-      ...(walletClientId && {props: {walletClientId}}),
+      ...(walletClientId && {
+        props: {walletClientId},
+        onDismiss: () =>
+          dispatch(forgetMissingAddresses({clientId: walletClientId})),
+      }),
     });
   }
 };
@@ -744,8 +753,9 @@ export const createWallet = createAsyncThunk(
         ...walletData.hideSettings,
         isHidden: Boolean(walletData.staysHidden),
       };
-      // Nothing may say now that it exists: revealHiddenWallet shows them.
-      if (walletData.staysHidden && ownAddresses.missing.length) {
+      // Shown when it is revealed (nothing may say before that it exists), and
+      // again until the user has read it: it can hide itself any time.
+      if (ownAddresses.missing.length) {
         newStoreWallet.missingAddresses = ownAddresses.missing;
       }
     }
@@ -803,7 +813,10 @@ export const createWallet = createAsyncThunk(
       isRebuilt: Boolean(
         walletData.restoreClientId || walletData.isVaultRestore,
       ),
-      missingAddresses: ownAddresses.missing,
+      missingAddresses: withWalletName(
+        ownAddresses.missing,
+        newStoreWallet.walletName,
+      ),
       address,
       privateKey,
       chain_name,
@@ -945,7 +958,10 @@ export const revealHiddenWallet = createAsyncThunk(
             hideSettings: listed.hideSettings,
           }),
         ).unwrap();
-        showMissingAddresses(missingAddresses, clientId);
+        showMissingAddresses(missingAddresses, {
+          walletClientId: clientId,
+          dispatch,
+        });
       } catch (error) {
         closeWallet(clientId);
         throw error;
@@ -984,8 +1000,11 @@ export const revealHiddenWallet = createAsyncThunk(
       refuseIfLocked();
     }
     dispatch(setWalletRevealed({clientId, isHidden: false}));
-    // Rebuilt while it was hidden, when nothing could be said about them.
-    showMissingAddresses(listed?.missingAddresses, clientId);
+    // From a restore: nobody has closed this message yet.
+    showMissingAddresses(
+      withWalletName(listed?.missingAddresses, listed?.walletName),
+      {walletClientId: clientId, dispatch},
+    );
   },
 );
 
@@ -1012,6 +1031,7 @@ export const createWalletsBatch = createAsyncThunk(
     const prepared = [];
     const failedWallets = [];
     const missingAddresses = [];
+    const missingOf = new Map();
     let skippedCoins = 0;
     const listedCoins = selectListedCoins(currentState);
     for (const entry of joinCopies(walletsDataArray)) {
@@ -1035,8 +1055,9 @@ export const createWalletsBatch = createAsyncThunk(
         result.wallet.phrase,
         result.wallet.phrase ? getOwnPathsOfCoins(walletData.coins) : [],
       );
-      missingAddresses.push(...ownAddresses.missing);
-      prepared.push({...result.wallet, coins: ownAddresses.coins});
+      const wallet = {...result.wallet, coins: ownAddresses.coins};
+      missingOf.set(wallet, ownAddresses.missing);
+      prepared.push(wallet);
     }
 
     // Visible names only: a restored wallet's name never shows that a hidden
@@ -1054,6 +1075,9 @@ export const createWalletsBatch = createAsyncThunk(
       }
 
       reservedNames.add(newWalletName);
+      missingAddresses.push(
+        ...withWalletName(missingOf.get(walletData), newWalletName),
+      );
 
       return {
         ...walletData,
@@ -4769,9 +4793,15 @@ export const walletsSlice = createSlice({
         currentWallet.hideSettings.isHidden = isHidden;
         if (isHidden) {
           reassignCurrentWalletIfHiddenState(state);
-        } else {
-          delete currentWallet.missingAddresses;
         }
+      }
+    },
+    // The user has closed the message about them (showMissingAddresses). One
+    // that closed with its wallet comes again when the wallet is opened.
+    forgetMissingAddresses: (state, {payload}) => {
+      const wallet = getWalletByClientId(state, payload?.clientId);
+      if (wallet && !wallet.hideSettings?.isHidden) {
+        delete wallet.missingAddresses;
       }
     },
     rehideWalletsOnBackground: state => {
@@ -5468,6 +5498,7 @@ export const {
   clearWalletKeys,
   addHiddenWalletPlaceholders,
   removeHiddenWalletPlaceholder,
+  forgetMissingAddresses,
   setWalletRevealed,
   rehideWalletsOnBackground,
   reassignCurrentWalletIfHidden,

@@ -261,8 +261,22 @@ describe('an address the user added with a path of their own', () => {
     expect(showToast).toHaveBeenCalledTimes(1);
     expect(showToast.mock.calls[0][0]).toMatchObject({
       type: 'warningToast',
-      message: expect.stringContaining(OWN),
+      message: expect.stringMatching(
+        /Ethereum m\/44'\/60'.* in Recovered wallet/,
+      ),
     });
+    expect(showToast.mock.calls[0][0].message).toContain(OWN);
+  });
+
+  it('is named with its wallet when several come back', async () => {
+    const store = makeStore([wallet('A')]);
+    addCustomDeriveAddressToWallet.mockRejectedValue(new Error('native'));
+    await recover(store, {L: entryOf('one'), M: entryOf('two')});
+    const {message} = showToast.mock.calls[0][0];
+    const [, first, second] = store.getState().wallets.allWallets;
+    expect(first.walletName).not.toBe(second.walletName);
+    expect(message).toContain(`Ethereum ${OWN} in ${first.walletName};`);
+    expect(message).toContain(`Ethereum ${OWN} in ${second.walletName})`);
   });
 
   it('is named when its coin is not in the wallet', async () => {
@@ -285,7 +299,7 @@ describe('an address the user added with a path of their own', () => {
     ]);
   });
 
-  it('is kept for later only by a wallet that stays hidden', async () => {
+  it('is kept for later only by a wallet that can hide itself', async () => {
     addCustomDeriveAddressToWallet.mockRejectedValue(new Error('native'));
     const store = makeStore([wallet('A')]);
     // "Restore wallets saved on this device" makes them like this.
@@ -299,9 +313,22 @@ describe('an address the user added with a path of their own', () => {
         }),
       )
       .unwrap();
+    // Opened with its code: it can close before the message was read.
+    await store
+      .dispatch(
+        createWallet({
+          ...restoreItemOfVaultEntry(entryOf('three')),
+          walletName: 'Restored wallet',
+          restoreClientId: 'O',
+          hideSettings: CODE,
+        }),
+      )
+      .unwrap();
     await recover(store, {L: entryOf('two')});
-    const [, hidden, shown] = store.getState().wallets.allWallets;
+    const [, hidden, opened, shown] = store.getState().wallets.allWallets;
     expect(hidden.missingAddresses).toHaveLength(1);
+    expect(opened.hideSettings.isHidden).toBe(false);
+    expect(opened.missingAddresses).toHaveLength(1);
     expect(shown).not.toHaveProperty('missingAddresses');
   });
 });

@@ -171,7 +171,7 @@ describe('createWalletsBatch', () => {
       ]);
       expect(addCustomDeriveAddressToWallet).not.toHaveBeenCalled();
       expect(missingAddresses).toEqual([
-        {chain_name: 'ethereum', isExtra: true},
+        expect.objectContaining({chain_name: 'ethereum', isExtra: true}),
       ]);
     });
 
@@ -183,7 +183,11 @@ describe('createWalletsBatch', () => {
       expect(JSON.stringify(newWallets)).not.toContain(OTHER);
       expect(newWallets[0].coins[0].deriveAddresses).toEqual([]);
       expect(missingAddresses).toEqual([
-        {chain_name: 'ethereum', derivePath: PATH},
+        {
+          chain_name: 'ethereum',
+          derivePath: PATH,
+          walletName: newWallets[0].walletName,
+        },
       ]);
     });
   });

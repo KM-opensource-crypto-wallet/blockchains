@@ -9,6 +9,7 @@ import {
   isValidDerivePath,
 } from 'dok-wallet-blockchain-networks/helper';
 import {
+  GAP_LIMIT,
   getStandardChainItems,
   isKnownBitcoinChain,
   isLegacyWindowPath,
@@ -27,8 +28,6 @@ const LAST_EXTRA_INDEX = 49;
 // The receive and change addresses of an account: the row, and the index in it.
 const STANDARD_PATH = /^(m(?:\/\d+'){3}\/[01]\/)(\d+)$/;
 const ZCASH_ACCOUNT = /^m\/44'\/1(33)?'\/0'\//;
-// A Zcash wallet has 20 of each and never looks for more.
-const LAST_ZCASH_INDEX = 19;
 
 const isRowComplete = (allPaths, pathAt, first, last) => {
   for (let index = first; index <= last; index++) {
@@ -45,9 +44,10 @@ const hasExtraAddresses = (chain_name, allPaths) =>
 
 // Addresses the wallet lists or looks for by itself. It does so in a row
 // without a gap, so an address that stands alone was added by the user, also
-// when its path has the standard form. A Bitcoin row has any length: it always
-// reaches 20 beyond the last used address.
-const isListedAnyway = (chain_name, derivePath, allPaths) => {
+// when its path has the standard form. It makes 20 of each row with their keys.
+// A Bitcoin row goes on, 20 beyond the last used address, but the wallet makes
+// these from the public key (extendByGapLimit): one with a key was typed in.
+const isListedAnyway = (chain_name, {derivePath, privateKey}, allPaths) => {
   if (isLegacyWindowPath(chain_name, derivePath)) {
     return true;
   }
@@ -61,11 +61,11 @@ const isListedAnyway = (chain_name, derivePath, allPaths) => {
     );
   }
   const [, row, last] = STANDARD_PATH.exec(derivePath) ?? [];
+  const isInFirst = Number(last) < GAP_LIMIT;
   const isOwnAccount = isKnownBitcoinChain(chain_name)
-    ? getStandardChainItems(chain_name, [{derivePath}]).length > 0
-    : chain_name === 'zcash' &&
-      ZCASH_ACCOUNT.test(derivePath) &&
-      Number(last) <= LAST_ZCASH_INDEX;
+    ? getStandardChainItems(chain_name, [{derivePath}]).length > 0 &&
+      (isInFirst || !privateKey)
+    : chain_name === 'zcash' && ZCASH_ACCOUNT.test(derivePath) && isInFirst;
   return (
     !!row &&
     isOwnAccount &&
@@ -80,8 +80,7 @@ const pickOwnPaths = (chain_name, items) => {
       item =>
         typeof item?.derivePath === 'string' &&
         isValidDerivePath(item.derivePath) &&
-        (item.isCustom ||
-          !isListedAnyway(chain_name, item.derivePath, allPaths)),
+        (item.isCustom || !isListedAnyway(chain_name, item, allPaths)),
     )
     .map(({derivePath, address, privateKey}) => ({
       chain_name,

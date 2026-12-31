@@ -17,7 +17,7 @@ describe('getOwnPathsOfVault', () => {
       solana: {"m/44'/501'/3'/0'": 'c'},
       bitcoin: {
         ...rowOf("m/84'/0'/0'/0/"),
-        ...rowOf("m/84'/0'/0'/1/", 45),
+        ...rowOf("m/84'/0'/0'/1/"),
         "m/84'/0'/0'/5/0": 'f',
         "m/84'/0'/5'/0/0": 'g',
       },
@@ -78,11 +78,15 @@ describe('getOwnPathsOfVault', () => {
     },
   );
 
-  // The wallet never makes more than 20 of them.
-  it('finds the next one of Zcash too', () => {
-    const row = "m/44'/133'/0'/0/";
-    expect(pathsOf(getOwnPathsOfVault({zcash: rowOf(row, 21)}))).toEqual([
-      `${row}20`,
+  // The wallet makes 20 of them with a key. The later ones that it finds have
+  // none, so they are never in the vault.
+  it.each([
+    ['zcash', "m/44'/133'/0'/0/"],
+    ['bitcoin', "m/84'/0'/0'/0/"],
+    ['bitcoin_taproot', "m/86'/0'/0'/1/"],
+  ])('finds the next one of %s too', (chain, row) => {
+    expect(getOwnPathsOfVault({[chain]: rowOf(row, 21)})).toEqual([
+      {chain_name: chain, derivePath: `${row}20`, privateKey: 'k20'},
     ]);
   });
 
@@ -145,6 +149,22 @@ describe('getOwnPathsOfCoins', () => {
       getOwnPathsOfCoins([{chain_name: 'bitcoin', deriveAddresses: [item]}]);
     expect(find(at({isCustom: true}))).toHaveLength(1);
     expect(find(at())).toEqual([]);
+  });
+
+  it('leaves out the later ones that a Bitcoin wallet found itself', () => {
+    const deriveAddresses = Array.from({length: 45}, (_, i) => ({
+      derivePath: `m/84'/0'/0'/0/${i}`,
+      address: `bc1q${i}`,
+      ...(i < 20 && {privateKey: `k${i}`}),
+    }));
+    const find = items =>
+      getOwnPathsOfCoins([{chain_name: 'bitcoin', deriveAddresses: items}]);
+    expect(find(deriveAddresses)).toEqual([]);
+    // One that stands alone it did not find.
+    const alone = {derivePath: "m/84'/0'/0'/0/60", address: 'bc1q60'};
+    expect(pathsOf(find([...deriveAddresses, alone]))).toEqual([
+      alone.derivePath,
+    ]);
   });
 });
 

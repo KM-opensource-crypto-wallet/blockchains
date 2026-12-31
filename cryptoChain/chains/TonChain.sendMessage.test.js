@@ -367,14 +367,22 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
       expect(opened.send).not.toHaveBeenCalled();
     });
 
-    // Its fee cannot be estimated without the key.
+    // Large messages: together with setting the wallet up 0.08 TON.
     it.each([
-      ['is not sent', 1949999999n, 0],
-      ['is sent', 1950000000n, 1],
+      ['is not sent', 1980014999n, 0],
+      ['is sent', 1980015000n, 1],
     ])(
       '%s with several payments when %s nanotons are there',
       async (_, balance, times) => {
         states(async () => ({state: 'uninitialized', balance}));
+        TonClient.prototype.estimateExternalMessageFee.mockResolvedValue({
+          source_fees: {
+            fwd_fee: 40000000,
+            in_fwd_fee: 39000000,
+            gas_fee: 1000000,
+            storage_fee: 0,
+          },
+        });
         const messages = [
           {address: RECIPIENT, amount: '900000000'},
           {address: NON_BOUNCEABLE, amount: '1000000000'},
@@ -617,29 +625,38 @@ describe('TonChain.send and the fee estimates', () => {
       expect(first.body.equals(payload)).toBe(true);
     });
 
-    it('gives none for a wallet that never paid, or a request without messages', async () => {
+    it('gives none for a request without messages', async () => {
       await expect(feeOf({messages: []})).resolves.toBeNull();
-      contractState.mockResolvedValue({
-        state: 'uninitialized',
-        balance: 1000001n,
-      });
-      await expect(feeOf({})).resolves.toBeNull();
       expect(estimate).not.toHaveBeenCalled();
     });
 
-    it('says when a wallet that never paid has no room for the fee of several payments', async () => {
+    // Its first payment also sets its contract up, which the network prices
+    // only with the code and the data. The key in the data changes no fee.
+    it('prices the first payment of a wallet, without its key', async () => {
       const messages = [1, 2].map(() => ({
         address: RECIPIENT,
         amount: '1000000',
       }));
       const uninitialized = balance => ({state: 'uninitialized', balance});
-      contractState.mockResolvedValue(uninitialized(51999999n));
+      contractState.mockResolvedValue(uninitialized(2015003n));
       await expect(feeOf({messages})).resolves.toMatchObject({
-        feeUnits: null,
+        feeUnits: '15004',
         problem: 'balance',
       });
-      contractState.mockResolvedValue(uninitialized(52000000n));
-      await expect(feeOf({messages})).resolves.toBeNull();
+      contractState.mockResolvedValue(uninitialized(2015004n));
+      await expect(feeOf({messages})).resolves.toMatchObject({
+        feeUnits: '15004',
+        problem: null,
+      });
+      // It has no seqno to ask for.
+      expect(runMethod).not.toHaveBeenCalled();
+      const [, {body, initCode, initData}] = estimate.mock.calls[0];
+      expect(initCode.equals(wallet.init.code)).toBe(true);
+      expect(initData.equals(wallet.init.data)).toBe(false);
+      expect(body.refs).toHaveLength(2);
+      const slice = body.beginParse();
+      slice.skip(512 + 32 + 32);
+      expect(slice.loadUint(32)).toBe(0);
     });
 
     it('says when the wallet has less than the amounts and the fee', async () => {
@@ -885,6 +902,31 @@ describe('TonChain.send and the fee estimates', () => {
       expect(estimate).not.toHaveBeenCalled();
     });
   });
+
+  // The network sets the wallet up with its first payment, which costs more.
+  it.each([
+    [0, 'with'],
+    [SEQNO, 'without'],
+  ])(
+    'estimates the fees of payment %s %s what sets the wallet up',
+    async (seqno, _) => {
+      opened.getSeqno.mockResolvedValue(seqno);
+      const payment = {
+        toAddress: RECIPIENT,
+        contractAddress: RECIPIENT,
+        amount: '1',
+        decimals: 6,
+        privateKey,
+      };
+      await TonChain().getEstimateFee(payment);
+      await TonChain().getEstimateFeeForToken(payment);
+      expect(estimate).toHaveBeenCalledTimes(2);
+      estimate.mock.calls.forEach(([, {initCode, initData}]) => {
+        expect(!!initCode?.equals(wallet.init.code)).toBe(seqno === 0);
+        expect(!!initData).toBe(seqno === 0);
+      });
+    },
+  );
 
   it('estimates the fee of a send without the wallet key', async () => {
     await TonChain().getEstimateFee({
