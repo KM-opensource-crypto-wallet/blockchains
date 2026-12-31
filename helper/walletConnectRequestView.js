@@ -1147,9 +1147,9 @@ const evmFeeOf = (input, answer) => {
 };
 
 /**
- * The highest EVM fee on the card, {gasLimit, maxPriceWei, tipWei}, for the signer:
- * it works the fee out again (helper/shownFee `limitSiteFee`). Null when the
- * card had none. `input` as for getWalletConnectNetworkFeeGate.
+ * The highest EVM fee on the card, {gasLimit, maxPriceWei, tipWei, l1FeeWei},
+ * for the signer: it works the fee out again (helper/shownFee `limitSiteFee`).
+ * Null when the card had none. `input` as for getWalletConnectNetworkFeeGate.
  */
 export const getShownEvmFee = input => {
   const answer = networkFeeFor(input);
@@ -1162,6 +1162,7 @@ export const getShownEvmFee = input => {
       gasLimit: fee.gasLimit,
       maxPriceWei: fee.maxPriceWei,
       tipWei: fee.tipWei,
+      l1FeeWei: fee.l1FeeWei,
     }
   );
 };

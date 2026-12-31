@@ -55,16 +55,25 @@ export const limitSwapGas = ({wanted, confirmed}) => {
 /**
  * An EVM transaction a site asked for, filled in by the wallet when it signs:
  * its fee may be at most 10 % above the highest one of the request screen
- * (`shown`: {gasLimit, maxPriceWei, tipWei}, null when there was none). A price
- * above that is lowered as long as it still gets the transaction into the next
- * block: it must hold the highest base fee of that block (`getNextBaseFee`,
- * null when unknown) and the tip, which may come down to the one that was
- * shown. Else nothing is signed. `isGasSet`: the gas limit came with the
- * request, so the screen named it. Not counted: the L1 data fee of a rollup. A
- * site cannot raise it, no field of the transaction limits it, and it moves by
- * more than 10 % within minutes.
+ * (`shown`: {gasLimit, maxPriceWei, tipWei, l1FeeWei}, null when there was
+ * none). A price above that is lowered as long as it still gets the transaction
+ * into the next block: it must hold the highest base fee of that block
+ * (`getNextBaseFee`, null when unknown) and the tip, which may come down to the
+ * one that was shown. Else nothing is signed. `isGasSet`: the gas limit came
+ * with the request, so the screen named it.
+ *
+ * The limit counts for the whole fee, so what a rollup takes for L1 now
+ * (`getL1Fee`, null when unknown: then as on the screen) leaves less for the
+ * gas. No field of the transaction limits that part: it can still rise until
+ * the transaction is in a block.
  */
-export const limitSiteFee = async ({tx, shown, isGasSet, getNextBaseFee}) => {
+export const limitSiteFee = async ({
+  tx,
+  shown,
+  isGasSet,
+  getNextBaseFee,
+  getL1Fee,
+}) => {
   const gasLimit = BigInt(tx.gasLimit);
   if (!shown) {
     if (!isGasSet && gasLimit > HIGH_GAS_LIMIT) {
@@ -73,8 +82,12 @@ export const limitSiteFee = async ({tx, shown, isGasSet, getNextBaseFee}) => {
     return tx;
   }
   const field = tx.maxFeePerGas != null ? 'maxFeePerGas' : 'gasPrice';
-  const most =
-    (BigInt(shown.gasLimit) * BigInt(shown.maxPriceWei) * 110n) / 100n;
+  const shownL1Fee = BigInt(shown.l1FeeWei ?? 0);
+  const l1Fee = shownL1Fee > 0n ? (await getL1Fee()) ?? shownL1Fee : 0n;
+  const shownFee =
+    BigInt(shown.gasLimit) * BigInt(shown.maxPriceWei) + shownL1Fee;
+  // For the gas.
+  const most = (shownFee * 110n) / 100n - l1Fee;
   if (gasLimit * BigInt(tx[field]) <= most) {
     return tx;
   }

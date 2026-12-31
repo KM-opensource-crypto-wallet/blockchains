@@ -588,13 +588,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
   // What a rollup's L1 fee of a batch is worked out from: its call data and
   // the authorization that goes with it (address, r and s; the rest is a few
   // bytes).
-  const getBatchL1Data = calls =>
+  const withAuthorizationBytes = data =>
     ethers.concat([
-      encodeBatchCalls(calls),
+      data,
       BATCH_TRANSACTION_CONTRACT_ADDRESS[chain_name],
       L1_FEE_PLACEHOLDER_SIGNATURE_R,
       L1_FEE_PLACEHOLDER_SIGNATURE_S,
     ]);
+  const getBatchL1Data = calls =>
+    withAuthorizationBytes(encodeBatchCalls(calls));
 
   // The L1 fee of a site's transaction, in wei as text; 0 off the rollups. The
   // number of the transaction and its fee fields take a few bytes only.
@@ -1363,6 +1365,21 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
                 ? null
                 : ((await readBaseFee(evmProvider, feeData)) * 1125n) / 1000n;
             }),
+          getL1Fee: () =>
+            retryFunc(async evmProvider => {
+              const {to, value, data, gasLimit, nonce} = populated;
+              const fee = await getSiteL1Fee(evmProvider, {
+                to,
+                amount: value,
+                data: populated.authorizationList?.length
+                  ? withAuthorizationBytes(data)
+                  : data,
+                gasLimit,
+                nonce,
+                feeData: populated,
+              });
+              return BigInt(fee);
+            }, null),
         });
 
   const createSendTransaction = async (wallet, tx, siteFee = {}) => {

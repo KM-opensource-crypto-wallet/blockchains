@@ -15,7 +15,13 @@ import {getShownEvmFee} from 'dok-wallet-blockchain-networks/helper/walletConnec
 import {SITE_FEE_ABOVE_SHOWN_MESSAGE} from 'dok-wallet-blockchain-networks/helper/shownFee';
 
 const GWEI = 10n ** 9n;
-const mockNode = {gas: 23000n, base: 10n ** 9n, tip: 10n ** 9n, sent: []};
+const mockNode = {
+  gas: 23000n,
+  base: 10n ** 9n,
+  tip: 10n ** 9n,
+  l1: 0n,
+  sent: [],
+};
 jest.mock('ethers', () => {
   const real = jest.requireActual('ethers');
   const hex = value => `0x${BigInt(value).toString(16)}`;
@@ -63,6 +69,12 @@ jest.mock('ethers', () => {
             baseFeePerGas: hex(mockNode.base),
             transactions: [],
           };
+        // The oracle of a rollup: what the network takes for the data on L1.
+        case 'eth_call':
+          if (mockNode.l1 === null) {
+            throw new Error('no answer');
+          }
+          return real.zeroPadValue(real.toBeHex(mockNode.l1), 32);
         case 'eth_sendRawTransaction':
           mockNode.sent.push(params[0]);
           return real.Transaction.from(params[0]).hash;
@@ -100,6 +112,7 @@ beforeEach(() => {
     gas: 23000n,
     base: GWEI,
     tip: GWEI,
+    l1: 0n,
     station: undefined,
     sent: [],
   });
@@ -150,6 +163,7 @@ describe.each(['eth_sendTransaction', 'eth_signTransaction'])(
         gasLimit: '23000',
         maxPriceWei: String(3n * GWEI),
         tipWei: String(GWEI),
+        l1FeeWei: '0',
       });
       expect(signed.gasLimit).toBe(23000n);
       expect(signed.maxFeePerGas).toBe(3n * GWEI);
@@ -226,6 +240,47 @@ describe.each(['eth_sendTransaction', 'eth_signTransaction'])(
       expect(signed.maxFeePerGas).toBeGreaterThanOrEqual(
         (260n * GWEI * 1125n) / 1000n + signed.maxPriorityFeePerGas,
       );
+    });
+
+    // 23000 gas at 3 gwei are 69000 gwei, and the L1 fee of a rollup comes on
+    // top: the limit counts for both together.
+    describe('on a rollup', () => {
+      const shown = {l1: 31000n * GWEI};
+      const approveOnRollup = later => {
+        Object.assign(mockNode, shown);
+        return approve({method, chainName: 'optimism', later});
+      };
+
+      it('stays as it is when the L1 fee rises a little', async () => {
+        const {signed, shownFee} = await approveOnRollup({l1: 40000n * GWEI});
+        expect(shownFee.l1FeeWei).toBe(String(31000n * GWEI));
+        expect(signed.maxFeePerGas).toBe(3n * GWEI);
+      });
+
+      it('has a lower price for the gas when the L1 fee takes more', async () => {
+        const {signed} = await approveOnRollup({l1: 50000n * GWEI});
+        // 110000 gwei in all.
+        expect(maxFeeOf(signed)).toBeLessThanOrEqual(60000n * GWEI);
+        expect(signed.maxFeePerGas).toBeGreaterThan((GWEI * 25n) / 10n);
+      });
+
+      it.each([80000n, 200000n])(
+        'is refused when the L1 fee is now %s gwei',
+        async l1 => {
+          await expect(approveOnRollup({l1: l1 * GWEI})).rejects.toThrow(
+            SITE_FEE_ABOVE_SHOWN_MESSAGE,
+          );
+          expect(mockNode.sent).toEqual([]);
+        },
+      );
+
+      it('counts the L1 fee of the screen when there is no new one', async () => {
+        const {signed} = await approveOnRollup({l1: null});
+        expect(signed.maxFeePerGas).toBe(3n * GWEI);
+        await expect(
+          approveOnRollup({l1: null, base: GWEI * 20n}),
+        ).rejects.toThrow(SITE_FEE_ABOVE_SHOWN_MESSAGE);
+      });
     });
 
     it.each([

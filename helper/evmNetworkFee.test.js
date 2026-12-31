@@ -30,6 +30,7 @@ describe('computeEvmNetworkFee', () => {
       maxPriceWei: String(62n * GWEI),
       tipWei: String(2n * GWEI),
       feeWei: String(46000n * 32n * GWEI),
+      l1FeeWei: '0',
       maxFeeWei: String(46000n * 62n * GWEI),
       valueWei: '0',
       totalWei: String(46000n * 62n * GWEI),

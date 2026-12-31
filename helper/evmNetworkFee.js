@@ -111,6 +111,7 @@ export const computeEvmNetworkFee = ({
       maxPriceWei: String(maxPriceWei),
       tipWei: tip === null ? null : String(tip),
       feeWei: String(gasUsed * priceWei + l1Fee),
+      l1FeeWei: String(l1Fee),
       maxFeeWei: String(maxFeeWei),
       valueWei: String(valueWei),
       totalWei: String(totalWei),
