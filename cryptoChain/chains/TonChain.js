@@ -543,6 +543,10 @@ export const TonChain = () => {
         const destinations = request.messages.map(msg =>
           readTonDestination(msg.address),
         );
+        // Before the balance: when another payment of this wallet comes in
+        // between, the network refuses this one, whose balance is not known.
+        const walletContract = tonClient().open(wallet);
+        const seqno = await walletContract.getSeqno();
         const [bounces, cost] = await Promise.all([
           Promise.all(
             destinations.map(destination =>
@@ -562,8 +566,6 @@ export const TonChain = () => {
         if (cost === undefined && request.messages.length > 1) {
           throw notSent(SITE_UNCHECKED_MESSAGE);
         }
-        const walletContract = tonClient().open(wallet);
-        const seqno = await walletContract.getSeqno();
         const messages = buildSiteMessages(request, bounces);
         const transfer = walletContract.createTransfer({
           sendMode: SEND_MODE,

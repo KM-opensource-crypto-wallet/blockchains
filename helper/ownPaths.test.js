@@ -37,7 +37,8 @@ describe('getOwnPathsOfVault', () => {
     ]);
   });
 
-  // The switch for extra addresses adds 50 at once, and does so again.
+  // The switch for extra addresses brings back 0 to 49. Later ones come from
+  // the button for 50 more (web) or were typed in (phone).
   it.each([
     ['evm', i => `m/44'/60'/0'/${i}/0`],
     ['tron', i => `m/44'/195'/0'/${i}/0`],
@@ -45,12 +46,14 @@ describe('getOwnPathsOfVault', () => {
   ])('leaves out the extra addresses of %s', (family, pathOf) => {
     const own = "m/44'/9'/9'/0/0";
     const keys = {[own]: 'own'};
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i <= 51; i++) {
       keys[pathOf(i)] = `k${i}`;
     }
     const chain_name = family === 'evm' ? 'ethereum' : family;
     expect(getOwnPathsOfVault({[family]: keys})).toEqual([
       {chain_name, derivePath: own, privateKey: 'own'},
+      {chain_name, derivePath: pathOf(50), privateKey: 'k50'},
+      {chain_name, derivePath: pathOf(51), privateKey: 'k51'},
       // Named, so that the user can switch them on again.
       {chain_name, isExtra: true},
     ]);
@@ -74,6 +77,14 @@ describe('getOwnPathsOfVault', () => {
       expect(pathsOf(getOwnPathsOfVault({[chain]: keys}))).toEqual([own]);
     },
   );
+
+  // The wallet never makes more than 20 of them.
+  it('finds the next one of Zcash too', () => {
+    const row = "m/44'/133'/0'/0/";
+    expect(pathsOf(getOwnPathsOfVault({zcash: rowOf(row, 21)}))).toEqual([
+      `${row}20`,
+    ]);
+  });
 
   it('finds one of an EVM network behind the extra addresses', () => {
     const keys = {"m/44'/60'/0'/70/0": 'own'};

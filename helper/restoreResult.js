@@ -1,7 +1,5 @@
 const count = (number, word) => `${number} ${word}${number === 1 ? '' : 's'}`;
 
-const MAX_NAMED_PATHS = 2;
-
 const EXTRA_ADDRESSES_NOTE =
   'The extra addresses are off. To see and use coins on them, switch them on under Settings, EVM, SOL & TRX Addresses.';
 
@@ -9,11 +7,7 @@ const getMissingPathsNote = paths => {
   if (!paths.length) {
     return '';
   }
-  const more = paths.length - MAX_NAMED_PATHS;
-  const named =
-    more > 0
-      ? `${paths.slice(0, MAX_NAMED_PATHS).join(', ')} and ${more} more`
-      : paths.join(', ');
+  const named = paths.join(', ');
   return paths.length === 1
     ? `1 address with its own path is missing. Add it again (${named}).`
     : `${paths.length} addresses with their own path are missing. Add them again (${named}).`;
@@ -21,16 +15,17 @@ const getMissingPathsNote = paths => {
 
 /**
  * For the user: which addresses (`missing`, from helper/ownPaths) are not back;
- * '' when all are.
+ * '' when all are. It is shown once and nothing else names the paths, so show it
+ * with `autoHide: false`, and last: the phone cuts a message that is very long.
  */
 export const getMissingAddressesNote = missing =>
   [
+    missing?.some(({isExtra}) => isExtra) && EXTRA_ADDRESSES_NOTE,
     getMissingPathsNote(
       (missing || [])
         .filter(({isExtra}) => !isExtra)
         .map(({derivePath}) => derivePath),
     ),
-    missing?.some(({isExtra}) => isExtra) && EXTRA_ADDRESSES_NOTE,
   ]
     .filter(Boolean)
     .join(' ');
@@ -74,12 +69,13 @@ export const getRestoreToast = ({
             'coin',
           )} could not be added. Your funds are safe: add missing coins under Manage Coins.`
         : '',
-      missingNote,
       fromLegacyBackup
         ? 'Back up again to protect your backup with a password.'
         : '',
+      missingNote,
     ]
       .filter(Boolean)
       .join(' '),
+    ...(missingNote && {autoHide: false}),
   };
 };

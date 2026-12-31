@@ -294,6 +294,7 @@ const showMissingAddresses = missing => {
       type: 'warningToast',
       title: 'Addresses to add again',
       message: getMissingAddressesNote(missing),
+      autoHide: false,
     });
   }
 };

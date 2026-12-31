@@ -14,18 +14,21 @@ import {
   isLegacyWindowPath,
 } from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
 
-// What the switch for extra addresses adds, 50 at a time. The user can switch
-// it on again.
+// What the switch for extra addresses adds: 0 to 49 in both apps. The user can
+// switch it on again. Later ones come from web's button for 50 more, or were
+// typed in; they are brought back one by one.
 const EXTRA_ADDRESS_PATHS = {
   ethereum: index => `m/44'/60'/0'/${index}/0`,
   tron: index => `m/44'/195'/0'/${index}/0`,
   solana: index => `m/44'/501'/${index}'`,
 };
-const LAST_FIRST_EXTRA_INDEX = 49;
+const LAST_EXTRA_INDEX = 49;
 
 // The receive and change addresses of an account: the row, and the index in it.
 const STANDARD_PATH = /^(m(?:\/\d+'){3}\/[01]\/)(\d+)$/;
 const ZCASH_ACCOUNT = /^m\/44'\/1(33)?'\/0'\//;
+// A Zcash wallet has 20 of each and never looks for more.
+const LAST_ZCASH_INDEX = 19;
 
 const isRowComplete = (allPaths, pathAt, first, last) => {
   for (let index = first; index <= last; index++) {
@@ -38,16 +41,12 @@ const isRowComplete = (allPaths, pathAt, first, last) => {
 
 const hasExtraAddresses = (chain_name, allPaths) =>
   !!EXTRA_ADDRESS_PATHS[chain_name] &&
-  isRowComplete(
-    allPaths,
-    EXTRA_ADDRESS_PATHS[chain_name],
-    1,
-    LAST_FIRST_EXTRA_INDEX,
-  );
+  isRowComplete(allPaths, EXTRA_ADDRESS_PATHS[chain_name], 1, LAST_EXTRA_INDEX);
 
 // Addresses the wallet lists or looks for by itself. It does so in a row
 // without a gap, so an address that stands alone was added by the user, also
-// when its path has the standard form.
+// when its path has the standard form. A Bitcoin row has any length: it always
+// reaches 20 beyond the last used address.
 const isListedAnyway = (chain_name, derivePath, allPaths) => {
   if (isLegacyWindowPath(chain_name, derivePath)) {
     return true;
@@ -56,19 +55,17 @@ const isListedAnyway = (chain_name, derivePath, allPaths) => {
   if (extraPath) {
     const index = getIndexFromDerivePath(derivePath, chain_name);
     return (
+      index <= LAST_EXTRA_INDEX &&
       derivePath === extraPath(index) &&
-      isRowComplete(
-        allPaths,
-        extraPath,
-        1,
-        Math.max(index, LAST_FIRST_EXTRA_INDEX),
-      )
+      hasExtraAddresses(chain_name, allPaths)
     );
   }
   const [, row, last] = STANDARD_PATH.exec(derivePath) ?? [];
   const isOwnAccount = isKnownBitcoinChain(chain_name)
     ? getStandardChainItems(chain_name, [{derivePath}]).length > 0
-    : chain_name === 'zcash' && ZCASH_ACCOUNT.test(derivePath);
+    : chain_name === 'zcash' &&
+      ZCASH_ACCOUNT.test(derivePath) &&
+      Number(last) <= LAST_ZCASH_INDEX;
   return (
     !!row &&
     isOwnAccount &&

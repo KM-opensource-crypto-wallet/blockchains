@@ -169,6 +169,26 @@ describe('a token that keeps a fee', () => {
     expect(readTokenTransfer(payment({after: '300'}), MINT, ME)).toEqual(loss);
   });
 
+  // Between two accounts of this wallet, which has 2000 before.
+  it.each([
+    ['keeps 100 of', '900', {from: ME, to: ME, amount: '100', paymentType: 0}],
+    ['keeps nothing of', '1000', {from: ME, to: ME, amount: '1000'}],
+  ])('shows a move of 1000 when the token %s it', (_, arrived, row) => {
+    const item = payment({type: 'transferCheckedWithFee', after: arrived});
+    const {preTokenBalances, postTokenBalances} = item.meta;
+    Object.assign(preTokenBalances[0], {
+      owner: ME,
+      uiTokenAmount: {amount: '2000'},
+    });
+    preTokenBalances[1].uiTokenAmount = {amount: '0'};
+    Object.assign(postTokenBalances[0], {
+      owner: ME,
+      uiTokenAmount: {amount: '1000'},
+    });
+    item.transaction.message.instructions[0].parsed.info.authority = ME;
+    expect(readTokenTransfer(item, MINT, ME)).toEqual(row);
+  });
+
   it('keeps the amount where no fee can be seen', () => {
     // Without a fee, a classic token, and a payment that failed.
     expect(amountFor(ME, {after: '1500'})).toBe('1000');

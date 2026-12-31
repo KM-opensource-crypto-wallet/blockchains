@@ -184,14 +184,18 @@ export const readTokenTransfer = (item, mint, address) => {
     })
     .filter(part => part.amount != null && part.mint === mint);
   const own = sumOwnTransfers(parts, address);
-  // Less can arrive than was sent to this wallet, whatever it paid itself.
+  // Less can arrive than was sent to this wallet, whatever it paid itself, also
+  // when both accounts are its own.
   const isFeePossible = parts.some(
-    ({canHaveFee, from, to}) =>
-      canHaveFee && to === address && from !== address,
+    ({canHaveFee, to}) => canHaveFee && to === address,
   );
   const gain =
     isFeePossible && !meta.err ? readGain(meta, mint, address) : null;
   if (gain === null) {
+    return own;
+  }
+  if (gain === 0n && own.from === own.to) {
+    // It only moved them between its own accounts, without a fee.
     return own;
   }
   const amount = BigInt(own.amount);

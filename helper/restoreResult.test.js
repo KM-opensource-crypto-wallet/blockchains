@@ -45,11 +45,17 @@ describe('getRestoreToast', () => {
     const toast = getRestoreToast({
       restored: 1,
       missingAddresses: [{derivePath: "m/44'/60'/7'/0/0"}],
+      fromLegacyBackup: true,
     });
     expect(toast).toMatchObject({
       type: 'warningToast',
       title: 'Restored in part',
-      message: expect.stringContaining("m/44'/60'/7'/0/0"),
+      // Last: the phone cuts a message that is very long.
+      message: expect.stringMatching(
+        /Back up again.*m\/44'\/60'\/7'\/0\/0\)\.$/,
+      ),
+      // There is time to write it down.
+      autoHide: false,
     });
   });
 });
@@ -63,7 +69,7 @@ describe('getMissingAddressesNote', () => {
       "1 address with its own path is missing. Add it again (m/44'/60'/1'/0/0).",
     );
     expect(getMissingAddressesNote([at(1), at(2), at(3), at(4)])).toBe(
-      "4 addresses with their own path are missing. Add them again (m/44'/60'/1'/0/0, m/44'/60'/2'/0/0 and 2 more).",
+      "4 addresses with their own path are missing. Add them again (m/44'/60'/1'/0/0, m/44'/60'/2'/0/0, m/44'/60'/3'/0/0, m/44'/60'/4'/0/0).",
     );
   });
 
@@ -76,7 +82,7 @@ describe('getMissingAddressesNote', () => {
       'The extra addresses are off. To see and use coins on them, switch them on under Settings, EVM, SOL & TRX Addresses.';
     expect(getMissingAddressesNote(extra)).toBe(note);
     expect(getMissingAddressesNote([...extra, at(1)])).toBe(
-      `1 address with its own path is missing. Add it again (m/44'/60'/1'/0/0). ${note}`,
+      `${note} 1 address with its own path is missing. Add it again (m/44'/60'/1'/0/0).`,
     );
   });
 });

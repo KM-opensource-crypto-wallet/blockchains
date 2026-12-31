@@ -82,6 +82,12 @@ const readValidUntil = boc => {
   return slice.loadUint(32);
 };
 
+const readSeqno = boc => {
+  const slice = Cell.fromBase64(boc).beginParse();
+  slice.skip(512 + 32 + 32);
+  return slice.loadUint(32);
+};
+
 // ... and · operation(8) · the send mode of the first message(8).
 const readMode = body => {
   const slice = body.beginParse();
@@ -190,6 +196,19 @@ describe('TonChain.sendRawTransaction (ton_sendMessage)', () => {
       );
       await paySite({messages: [{address: RECIPIENT, amount: '999990000'}]});
       expect(opened.send).toHaveBeenCalledTimes(1);
+    });
+
+    // Another device pays while the balance is read: with the seqno from before
+    // the network refuses this payment, instead of making a part of it.
+    it('is signed with the seqno from before the balance was read', async () => {
+      let seqno = SEQNO;
+      opened.getSeqno.mockImplementation(async () => seqno);
+      stateOf.mockImplementation(async () => {
+        seqno = SEQNO + 1;
+        return {state: 'active', balance: 1000000000n};
+      });
+      const {boc} = await paySite({});
+      expect(readSeqno(boc)).toBe(SEQNO);
     });
 
     // The wallet contract leaves out a payment it has no money for and makes
