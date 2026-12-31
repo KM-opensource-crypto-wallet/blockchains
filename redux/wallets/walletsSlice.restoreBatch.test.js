@@ -133,7 +133,7 @@ describe('createWalletsBatch', () => {
     afterEach(() => addCustomDeriveAddressToWallet.mockReset());
 
     it('come back when the phrase gives the same address', async () => {
-      const {newWallets, missingAddresses} = await restore({
+      const {newWallets, hasMissingAddresses} = await restore({
         derivePath: PATH,
         address: '0xabc7',
         privateKey: 'pk-x',
@@ -150,11 +150,12 @@ describe('createWalletsBatch', () => {
         },
         {...account, isCustom: true},
       ]);
-      expect(missingAddresses).toEqual([]);
+      expect(hasMissingAddresses).toBe(false);
+      expect(newWallets[0]).not.toHaveProperty('missingAddresses');
     });
 
     it('are named when they are the extra ones', async () => {
-      const {missingAddresses} = await run([
+      const {newWallets, hasMissingAddresses} = await run([
         backupWallet('w1', {
           fromLegacyBackup: true,
           coins: [
@@ -170,24 +171,23 @@ describe('createWalletsBatch', () => {
         }),
       ]);
       expect(addCustomDeriveAddressToWallet).not.toHaveBeenCalled();
-      expect(missingAddresses).toEqual([
-        expect.objectContaining({chain_name: 'ethereum', isExtra: true}),
+      expect(hasMissingAddresses).toBe(true);
+      expect(newWallets[0].missingAddresses).toEqual([
+        {chain_name: 'ethereum', derivePath: undefined, isExtra: true},
       ]);
     });
 
     it('stay out when it gives another one', async () => {
-      const {newWallets, missingAddresses} = await restore({
+      const {newWallets, hasMissingAddresses} = await restore({
         derivePath: PATH,
         address: OTHER,
       });
       expect(JSON.stringify(newWallets)).not.toContain(OTHER);
       expect(newWallets[0].coins[0].deriveAddresses).toEqual([]);
-      expect(missingAddresses).toEqual([
-        {
-          chain_name: 'ethereum',
-          derivePath: PATH,
-          walletName: newWallets[0].walletName,
-        },
+      expect(hasMissingAddresses).toBe(true);
+      // Kept by the wallet itself, for the Home page.
+      expect(newWallets[0].missingAddresses).toEqual([
+        {chain_name: 'ethereum', derivePath: PATH},
       ]);
     });
   });

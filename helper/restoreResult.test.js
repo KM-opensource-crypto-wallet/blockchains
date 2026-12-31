@@ -1,6 +1,7 @@
 import {
-  getMissingAddressesNote,
+  getMissingAddressesText,
   getRestoreToast,
+  MISSING_ADDRESSES_NOTE,
 } from 'dok-wallet-blockchain-networks/helper/restoreResult';
 
 describe('getRestoreToast', () => {
@@ -41,61 +42,44 @@ describe('getRestoreToast', () => {
     expect(toast.message).toContain('Back up again');
   });
 
-  it('names an address with its own path that did not come back', () => {
-    const toast = getRestoreToast({
-      restored: 1,
-      missingAddresses: [
-        {chain_name: 'ethereum', derivePath: "m/44'/60'/7'/0/0"},
-      ],
-      fromLegacyBackup: true,
-    });
-    expect(toast).toMatchObject({
+  // The message can be replaced by the next one, and is cut when it is long.
+  it('says that addresses are missing, and where they are named', () => {
+    const toast = getRestoreToast({restored: 1, hasMissingAddresses: true});
+    expect(toast).toEqual({
       type: 'warningToast',
       title: 'Restored in part',
-      // Last: the phone cuts a message that is very long.
-      message: expect.stringMatching(
-        /Back up again.*m\/44'\/60'\/7'\/0\/0\)\.$/,
-      ),
-      // There is time to write it down.
-      autoHide: false,
+      message: `Restored 1 wallet. ${MISSING_ADDRESSES_NOTE}`,
     });
   });
 });
 
-describe('getMissingAddressesNote', () => {
+describe('getMissingAddressesText', () => {
   const at = (n, extra) => ({
     chain_name: 'ethereum',
     derivePath: `m/44'/60'/${n}'/0/0`,
     ...extra,
   });
-  it('names the paths, so that they can be added again', () => {
-    expect(getMissingAddressesNote([])).toBe('');
-    expect(getMissingAddressesNote(undefined)).toBe('');
-    expect(getMissingAddressesNote([at(1)])).toBe(
-      "1 address with its own path is missing. Add it again (Ethereum m/44'/60'/1'/0/0).",
-    );
-    expect(getMissingAddressesNote([at(1), at(2), at(3), at(4)])).toBe(
-      "4 addresses with their own path are missing. Add them again (Ethereum m/44'/60'/1'/0/0, m/44'/60'/2'/0/0, m/44'/60'/3'/0/0, m/44'/60'/4'/0/0).",
-    );
+  it('is empty when nothing is missing', () => {
+    expect(getMissingAddressesText([])).toBe('');
+    expect(getMissingAddressesText(undefined)).toBe('');
   });
 
-  // The same path can be used on several networks and in several wallets.
-  it('names the network and the wallet of each', () => {
-    const taproot = "m/86'/0'/5'/0/0";
-    expect(
-      getMissingAddressesNote([
-        at(1, {walletName: 'Main'}),
-        at(1, {walletName: 'Savings'}),
-        {
-          chain_name: 'bitcoin_taproot',
-          derivePath: taproot,
-          walletName: 'Main',
-        },
-        at(2, {walletName: 'Main'}),
-      ]),
-    ).toBe(
-      `4 addresses with their own path are missing. Add them again (Ethereum m/44'/60'/1'/0/0, m/44'/60'/2'/0/0 in Main; Ethereum m/44'/60'/1'/0/0 in Savings; Bitcoin Taproot ${taproot} in Main).`,
+  it('names every address with its network, one in each line', () => {
+    expect(getMissingAddressesText([at(1)])).toBe(
+      '1 address with its own path is missing. To add it again, open the coin and choose "Custom Derivation" in its menu.' +
+        "\nEthereum m/44'/60'/1'/0/0",
     );
+    const many = Array.from({length: 30}, (_, i) => at(i));
+    const lines = getMissingAddressesText([
+      ...many,
+      // The same path can be used on several networks.
+      at(1, {chain_name: 'bitcoin_taproot'}),
+    ]).split('\n');
+    expect(lines[0]).toMatch(/^31 addresses with their own path are missing\./);
+    expect(lines.slice(1)).toEqual([
+      ...many.map(({derivePath}) => `Ethereum ${derivePath}`),
+      "Bitcoin Taproot m/44'/60'/1'/0/0",
+    ]);
   });
 
   it('says where the extra addresses are switched on again', () => {
@@ -105,9 +89,9 @@ describe('getMissingAddressesNote', () => {
     ];
     const note =
       'The extra addresses are off. To see and use coins on them, switch them on under Settings, EVM, SOL & TRX Addresses.';
-    expect(getMissingAddressesNote(extra)).toBe(note);
-    expect(getMissingAddressesNote([...extra, at(1)])).toBe(
-      `${note} 1 address with its own path is missing. Add it again (Ethereum m/44'/60'/1'/0/0).`,
+    expect(getMissingAddressesText(extra)).toBe(note);
+    expect(getMissingAddressesText([...extra, at(1)])).toBe(
+      `${note}\n\n${getMissingAddressesText([at(1)])}`,
     );
   });
 });

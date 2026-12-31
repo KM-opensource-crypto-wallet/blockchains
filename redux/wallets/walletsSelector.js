@@ -95,6 +95,12 @@ export const selectCurrentWallet = state => {
   );
 };
 
+/** Of the open wallet: what a restore could not bring back (Home page). */
+export const selectMissingAddresses = state => {
+  const wallet = selectCurrentWallet(state);
+  return wallet?.hideSettings?.isHidden ? undefined : wallet?.missingAddresses;
+};
+
 export const isImportWalletWithPrivateKey = state => {
   const currentWallet = selectCurrentWallet(state);
   return !!currentWallet?.isImportWalletWithPrivateKey;

@@ -9,62 +9,44 @@ const getNetworkName = chain_name =>
     .replace(/_/g, ' ')
     .replace(/\b\w/g, letter => letter.toUpperCase());
 
-// 'Ethereum m/1, m/2 in Savings; Solana m/3 in Savings'
-const namePaths = missing => {
-  const groups = new Map();
-  missing.forEach(({chain_name, derivePath, walletName}) => {
-    const key = JSON.stringify([chain_name, walletName]);
-    const group = groups.get(key) ?? {chain_name, walletName, paths: []};
-    group.paths.push(derivePath);
-    groups.set(key, group);
-  });
-  return [...groups.values()]
-    .map(({chain_name, walletName, paths}) =>
-      [
-        getNetworkName(chain_name),
-        paths.join(', '),
-        walletName && `in ${walletName}`,
-      ]
-        .filter(Boolean)
-        .join(' '),
-    )
-    .join('; ');
-};
-
-const getMissingPathsNote = paths => {
-  if (!paths.length) {
-    return '';
-  }
-  const named = namePaths(paths);
-  return paths.length === 1
-    ? `1 address with its own path is missing. Add it again (${named}).`
-    : `${paths.length} addresses with their own path are missing. Add them again (${named}).`;
-};
+/** After a restore, where a wallet that came back has `missingAddresses`. */
+export const MISSING_ADDRESSES_NOTE =
+  'Some addresses are missing. Each wallet names its own on the Home page.';
 
 /**
- * For the user: which addresses (`missing`, from helper/ownPaths, with the
- * `walletName` of each) are not back; '' when all are. Nothing else names the
- * paths, so show it with `autoHide: false`, and last: the phone cuts a message
- * that is very long.
+ * For the window on the Home page: which addresses of a wallet
+ * (`missingAddresses`, from helper/ownPaths) are not back, one in each line;
+ * '' when all are.
  */
-export const getMissingAddressesNote = missing =>
-  [
+export const getMissingAddressesText = missing => {
+  const paths = (missing || []).filter(({isExtra}) => !isExtra);
+  return [
     missing?.some(({isExtra}) => isExtra) && EXTRA_ADDRESSES_NOTE,
-    getMissingPathsNote((missing || []).filter(({isExtra}) => !isExtra)),
+    paths.length &&
+      [
+        paths.length === 1
+          ? '1 address with its own path is missing. To add it again, open the coin and choose "Custom Derivation" in its menu.'
+          : `${paths.length} addresses with their own path are missing. To add them again, open the coin and choose "Custom Derivation" in its menu.`,
+        ...paths.map(
+          ({chain_name, derivePath}) =>
+            `${getNetworkName(chain_name)} ${derivePath}`,
+        ),
+      ].join('\n'),
   ]
     .filter(Boolean)
-    .join(' ');
+    .join('\n\n');
+};
 
 /**
  * The toast after a restore from Google Drive: what came back, and what did
  * not. `skippedCoins`: coins of a backup without a password whose address
- * could not be worked out. `missingAddresses`: see getMissingAddressesNote.
+ * could not be worked out.
  */
 export const getRestoreToast = ({
   restored = 0,
   failed = 0,
   skippedCoins = 0,
-  missingAddresses = [],
+  hasMissingAddresses = false,
   fromLegacyBackup = false,
 }) => {
   if (!restored) {
@@ -79,8 +61,7 @@ export const getRestoreToast = ({
       }.`,
     };
   }
-  const missingNote = getMissingAddressesNote(missingAddresses);
-  const isComplete = !failed && !skippedCoins && !missingNote;
+  const isComplete = !failed && !skippedCoins && !hasMissingAddresses;
   return {
     type: isComplete ? 'successToast' : 'warningToast',
     title: isComplete ? 'Restore Complete' : 'Restored in part',
@@ -97,10 +78,9 @@ export const getRestoreToast = ({
       fromLegacyBackup
         ? 'Back up again to protect your backup with a password.'
         : '',
-      missingNote,
+      hasMissingAddresses ? MISSING_ADDRESSES_NOTE : '',
     ]
       .filter(Boolean)
       .join(' '),
-    ...(missingNote && {autoHide: false}),
   };
 };

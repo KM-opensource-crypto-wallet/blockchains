@@ -51,15 +51,18 @@ jest.mock('dok-wallet-blockchain-networks/security/vaultCore', () => {
 import {configureStore} from '@reduxjs/toolkit';
 import {
   addHiddenWalletPlaceholders,
-  hideWalletWithCode,
   clearWalletSecrets,
+  forgetMissingAddresses,
+  hideWalletWithCode,
   refreshCoins,
   refreshCurrentCoin,
   rehideWalletsOnBackground,
   revealHiddenWallet,
+  setCurrentWalletClientId,
   setWalletRevealed,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {selectMissingAddresses} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {
   closeWallet,
   isWalletKeyOpen,
@@ -78,7 +81,6 @@ import {
 } from 'dok-wallet-blockchain-networks/service/dokApi';
 import {addCustomDeriveAddressToWallet} from 'myWallet/wallet.service';
 import {hashSecretCode} from 'utils/hideWallet';
-import {showToast} from 'utils/toast';
 
 const HEX = '0x' + '7'.repeat(64);
 const SALT = 'ab'.repeat(16);
@@ -217,65 +219,49 @@ describe('hidden wallet thunks', () => {
     expect(isWalletKeyOpen('b')).toBe(true);
   });
 
-  // Rebuilt while it was hidden: nothing could be said then.
-  it.each([false, true])(
-    'names the addresses that are missing once it is revealed (sealed: %s)',
-    async isSealed => {
-      const secret = {
+  // For the Home page: only while the wallet is open, until the user closed it.
+  it('names its missing addresses only while it is open', async () => {
+    const missingAddresses = [
+      {chain_name: 'ethereum', derivePath: "m/44'/60'/7'/0/0"},
+    ];
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+      {
         clientId: 'b',
         walletName: 'Savings',
         privateKey: HEX,
         coins: [],
         hideSettings: await checkValues('code12'),
-        missingAddresses: [
-          {chain_name: 'ethereum', derivePath: "m/44'/60'/7'/0/0"},
-        ],
-      };
-      if (isSealed) {
-        const {wallets} = extractVaultPayload([secret]);
-        await sealWallet('b', wallets.b, 'code12');
-        closeWallet('b');
-      }
-      const store = makeStore([
-        {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
-        isSealed ? stripWalletSecrets(secret) : secret,
-      ]);
-      const listed = () => store.getState().wallets.allWallets[1];
-      const reveal = code =>
-        store.dispatch(revealHiddenWallet({clientId: 'b', code})).unwrap();
-      showToast.mockClear();
-
-      await expect(reveal('nope')).rejects.toBeDefined();
-      expect(showToast).not.toHaveBeenCalled();
-      expect(listed().missingAddresses).toHaveLength(1);
-
-      await reveal('code12');
-      expect(showToast).toHaveBeenCalledTimes(1);
-      expect(showToast.mock.calls[0][0]).toMatchObject({
-        type: 'warningToast',
-        message: expect.stringContaining(
-          "Ethereum m/44'/60'/7'/0/0 in Savings",
-        ),
-        // It closes with the wallet (security/vaultSync).
-        props: {walletClientId: 'b'},
-      });
-
-      // The wallet hid itself before the message was read: it comes again.
+        missingAddresses,
+      },
+    ]);
+    const named = () => selectMissingAddresses(store.getState());
+    const open = async () => {
+      await store
+        .dispatch(revealHiddenWallet({clientId: 'b', code: 'code12'}))
+        .unwrap();
+      store.dispatch(setCurrentWalletClientId('b'));
+    };
+    const hide = () =>
       store.dispatch(setWalletRevealed({clientId: 'b', isHidden: true}));
-      // Too late: the message is gone already.
-      showToast.mock.calls[0][0].onDismiss();
-      expect(listed().missingAddresses).toHaveLength(1);
-      await reveal('code12');
-      expect(showToast).toHaveBeenCalledTimes(2);
+    const forget = () =>
+      store.dispatch(forgetMissingAddresses({clientId: 'b'}));
 
-      // Closed by the user: that was the last time.
-      showToast.mock.calls[1][0].onDismiss();
-      expect(listed()).not.toHaveProperty('missingAddresses');
-      store.dispatch(setWalletRevealed({clientId: 'b', isHidden: true}));
-      await reveal('code12');
-      expect(showToast).toHaveBeenCalledTimes(2);
-    },
-  );
+    expect(named()).toBeUndefined();
+    await open();
+    expect(named()).toEqual(missingAddresses);
+    hide();
+    expect(named()).toBeUndefined();
+    // Nobody has read them.
+    forget();
+    await open();
+    expect(named()).toEqual(missingAddresses);
+    forget();
+    expect(named()).toBeUndefined();
+    hide();
+    await open();
+    expect(named()).toBeUndefined();
+  });
 
   it('a wallet hidden before sealing existed opens only with its own code', async () => {
     const store = makeStore([

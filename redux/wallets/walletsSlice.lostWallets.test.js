@@ -235,6 +235,8 @@ describe('an address the user added with a path of their own', () => {
   const recover = async (store, entries) =>
     store.dispatch(recoverVaultOnlyWallets({entries})).unwrap();
   const foundCoin = store => store.getState().wallets.allWallets[1].coins[0];
+  const missingOf = store =>
+    store.getState().wallets.allWallets.map(item => item.missingAddresses);
 
   it('comes back with the wallet, after its first address', async () => {
     const store = makeStore([wallet('A')]);
@@ -249,7 +251,7 @@ describe('an address the user added with a path of their own', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
-  it('is named when it gives another key, or no answer', async () => {
+  it('is kept as missing when it gives another key, or no answer', async () => {
     const store = makeStore([wallet('A')]);
     addCustomDeriveAddressToWallet
       .mockResolvedValueOnce({account: accountOf('other', OWN)})
@@ -258,48 +260,28 @@ describe('an address the user added with a path of their own', () => {
     entry.deriveKeys.evm["m/44'/60'/8'/0/0"] = 'k';
     expect(await recover(store, {L: entry})).toMatchObject({rebuilt: 1});
     expect(foundCoin(store).deriveAddresses ?? []).toEqual([]);
-    expect(showToast).toHaveBeenCalledTimes(1);
-    expect(showToast.mock.calls[0][0]).toMatchObject({
-      type: 'warningToast',
-      message: expect.stringMatching(
-        /Ethereum m\/44'\/60'.* in Recovered wallet/,
-      ),
-    });
-    expect(showToast.mock.calls[0][0].message).toContain(OWN);
+    expect(missingOf(store)).toEqual([
+      undefined,
+      [
+        {chain_name: 'ethereum', derivePath: OWN},
+        {chain_name: 'ethereum', derivePath: "m/44'/60'/8'/0/0"},
+      ],
+    ]);
   });
 
-  it('is named with its wallet when several come back', async () => {
-    const store = makeStore([wallet('A')]);
-    addCustomDeriveAddressToWallet.mockRejectedValue(new Error('native'));
-    await recover(store, {L: entryOf('one'), M: entryOf('two')});
-    const {message} = showToast.mock.calls[0][0];
-    const [, first, second] = store.getState().wallets.allWallets;
-    expect(first.walletName).not.toBe(second.walletName);
-    expect(message).toContain(`Ethereum ${OWN} in ${first.walletName};`);
-    expect(message).toContain(`Ethereum ${OWN} in ${second.walletName})`);
-  });
-
-  it('is named when its coin is not in the wallet', async () => {
+  it('is kept as missing when its coin is not in the wallet', async () => {
     const store = makeStore([wallet('A')]);
     await recover(store, {
       L: {phrase: 'lost', deriveKeys: {solana: {"m/44'/501'/3'/0'": 'k'}}},
     });
-    expect(showToast.mock.calls[0][0].message).toContain("m/44'/501'/3'/0'");
-  });
-
-  it('says nothing about a wallet that comes back hidden', async () => {
-    const store = makeStore([wallet('A')]);
-    addCustomDeriveAddressToWallet.mockRejectedValue(new Error('native'));
-    await recover(store, {L: entryOf('lost', {hideSettings: CODE})});
-    expect(store.getState().wallets.allWallets).toHaveLength(2);
-    expect(showToast).not.toHaveBeenCalled();
-    // Its code shows it (walletsSlice.hiddenWallet.test.js).
-    expect(store.getState().wallets.allWallets[1].missingAddresses).toEqual([
-      {chain_name: 'ethereum', derivePath: OWN},
+    expect(missingOf(store)[1]).toEqual([
+      {chain_name: 'solana', derivePath: "m/44'/501'/3'/0'"},
     ]);
   });
 
-  it('is kept for later only by a wallet that can hide itself', async () => {
+  // The Home page names those of the open wallet. A message would name one
+  // that can be hidden by then, and would be gone with the next message.
+  it('is kept by each wallet, and no message names it', async () => {
     addCustomDeriveAddressToWallet.mockRejectedValue(new Error('native'));
     const store = makeStore([wallet('A')]);
     // "Restore wallets saved on this device" makes them like this.
@@ -313,7 +295,7 @@ describe('an address the user added with a path of their own', () => {
         }),
       )
       .unwrap();
-    // Opened with its code: it can close before the message was read.
+    // Opened with its code.
     await store
       .dispatch(
         createWallet({
@@ -324,12 +306,13 @@ describe('an address the user added with a path of their own', () => {
         }),
       )
       .unwrap();
-    await recover(store, {L: entryOf('two')});
-    const [, hidden, opened, shown] = store.getState().wallets.allWallets;
-    expect(hidden.missingAddresses).toHaveLength(1);
-    expect(opened.hideSettings.isHidden).toBe(false);
-    expect(opened.missingAddresses).toHaveLength(1);
-    expect(shown).not.toHaveProperty('missingAddresses');
+    await recover(store, {
+      L: entryOf('two'),
+      M: entryOf('four', {hideSettings: CODE}),
+    });
+    const own = [{chain_name: 'ethereum', derivePath: OWN}];
+    expect(missingOf(store)).toEqual([undefined, own, own, own, own]);
+    expect(showToast).not.toHaveBeenCalled();
   });
 });
 
