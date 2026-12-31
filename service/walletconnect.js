@@ -58,6 +58,24 @@ export const WALLETCONNECT_EVENT = {
 };
 let walletConnect;
 
+// Beside every encrypted message the library writes, readable for the server of
+// WalletConnect, the kind of request, the network, the contract and the
+// transaction id or the signature ("tvf"). The message arrives without them.
+const withoutReadableDetails = ({tvf, ...options} = {}) => options;
+
+const keepRequestsPrivate = core => {
+  const publisher = core.relayer?.publisher;
+  if (!publisher) {
+    return;
+  }
+  const publish = publisher.publish.bind(publisher);
+  const publishCustom = publisher.publishCustom.bind(publisher);
+  publisher.publish = (topic, message, options) =>
+    publish(topic, message, withoutReadableDetails(options));
+  publisher.publishCustom = message =>
+    publishCustom({...message, opts: withoutReadableDetails(message.opts)});
+};
+
 export const initWalletConnect = async walletConnectData => {
   // Encrypted; undefined = the library's own place (see walletConnectStore).
   const storage = await openWalletConnectStorage();
@@ -71,6 +89,7 @@ export const initWalletConnect = async walletConnectData => {
   if (core.eventClient) {
     core.eventClient.sendEvent = async () => ({ok: true});
   }
+  keepRequestsPrivate(core);
   walletConnect = await WalletKit.init({
     core,
     metadata: walletConnectData?.metadata,

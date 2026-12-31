@@ -23,7 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Removed
 - Error reporting, analytics and the Support ID: the `errorReporting` setting, the analytics key of a brand, `helper/supportId.js` and `helper/hideAmounts.js` ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- The usage statistics of the WalletConnect library: nothing is sent to them any more ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- The usage statistics of the WalletConnect library: nothing is sent to them any more. The library also no longer names the kind of request, the network, the contract and the transaction beside each encrypted message ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 
 ### Fixed
 - Restoring a backup: a wallet whose id belongs here to another wallet gets an id of its own ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
