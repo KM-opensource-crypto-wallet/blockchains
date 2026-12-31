@@ -288,13 +288,15 @@ const addOwnAddresses = async (coins, phrase, ownPaths) => {
   return {coins: result, missing};
 };
 
-const showMissingAddresses = missing => {
+// `walletClientId`: a wallet that can hide itself. The message closes with it.
+const showMissingAddresses = (missing, walletClientId) => {
   if (missing?.length) {
     showToast({
       type: 'warningToast',
       title: 'Addresses to add again',
       message: getMissingAddressesNote(missing),
       autoHide: false,
+      ...(walletClientId && {props: {walletClientId}}),
     });
   }
 };
@@ -943,7 +945,7 @@ export const revealHiddenWallet = createAsyncThunk(
             hideSettings: listed.hideSettings,
           }),
         ).unwrap();
-        showMissingAddresses(missingAddresses);
+        showMissingAddresses(missingAddresses, clientId);
       } catch (error) {
         closeWallet(clientId);
         throw error;
@@ -983,7 +985,7 @@ export const revealHiddenWallet = createAsyncThunk(
     }
     dispatch(setWalletRevealed({clientId, isHidden: false}));
     // Rebuilt while it was hidden, when nothing could be said about them.
-    showMissingAddresses(listed?.missingAddresses);
+    showMissingAddresses(listed?.missingAddresses, clientId);
   },
 );
 

@@ -15,9 +15,12 @@ import {
   sealWallet,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import * as secureStore from 'security/secureStore';
-import {showToast} from 'utils/toast';
+import {closeWalletToasts, showToast} from 'utils/toast';
 
-jest.mock('utils/toast', () => ({showToast: jest.fn()}));
+jest.mock('utils/toast', () => ({
+  closeWalletToasts: jest.fn(),
+  showToast: jest.fn(),
+}));
 
 jest.mock('services/logger', () => ({
   addBreadcrumb: jest.fn(),
@@ -104,6 +107,9 @@ const walletsStub = createSlice({
       state.allWallets = state.allWallets.map(w => ({...w}));
       state.balance += 1;
     },
+    clearKeys: state => {
+      state.areKeysCleared = true;
+    },
     unrelated: state => {
       state.balance += 1;
     },
@@ -180,6 +186,27 @@ describe('vaultSync', () => {
     expect(IMMEDIATE_VAULT_WRITE_ACTIONS).toContain(
       'wallets/createWallet/fulfilled',
     );
+  });
+
+  // A message that names a wallet which hides itself must not outlast it.
+  it('keeps only the messages of wallets that are open', () => {
+    const hidden = {
+      clientId: 'b',
+      hideSettings: {isHidden: true, secretCodeHash: 'h'},
+    };
+    const shown = {...hidden, hideSettings: {isHidden: false}};
+    const keptAfter = (allWallets, areKeysCleared) => {
+      store.dispatch(walletsStub.actions.setWallets(allWallets));
+      if (areKeysCleared) {
+        store.dispatch(walletsStub.actions.clearKeys());
+      }
+      return closeWalletToasts.mock.lastCall[0].except;
+    };
+    expect(keptAfter([walletA, shown])).toEqual(['a', 'b']);
+    expect(keptAfter([walletA, hidden])).toEqual(['a']);
+    expect(keptAfter([walletA])).toEqual(['a']);
+    // Web takes the keys out of memory when it locks.
+    expect(keptAfter([walletA, shown], true)).toEqual([]);
   });
 
   it('debounces ordinary wallet changes and skips writes whose payload is unchanged', async () => {

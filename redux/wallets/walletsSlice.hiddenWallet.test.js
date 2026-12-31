@@ -254,6 +254,8 @@ describe('hidden wallet thunks', () => {
       expect(showToast.mock.calls[0][0]).toMatchObject({
         type: 'warningToast',
         message: expect.stringContaining("m/44'/60'/7'/0/0"),
+        // It closes with the wallet (security/vaultSync).
+        props: {walletClientId: 'b'},
       });
       expect(listed()).not.toHaveProperty('missingAddresses');
 

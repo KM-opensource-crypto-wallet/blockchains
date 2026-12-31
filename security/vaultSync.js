@@ -30,7 +30,7 @@ import {
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
 import {createListenerMiddleware} from '@reduxjs/toolkit';
 import {captureError} from 'services/logger';
-import {showToast} from 'utils/toast';
+import {closeWalletToasts, showToast} from 'utils/toast';
 import {withoutVaultWallets} from './vaultOnlyWallets';
 import * as vault from './vault';
 import {
@@ -571,6 +571,24 @@ export const createVaultSync = ({
         ids.forEach(closeWallet);
       }
       await settle();
+    },
+  });
+
+  // A message that names a wallet which hides itself (showMissingAddresses in
+  // walletsSlice) would show afterwards that there is one: it goes with it,
+  // also when the wallet is deleted or web locks.
+  listener.startListening({
+    predicate: (action, currentState, previousState) =>
+      currentState?.wallets?.allWallets !==
+        previousState?.wallets?.allWallets ||
+      currentState?.wallets?.areKeysCleared !==
+        previousState?.wallets?.areKeysCleared,
+    effect: (action, api) => {
+      const {allWallets, areKeysCleared} = api.getState().wallets || {};
+      const open = areKeysCleared
+        ? []
+        : (allWallets || []).filter(wallet => !wallet?.hideSettings?.isHidden);
+      closeWalletToasts({except: open.map(wallet => wallet?.clientId)});
     },
   });
 
