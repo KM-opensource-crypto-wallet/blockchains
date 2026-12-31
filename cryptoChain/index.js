@@ -10,7 +10,10 @@ import {
   IS_SANDBOX,
 } from 'dok-wallet-blockchain-networks/config/config';
 import {getPrivateKeyForCoinAddress} from 'dok-wallet-blockchain-networks/helper/coinKeyPair';
-import {refuseTokenRecipient} from 'dok-wallet-blockchain-networks/helper/tokenRecipient';
+import {
+  refuseBatchReceivers,
+  refuseTokenRecipient,
+} from 'dok-wallet-blockchain-networks/helper/tokenRecipient';
 import {refuseZeroReceiver} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 import {createWallet} from 'myWallet/wallet.service';
 import {APP_VERSION} from 'utils/common';
@@ -387,18 +390,22 @@ const getBaseCoin = async (chain, wallet, coin, walletData) => {
         privateKey: wallet.privateKey,
         from: wallet.address,
       }),
-    getEstimateFeeForBatchTransaction: async payload =>
-      await chain.getEstimateFeeForBatchTransaction({
+    getEstimateFeeForBatchTransaction: async payload => {
+      await refuseBatchReceivers({chain, calls: payload?.calls});
+      return await chain.getEstimateFeeForBatchTransaction({
         ...payload,
         privateKey: wallet.privateKey,
         from: wallet.address,
-      }),
-    sendBatchTransaction: async payload =>
-      await chain.sendBatchTransaction({
+      });
+    },
+    sendBatchTransaction: async payload => {
+      await refuseBatchReceivers({chain, calls: payload?.calls});
+      return await chain.sendBatchTransaction({
         ...payload,
         privateKey: wallet.privateKey,
         from: wallet.address,
-      }),
+      });
+    },
     unClaimedOnChainDeposit: async () => await chain.unClaimedOnChainDeposit(),
     approveClaimDeposit: async payload =>
       await chain.approveClaimDeposit(payload),
@@ -647,18 +654,22 @@ const getTokenCoin = async (chain, wallet, token, transactionFee) => {
         privateKey: wallet.privateKey,
         contractAddress: token.contractAddress,
       }),
-    getEstimateFeeForBatchTransaction: async payload =>
-      await chain.getEstimateFeeForBatchTransaction({
+    getEstimateFeeForBatchTransaction: async payload => {
+      await refuseBatchReceivers({chain, calls: payload?.calls});
+      return await chain.getEstimateFeeForBatchTransaction({
         ...payload,
         privateKey: wallet.privateKey,
         from: wallet.address,
-      }),
-    sendBatchTransaction: async payload =>
-      await chain.sendBatchTransaction({
+      });
+    },
+    sendBatchTransaction: async payload => {
+      await refuseBatchReceivers({chain, calls: payload?.calls});
+      return await chain.sendBatchTransaction({
         ...payload,
         privateKey: wallet.privateKey,
         from: wallet.address,
-      }),
+      });
+    },
     unClaimedOnChainDeposit: async () => await chain.unClaimedOnChainDeposit(),
     approveClaimDeposit: async payload =>
       await chain.approveClaimDeposit(payload),

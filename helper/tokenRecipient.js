@@ -45,13 +45,36 @@ export const refuseTokenRecipient = async ({chain, token, to}) => {
   if (isTokenOwnAddress({chain, contractAddress: token?.contractAddress, to})) {
     throw notSentError(
       `The receiver is the address of the ${
-        token?.symbol || ''
-      } token itself, not a wallet. Tokens sent there are lost.`,
+        token?.symbol ? `${token.symbol} ` : ''
+      }token itself, not a wallet. Tokens sent there are lost.`,
     );
   }
   if (await chain?.isTokenAccount?.({address: to})) {
     throw notSentError(
       'The receiver is a token account, not a wallet. Ask for the wallet address.',
     );
+  }
+};
+
+// transfer(address,uint256): the receiver is the last 20 bytes of the first
+// value.
+const TRANSFER = /^0xa9059cbb0{24}([0-9a-f]{40})/i;
+
+/**
+ * The same for the calls `[to, value, data]` of a batch. They are saved
+ * ready-made, so one that an older version added passed none of these checks.
+ */
+export const refuseBatchReceivers = async ({chain, calls}) => {
+  for (const [to, , data] of calls ?? []) {
+    const receiver = TRANSFER.exec(data)?.[1];
+    if (receiver) {
+      await refuseTokenRecipient({
+        chain,
+        token: {contractAddress: to},
+        to: `0x${receiver}`,
+      });
+    } else {
+      refuseZeroReceiver({chain, to});
+    }
   }
 };

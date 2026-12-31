@@ -28,7 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Restoring a backup: a wallet whose id belongs here to another wallet gets an id of its own ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- An address that consists of zeros only is refused as a receiver on EVM networks, Tron, Solana, Stellar, TON and Aptos: in the forms, when the fee is worked out and before signing ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- An address that consists of zeros only is refused as a receiver on EVM networks, Tron, Solana, Stellar, TON and Aptos: in the forms, when the fee is worked out and before signing, also for every payment of a saved batch ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - The gas limit of an EVM swap is never above the one behind the confirmed fee; if that is too tight, nothing is signed and the page asks for the new fee ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Restoring a backup recognises listed tokens by their contract, joins the copies of a wallet that is in it twice, and gives every wallet an id of its own. Without a backup password, listed coins are described by the coin list; a token without a contract is left out, and an own coin of a network has the ticker and the decimals of that network ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - `readBackupWallets` gives every wallet of a backup an id of its own for the restore page, and one that is already in the app the id it has there ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
