@@ -20,6 +20,16 @@ const NOT_LOADED_NOTICE = toNotice(
 export const getStakingNotice = stakingInfo =>
   listOf(stakingInfo).find(item => item?.label === NOTICE_LABEL)?.value || '';
 
+// The others pay in the transaction of the unstaking.
+const LATE_PAYOUT_NOTES = {
+  Maple:
+    'Maple pays this out later: usually within 2 days, but it can take 30 days or longer.',
+};
+
+/** Text for an unstaking whose coins come later, else ''. */
+export const getUnstakingNote = stakingProviderName =>
+  LATE_PAYOUT_NOTES[stakingProviderName] || '';
+
 /** For a coin that is not asked what it has staked. */
 export const NO_STAKING_BALANCE = {
   stakingBalance: 0,

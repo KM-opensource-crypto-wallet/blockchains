@@ -33,6 +33,7 @@ import {reviewTezosSend} from 'dok-wallet-blockchain-networks/helper/tezosTxRevi
 import {reviewAptosTransaction} from 'dok-wallet-blockchain-networks/helper/aptosTxReview';
 import {reviewPolkadotTransaction} from 'dok-wallet-blockchain-networks/helper/polkadotTxReview';
 import {reviewSignInText} from 'dok-wallet-blockchain-networks/helper/signInReview';
+import {getSolanaMessageRefusal} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
 
 // The wallet's addresses a bip122 request can use.
 const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
@@ -44,6 +45,13 @@ const bitcoinAddressesOf = ({bitcoinAddresses, walletAddress}) =>
 
 const reviewTypedData = ({signTypeData, chainId, walletAddress, knownTokens}) =>
   reviewEvmTypedData(signTypeData, {chainId, walletAddress, knownTokens});
+
+const reviewSolanaMessage = ({signTypeData, walletAddress}) => {
+  const refusal = getSolanaMessageRefusal(signTypeData, walletAddress);
+  return refusal
+    ? {level: 'danger', reasons: [refusal], rows: [], blocked: true}
+    : null;
+};
 
 const REVIEWERS = {
   eth_signTypedData: reviewTypedData,
@@ -67,6 +75,7 @@ const REVIEWERS = {
     reviewTronTransaction(signTypeData, walletAddress, knownTokens),
   tron_sendTransaction: ({signTypeData, walletAddress, knownTokens}) =>
     reviewTronTransaction(signTypeData, walletAddress, knownTokens),
+  solana_signMessage: reviewSolanaMessage,
   solana_signTransaction: ({signTypeData, walletAddress}) =>
     reviewSolanaRequest(signTypeData, walletAddress, 'solana_signTransaction'),
   solana_signAndSendTransaction: ({signTypeData, walletAddress}) =>

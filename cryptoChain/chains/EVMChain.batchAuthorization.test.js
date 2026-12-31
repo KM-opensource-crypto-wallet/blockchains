@@ -201,7 +201,12 @@ describe('EVMChain EIP-7702 authorizations', () => {
     });
   });
 
-  it('signs one authorization for both the estimate and the send', async () => {
+  // The authorization goes only into the transaction that is sent, also when
+  // the caller brings no gas limit.
+  it('shows no authorization of the user to a node without a gas limit', async () => {
+    provider.send = rpcSend(tx =>
+      tx.authorizationList ? '0x186a0' : '0x10d0e',
+    );
     await loadChain('ethereum').sendBatchTransaction({
       calls,
       privateKey: '0xkey',
@@ -210,10 +215,15 @@ describe('EVMChain EIP-7702 authorizations', () => {
       nonce: 7,
     });
 
-    expect(authorizeCalls).toHaveLength(1);
-    expect(contractCalls.estimate[0].authorizationList).toEqual(
-      contractCalls.populate[0].authorizationList,
-    );
+    expect(contractCalls.estimate).toHaveLength(0);
+    expect([...authorizeSigners].sort()).toEqual([FROM, THROWAWAY]);
+    const asked = provider.send.mock.calls
+      .filter(([method]) => method === 'eth_estimateGas')
+      .flatMap(([, [tx]]) => tx.authorizationList || []);
+    expect(asked).toHaveLength(1);
+    expect(asked[0].nonce).toBe('0x0');
+    expect(contractCalls.populate[0].gasLimit).toBe(100000n);
+    expect(contractCalls.populate[0].authorizationList).toHaveLength(1);
   });
 
   // Fee calculation is not stubbed here; only the estimate request matters.
@@ -411,6 +421,7 @@ describe('EVMChain EIP-7702 authorizations', () => {
         gasPrice: '20',
         maxFeePerGas: '30',
         maxPriorityFeePerGas: '2',
+        baseFeePerGas: '14',
         balanceWei: '5',
         l1FeeWei: '0',
         // Plus the chain's extra estimate gas, none on Ethereum.

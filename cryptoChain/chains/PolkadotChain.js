@@ -30,6 +30,7 @@ import {
   readDotTransfers,
 } from 'dok-wallet-blockchain-networks/helper/polkadotHistory';
 import {leavesTooLittleDot} from 'dok-wallet-blockchain-networks/helper/polkadotMinimum';
+import {serverNameOf} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
 
 export const POLKADOT_OTHER_NETWORK_MESSAGE =
   'This request is for another network than the one the wallet is connected to. Nothing was signed.';
@@ -305,7 +306,12 @@ export const PolkadotChain = () => {
       try {
         return await cb(await apiPromise);
       } catch (e) {
-        console.log('Error for polkadot rpc', rpcs[i], 'Errors:', e);
+        console.log(
+          'Error for polkadot rpc',
+          serverNameOf(rpcs[i]),
+          'Errors:',
+          e,
+        );
         if (isPolkadotBusinessError(e)) {
           throw e;
         }

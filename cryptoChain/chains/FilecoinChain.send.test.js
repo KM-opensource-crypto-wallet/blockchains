@@ -227,3 +227,57 @@ describe('a wallet made from a private key', () => {
     expect(pushed).toEqual([]);
   });
 });
+
+describe('import of a private key', () => {
+  const chain = FilecoinChain('filecoin');
+  const key =
+    '4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
+  // The start of '{"Type":"secp256k1", …' in hex.
+  const lotusExport = `7b2254797065223a22736563703235366b31222c${key}`;
+
+  // The web wallet used to leave out zeros at the start of a key.
+  it('says what is wrong with a short key', () => {
+    const problemOf = privateKey => chain.getPrivateKeyProblem({privateKey});
+    expect(problemOf(key.slice(2))).toMatch(/put zeros in front of it/);
+    expect(problemOf(`0x${key.slice(4)}`)).toMatch(/put zeros in front of it/);
+    for (const other of [key, `0x${key}`, lotusExport, key.slice(1), '', 'x']) {
+      expect(problemOf(other)).toBeNull();
+    }
+  });
+
+  it.each([
+    ['64 characters', key],
+    ['with 0x', `0x${key}`],
+    ['in capitals', key.toUpperCase()],
+  ])('takes a whole key: %s', async (_, privateKey) => {
+    expect(await chain.isValidPrivateKey({privateKey})).toBe(true);
+    expect((await chain.createWalletByPrivateKey({privateKey})).address).toBe(
+      'f1utzlswpqelskilx7nxzz3ocwjrsc3ejwwhooyhq',
+    );
+  });
+
+  it.each([
+    ['one character missing', key.slice(1)],
+    ['two characters missing', key.slice(2)],
+    ['two characters too many', `${key}aa`],
+    ['the text that Lotus exports', lotusExport],
+    ['nothing', ''],
+  ])('refuses a key with %s', async (_, privateKey) => {
+    expect(await chain.isValidPrivateKey({privateKey})).toBe(false);
+  });
+
+  it('still opens and signs for a wallet made from a shorter key', async () => {
+    const privateKey = key.slice(2);
+    const {address} = await chain.createWalletByPrivateKey({privateKey});
+    pushed = [];
+    mockNodes = {A: node('A'), B: node('B')};
+    const sent = await chain.send({
+      to: TO,
+      from: address,
+      amount: '10',
+      privateKey,
+      estimateGas: {nonce: 5, ...GAS},
+    });
+    expect(sent).toBe('cid-5');
+  });
+});

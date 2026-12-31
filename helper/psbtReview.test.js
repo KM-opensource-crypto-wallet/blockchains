@@ -83,6 +83,33 @@ describe('reviewPsbt', () => {
     ]);
   });
 
+  it('needs the tick for an address type that is not in use yet', () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const taproot = bitcoin.address.toBech32(Buffer.alloc(32, 7), 1, 'tb');
+    const unused = bitcoin.address.toBech32(Buffer.alloc(32, 7), 2, 'tb');
+    bitcoin.initEccLib(ecc);
+    const review = (...addresses) =>
+      reviewPsbt(
+        {
+          psbt: buildPsbt({
+            outputs: addresses.map(address => ({address, value: 95000})),
+          }).toBase64(),
+          signInputs: [{index: 0}],
+        },
+        {chainId: TESTNET, walletAddress},
+      );
+    expect(review(taproot, walletAddress).level).toBe('none');
+    const r = review(taproot, unused);
+    expect(r).toMatchObject({level: 'danger', blocked: false});
+    expect(r.reasons).toEqual([
+      expect.stringMatching(
+        /^Output 2 pays to a type of address .* not in use/,
+      ),
+    ]);
+    expect(r.rows[1].value).toContain(unused);
+    console.warn.mockRestore();
+  });
+
   // Two requests that pay the same output, one with a normal fee and one
   // that leaves a large part of the input to the miners.
   const payWithInput = (inputValue, outputValue = 1000000) => {

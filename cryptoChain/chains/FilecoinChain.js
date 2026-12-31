@@ -7,6 +7,7 @@ import {
   getExplorerTxUrl,
   parseBalance,
 } from 'dok-wallet-blockchain-networks/helper';
+import {serverNameOf} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
 import {getFreeRPCUrl} from 'dok-wallet-blockchain-networks/rpcUrls/rpcUrls';
 import {FilScan} from 'dok-wallet-blockchain-networks/service/filScan';
 import {
@@ -19,6 +20,9 @@ import {
   LotusWalletProvider,
   MnemonicWalletProvider,
 } from 'filecoin.js';
+
+export const SHORT_FILECOIN_KEY_MESSAGE =
+  'This key is too short: a Filecoin key has 64 characters. If you copied it from the web wallet, put zeros in front of it until it has 64.';
 
 const derivedPath = IS_SANDBOX ? "m/44'/1'/0'/0/0" : "m/44'/461'/0'/0/0";
 
@@ -59,7 +63,12 @@ export const FilecoinChain = chain_name => {
         const wallet = new LotusWalletProvider(lotusClient);
         return await cb({wallet, lotusClient});
       } catch (e) {
-        console.log('Error for filecoin rpc', allRpcUrls[i], 'Errors:', e);
+        console.log(
+          'Error for filecoin rpc',
+          serverNameOf(allRpcUrls[i]),
+          'Errors:',
+          e,
+        );
         if (i === allRpcUrls.length - 1) {
           if (defaultResponse) {
             return defaultResponse;
@@ -100,6 +109,10 @@ export const FilecoinChain = chain_name => {
     },
     isValidPrivateKey: async ({privateKey}) => {
       try {
+        // The library makes an address of a longer or shorter text too.
+        if (!/^(0x)?[0-9a-f]{64}$/i.test(privateKey)) {
+          return false;
+        }
         const generatedKeypair = await FilecoinChain(
           chain_name,
         ).createWalletByPrivateKey({privateKey});
@@ -109,6 +122,12 @@ export const FilecoinChain = chain_name => {
         return false;
       }
     },
+    // The web wallet used to leave out zeros at the start of a key. Only the
+    // user can tell such a key from one that was not copied to the end.
+    getPrivateKeyProblem: ({privateKey}) =>
+      /^(0x)?([0-9a-f]{2}){30,31}$/i.test(privateKey)
+        ? SHORT_FILECOIN_KEY_MESSAGE
+        : null,
     createWalletByPrivateKey: async ({privateKey}) => {
       try {
         const generatedKeypair = keyPairFromPrivateKey(

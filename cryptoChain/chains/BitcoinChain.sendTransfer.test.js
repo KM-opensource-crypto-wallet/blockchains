@@ -14,7 +14,6 @@ import {
   fetchBitcoinTransactionDetails,
   fetchBitcoinUTXO,
 } from 'dok-wallet-blockchain-networks/service/bitcoinDataSource';
-import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {buildAddressByChain} from 'dok-wallet-blockchain-networks/service/bitcoinHdAddress';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -357,8 +356,6 @@ describe('sendTransfer (bip122 WalletConnect)', () => {
       amount: '60000',
     }).catch(e => e);
     expect(error.message).toMatch(/^Not enough BTC: .* has 0\.000601 BTC\.$/);
-    // An error report keeps the reason, not the amounts.
-    expect(hideAmounts(error.message)).toMatch(/^Not enough BTC: \D*$/);
     expect(broadcastBitcoinTransaction).not.toHaveBeenCalled();
   });
 

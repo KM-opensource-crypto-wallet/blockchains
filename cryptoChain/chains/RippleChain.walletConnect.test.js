@@ -190,6 +190,24 @@ describe('RippleChain WalletConnect signing', () => {
     expect(mockClient.autofill).not.toHaveBeenCalled();
   });
 
+  it.each(['signRawTransaction', 'sendRawTransaction'])(
+    '%s takes the amount of a token only as a decimal number',
+    async method => {
+      const run = value =>
+        RippleChain()[method]({
+          payload: payload({
+            TransactionType: 'Payment',
+            Destination: OTHER,
+            Amount: {currency: 'USD', issuer: OTHER, value},
+          }),
+          privateKey,
+        });
+      await expect(run('0x186A0')).rejects.toThrow(/Amount.*not signed/);
+      expect(mockClient.autofill).not.toHaveBeenCalled();
+      await expect(run('10.5')).resolves.toBeDefined();
+    },
+  );
+
   // The XRP Ledger never carries a NetworkID; one is a transaction for
   // another network that the same key controls.
   it.each(['signRawTransaction', 'sendRawTransaction'])(

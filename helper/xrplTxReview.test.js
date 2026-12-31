@@ -6,7 +6,7 @@
  *   npx jest dok-wallet-blockchain-networks/helper/xrplTxReview.test.js
  */
 import {Buffer} from 'buffer';
-import {decode, encodeForSigning} from 'ripple-binary-codec';
+import {decode, encode, encodeForSigning} from 'ripple-binary-codec';
 import {deriveAddress} from 'ripple-keypairs';
 import {
   XRPL_TRANSACTION_TYPE_NAMES,
@@ -715,6 +715,92 @@ describe('every signed field is on the screen', () => {
         getXrplInexactValueReason({TransactionType: 'Payment', ...fields}),
       ).toBeNull();
     }
+  });
+
+  describe('the amount of a token', () => {
+    const usd = value => ({currency: 'USD', issuer: OTHER, value});
+    const signedValue = amount =>
+      decode(
+        encode({
+          TransactionType: 'Payment',
+          Account: ACCOUNT,
+          Destination: OTHER,
+          Fee: '12',
+          Sequence: 1,
+          Amount: amount,
+        }),
+      ).Amount.value;
+
+    it.each([
+      ['5', '5'],
+      ['5.0', '5'],
+      ['0.0000001', '0.0000001'],
+      ['1234567890.123456', '1234567890.123456'],
+      ['1e3', '1000'],
+      ['1E-7', '0.0000001'],
+      // The highest limit of a trust line, as the ledger writes it.
+      ['9999999999999999e80', `9999999999999999${'0'.repeat(80)}`],
+      ['-5', '-5'],
+      [5, '5'],
+      [1e-7, '0.0000001'],
+    ])('is shown as it is signed: %j', (value, shown) => {
+      expect(signedValue(usd(value))).toBe(shown);
+      const payment = reviewXrplRequest(
+        request({
+          TransactionType: 'Payment',
+          Destination: OTHER,
+          Amount: usd(value),
+          SendMax: usd(value),
+        }),
+      );
+      expect(payment.blocked).toBe(false);
+      expect(row(payment, 'Sends')).toMatch(`${shown} USD (issuer`);
+      expect(row(payment, 'Spends up to')).toMatch(`${shown} USD (issuer`);
+    });
+
+    it.each([
+      '0x186A0',
+      '0b11',
+      '0o7',
+      '1_000',
+      '1,000',
+      ' 5',
+      '5 ',
+      '',
+      'NaN',
+      'Infinity',
+      '1e999999999',
+      null,
+      ['5'],
+      {},
+    ])('is refused, when it is no plain number: %j', value => {
+      for (const fields of [
+        {TransactionType: 'Payment', Amount: usd(value)},
+        {TransactionType: 'Payment', Amount: '1', SendMax: usd(value)},
+        {TransactionType: 'Payment', Amount: '1', DeliverMin: usd(value)},
+        {TransactionType: 'TrustSet', LimitAmount: usd(value)},
+        {TransactionType: 'OfferCreate', TakerGets: usd(value), TakerPays: '1'},
+        {TransactionType: 'OfferCreate', TakerGets: '1', TakerPays: usd(value)},
+        {TransactionType: 'AMMDeposit', LPTokenOut: usd(value)},
+      ]) {
+        const tx = {Account: ACCOUNT, Destination: OTHER, ...fields};
+        const review = reviewXrplRequest(request(tx), ACCOUNT);
+        expect(review).toMatchObject({level: 'danger', blocked: true});
+        expect(getXrplInexactValueReason(tx)).toMatch(/not be signed as it/);
+      }
+    });
+
+    it('is a whole number for a token of the newer kind', () => {
+      const reason = value =>
+        getXrplInexactValueReason({
+          TransactionType: 'Payment',
+          Amount: {mpt_issuance_id: `00000001${'11'.repeat(20)}`, value},
+        });
+      expect(reason('100')).toBeNull();
+      ['0x64', '1e2', '1.5', ' 1', 100].forEach(value =>
+        expect(reason(value)).toMatch(/Amount/),
+      );
+    });
   });
 
   it('shows the account and the tag of an X-address, as they are signed', () => {

@@ -51,15 +51,18 @@ jest.mock('dok-wallet-blockchain-networks/security/vaultCore', () => {
 import {configureStore} from '@reduxjs/toolkit';
 import {
   addHiddenWalletPlaceholders,
-  hideWalletWithCode,
   clearWalletSecrets,
+  forgetMissingAddresses,
+  hideWalletWithCode,
   refreshCoins,
   refreshCurrentCoin,
   rehideWalletsOnBackground,
   revealHiddenWallet,
+  setCurrentWalletClientId,
   setWalletRevealed,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {selectMissingAddresses} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
 import {
   closeWallet,
   isWalletKeyOpen,
@@ -72,7 +75,11 @@ import {
   extractVaultPayload,
   stripWalletSecrets,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
-import {fetchCoinByChainAPI} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {
+  fetchCoinByChainAPI,
+  fetchCurrenciesAPI,
+} from 'dok-wallet-blockchain-networks/service/dokApi';
+import {addCustomDeriveAddressToWallet} from 'myWallet/wallet.service';
 import {hashSecretCode} from 'utils/hideWallet';
 
 const HEX = '0x' + '7'.repeat(64);
@@ -210,6 +217,50 @@ describe('hidden wallet thunks', () => {
       .unwrap();
     expect(isWalletSealed('b')).toBe(true);
     expect(isWalletKeyOpen('b')).toBe(true);
+  });
+
+  // For the Home page: only while the wallet is open, until the user closed it.
+  it('names its missing addresses only while it is open', async () => {
+    const missingAddresses = [
+      {chain_name: 'ethereum', derivePath: "m/44'/60'/7'/0/0"},
+    ];
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+      {
+        clientId: 'b',
+        walletName: 'Savings',
+        privateKey: HEX,
+        coins: [],
+        hideSettings: await checkValues('code12'),
+        missingAddresses,
+      },
+    ]);
+    const named = () => selectMissingAddresses(store.getState());
+    const open = async () => {
+      await store
+        .dispatch(revealHiddenWallet({clientId: 'b', code: 'code12'}))
+        .unwrap();
+      store.dispatch(setCurrentWalletClientId('b'));
+    };
+    const hide = () =>
+      store.dispatch(setWalletRevealed({clientId: 'b', isHidden: true}));
+    const forget = () =>
+      store.dispatch(forgetMissingAddresses({clientId: 'b'}));
+
+    expect(named()).toBeUndefined();
+    await open();
+    expect(named()).toEqual(missingAddresses);
+    hide();
+    expect(named()).toBeUndefined();
+    // Nobody has read them.
+    forget();
+    await open();
+    expect(named()).toEqual(missingAddresses);
+    forget();
+    expect(named()).toBeUndefined();
+    hide();
+    await open();
+    expect(named()).toBeUndefined();
   });
 
   it('a wallet hidden before sealing existed opens only with its own code', async () => {
@@ -401,6 +452,41 @@ describe('hidden wallet thunks', () => {
     expect(listed[0].isHiddenPlaceholder).toBeUndefined();
     // What the user did after the first one stays: it is hidden.
     expect(listed[0].hideSettings.isHidden).toBe(true);
+  });
+
+  it('a restored hidden wallet gets the addresses with a path of the user back', async () => {
+    const PATH = "m/44'/60'/7'/0/0";
+    const account = {address: '0x7', privateKey: 'pk-7', derivePath: PATH};
+    const hideSettings = await checkValues('abcde');
+    await sealWallet(
+      'h',
+      {phrase: 'words', deriveKeys: {evm: {[PATH]: 'pk-7'}}},
+      'abcde',
+    );
+    closeWallet('h');
+    fetchCurrenciesAPI.mockResolvedValueOnce({
+      data: {
+        data: [
+          {_id: 'eth', chain_name: 'ethereum', symbol: 'ETH', type: 'coin'},
+        ],
+      },
+    });
+    addCustomDeriveAddressToWallet.mockResolvedValueOnce({account});
+    const store = makeStore([
+      {clientId: 'a', walletName: 'Main', phrase: 'p a', coins: []},
+    ]);
+    store.dispatch(
+      addHiddenWalletPlaceholders({wallets: [{clientId: 'h', hideSettings}]}),
+    );
+    await store
+      .dispatch(revealHiddenWallet({clientId: 'h', code: 'abcde'}))
+      .unwrap();
+    expect(
+      store.getState().wallets.allWallets[1].coins[0].deriveAddresses,
+    ).toEqual([
+      {address: '0xrebuilt', privateKey: 'pk'},
+      {...account, isCustom: true},
+    ]);
   });
 
   describe('a balance refresh that ends after its wallet was hidden', () => {

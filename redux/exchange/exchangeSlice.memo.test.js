@@ -27,7 +27,6 @@ jest.mock('utils/toast', () => ({showToast: jest.fn()}));
 
 import {Buffer} from 'buffer';
 import {Address} from '@ton/core';
-import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {
   createExchange,
   getExchangeQuote,
@@ -218,10 +217,6 @@ describe('calculateExchange amount', () => {
     expect(result.payload).toBe(
       `The swap was stopped: the provider asks for ${amount} BTC instead of 0.01 BTC. Choose another provider or enter that amount.`,
     );
-    // An error report keeps the reason, not the amounts.
-    expect(hideAmounts(result.payload)).toContain(
-      'asks for [AMOUNT] BTC instead of [AMOUNT] BTC.',
-    );
     expect(update).toBeUndefined();
   });
 });
@@ -235,6 +230,7 @@ describe('calculateExchange deposit address', () => {
     ['no answer at all', {}],
     ['no deposit address', {amount: '1'}],
     ['a deposit address that is not an address', {depositAddress: '0x1234'}],
+    ['an address of zeros', {depositAddress: `0x${'0'.repeat(40)}`}],
   ])('stops an EVM swap with %s', async (_, data) => {
     const {result, update} = await run(undefined, {from: ETH_FROM, data});
     expect(result.payload).toMatch(
@@ -303,7 +299,11 @@ describe('calculateExchange deposit address', () => {
       data: {amount: '0.01', depositAddress: programAddress},
     });
     expect(good.update.toAddress).toBe(programAddress);
-    for (const depositAddress of ['not-base58!', programAddress.slice(0, 40)]) {
+    for (const depositAddress of [
+      'not-base58!',
+      programAddress.slice(0, 40),
+      '1'.repeat(32),
+    ]) {
       const bad = await run(undefined, {
         from: sol,
         data: {amount: '0.01', depositAddress},

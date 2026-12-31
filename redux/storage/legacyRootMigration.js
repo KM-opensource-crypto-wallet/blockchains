@@ -68,26 +68,59 @@ export const parseLegacyRoot = (root, options = {}) => {
 const hasClientId = wallet =>
   !isPlainObject(wallet) || Boolean(wallet.clientId);
 
+const listOf = value => (Array.isArray(value) ? value : []);
+const addressesOf = wallet =>
+  listOf(wallet?.coins).flatMap(coin =>
+    [coin, ...listOf(coin?.deriveAddresses)]
+      .filter(item => item?.address)
+      .map(item => `${coin.chain_name} ${item.address}`),
+  );
+
+// Which of the `listed` wallets an old one without an id is: made in the same
+// way (phrase or private key) and with an address in common. The name can have
+// changed; it only decides between copies of one wallet.
+const findListedWallet = (wallet, listed) => {
+  const addresses = new Set(addressesOf(wallet));
+  const same = listed.filter(
+    item =>
+      Boolean(item?.isImportWalletWithPrivateKey) ===
+        Boolean(wallet.isImportWalletWithPrivateKey) &&
+      addressesOf(item).some(address => addresses.has(address)),
+  );
+  return same.find(item => item.walletName === wallet.walletName) ?? same[0];
+};
+
 /**
  * Wallets created before `clientId` existed only get one at runtime
  * (`walletsSlice.createClientIdIfNotExist`, dispatched after rehydrate). The
  * migration runs before the store exists and keys the vault by clientId, so it
  * has to assign the id itself, once, and use that same id for both the
  * stripped slice and the vault payload. Same generator as the reducer.
+ * `listed`: the wallets of today when the old storage is read again after the
+ * migration; they keep the ids they got then.
  * Returns `wallets` unchanged (same reference) when nothing is missing.
  */
-export const ensureWalletClientIds = wallets => {
+export const ensureWalletClientIds = (wallets, listed = []) => {
   if (!isPlainObject(wallets) || !Array.isArray(wallets.allWallets)) {
     return wallets;
   }
   if (wallets.allWallets.every(hasClientId)) {
     return wallets;
   }
+  const taken = new Set(wallets.allWallets.map(wallet => wallet?.clientId));
   return {
     ...wallets,
-    allWallets: wallets.allWallets.map(wallet =>
-      hasClientId(wallet) ? wallet : {...wallet, clientId: v4()},
-    ),
+    allWallets: wallets.allWallets.map(wallet => {
+      if (hasClientId(wallet)) {
+        return wallet;
+      }
+      const free = listed.filter(
+        item => item?.clientId && !taken.has(item.clientId),
+      );
+      const clientId = findListedWallet(wallet, free)?.clientId ?? v4();
+      taken.add(clientId);
+      return {...wallet, clientId};
+    }),
   };
 };
 
@@ -228,7 +261,7 @@ const countPayload = payload => {
  * in `slices` comes back (sanitized where needed); the caller decides which
  * are plain and which are sealed on its platform.
  */
-export const splitLegacyRoot = slices => {
+export const splitLegacyRoot = (slices, listed) => {
   if (!isPlainObject(slices)) {
     throw new Error('splitLegacyRoot: slices must be an object');
   }
@@ -236,7 +269,7 @@ export const splitLegacyRoot = slices => {
     typeof slices.auth?.password === 'string' ? slices.auth.password : '';
   // Ids first: fixCurrentWalletIndex and extractVaultPayload both key on them.
   const legacyWallets = fixCurrentWalletIndex(
-    ensureWalletClientIds(slices.wallets),
+    ensureWalletClientIds(slices.wallets, listed),
   );
   const vaultPayload = extractVaultPayload(legacyWallets?.allWallets || []);
   const sanitized = {};
@@ -280,6 +313,33 @@ export const splitLegacyRoot = slices => {
   };
 };
 
+const collectStrings = (value, found = new Set()) => {
+  if (typeof value === 'string') {
+    found.add(value);
+  } else if (value !== null && typeof value === 'object') {
+    Object.values(value).forEach(item => collectStrings(item, found));
+  }
+  return found;
+};
+
+/**
+ * Whether the vault holds a phrase, key or code that the legacy wallets do not
+ * have: it was used since the migration, and made again from the legacy blob it
+ * would lose them. What an unfinished migration left holds nothing new. Values
+ * only: wallets from before clientId get another id at every try. `legacyWallets`
+ * as splitLegacyRoot returns it.
+ */
+export const isVaultNewerThanLegacy = (vaultPayload, legacyWallets) => {
+  // The migration never seals a wallet with its code.
+  if (Object.keys(vaultPayload?.sealed || {}).length) {
+    return true;
+  }
+  const known = collectStrings(legacyWallets);
+  return [...collectStrings(vaultPayload?.wallets)].some(
+    value => !known.has(value),
+  );
+};
+
 /** Serialize a slice the way redux-persist's persistoid does (field-wise). */
 export const buildPersistEnvelope = (
   sliceState,
@@ -320,14 +380,8 @@ const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 // Failure diagnostics. Everything below describes STRUCTURE only: normalized
 // field names, array lengths, string lengths, counts and wallet indices. No
 // value, address, clientId, derive path or map key ever reaches the output,
-// so the report can go to Sentry as-is. Sentry's scrubObject drops any object
-// KEY that looks sensitive, so callers must put these strings under neutral
-// keys (never key an object by path). Sentry's server-side `@password:filter`
-// additionally replaces any string VALUE containing `privatekey`, `secret`,
-// `password`, ... with `[Filtered]` (`token_type`, `extendedPublicKey` and
-// `session` pass) (it wiped every leakedPathPatterns
-// entry of KIMLWALLET-APP-8), so field names are aliased before they reach
-// any output string.
+// and the names of the secret fields are written as short aliases. It is
+// printed in developer builds and sent nowhere.
 
 const FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,31}$/;
 const MAX_FIELD_DIGITS = 3;
@@ -336,8 +390,8 @@ const MAX_SHAPE_KEYS = 12;
 // A path segment is kept only when it looks like a code-defined field name.
 // Addresses, uuids, derive paths, `chain_symbol_address` keys and session ids
 // fail the shape (length, digits, punctuation) and become `<key>`.
-// Aliases for the secret field names, and the words Sentry's server-side
-// password rule matches anywhere in a string value.
+// Aliases for the secret field names, and the words that mark another name as
+// sensitive.
 export const SECRET_FIELD_ALIASES = Object.freeze({
   privateKey: 'PK',
   extendedPrivateKey: 'XPRV',
@@ -346,7 +400,7 @@ export const SECRET_FIELD_ALIASES = Object.freeze({
   secretCodeSalt: 'SC_SALT',
   secretCodeIterations: 'SC_ITER',
 });
-export const SENTRY_SENSITIVE_VALUE_RE =
+export const SENSITIVE_WORD_RE =
   /pass|secret|auth|credential|private_?key|api_?key|session_?key|mysql_pwd/i;
 
 const normalizeSegment = name => {
@@ -362,7 +416,7 @@ const normalizeSegment = name => {
   if (SECRET_FIELD_ALIASES[name]) {
     return SECRET_FIELD_ALIASES[name];
   }
-  return SENTRY_SENSITIVE_VALUE_RE.test(name) ? '<sens>' : name;
+  return SENSITIVE_WORD_RE.test(name) ? '<sens>' : name;
 };
 
 /** `allWallets[3].coins[12].privateKey` → `allWallets[*].coins[*].privateKey`. */

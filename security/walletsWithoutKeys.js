@@ -24,6 +24,38 @@ export const canOpenOtherWallets = (missing, payload) => {
   return keyed.length > 0 && !missing.some(id => keyed.includes(id));
 };
 
+/**
+ * The vault entries ({clientId: entry}) that the old storage (from before the
+ * vault) still has for wallets listed without keys. `oldPayload`: what
+ * splitLegacyRoot reads from it. Only an entry with the phrase or the key of
+ * the wallet itself, which can always be put back into the list, and never one
+ * the vault has keys for. The code of a hidden wallet is the one in the vault;
+ * the old one only when the wallet is still hidden and the vault has none.
+ */
+export const findKeysInOldStorage = ({
+  missing,
+  allWallets,
+  payload,
+  oldPayload,
+}) => {
+  const found = {};
+  for (const id of missing) {
+    const {hideSettings, ...keys} = oldPayload?.wallets?.[id] ?? {};
+    const saved = payload?.wallets?.[id];
+    if (
+      !(keys.phrase || keys.privateKey) ||
+      entryHasKeys(saved) ||
+      payload?.sealed?.[id]
+    ) {
+      continue;
+    }
+    const listed = allWallets?.find(wallet => wallet?.clientId === id);
+    const code = saved?.hideSettings ?? (listed?.hideSettings && hideSettings);
+    found[id] = {...keys, ...(code && {hideSettings: code})};
+  }
+  return found;
+};
+
 /** Opens a wallet that has its keys, and names the ones without. */
 export const leaveWalletsWithoutKeys = missing => (dispatch, getState) => {
   const visible = selectVisibleWallets(getState());

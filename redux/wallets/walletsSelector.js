@@ -95,6 +95,12 @@ export const selectCurrentWallet = state => {
   );
 };
 
+/** Of the open wallet: what a restore could not bring back (Home page). */
+export const selectMissingAddresses = state => {
+  const wallet = selectCurrentWallet(state);
+  return wallet?.hideSettings?.isHidden ? undefined : wallet?.missingAddresses;
+};
+
 export const isImportWalletWithPrivateKey = state => {
   const currentWallet = selectCurrentWallet(state);
   return !!currentWallet?.isImportWalletWithPrivateKey;
@@ -169,29 +175,29 @@ export const countTotalAssets = state => {
 
 // The wallet a payment comes from: the one it names (a swap, a batch), else
 // the one that holds the coin (a sale names no wallet; the open wallet goes
-// first), else the open one. It can be a hidden one: see findPayingWallet.
+// first). Undefined when it was deleted. It can be a hidden one: see
+// findPayingWallet.
 const locatePayingWallet = (state, coin, namedWallet) => {
   const allWallets = selectAllWallets(state) || EMPTY_ARRAY;
   if (namedWallet) {
-    return (
-      allWallets.find(wallet => wallet?.clientId === namedWallet.clientId) ??
-      namedWallet
-    );
+    return allWallets.find(wallet => wallet?.clientId === namedWallet.clientId);
   }
   const holdsCoin = wallet =>
     !!wallet?.coins?.some(
-      item => item?._id === coin?._id && item?.address === coin?.address,
+      item =>
+        item?._id === coin?._id &&
+        (item?.address === coin?.address ||
+          // Another address of the coin was picked since.
+          item?.deriveAddresses?.some(
+            ({address}) => address === coin?.address,
+          )),
     );
   const activeWallet = selectCurrentWallet(state);
   if (!coin?.address || holdsCoin(activeWallet)) {
     return activeWallet;
   }
   const holders = allWallets.filter(holdsCoin);
-  return (
-    holders.find(wallet => !wallet.hideSettings?.isHidden) ??
-    holders[0] ??
-    activeWallet
-  );
+  return holders.find(wallet => !wallet.hideSettings?.isHidden) ?? holders[0];
 };
 
 // Says nothing about hiding: who reads it may not be meant to know.
@@ -203,11 +209,22 @@ export const PAYING_WALLET_MISSING_MESSAGE =
  * and another wallet must never pay in its place.
  */
 export const findPayingWallet = (state, coin, namedWallet) => {
-  const wallet = locatePayingWallet(state, coin, namedWallet);
+  const wallet =
+    locatePayingWallet(state, coin, namedWallet) ??
+    namedWallet ??
+    selectCurrentWallet(state);
   if (wallet?.hideSettings?.isHidden) {
     throw notSentError(PAYING_WALLET_MISSING_MESSAGE);
   }
   return wallet;
+};
+
+/** The same when it signs: a wallet that was deleted is refused too. */
+export const requirePayingWallet = (state, coin, namedWallet) => {
+  if (!locatePayingWallet(state, coin, namedWallet)) {
+    throw notSentError(PAYING_WALLET_MISSING_MESSAGE);
+  }
+  return findPayingWallet(state, coin, namedWallet);
 };
 
 export const BATCH_ACCOUNT_MISSING_MESSAGE =
@@ -266,7 +283,7 @@ export const getBalanceForNativeCoin = state => {
   }
   return currentCoin?.type === 'token'
     ? nativeBalanceOf(
-        locatePayingWallet(state, currentCoin),
+        locatePayingWallet(state, currentCoin) ?? selectCurrentWallet(state),
         currentCoin?.chain_name,
         currentCoin?.chain_symbol,
       )

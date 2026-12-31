@@ -6,6 +6,7 @@
  * Tezos Micheline string or raw hex payload, and the plain texts of the others.
  */
 import bs58 from 'bs58';
+import {Buffer} from 'buffer';
 import {getBytes, isHexString, toUtf8String} from 'ethers';
 import {
   isPrintable,
@@ -95,6 +96,31 @@ export const readSignMessageText = (method, signTypeData) => {
       return null;
     }
     return hasOwn(TEXT, method) ? TEXT[method](message) : message;
+  } catch (e) {
+    return null;
+  }
+};
+
+// How a Solana message starts that names its signers and, by this start, can
+// never be a transaction.
+const SOLANA_OFFCHAIN_START = Buffer.from('\xffsolana offchain', 'latin1');
+
+/**
+ * Why a Solana message (base58) is not signed for `address`, or null. A
+ * transaction of any version holds the key of each signer as bytes; a text
+ * has an address only as letters.
+ */
+export const getSolanaMessageRefusal = (message, address) => {
+  try {
+    const bytes = Buffer.from(bs58.decode(message));
+    const isTransaction =
+      bytes.includes(Buffer.from(bs58.decode(address))) &&
+      !bytes
+        .subarray(0, SOLANA_OFFCHAIN_START.length)
+        .equals(SOLANA_OFFCHAIN_START);
+    return isTransaction
+      ? 'This message can be a Solana transaction, so it cannot be signed.'
+      : null;
   } catch (e) {
     return null;
   }

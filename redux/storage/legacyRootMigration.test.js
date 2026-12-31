@@ -2,6 +2,7 @@ import {
   buildPersistEnvelope,
   ensureWalletClientIds,
   fixCurrentWalletIndex,
+  isVaultNewerThanLegacy,
   normalizePathPattern,
   parseLegacyRoot,
   parsePersistEnvelope,
@@ -12,7 +13,7 @@ import {
   sanitizeSellCrypto,
   splitLegacyRoot,
   verifyMigration,
-  SENTRY_SENSITIVE_VALUE_RE,
+  SENSITIVE_WORD_RE,
 } from 'dok-wallet-blockchain-networks/redux/storage/legacyRootMigration';
 import {
   assertNoSecrets,
@@ -267,6 +268,62 @@ describe('legacyRootMigration', () => {
     });
   });
 
+  describe('isVaultNewerThanLegacy', () => {
+    const migrated = () => splitLegacyRoot(legacySlices());
+    const check = change => {
+      const {vaultPayload, legacyWallets: old} = migrated();
+      const payload = JSON.parse(JSON.stringify(vaultPayload));
+      change(payload);
+      return isVaultNewerThanLegacy(payload, old);
+    };
+
+    it.each([
+      ['as the migration wrote it', () => {}],
+      ['without wallets', payload => (payload.wallets = {})],
+      ['without one of the wallets', payload => delete payload.wallets.w1],
+      [
+        'with another id for a wallet from before ids',
+        payload => {
+          payload.wallets.other = payload.wallets.w1;
+          delete payload.wallets.w1;
+        },
+      ],
+    ])('no: %s', (_name, change) => {
+      expect(check(change)).toBe(false);
+    });
+
+    it.each([
+      [
+        'a new wallet',
+        payload => (payload.wallets.w3 = {phrase: 'zoo zoo wrong'}),
+      ],
+      [
+        'the key of a new address',
+        payload =>
+          (payload.wallets.w1.deriveKeys = {evm: {"m/44'/60'/0'/0/9": HEX(9)}}),
+      ],
+      [
+        'a code to hide a wallet',
+        payload => (payload.wallets.w1.hideSettings = {secretCode: '4711'}),
+      ],
+      [
+        'a wallet sealed with its code',
+        payload => {
+          payload.sealed = {w1: {wrap: '{}', blob: '{}'}};
+          delete payload.wallets.w1;
+        },
+      ],
+    ])('yes: %s', (_name, change) => {
+      expect(check(change)).toBe(true);
+    });
+
+    it('no for a vault that was never written', () => {
+      expect(isVaultNewerThanLegacy(null, migrated().legacyWallets)).toBe(
+        false,
+      );
+    });
+  });
+
   describe('splitLegacyRoot', () => {
     it('returns sanitized slices, the vault payload, the password and counts', () => {
       const {slices} = parseLegacyRoot(legacyRootString());
@@ -414,6 +471,89 @@ describe('legacyRootMigration', () => {
       expect(wallets.allWallets[1].clientId).toBeUndefined();
     });
 
+    // Read again later: every time it would get another id.
+    describe('takes the id the wallet has by now', () => {
+      const coinsAt = (address, extra) => [
+        {chain_name: 'ethereum', address, ...extra},
+      ];
+      const idsOf = (old, listed) =>
+        Object.fromEntries(
+          Object.entries(
+            splitLegacyRoot({wallets: {allWallets: old}}, listed).vaultPayload
+              .wallets,
+          ).map(([id, entry]) => [id, entry.phrase || entry.privateKey]),
+        );
+
+      it('by an address both have, not by the name', () => {
+        expect(
+          idsOf(
+            [
+              {walletName: 'Old', phrase: 'a', coins: coinsAt('0xa')},
+              {walletName: 'Other', phrase: 'b', coins: coinsAt('0xb')},
+              {clientId: 'w3', phrase: 'c', coins: coinsAt('0xc')},
+            ],
+            [
+              {clientId: 'w2', walletName: 'Old', coins: coinsAt('0xb')},
+              {
+                clientId: 'w1',
+                walletName: 'New name',
+                // Another address is chosen now.
+                coins: coinsAt('0xa9', {deriveAddresses: [{address: '0xa'}]}),
+              },
+              {clientId: 'w3', walletName: 'Third', coins: coinsAt('0xc')},
+            ],
+          ),
+        ).toEqual({w1: 'a', w2: 'b', w3: 'c'});
+      });
+
+      it('never the one of another kind, network or wallet', () => {
+        const old = [
+          {walletName: 'Old', phrase: 'a', coins: coinsAt('0xa')},
+          {walletName: 'Old', phrase: 'a', coins: coinsAt('0xa')},
+        ];
+        const ids = Object.keys(
+          idsOf(old, [
+            {clientId: 'w1', coins: coinsAt('0xa')},
+            {
+              clientId: 'w2',
+              walletName: 'Old',
+              isImportWalletWithPrivateKey: true,
+              coins: coinsAt('0xa'),
+            },
+            {clientId: 'w3', coins: [{chain_name: 'tron', address: '0xa'}]},
+            {clientId: 'w4', coins: coinsAt(undefined)},
+            null,
+          ]),
+        );
+        expect(ids).toHaveLength(2);
+        expect(ids[0]).toBe('w1');
+        expect(ids[1]).toMatch(UUID_RE);
+      });
+
+      it('between two with the same phrase, by the name', () => {
+        const at = (clientId, walletName) => ({
+          clientId,
+          walletName,
+          coins: coinsAt('0xa'),
+        });
+        expect(
+          idsOf(
+            [{walletName: 'Second', phrase: 'a', coins: coinsAt('0xa')}],
+            [at('w1', 'First'), at('w2', 'Second')],
+          ),
+        ).toEqual({w2: 'a'});
+      });
+    });
+
+    it('takes no harm from coins it cannot read', () => {
+      const wallets = [
+        {phrase: 'a', coins: [null, {address: '0xa', deriveAddresses: {}}]},
+        {phrase: 'b', coins: {}},
+      ];
+      const {vaultPayload} = splitLegacyRoot({wallets: {allWallets: wallets}});
+      expect(Object.keys(vaultPayload.wallets)).toHaveLength(2);
+    });
+
     it('splitLegacyRoot gives the slice, the vault payload and legacyWallets the same new id', () => {
       const {
         slices,
@@ -473,7 +613,7 @@ describe('legacyRootMigration', () => {
       expect(result).toEqual({ok: true, problems: [], details: {}});
     });
 
-    it('passes when a wallet carries a selectedNft coin snapshot (Sentry 7750264661)', () => {
+    it('passes when a wallet carries a selectedNft coin snapshot', () => {
       // setSelectedNft copies the live coin, with its 50 native derive keys,
       // next to the NFT metadata; resetNfts only clears it 2 s after launch,
       // so it is in the legacy blob of anyone who opened an NFT last session.
@@ -572,8 +712,7 @@ describe('legacyRootMigration', () => {
   });
 
   // Diagnostics for a failed self-check: structure, field names, lengths and
-  // counts only. Sentry's scrubObject drops any KEY that looks sensitive, so
-  // every detail is a string VALUE under a neutral key.
+  // counts only, as string values under neutral keys.
   describe('verifyMigration details', () => {
     const WIF = 'L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENZ';
     const XPRV =
@@ -637,7 +776,7 @@ describe('legacyRootMigration', () => {
       expect(result).toEqual({ok: true, problems: [], details: {}});
     });
 
-    it('the old strip left exactly the 76-char pattern the Sentry event reported', () => {
+    it('the old strip left exactly the 76-char pattern an old version reported', () => {
       const legacy = legacyWithFullCoinChainEntry(150);
       const {slices, vaultPayload} = splitLegacyRoot({wallets: legacy});
       // What the pre-fix strip wrote: the entry's own privateKey omitted, the
@@ -669,7 +808,7 @@ describe('legacyRootMigration', () => {
           'masterClientId: string(8)',
         ]),
       );
-      // Nothing in the report trips Sentry's server-side password filter.
+      // No name of a secret field is in the report.
       for (const line of [
         ...problems,
         ...details.leakedPathPatterns,
@@ -677,7 +816,7 @@ describe('legacyRootMigration', () => {
         ...details.walletFieldInventory,
         ...details.sliceRootInventory,
       ]) {
-        expect(line).not.toMatch(SENTRY_SENSITIVE_VALUE_RE);
+        expect(line).not.toMatch(SENSITIVE_WORD_RE);
       }
     });
 

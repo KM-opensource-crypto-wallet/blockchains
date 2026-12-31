@@ -45,12 +45,18 @@ import {
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
 import {hasVisibleWallet} from 'dok-wallet-blockchain-networks/redux/wallets/walletsSelector';
+import {
+  hiddenRestoreOptions,
+  restoreItemOfVaultEntry,
+} from 'dok-wallet-blockchain-networks/security/vaultOnlyWallets';
 import {settingsSlice} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
 import {
   fetchCoinByChainAPI,
   fetchCurrenciesAPI,
 } from 'dok-wallet-blockchain-networks/service/dokApi';
+import {addCustomDeriveAddressToWallet} from 'myWallet/wallet.service';
+import {showToast} from 'utils/toast';
 
 const ETH = {
   _id: 'eth',
@@ -198,6 +204,115 @@ describe('a wallet only the vault still has', () => {
     // Not shown for a moment either.
     expect(seen).not.toContain(true);
     expect(store.getState().wallets.currentWalletClientId).toBe('A');
+  });
+});
+
+// Address and key are worked out again from the phrase and the path.
+describe('an address the user added with a path of their own', () => {
+  const OWN = "m/44'/60'/7'/0/0";
+  const accountOf = (phrase, path) => ({
+    address: `${path} of ${phrase}`,
+    privateKey: `key ${path} of ${phrase}`,
+    derivePath: path,
+  });
+  const entryOf = (phrase, extra) => ({
+    phrase,
+    deriveKeys: {
+      evm: {
+        [`address of ${phrase}`]: `key of ${phrase}`,
+        [OWN]: accountOf(phrase, OWN).privateKey,
+      },
+    },
+    ...extra,
+  });
+  beforeEach(() => {
+    showToast.mockClear();
+    addCustomDeriveAddressToWallet.mockImplementation(
+      async (chain, phrase, path) => ({account: accountOf(phrase, path)}),
+    );
+  });
+  afterEach(() => addCustomDeriveAddressToWallet.mockReset());
+  const recover = async (store, entries) =>
+    store.dispatch(recoverVaultOnlyWallets({entries})).unwrap();
+  const foundCoin = store => store.getState().wallets.allWallets[1].coins[0];
+  const missingOf = store =>
+    store.getState().wallets.allWallets.map(item => item.missingAddresses);
+
+  it('comes back with the wallet, after its first address', async () => {
+    const store = makeStore([wallet('A')]);
+    await recover(store, {L: entryOf('lost')});
+    expect(foundCoin(store)).toMatchObject({
+      address: 'address of lost',
+      deriveAddresses: [
+        {address: 'address of lost', privateKey: 'key of lost'},
+        {...accountOf('lost', OWN), isCustom: true},
+      ],
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('is kept as missing when it gives another key, or no answer', async () => {
+    const store = makeStore([wallet('A')]);
+    addCustomDeriveAddressToWallet
+      .mockResolvedValueOnce({account: accountOf('other', OWN)})
+      .mockRejectedValueOnce(new Error('native'));
+    const entry = entryOf('lost');
+    entry.deriveKeys.evm["m/44'/60'/8'/0/0"] = 'k';
+    expect(await recover(store, {L: entry})).toMatchObject({rebuilt: 1});
+    expect(foundCoin(store).deriveAddresses ?? []).toEqual([]);
+    expect(missingOf(store)).toEqual([
+      undefined,
+      [
+        {chain_name: 'ethereum', derivePath: OWN},
+        {chain_name: 'ethereum', derivePath: "m/44'/60'/8'/0/0"},
+      ],
+    ]);
+  });
+
+  it('is kept as missing when its coin is not in the wallet', async () => {
+    const store = makeStore([wallet('A')]);
+    await recover(store, {
+      L: {phrase: 'lost', deriveKeys: {solana: {"m/44'/501'/3'/0'": 'k'}}},
+    });
+    expect(missingOf(store)[1]).toEqual([
+      {chain_name: 'solana', derivePath: "m/44'/501'/3'/0'"},
+    ]);
+  });
+
+  // The Home page names those of the open wallet. A message would name one
+  // that can be hidden by then, and would be gone with the next message.
+  it('is kept by each wallet, and no message names it', async () => {
+    addCustomDeriveAddressToWallet.mockRejectedValue(new Error('native'));
+    const store = makeStore([wallet('A')]);
+    // "Restore wallets saved on this device" makes them like this.
+    await store
+      .dispatch(
+        createWallet({
+          ...restoreItemOfVaultEntry(entryOf('one')),
+          ...hiddenRestoreOptions('H', {hideSettings: CODE}),
+          walletName: 'Restored wallet',
+          isVaultRestore: true,
+        }),
+      )
+      .unwrap();
+    // Opened with its code.
+    await store
+      .dispatch(
+        createWallet({
+          ...restoreItemOfVaultEntry(entryOf('three')),
+          walletName: 'Restored wallet',
+          restoreClientId: 'O',
+          hideSettings: CODE,
+        }),
+      )
+      .unwrap();
+    await recover(store, {
+      L: entryOf('two'),
+      M: entryOf('four', {hideSettings: CODE}),
+    });
+    const own = [{chain_name: 'ethereum', derivePath: OWN}];
+    expect(missingOf(store)).toEqual([undefined, own, own, own, own]);
+    expect(showToast).not.toHaveBeenCalled();
   });
 });
 

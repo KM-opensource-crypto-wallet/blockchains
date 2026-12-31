@@ -17,7 +17,10 @@ import {
   broadcastStep,
   isMaybeSent,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
-import {refuseFeeAboveShown} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {
+  refuseFeeAboveShown,
+  SITE_FEE_ABOVE_SHOWN_MESSAGE,
+} from 'dok-wallet-blockchain-networks/helper/shownFee';
 import {
   getTezosRefusalReason,
   getTezosSendOperations,
@@ -59,17 +62,21 @@ const getTezosCost = (estimate, revealFee) =>
   new BigNumber(estimate?.suggestedFeeMutez)
     .plus(estimate?.burnFeeMutez ?? 0)
     .plus(revealFee);
-const refuseTezosFeeAboveShown = (estimate, transactionFee, revealFee) => {
-  const shown = new BigNumber(transactionFee).shiftedBy(6);
+const refuseTezosCostAboveShown = (cost, shown, message) =>
   refuseFeeAboveShown({
-    fee: getTezosCost(estimate, revealFee),
+    fee: cost,
     shown,
+    message,
     margin: BigNumber.max(
       shown.multipliedBy(TEZOS_FEE_MARGIN),
       TEZOS_MIN_FEE_MARGIN_MUTEZ,
     ),
   });
-};
+const refuseTezosFeeAboveShown = (estimate, transactionFee, revealFee) =>
+  refuseTezosCostAboveShown(
+    getTezosCost(estimate, revealFee),
+    new BigNumber(transactionFee).shiftedBy(6),
+  );
 
 // The fee that is signed. Max leaves exactly the fee shown, and the estimate
 // of the signed amount can be a mutez or two dearer (a longer number), so
@@ -126,6 +133,14 @@ const buildTransferParams = op => ({
   amount: Number(op.amount),
   mutez: true,
 });
+const estimateTransfers = async (toolkit, transfers) =>
+  transfers.length === 1
+    ? [await toolkit.estimate.transfer(transfers[0])]
+    : toolkit.estimate.batch(
+        transfers.map(transfer => ({kind: 'transaction', ...transfer})),
+      );
+const sumTezosCosts = estimates =>
+  BigNumber.sum(...estimates.map(estimate => getTezosCost(estimate, 0)));
 
 // One row per transaction: one hash can hold many payments, also of other
 // people. The explorer lists only operations that are in a block, so one that
@@ -211,20 +226,14 @@ export const TezosChain = () => {
       tezosProvider().setProvider({
         signer: createReadOnlySigner(account, publicKey),
       });
-      const transfers = operations.map(buildTransferParams);
-      const estimates =
-        transfers.length === 1
-          ? [await tezosProvider().estimate.transfer(transfers[0])]
-          : await tezosProvider().estimate.batch(
-              transfers.map(transfer => ({kind: 'transaction', ...transfer})),
-            );
-      return {
-        feeUnits: BigNumber.sum(
-          ...estimates.map(estimate => getTezosCost(estimate, 0)),
-        ).toFixed(0),
-      };
+      const estimates = await estimateTransfers(
+        tezosProvider(),
+        operations.map(buildTransferParams),
+      );
+      return {feeUnits: sumTezosCosts(estimates).toFixed(0)};
     },
-    sendRawTransaction: async ({signTypeData, privateKey}) => {
+    // `shownFeeUnits`: the fee of the request screen in mutez, if it had one.
+    sendRawTransaction: async ({signTypeData, privateKey, shownFeeUnits}) => {
       try {
         const signer = await getSignerConfigure(privateKey);
         tezosProvider().setProvider({
@@ -238,16 +247,30 @@ export const TezosChain = () => {
         if (refusal) {
           throw new Error(refusal);
         }
-        const operations = getTezosSendOperations(signTypeData);
-        let result;
-        if (operations.length === 1) {
-          result = await tezosProvider().contract.transfer(
-            buildTransferParams(operations[0]),
+        let transfers =
+          getTezosSendOperations(signTypeData).map(buildTransferParams);
+        if (shownFeeUnits != null) {
+          // The receiver can be a contract that needs more by now.
+          const estimates = await estimateTransfers(tezosProvider(), transfers);
+          refuseTezosCostAboveShown(
+            sumTezosCosts(estimates),
+            new BigNumber(shownFeeUnits),
+            SITE_FEE_ABOVE_SHOWN_MESSAGE,
           );
+          transfers = transfers.map((transfer, index) => ({
+            ...transfer,
+            fee: estimates[index].suggestedFeeMutez,
+            gasLimit: estimates[index].gasLimit,
+            storageLimit: estimates[index].storageLimit,
+          }));
+        }
+        let result;
+        if (transfers.length === 1) {
+          result = await tezosProvider().contract.transfer(transfers[0]);
         } else {
           let batch = tezosProvider().contract.batch();
-          operations.forEach(op => {
-            batch = batch.withTransfer(buildTransferParams(op));
+          transfers.forEach(transfer => {
+            batch = batch.withTransfer(transfer);
           });
           result = await batch.send();
         }

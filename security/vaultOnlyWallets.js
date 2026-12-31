@@ -17,6 +17,8 @@
  * rebuilt as a hidden wallet.
  */
 
+import {entryHasKeys} from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
+
 export const DELETED_WALLET_IDS_LIMIT = 50;
 
 const hasHideCode = entry => Boolean(entry?.hideSettings?.secretCodeHash);
@@ -99,12 +101,13 @@ const chainOfPrivateKey = entry => {
 };
 
 /**
- * What createWallet needs to rebuild a vault entry: {phrase} or
- * {privateKey, chain_name}; null when the entry has nothing to rebuild from.
+ * What createWallet needs to rebuild a vault entry: {phrase, deriveKeys} (for
+ * the addresses with a path of the user's own) or {privateKey, chain_name};
+ * null when the entry has nothing to rebuild from.
  */
 export const restoreItemOfVaultEntry = entry => {
   if (entry?.phrase) {
-    return {phrase: entry.phrase};
+    return {phrase: entry.phrase, deriveKeys: entry.deriveKeys};
   }
   const chain_name = entry?.privateKey ? chainOfPrivateKey(entry) : null;
   return chain_name ? {privateKey: entry.privateKey, chain_name} : null;
@@ -125,12 +128,14 @@ export const hiddenRestoreOptions = (clientId, entry) =>
  * For a vault without any wallet list: `plan` what createWallet needs for each
  * wallet, in the original order, `hidden` the ones sealed with their code
  * ({clientId, hideSettings}: only that code opens them, a plain copy written
- * while such a wallet was revealed is never used), `skipped` how many have
- * nothing to rebuild from.
+ * while such a wallet was revealed is never used), `skipped` how many cannot be
+ * rebuilt, `kept` those of them that hold a key ({clientId: entry}): they must
+ * stay in the vault.
  */
 export const buildRestorePlan = payload => {
   const plan = [];
   const hidden = [];
+  const kept = {};
   let skipped = 0;
   for (const [clientId, entry] of Object.entries(payload?.wallets || {})) {
     if (payload.sealed?.[clientId]) {
@@ -142,9 +147,12 @@ export const buildRestorePlan = payload => {
       plan.push({...item, ...hiddenRestoreOptions(clientId, entry)});
     } else {
       skipped += 1;
+      if (entryHasKeys(entry)) {
+        kept[clientId] = entry;
+      }
     }
   }
-  return {plan, hidden, skipped};
+  return {plan, hidden, kept, skipped};
 };
 
 /** Adds a deleted wallet's id, keeping the newest DELETED_WALLET_IDS_LIMIT. */

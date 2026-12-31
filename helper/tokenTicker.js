@@ -8,14 +8,27 @@
  * unverified. A token with a ticker that is not listed on its network is
  * priced as before.
  */
+import {Address} from '@ton/core';
 import {isEVMChain} from 'dok-wallet-blockchain-networks/helper';
 
 const upper = value =>
   typeof value === 'string' ? value.trim().toUpperCase() : '';
 
-const sameContract = (a, b, chain_name) => {
+// TON writes one account in several ways (EQ…, UQ…, 0:…).
+const tonAccountOf = text => {
+  try {
+    return Address.parse(text).toRawString();
+  } catch (e) {
+    return text;
+  }
+};
+
+export const sameContract = (a, b, chain_name) => {
   if (typeof a !== 'string' || typeof b !== 'string') {
     return false;
+  }
+  if (chain_name === 'ton') {
+    return tonAccountOf(a.trim()) === tonAccountOf(b.trim());
   }
   // EVM addresses are the same in any letter case; other chains are not.
   return isEVMChain(chain_name)
@@ -42,13 +55,8 @@ export const isTickerTakenByListedCoin = (coin, listedCoins) => {
   if (!sameTicker.length) {
     return false;
   }
-  return !sameTicker.some(
-    listed =>
-      (listed._id && listed._id === coin._id) ||
-      sameContract(
-        listed.contractAddress,
-        coin.contractAddress,
-        coin.chain_name,
-      ),
+  // Never by `_id`: only the contract says which token it is.
+  return !sameTicker.some(listed =>
+    sameContract(listed.contractAddress, coin.contractAddress, coin.chain_name),
   );
 };

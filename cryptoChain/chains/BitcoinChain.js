@@ -56,6 +56,7 @@ import {
   splitChange,
   sumCoins,
 } from 'dok-wallet-blockchain-networks/helper/bitcoinCoins';
+import {isUnusedSegwitAddress} from 'dok-wallet-blockchain-networks/helper/segwitAddress';
 import {provePrevouts} from 'dok-wallet-blockchain-networks/helper/bitcoinPrevouts';
 import {isMaybeSent} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
@@ -329,7 +330,10 @@ const MIN_SHOWN_FEE_MARGIN_SATS = 546;
 // prefixed Bitcoin Cash addresses ("bitcoincash:q…") and would build a
 // Bitcoin output for the same key hash from one, so they are refused here.
 export const isPlainBitcoinAddress = address =>
-  typeof address === 'string' && address.length > 0 && !address.includes(':');
+  typeof address === 'string' &&
+  address.length > 0 &&
+  !address.includes(':') &&
+  !isUnusedSegwitAddress(address);
 
 export const BitcoinChain = () => {
   return {

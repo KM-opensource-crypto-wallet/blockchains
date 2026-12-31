@@ -35,6 +35,7 @@ import {
   markMaybeSent,
   notSentError,
   TOKEN_DECIMALS_CHANGED_MESSAGE,
+  TOKEN_NOT_MOVED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {
   TRON_FEE_TYPES,
@@ -42,6 +43,7 @@ import {
   tronTxBandwidthBytes,
 } from 'dok-wallet-blockchain-networks/helper/tronNetworkFee';
 import {feeAboveShownError} from 'dok-wallet-blockchain-networks/helper/shownFee';
+import {serverNameOf} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
 import {toTokenTransferFee} from 'dok-wallet-blockchain-networks/helper/tokenTransferFee';
 import {
   requireAmount,
@@ -156,10 +158,15 @@ const refuseTronSwapSimulation = ({
 let accountInfo = {};
 let lastCallTimeStamp;
 
+// Older versions also imported a key with characters missing or one too many.
+// Its address is the one of the whole bytes, filled up with zeros in front.
 const removeSubstringFromPrivateKey = privateKey => {
-  return privateKey?.toLowerCase()?.startsWith('0x')
+  const key = privateKey?.toLowerCase()?.startsWith('0x')
     ? privateKey?.substring(2)
     : privateKey;
+  return /^[0-9a-f]+$/i.test(key)
+    ? key.slice(0, key.length - (key.length % 2)).padStart(64, '0')
+    : key;
 };
 
 const withRpcSession = tronWeb => {
@@ -300,6 +307,15 @@ const tronRowStatus = transaction => {
   return result && result !== 'SUCCESS' ? 'FAILED' : result;
 };
 
+// Some token contracts answer "false" instead of failing: the transaction
+// succeeds and nothing moves. USDT answers "false" for a good payment too, so
+// it counts only when the contract also wrote no event at all. `info`: the
+// node's record of the transaction.
+const didTokenStay = info =>
+  info?.receipt?.result === 'SUCCESS' &&
+  !info.log?.length &&
+  /^0{64}$/.test(info.contractResult?.[0] ?? '');
+
 const ZERO = new BigNumber(0);
 
 // TRX the network gives back 14 days after "Unstaking", the next one first. It
@@ -363,7 +379,7 @@ export const TronChain = () => {
         console.error(
           'Error for tron provider',
           i,
-          providers[i].fullHost,
+          serverNameOf(providers[i].fullHost),
           'Errors:',
           e,
         );
@@ -797,13 +813,18 @@ export const TronChain = () => {
     });
   };
 
+  // In hex, the network's prefix 41 and then the 20 bytes of the account.
+  const isZeroAddress = ({address}) =>
+    /^(0x)?410{40}$/i.test(defaultTronWeb().address.toHex(address));
+
   return {
     getIconName: async () => {
       return 'TRX';
     },
     isValidAddress: ({address}) => {
-      return defaultTronWeb().isAddress(address);
+      return defaultTronWeb().isAddress(address) && !isZeroAddress({address});
     },
+    isZeroAddress,
     // Tron takes an address in base58 and in hex.
     isSameAddress: (first, second) => {
       try {
@@ -817,6 +838,10 @@ export const TronChain = () => {
     },
     isValidPrivateKey: ({privateKey}) => {
       try {
+        // The library makes an address of a key with characters missing too.
+        if (!/^(0x)?[0-9a-f]{64}$/i.test(privateKey)) {
+          return false;
+        }
         const updatePrivateKey = removeSubstringFromPrivateKey(privateKey);
         const address = defaultTronWeb().address.toHex(
           defaultTronWeb().address.fromPrivateKey(updatePrivateKey),
@@ -833,7 +858,8 @@ export const TronChain = () => {
         defaultTronWeb().address.fromPrivateKey(updatePrivateKey),
       );
       return {
-        privateKey: updatePrivateKey,
+        // As it was given: the wallet compares it with its own copy.
+        privateKey: privateKey.replace(/^0x/i, ''),
         address: defaultTronWeb().address.fromHex(address),
       };
     },
@@ -1734,7 +1760,10 @@ export const TronChain = () => {
                 link: txHash,
                 url: getExplorerTxUrl('tron', txHash),
                 date: transaction.raw_data.timestamp,
-                status: tronRowStatus(transaction),
+                status:
+                  isCoinTokenTransfer && didTokenStay(txInfo)
+                    ? 'FAILED'
+                    : tronRowStatus(transaction),
                 fee: txInfo?.fee?.toString() ?? transaction.ret?.[0]?.fee,
                 net_fee: txInfo?.receipt?.net_fee ?? transaction.net_fee,
                 from: fromAddress,
@@ -2025,10 +2054,11 @@ export const TronChain = () => {
       // Sign ONCE (offline) — txID fixed; only the broadcast retries.
       const signer = new TronWeb(buildTronProviders()[0]);
       const signedTx = await signer.trx.sign(nexTxn, updatePrivateKey);
-      return await broadcastSignedTronTx({
+      const broadcast = await broadcastSignedTronTx({
         signedTx,
         txid: signedTx?.txID,
       });
+      return {...broadcast, isToken: true};
     },
     // ── DEX swap support (LI.FI / Relay) ─────────────────────────────
     // TRC20 allowance read for the swap-approval flow. Return shape mirrors
@@ -2112,8 +2142,11 @@ export const TronChain = () => {
       if (!info?.receipt) {
         // No receipt within the polling window — the approval is
         // unconfirmed, and returning success would let the swap race an
-        // approval that may never land.
-        throw new Error('Tron approve was not confirmed on-chain');
+        // approval that may never land. It may also still arrive.
+        throw markMaybeSent(
+          new Error('Tron approve was not confirmed on-chain'),
+          txid,
+        );
       }
       if (info.receipt.result && info.receipt.result !== 'SUCCESS') {
         // The approval landed and failed on-chain — retrying or rebuilding
@@ -2553,7 +2586,10 @@ export const TronChain = () => {
           if (typeof signTypeData !== 'string') {
             throw new Error('Invalid tron_signMessage: message must be text');
           }
-          const signature = tronWeb.trx.signMessageV2(signTypeData, privateKey);
+          const signature = tronWeb.trx.signMessageV2(
+            signTypeData,
+            removeSubstringFromPrivateKey(privateKey),
+          );
           return {signature};
         } catch (e) {
           console.error('Error in sign tron message', e);
@@ -2566,7 +2602,7 @@ export const TronChain = () => {
         try {
           const transactionData = await tronWeb.trx.sign(
             {...payload?.transactionData},
-            privateKey,
+            removeSubstringFromPrivateKey(privateKey),
           );
           return {result: transactionData};
         } catch (e) {
@@ -2582,7 +2618,7 @@ export const TronChain = () => {
         const signer = new TronWeb(buildTronProviders()[0]);
         const signedTx = await signer.trx.sign(
           {...payload?.transactionData},
-          privateKey,
+          removeSubstringFromPrivateKey(privateKey),
         );
         const {txid} = await broadcastSignedTronTx({
           signedTx,
@@ -2620,6 +2656,9 @@ export const TronChain = () => {
                 // OUT_OF_ENERGY, ...).
                 clearInterval(timer);
                 resolve({status: 'failed', err: result});
+              } else if (transaction.isToken && didTokenStay(response)) {
+                clearInterval(timer);
+                resolve({status: 'failed', message: TOKEN_NOT_MOVED_MESSAGE});
               } else if (response?.id) {
                 clearInterval(timer);
                 resolve(response);

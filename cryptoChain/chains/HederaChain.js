@@ -31,6 +31,7 @@ import {
 import {
   getHederaMixedPayersReason,
   getHederaTakeoverReason,
+  getHederaUnclearReason,
   HEDERA_MAX_QUERY_PAYMENT_HBAR,
   partsOf,
 } from 'dok-wallet-blockchain-networks/helper/hederaWalletConnect';
@@ -684,7 +685,8 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
         // A transaction that replaces an account's key is never signed.
         const refusal =
           getHederaTakeoverReason(transaction) ||
-          getHederaMixedPayersReason(transaction);
+          getHederaMixedPayersReason(transaction) ||
+          getHederaUnclearReason(transaction);
         if (refusal) {
           throw new Error(`${refusal} It was not signed.`);
         }

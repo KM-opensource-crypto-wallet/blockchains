@@ -384,6 +384,28 @@ export const withReportedBalances = (ownItems, reportedItems) => {
   );
 };
 
+/**
+ * True for an address the wallet lists by itself: receive and change, and those
+ * of the old scheme until they were checked once. Deleted, it would be back
+ * with the next refresh, so nobody is offered to delete it.
+ */
+export const isListedByWallet = (coin, item) => {
+  if (
+    !isKnownBitcoinChain(coin?.chain_name) ||
+    !coin.extendedPublicKey ||
+    item?.isCustom
+  ) {
+    return false;
+  }
+  if (isLegacyWindowPath(coin.chain_name, item?.derivePath)) {
+    return !coin.isLegacyScanDone;
+  }
+  return (
+    getStandardChainItems(coin.chain_name, [item]).length > 0 &&
+    parsePathTail(item.derivePath).addressIndex < MAX_ADDRESSES_PER_CHAIN
+  );
+};
+
 /** True when the path sits on the internal/change chain (…/1/i). */
 export const isInternalChainAddress = (chain_name, derivePath) =>
   typeof derivePath === 'string' &&
@@ -421,10 +443,26 @@ export const getDeriveAddressLabel = (chain_name, item) => {
   return 'Receive';
 };
 
+// [20, 21, 22, 300] -> [{start: 20, count: 3}, {start: 300, count: 1}]
+const toRuns = indexes => {
+  const runs = [];
+  for (const index of indexes) {
+    const last = runs[runs.length - 1];
+    if (last && index === last.start + last.count) {
+      last.count += 1;
+    } else {
+      runs.push({start: index, count: 1});
+    }
+  }
+  return runs;
+};
+
 /**
- * BIP44 gap limit: per chain, make sure GAP_LIMIT addresses exist beyond the
- * highest used index. `usedAddresses` is a Set of addresses with tx history.
- * Returns the input list unchanged when nothing needs deriving.
+ * BIP44 gap limit: per chain, make sure the GAP_LIMIT addresses after every
+ * used one exist. Counted from each used one, not from the highest listed one:
+ * the user can type in an address far out, and the row before it must still
+ * grow. `usedAddresses` is a Set of addresses with tx history. Returns the
+ * input list unchanged when nothing needs deriving.
  */
 export const extendByGapLimit = ({
   chain_name,
@@ -439,35 +477,35 @@ export const extendByGapLimit = ({
   const additions = [];
   for (const chainIndex of [RECEIVE_CHAIN, CHANGE_CHAIN]) {
     const prefix = standardPathPrefix(chain_name, chainIndex);
-    let highestDerived = -1;
-    let highestUsed = -1;
+    const listed = new Set();
+    const used = [];
     existing.forEach(item => {
-      if (!item?.derivePath?.startsWith(prefix)) {
+      const tail = item?.derivePath?.startsWith(prefix)
+        ? item.derivePath.slice(prefix.length)
+        : '';
+      // A longer or hardened path is no address of this row.
+      if (!/^\d+$/.test(tail)) {
         return;
       }
-      const {addressIndex} = parsePathTail(item.derivePath);
-      if (addressIndex > highestDerived) {
-        highestDerived = addressIndex;
-      }
-      if (usedAddresses.has(item.address) && addressIndex > highestUsed) {
-        highestUsed = addressIndex;
+      listed.add(Number(tail));
+      if (usedAddresses.has(item.address)) {
+        used.push(Number(tail));
       }
     });
-    const target = Math.min(
-      highestUsed + GAP_LIMIT,
-      MAX_ADDRESSES_PER_CHAIN - 1,
-    );
-    if (target > highestDerived) {
+    const missing = new Set();
+    used.forEach(index => {
+      const last = Math.min(index + GAP_LIMIT, MAX_ADDRESSES_PER_CHAIN - 1);
+      for (let next = index + 1; next <= last; next++) {
+        if (!listed.has(next)) {
+          missing.add(next);
+        }
+      }
+    });
+    toRuns([...missing].sort((a, b) => a - b)).forEach(run =>
       additions.push(
-        ...deriveAddressRange({
-          chain_name,
-          accountKey,
-          chainIndex,
-          start: highestDerived + 1,
-          count: target - highestDerived,
-        }),
-      );
-    }
+        ...deriveAddressRange({chain_name, accountKey, chainIndex, ...run}),
+      ),
+    );
   }
   if (!additions.length) {
     return existing;

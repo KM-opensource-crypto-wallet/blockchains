@@ -111,7 +111,7 @@ const ready = (changes, extra = {}) => ({
 const typedPermit2 = amount =>
   JSON.stringify({
     types: {
-      EIP712Domain: [],
+      EIP712Domain: [{name: 'chainId', type: 'uint256'}],
       PermitSingle: [
         {name: 'details', type: 'string'},
         {name: 'spender', type: 'string'},
@@ -1379,7 +1379,7 @@ describe('approval amount edit', () => {
       ],
     },
   });
-  const tronView = (amount, approvalEdit) =>
+  const tronView = (amount, approvalEdit, input = {}) =>
     buildWalletConnectRequestView({
       ...base,
       chainId: 'tron:0x2b6653dc',
@@ -1404,8 +1404,11 @@ describe('approval amount edit', () => {
       ],
       method: 'tron_signTransaction',
       signTypeData: tronApprove(amount),
-      requestReview: reviewTronTransaction(tronApprove(amount)),
+      requestReview: reviewTronTransaction(tronApprove(amount), undefined, [
+        TRON_USDT.toLowerCase(),
+      ]),
       approvalEdit,
+      ...input,
     });
 
   it('flags the Amount row of an approve the user may edit', () => {
@@ -1499,6 +1502,36 @@ describe('approval amount edit', () => {
       danger: true,
     });
     expect(find(view.details.first, 'Amount').edit).toBeUndefined();
+  });
+
+  it('shows a Tron approval of a contract the wallet does not know', () => {
+    const unknown = amount => ({
+      coins: [],
+      requestReview: reviewTronTransaction(tronApprove(amount)),
+    });
+    const maybeNft = tronView(1234n, undefined, unknown(1234n));
+    expect(find(maybeNft.details.first, 'Amount / Token ID')).toMatchObject({
+      kind: 'amount',
+      value: '1234',
+      danger: false,
+    });
+    expect(maybeNft.warning.reasons.join(' ')).toMatch(/transfer this NFT/);
+    const all = 2n ** 256n - 1n;
+    expect(
+      find(
+        tronView(all, undefined, unknown(all)).details.first,
+        'Amount / Token ID',
+      ),
+    ).toMatchObject({value: 'Unlimited', danger: true});
+    // Its contract said that it is a normal token with 6 decimals.
+    const token = {contract: TRON_USDT, symbol: 'MYS', decimals: 6};
+    expect(
+      find(
+        tronView(5000000n, {offered: true, token}, unknown(5000000n)).details
+          .first,
+        'Amount',
+      ),
+    ).toMatchObject({value: '5', edit: 'approval'});
   });
 
   it('never flags a call inside a batch', () => {
@@ -1762,6 +1795,7 @@ describe('EVM network fee', () => {
         gasPrice: String(30n * GWEI),
         maxFeePerGas: String(62n * GWEI),
         maxPriorityFeePerGas: String(2n * GWEI),
+        baseFeePerGas: String(30n * GWEI),
       }),
     );
     expect(view.networkFee).toMatchObject({
@@ -2123,6 +2157,7 @@ describe('network fee of a request that is only signed', () => {
       gasPrice: '3000000000',
       maxFeePerGas: '6000000000',
       maxPriorityFeePerGas: '1000000000',
+      baseFeePerGas: '2500000000',
       balanceWei: '1500000000000000000',
     };
     const noteOf = method =>
@@ -2364,7 +2399,7 @@ describe('a preview that fails', () => {
 });
 
 // These networks refuse a transaction that cannot pay, so the fee is only
-// shown.
+// shown. TON is the exception.
 describe('network fee of Aptos, Polkadot, Tezos and TON', () => {
   const NETWORKS = {
     aptos: {symbol: 'APT', decimal: 8},
@@ -2421,6 +2456,63 @@ describe('network fee of Aptos, Polkadot, Tezos and TON', () => {
     expect(
       viewOf('ton_sendMessage', ready({feeUnits: '1200'})).networkFee.note,
     ).not.toMatch(/only if the site/);
+  });
+
+  describe('a TON request the wallet cannot pay', () => {
+    const gateOf = networkFee =>
+      getWalletConnectNetworkFeeGate({
+        requestId: 7,
+        method: 'ton_sendMessage',
+        networkFee,
+      });
+
+    it('holds Confirm and says what is missing', () => {
+      const networkFee = ready({
+        feeUnits: '2715100',
+        totalUnits: '1002715100',
+        balanceUnits: '1000000000',
+        problem: 'balance',
+      });
+      const view = viewOf('ton_sendMessage', networkFee);
+      expect(view.warning.level).toBe('danger');
+      expect(view.warning.reasons).toEqual([
+        'Not enough TON: this request needs 1.0027151 TON with its network fee, and this wallet has 1 TON.',
+      ]);
+      expect(view.networkFee).toMatchObject({
+        native: '0.0027151',
+        problem: 'balance',
+      });
+      expect(gateOf(networkFee)).toEqual({pending: false, blocked: true});
+    });
+
+    it('says so without the fee when the amounts alone are too much', () => {
+      const networkFee = ready({
+        feeUnits: null,
+        totalUnits: '100000000000',
+        balanceUnits: '1000000000',
+        problem: 'balance',
+      });
+      const view = viewOf('ton_sendMessage', networkFee);
+      expect(view.warning.reasons).toEqual([
+        'Not enough TON: this request needs 100 TON and the network fee, and this wallet has 1 TON.',
+      ]);
+      expect(view.networkFee).toMatchObject({
+        native: null,
+        note: 'Could not be worked out',
+      });
+      expect(gateOf(networkFee).blocked).toBe(true);
+    });
+
+    it('is not one the wallet can pay', () => {
+      const networkFee = ready({
+        feeUnits: '2715100',
+        totalUnits: '3715100',
+        balanceUnits: '1000000000',
+        problem: null,
+      });
+      expect(viewOf('ton_sendMessage', networkFee).warning.level).toBe('none');
+      expect(gateOf(networkFee)).toEqual({pending: false, blocked: false});
+    });
   });
 
   it('never holds Confirm for a fee that could not be read', () => {
@@ -2504,6 +2596,23 @@ describe('typed data without a domain or message', () => {
       ...missing,
     });
     expect(() => typedView(signTypeData)).not.toThrow();
+  });
+
+  it('names no token whose contract is not signed', () => {
+    const view = domainFields =>
+      typedView(
+        JSON.stringify({
+          types: {
+            EIP712Domain: domainFields.map(name => ({name, type: 'address'})),
+            Permit: [{name: 'value', type: 'uint256'}],
+          },
+          primaryType: 'Permit',
+          domain: {chainId: 56, verifyingContract: USDT},
+          message: {value: '5'},
+        }),
+      ).details.first.find(row => row.label === 'Token');
+    expect(view(['chainId', 'verifyingContract']).kind).toBe('token');
+    expect(view(['chainId']).value).toBe('contract not named');
   });
 });
 

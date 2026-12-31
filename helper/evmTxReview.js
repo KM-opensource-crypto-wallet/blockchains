@@ -662,7 +662,7 @@ export const isEvmFeeSetBySite = tx =>
 /**
  * The fee of a transaction whose gas price the site set, checked against what
  * the node reports (pure, never throws). `estimate` is
- * {gasLimit, gasPrice, maxFeePerGas, maxPriorityFeePerGas} from
+ * {gasLimit, gasPrice, maxFeePerGas, maxPriorityFeePerGas, baseFeePerGas} from
  * EVMChain.estimateWalletConnectTx, with null for what could not be read, or
  * null when the node could not be asked at all.
  * Returns {maxFeeWei, estimated, level, reasons}:
@@ -696,16 +696,10 @@ export const reviewEvmFeeEstimate = (tx, estimate) => {
       result.maxFeeWei = gasLimit * sitePrice;
       result.estimated = siteLimit === null;
     }
-    const networkMaxFee = toBigIntOrNull(estimate?.maxFeePerGas);
-    const networkTip = toBigIntOrNull(estimate?.maxPriorityFeePerGas);
-    const networkPrice = toBigIntOrNull(estimate?.gasPrice) ?? networkMaxFee;
-    // ethers reports maxFeePerGas as 2 x base fee + tip.
-    const baseFee =
-      networkMaxFee !== null &&
-      networkTip !== null &&
-      networkMaxFee > networkTip
-        ? (networkMaxFee - networkTip) / 2n
-        : null;
+    const networkPrice =
+      toBigIntOrNull(estimate?.gasPrice) ??
+      toBigIntOrNull(estimate?.maxFeePerGas);
+    const baseFee = toBigIntOrNull(estimate?.baseFeePerGas);
     let likelyPrice = sitePrice;
     if (tx.gasPrice == null) {
       const tip = toBigIntOrNull(tx.maxPriorityFeePerGas);

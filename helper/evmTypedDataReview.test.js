@@ -20,11 +20,18 @@ const MAX_UINT256 = (2n ** 256n - 1n).toString();
 const MAX_UINT160 = (2n ** 160n - 1n).toString();
 const DEADLINE = 1798761600; // 2027-01-01 00:00 UTC
 
+// The fields of the domain, declared as real payloads do.
+const DOMAIN = [
+  {name: 'name', type: 'string'},
+  {name: 'chainId', type: 'uint256'},
+  {name: 'verifyingContract', type: 'address'},
+];
+
 // Declares every message field on the primary type, as real payloads do.
 const typed = (primaryType, message, domain = {}) =>
   JSON.stringify({
     types: {
-      EIP712Domain: [],
+      EIP712Domain: DOMAIN,
       [primaryType]:
         message && typeof message === 'object'
           ? Object.keys(message).map(name => ({name, type: 'string'}))
@@ -57,7 +64,7 @@ describe('reviewEvmTypedData', () => {
   it('lists nested fields by path, and only what is really signed', () => {
     const data = {
       types: {
-        EIP712Domain: [],
+        EIP712Domain: DOMAIN,
         Item: [
           {name: 'token', type: 'address'},
           {name: 'ids', type: 'uint256[]'},
@@ -289,7 +296,7 @@ describe('reviewEvmTypedData', () => {
   it('lists the order behind a Permit2 witness transfer', () => {
     const data = {
       types: {
-        EIP712Domain: [],
+        EIP712Domain: DOMAIN,
         TokenPermissions: [
           {name: 'token', type: 'address'},
           {name: 'amount', type: 'uint256'},
@@ -327,6 +334,139 @@ describe('reviewEvmTypedData', () => {
     expect(review.level).toBe('danger');
     expect(review.reasons.join(' ')).toMatch(/chain 137/);
     expect(row(review, 'Signature chain')).toBe('137');
+  });
+
+  describe('a permit that does not say everything', () => {
+    const PERMIT = {
+      owner: OWNER,
+      spender: SPENDER,
+      value: '1000',
+      nonce: 0,
+      deadline: DEADLINE,
+    };
+    const permit2 = {
+      details: {token: TOKEN, amount: '1000', expiration: DEADLINE, nonce: 0},
+      spender: SPENDER,
+      sigDeadline: DEADLINE,
+    };
+    const once = {
+      permitted: {token: TOKEN, amount: '1000'},
+      spender: SPENDER,
+      nonce: 0,
+      deadline: DEADLINE,
+    };
+    const authorization = {
+      from: OWNER,
+      to: SPENDER,
+      value: '1000',
+      validAfter: 0,
+      validBefore: DEADLINE,
+      nonce: '0x01',
+    };
+    // Declares only the fields of `domain` that are in `declared`.
+    const reviewWith = (primaryType, message, domain, declared) => {
+      const data = JSON.parse(typed(primaryType, message, domain));
+      data.types.EIP712Domain = declared.map(name => ({
+        name,
+        type: {chainId: 'uint256', salt: 'bytes32'}[name] ?? 'address',
+      }));
+      return reviewEvmTypedData(JSON.stringify(data), {chainId: 'eip155:1'});
+    };
+    const saltOf = chain => `0x${chain.toString(16).padStart(64, '0')}`;
+    const KINDS = [
+      ['Permit', PERMIT],
+      ['PermitSingle', permit2],
+      ['PermitTransferFrom', once],
+      ['TransferWithAuthorization', authorization],
+    ];
+
+    it.each(KINDS)('is a warning when %s says everything', (type, message) => {
+      const review = reviewWith(type, message, {verifyingContract: TOKEN}, [
+        'chainId',
+        'verifyingContract',
+      ]);
+      expect(review.level).toBe('warn');
+      expect(row(review, 'Signature chain')).toBeUndefined();
+    });
+
+    it.each(KINDS)('is danger when %s names no network', (type, message) => {
+      const cases = [
+        [{chainId: undefined}, ['verifyingContract']],
+        [
+          {chainId: undefined, salt: `0x${'ab'.repeat(32)}`},
+          ['verifyingContract', 'salt'],
+        ],
+        [{chainId: undefined, salt: saltOf(0)}, ['verifyingContract', 'salt']],
+        [{chainId: undefined, salt: saltOf(1)}, ['verifyingContract']],
+        // Given, but not among the signed fields.
+        [{chainId: 1}, ['verifyingContract']],
+        [{chainId: 137}, ['verifyingContract']],
+      ];
+      for (const [domain, declared] of cases) {
+        const review = reviewWith(
+          type,
+          message,
+          {verifyingContract: TOKEN, ...domain},
+          declared,
+        );
+        expect(review.level).toBe('danger');
+        expect(row(review, 'Signature chain')).toBe('not named');
+        expect(review.reasons).toContain(
+          'This signature does not name its network, so it can count on another one too.',
+        );
+      }
+    });
+
+    // As the bridged tokens of Polygon do it.
+    it.each(KINDS)('reads the network of %s from the salt', (type, message) => {
+      const reviewOf = chain =>
+        reviewWith(
+          type,
+          message,
+          {verifyingContract: TOKEN, chainId: undefined, salt: saltOf(chain)},
+          ['verifyingContract', 'salt'],
+        );
+      expect(reviewOf(1).level).toBe('warn');
+      expect(row(reviewOf(1), 'Signature chain')).toBeUndefined();
+      expect(reviewOf(137).level).toBe('danger');
+      expect(row(reviewOf(137), 'Signature chain')).toBe('137');
+      expect(reviewOf(137).reasons).toContain(
+        'This signature is for chain 137, but the site is connected on chain 1.',
+      );
+    });
+
+    it('does not name a token contract that is not signed', () => {
+      for (const [type, message] of [KINDS[0], KINDS[3]]) {
+        const review = reviewWith(type, message, {verifyingContract: TOKEN}, [
+          'chainId',
+        ]);
+        expect(review.level).toBe('danger');
+        expect(row(review, 'Token')).toBe('contract not named');
+        expect(review.reasons.join(' ')).toMatch(/not name the contract/);
+      }
+    });
+
+    it('says it also for a type without a domain, or no domain at all', () => {
+      const data = JSON.parse(typed('Permit', PERMIT));
+      delete data.types.EIP712Domain;
+      for (const domain of [{chainId: 1, verifyingContract: TOKEN}, null]) {
+        const review = reviewEvmTypedData(JSON.stringify({...data, domain}), {
+          chainId: 'eip155:1',
+        });
+        expect(review.level).toBe('danger');
+        expect(row(review, 'Signature chain')).toBe('not named');
+      }
+    });
+
+    it('shows the missing network of a login, without another warning', () => {
+      const review = reviewEvmTypedData(
+        typed('Login', {contents: 'x'}, {chainId: undefined, name: 'Site'}),
+        {chainId: 'eip155:1'},
+      );
+      expect(row(review, 'Signature chain')).toBe('not named');
+      expect(row(review, 'For')).toBe('Site (contract not named)');
+      expect(review.reasons).toHaveLength(1);
+    });
   });
 
   it.each([
@@ -374,7 +514,7 @@ describe('reviewEvmTypedData', () => {
     const review = reviewEvmTypedData(
       JSON.stringify({
         types: {
-          EIP712Domain: [],
+          EIP712Domain: DOMAIN,
           Permit: [
             {name: 'owner', type: 'address'},
             {name: 'spender', type: 'address'},
@@ -408,7 +548,7 @@ describe('reviewEvmTypedData', () => {
     reviewEvmTypedData(
       JSON.stringify({
         types: {
-          EIP712Domain: [],
+          EIP712Domain: DOMAIN,
           Permit: declared.map(name => ({name, type: 'uint256'})),
         },
         primaryType: 'Permit',
@@ -1159,7 +1299,7 @@ describe('reviewEvmTypedData', () => {
     reviewEvmTypedData(
       JSON.stringify({
         types: {
-          EIP712Domain: [],
+          EIP712Domain: DOMAIN,
           [primaryType]: [
             {name: 'details', type: detailsType},
             {name: 'spender', type: 'address'},
@@ -1219,7 +1359,9 @@ describe('reviewEvmTypedData', () => {
   it('treats a declared field named __proto__ as a plain field', () => {
     // Raw JSON: an object literal would set the prototype instead.
     const review = reviewEvmTypedData(
-      `{"types":{"EIP712Domain":[],"Permit":[{"name":"spender","type":"address"},{"name":"__proto__","type":"Meta"}],"Meta":[{"name":"nonce","type":"uint256"}]},"primaryType":"Permit","domain":{"chainId":1,"verifyingContract":"${TOKEN}"},"message":{"spender":"${SPENDER}","__proto__":{"nonce":0,"amount":"1","value":"1"}}}`,
+      `{"types":{"EIP712Domain":${JSON.stringify(
+        DOMAIN,
+      )},"Permit":[{"name":"spender","type":"address"},{"name":"__proto__","type":"Meta"}],"Meta":[{"name":"nonce","type":"uint256"}]},"primaryType":"Permit","domain":{"chainId":1,"verifyingContract":"${TOKEN}"},"message":{"spender":"${SPENDER}","__proto__":{"nonce":0,"amount":"1","value":"1"}}}`,
       {chainId: 'eip155:1'},
     );
     expect(review.level).toBe('danger');
@@ -1325,7 +1467,7 @@ describe('integers in typed data', () => {
   it('leaves text fields and missing values alone', () => {
     const data = {
       types: {
-        EIP712Domain: [],
+        EIP712Domain: DOMAIN,
         Login: [{name: 'note', type: 'string'}, UINT('id')],
       },
       primaryType: 'Login',

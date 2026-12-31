@@ -58,7 +58,7 @@ import {
 import {
   canDeriveAddresses,
   findBatchPayer,
-  findPayingWallet,
+  requirePayingWallet,
   getMasterClientId,
   isLastPublicWallet,
   isWalletHiddenAndLocked,
@@ -79,7 +79,16 @@ import {
 import {selectListedCoins} from 'dok-wallet-blockchain-networks/redux/currency/currencySelectors';
 import {isTickerTakenByListedCoin} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
 import {getSwapCoinKey} from 'dok-wallet-blockchain-networks/helper/exchangeHelpers';
-import {rebuildWalletFromSecret} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
+import {
+  createWalletIds,
+  rebuildWalletFromSecret,
+  joinCopies,
+} from 'dok-wallet-blockchain-networks/helper/restoreRebuild';
+import {
+  getOwnPathsOfCoins,
+  getOwnPathsOfVault,
+  isSameAccount,
+} from 'dok-wallet-blockchain-networks/helper/ownPaths';
 import {
   hiddenRestoreOptions,
   rememberDeletedWalletId,
@@ -162,6 +171,7 @@ import {
 import {
   loadStaking,
   loadStakingBalance,
+  getUnstakingNote,
 } from 'dok-wallet-blockchain-networks/service/coinStaking';
 import {selectWalletConnectCustomRpcUrl} from 'dok-wallet-blockchain-networks/helper/walletConnectSessionOwner';
 import {checkWalletConnectApprovalToken} from 'dok-wallet-blockchain-networks/service/walletConnectApprovalToken';
@@ -217,6 +227,65 @@ const hasAccount = (coin, account) =>
       item?.address === account?.address ||
       item?.derivePath === account?.derivePath,
   );
+
+const addAccount = (coin, chain_name, account) => {
+  if (!isCoinOfAccountChain(coin, chain_name)) {
+    return coin;
+  }
+  const deriveAddresses = Array.isArray(coin?.deriveAddresses)
+    ? [...coin.deriveAddresses]
+    : [];
+  if (!deriveAddresses.length) {
+    deriveAddresses.push({
+      address: coin?.address,
+      privateKey: coin?.privateKey,
+    });
+  }
+  if (!hasAccount({deriveAddresses}, account)) {
+    deriveAddresses.push({...account, isCustom: true});
+  }
+  return {...coin, deriveAddresses};
+};
+
+// Adds the addresses with a path of the user's own (helper/ownPaths) to the
+// coins of a wallet that is made again. `missing`: those that gave another
+// address or key, or whose coin the wallet does not have, and the extra
+// addresses, which the user switches on again.
+const addOwnAddresses = async (coins, phrase, ownPaths) => {
+  let result = coins;
+  const missing = [];
+  for (const saved of ownPaths) {
+    if (saved.isExtra) {
+      missing.push(saved);
+      continue;
+    }
+    const {chain_name, derivePath} = saved;
+    let account = null;
+    try {
+      const answer = await addCustomDeriveAddressToWallet(
+        chain_name,
+        phrase,
+        derivePath,
+      );
+      account = answer?.account;
+    } catch (error) {
+      console.warn('own path not derived', error?.message);
+    }
+    if (
+      isSameAccount(saved, account) &&
+      result.some(coin => isCoinOfAccountChain(coin, chain_name))
+    ) {
+      result = result.map(coin =>
+        hasAccount(coin, account)
+          ? coin
+          : addAccount(coin, chain_name, account),
+      );
+    } else {
+      missing.push({chain_name, derivePath});
+    }
+  }
+  return {coins: result, missing};
+};
 
 const getUniqueAccounts = (oldAccounts, newAccounts) => {
   if (!Array.isArray(oldAccounts) && Array.isArray(newAccounts)) {
@@ -628,6 +697,13 @@ export const createWallet = createAsyncThunk(
       return thunkAPI.rejectWithValue(error);
       // throw error;
     }
+    // `deriveKeys`: from the vault entry of a wallet that is rebuilt.
+    const ownAddresses = await addOwnAddresses(
+      coins,
+      walletData.phrase,
+      getOwnPathsOfVault(walletData.phrase && walletData.deriveKeys),
+    );
+    coins = ownAddresses.coins;
     newStoreWallet.coins = coins;
     // If selectedCoins were provided, mark all of them as isInWallet
     // Otherwise, only mark coins with status: true
@@ -654,6 +730,11 @@ export const createWallet = createAsyncThunk(
         ...walletData.hideSettings,
         isHidden: Boolean(walletData.staysHidden),
       };
+    }
+    // The Home page names them while this wallet is open, until the user has
+    // closed the list.
+    if (ownAddresses.missing.length) {
+      newStoreWallet.missingAddresses = ownAddresses.missing;
     }
     if (!walletData.replace) {
       if (allWallets.length === 0 && !newStoreWallet.walletName) {
@@ -738,11 +819,12 @@ export const recoverVaultOnlyWallets = createAsyncThunk(
         continue;
       }
       try {
+        const hiddenOptions = hiddenRestoreOptions(clientId, entry);
         await thunkAPI
           .dispatch(
             createWallet({
               ...item,
-              ...hiddenRestoreOptions(clientId, entry),
+              ...hiddenOptions,
               walletName: 'Recovered wallet',
               restoreClientId: clientId,
               keepCurrentWallet: true,
@@ -906,7 +988,8 @@ export const createWalletsBatch = createAsyncThunk(
     const prepared = [];
     const failedWallets = [];
     let skippedCoins = 0;
-    for (const entry of walletsDataArray) {
+    const listedCoins = selectListedCoins(currentState);
+    for (const entry of joinCopies(walletsDataArray)) {
       const {fromLegacyBackup, ...walletData} = entry || {};
       if (!fromLegacyBackup) {
         prepared.push(walletData);
@@ -915,19 +998,32 @@ export const createWalletsBatch = createAsyncThunk(
       const result = await rebuildWalletFromSecret(
         walletData,
         (phrase, coin, data) => getCoin(phrase, coin, null, data),
+        listedCoins,
       );
       if (!result.wallet) {
         failedWallets.push({clientId: walletData.clientId});
         continue;
       }
       skippedCoins += result.skippedCoins;
-      prepared.push(result.wallet);
+      const ownAddresses = await addOwnAddresses(
+        result.wallet.coins,
+        result.wallet.phrase,
+        result.wallet.phrase ? getOwnPathsOfCoins(walletData.coins) : [],
+      );
+      prepared.push({
+        ...result.wallet,
+        coins: ownAddresses.coins,
+        ...(ownAddresses.missing.length && {
+          missingAddresses: ownAddresses.missing,
+        }),
+      });
     }
 
     // Visible names only: a restored wallet's name never shows that a hidden
     // wallet has it.
     const reservedNames = new Set([...visibleWalletNames]);
 
+    const walletIdOf = createWalletIds(v4);
     const newWallets = prepared.map(walletData => {
       let newWalletName = walletData.walletName;
 
@@ -942,7 +1038,7 @@ export const createWalletsBatch = createAsyncThunk(
       return {
         ...walletData,
         walletName: newWalletName,
-        clientId: walletData.clientId || v4(),
+        clientId: walletIdOf(walletData.clientId),
         updateTimestamp: Date.now(),
         coinsSortOption: walletData.coinsSortOption || 'default',
         // Its rates can be of another currency than this app's.
@@ -959,6 +1055,7 @@ export const createWalletsBatch = createAsyncThunk(
       newWallets,
       failedWallets,
       skippedCoins,
+      hasMissingAddresses: newWallets.some(wallet => wallet.missingAddresses),
     };
   },
 );
@@ -1451,10 +1548,6 @@ export const checkBatchDelegation = createAsyncThunk(
     } catch (e) {
       console.warn('revoke delegation fee estimate failed', e?.message);
     }
-    captureError(new Error('Batch delegation notice shown'), {
-      level: 'info',
-      tags: {kind: 'batch_delegation_notice'},
-    });
     return {
       coinId: coin._id,
       address,
@@ -1812,7 +1905,10 @@ export const walletConnect = createAsyncThunk(
       reviewedRequestId,
       feeOverrides,
       approvalAmount,
+      // What the request screen showed; the signer works the fee out again.
       shownFeeSats,
+      shownEvmFee,
+      shownFeeUnits,
     } = payload;
     const {
       getWalletConnect,
@@ -2213,6 +2309,7 @@ export const walletConnect = createAsyncThunk(
           gasFee,
           estimateGas,
           maxPriorityFeePerGas,
+          shownFee: shownEvmFee ?? null,
         });
         tx = getHashString(res, chain_name);
         // Broadcast success isn't transaction success — the batch is one
@@ -2307,6 +2404,9 @@ export const walletConnect = createAsyncThunk(
           privateKey: privateKey,
           ...(bitcoinAccount ? {bitcoinAccount} : {}),
           ...(shownFeeSats != null ? {shownFeeSats} : {}),
+          ...(shownFeeUnits != null ? {shownFeeUnits} : {}),
+          // Null: the screen had none, which the signer must know.
+          ...(canonicalTx ? {shownFee: shownEvmFee ?? null} : {}),
           ...(isSentXrpl
             ? {
                 onPending: () => {
@@ -2683,7 +2783,7 @@ export const sendFunds = createAsyncThunk(
         txData?.isBatchTransaction
           ? findBatchPayer(currentState, txData?.transactionsData?.[0])
           : {
-              wallet: findPayingWallet(
+              wallet: requirePayingWallet(
                 currentState,
                 currentCoin,
                 currentWallet,
@@ -2726,9 +2826,11 @@ export const sendFunds = createAsyncThunk(
         }
         return;
       }
-      const changedOrder = txData?.isExchange
-        ? getChangedOrderProblem(transferData, currentState.exchange)
-        : '';
+      const changedOrder = getChangedOrderProblem(
+        transferData,
+        currentState.exchange,
+        !!txData?.isExchange,
+      );
       if (changedOrder) {
         throw notSentError(changedOrder);
       }
@@ -2985,6 +3087,7 @@ export const sendFunds = createAsyncThunk(
             type: 'errorToast',
             title: 'Transaction Failed',
             message:
+              confirmTransaction.message ??
               'Your transaction failed on the network. Please try again.',
             toastId,
           });
@@ -2999,12 +3102,17 @@ export const sendFunds = createAsyncThunk(
           // The coins of the swap came with this transaction only when it was
           // to pay them out; otherwise the provider sends them later.
           const isOnlyDeposit = txData?.isExchange && !transferData?.swapPayout;
+          const unstakingNote = txData?.isDeactivateStaking
+            ? getUnstakingNote(txData.stakingProviderName)
+            : '';
           showToast({
             type: 'successToast',
             title: isOnlyDeposit
               ? 'Deposit sent'
               : txData?.isExchange
               ? 'Exchange Successful'
+              : unstakingNote
+              ? 'Unstaking requested'
               : 'Transaction Successful',
             message: `Your transaction completed successfully. ${
               isOnlyDeposit
@@ -3021,6 +3129,8 @@ export const sendFunds = createAsyncThunk(
                 ? `You claimed: ${sentAmount} ${
                     transferData?.rewardSymbol || txData?.currentCoin?.symbol
                   }`
+                : unstakingNote
+                ? `You asked for ${sentAmount} ${txData?.currentCoin?.symbol} back. ${unstakingNote}`
                 : txData?.isWithdrawStaking || txData?.isDeactivateStaking
                 ? `Your unstaking of ${sentAmount} ${txData?.currentCoin?.symbol} went through.`
                 : `You just sent: ${sentAmount} ${txData?.currentCoin?.symbol}`
@@ -3377,6 +3487,7 @@ export const sendPendingTransactions = createAsyncThunk(
             type: 'errorToast',
             title: 'Transaction Failed',
             message:
+              confirmTransaction.message ??
               'Your transaction failed on the network. Please try again.',
             toastId,
           });
@@ -3541,7 +3652,7 @@ export const refreshAllWalletsCoins = createAsyncThunk(
     } finally {
       thunkAPI.dispatch(setRefreshingWalletClientId(null));
     }
-    // Counts only: wallet names and balances must not reach Sentry.
+    // Counts only: no wallet names and no balances.
     logger.info('wallets.refresh_all', {total: clientIds.length, failed});
     return {total: clientIds.length, failed};
   },
@@ -4641,6 +4752,13 @@ export const walletsSlice = createSlice({
         }
       }
     },
+    // The user has closed the list on the Home page.
+    forgetMissingAddresses: (state, {payload}) => {
+      const wallet = getWalletByClientId(state, payload?.clientId);
+      if (wallet && !wallet.hideSettings?.isHidden) {
+        delete wallet.missingAddresses;
+      }
+    },
     rehideWalletsOnBackground: state => {
       state.allWallets.forEach(item => {
         if (item?.hideSettings?.relockOption === RELOCK_OPTIONS.BACKGROUND) {
@@ -5281,28 +5399,9 @@ export const walletsSlice = createSlice({
         const allCoins = Array.isArray(currentWallet.coins)
           ? [...currentWallet.coins]
           : [];
-        currentWallet.coins = allCoins.map(item => {
-          if (isCoinOfAccountChain(item, chain_name)) {
-            const deriveAddresses = Array.isArray(item?.deriveAddresses)
-              ? [...item?.deriveAddresses]
-              : [];
-            if (!deriveAddresses.length) {
-              deriveAddresses.push({
-                address: item?.address,
-                privateKey: item?.privateKey,
-              });
-            }
-            if (!hasAccount({deriveAddresses}, account)) {
-              deriveAddresses.push({...account, isCustom: true});
-            }
-            return {
-              ...item,
-              deriveAddresses: deriveAddresses,
-            };
-          } else {
-            return item;
-          }
-        });
+        currentWallet.coins = allCoins.map(item =>
+          addAccount(item, chain_name, account),
+        );
       } else {
         console.warn('some payload missing addCustomDeriveAddress');
       }
@@ -5354,6 +5453,7 @@ export const {
   clearWalletKeys,
   addHiddenWalletPlaceholders,
   removeHiddenWalletPlaceholder,
+  forgetMissingAddresses,
   setWalletRevealed,
   rehideWalletsOnBackground,
   reassignCurrentWalletIfHidden,

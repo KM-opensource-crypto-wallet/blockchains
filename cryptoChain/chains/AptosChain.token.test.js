@@ -10,6 +10,7 @@
 import {Buffer} from 'buffer';
 import {Deserializer, SignedTransaction} from '@aptos-labs/ts-sdk';
 import {AptosChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/AptosChain';
+import {refuseZeroReceiver} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 import {fetchRequest} from 'dok-wallet-blockchain-networks/helper';
 
 let mockRequests;
@@ -308,4 +309,21 @@ it('takes only a number for a balance', async () => {
     fetchRequest.mockResolvedValue(answer);
     await expect(read()).rejects.toThrow('could not be read');
   }
+});
+
+// See zeroAddress.test.js: nobody has the key of the address of zeros.
+it('refuses the address of zeros as a receiver, and no other', () => {
+  const isValid = address => AptosChain().isValidAddress({address});
+  expect(isValid('0x0')).toBe(false);
+  expect(isValid(`0x${'0'.repeat(64)}`)).toBe(false);
+  expect(isValid(`0x${'a1b2c3d4'.repeat(8)}`)).toBe(true);
+  expect(isValid('hello')).toBe(false);
+  expect(isValid(undefined)).toBe(false);
+  const refuse = to => () => refuseZeroReceiver({chain: AptosChain(), to});
+  ['0x0', '0x00', `0x${'0'.repeat(64)}`].forEach(to =>
+    expect(refuse(to)).toThrow(/address of zeros/),
+  );
+  [`0x${'a1b2c3d4'.repeat(8)}`, '0x10', 'hello', undefined].forEach(to =>
+    expect(refuse(to)).not.toThrow(),
+  );
 });

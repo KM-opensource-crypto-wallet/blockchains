@@ -23,9 +23,10 @@
  *
  * Nothing here decides what is signed or how risky a request is: the warning
  * is the existing reviews' levels and reasons, and `needsAcknowledgement` /
- * `blocked` are passed through from the screen (`gate`). The one wording
- * change: once a preview is ready, the unknown-call reason says the balance
- * changes come from a simulation.
+ * `blocked` are passed through from the screen (`gate`). Only a request that
+ * cannot be shown (`isUnreadable`) is always blocked. The one wording change:
+ * once a preview is ready, the unknown-call reason says the balance changes
+ * come from a simulation.
  *
  * Assets: a simulation's balance changes when it is ready; otherwise (still
  * loading, not available on the network, the nodes failed, or the transaction
@@ -37,8 +38,12 @@
  * request's review and is never a simulation.
  */
 import BigNumber from 'bignumber.js';
+import {captureError} from 'services/logger';
 import {markHiddenCharacters} from 'dok-wallet-blockchain-networks/helper/evmSignReview';
-import {parseEvmTypedDataParam} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
+import {
+  parseEvmTypedDataParam,
+  signedDomainOf,
+} from 'dok-wallet-blockchain-networks/helper/evmTypedDataReview';
 import {
   readTronAmount,
   readTronCallData,
@@ -844,27 +849,32 @@ const evmCallDetails = ({tx, decoded, risk}, chain) => {
 };
 
 // The token a typed-data signature is about, when there is exactly one.
+// A site can put anything into these fields: only a text can be an address.
 const typedDataToken = signTypeData => {
+  const token = readTypedDataToken(signTypeData);
+  return typeof token === 'string' && token ? token : null;
+};
+
+const readTypedDataToken = signTypeData => {
   const parsed = parseEvmTypedDataParam(signTypeData);
   if (!parsed || parsed.version !== 'V4') {
     return null;
   }
   const {primaryType} = parsed.data;
-  // A site can also send null for these.
-  const domain = parsed.data.domain || {};
+  // A site can also send null for it.
   const message = parsed.data.message || {};
   switch (primaryType) {
     case 'Permit':
     case 'TransferWithAuthorization':
     case 'ReceiveWithAuthorization':
-      return domain.verifyingContract || null;
+      return signedDomainOf(parsed.data).verifyingContract;
     case 'PermitSingle':
-      return message?.details?.token || null;
+      return message?.details?.token;
     case 'PermitTransferFrom':
     case 'PermitWitnessTransferFrom':
       return Array.isArray(message?.permitted)
         ? null
-        : message?.permitted?.token || null;
+        : message?.permitted?.token;
     default:
       return null;
   }
@@ -915,6 +925,9 @@ const reviewRowsDetails = (input, chain) => {
   const rows = reviewRows.map((row, index) => {
     if (token && row.label === 'Token') {
       return tokenRow(token, chain);
+    }
+    if (token && row.label === AMOUNT_OR_TOKEN_ID) {
+      return tokenAmountRow(row.value, info);
     }
     if (token && row.label === 'Amount') {
       const value = String(row.value);
@@ -1082,7 +1095,8 @@ const isSignOnly = ({method, signTypeData}) => {
 };
 
 // Networks whose fee is only shown: they refuse a transaction that cannot pay
-// it, so nothing is lost by one.
+// it, so nothing is lost by one. TON takes it, charges the fee and sends
+// nothing, so its answer also says when the wallet cannot pay.
 const SHOWN_FEES = {
   aptos_signTransaction: {chain: 'aptos', decimals: 8},
   aptos_signAndSubmitTransaction: {chain: 'aptos', decimals: 8},
@@ -1138,6 +1152,27 @@ const evmFeeOf = (input, answer) => {
   return answer?.state === 'ready' && answer.fee
     ? computeEvmNetworkFee({tx, ...answer.fee})
     : computeEvmNetworkFee({tx});
+};
+
+/**
+ * The highest EVM fee on the card, {gasLimit, maxPriceWei, tipWei, l1FeeWei},
+ * for the signer: it works the fee out again (helper/shownFee `limitSiteFee`).
+ * Null when the card had none. `input` as for getWalletConnectNetworkFeeGate.
+ */
+export const getShownEvmFee = input => {
+  const answer = networkFeeFor(input);
+  const fee =
+    feeChainOf(input.method) === 'evm' && answer
+      ? evmFeeOf(input, answer)
+      : null;
+  return (
+    fee && {
+      gasLimit: fee.gasLimit,
+      maxPriceWei: fee.maxPriceWei,
+      tipWei: fee.tipWei,
+      l1FeeWei: fee.l1FeeWei,
+    }
+  );
 };
 
 // 'balance' in every chain's fee problems: the wallet cannot pay the fee.
@@ -1311,11 +1346,14 @@ const bitcoinFeeView = ({fee}) =>
   );
 
 const shownFeeView = (method, {fee}) =>
-  view(
-    'ready',
-    coinAmount(fee.feeUnits, SHOWN_FEES[method].decimals),
-    'Estimate',
-  );
+  fee.feeUnits === null
+    ? view('ready', null, 'Could not be worked out', fee.problem)
+    : view(
+        'ready',
+        coinAmount(fee.feeUnits, SHOWN_FEES[method].decimals),
+        'Estimate',
+        fee.problem || null,
+      );
 
 const FEE_VIEWS = {
   tron: tronFeeView,
@@ -1451,6 +1489,26 @@ const solanaFeeWarning = answer =>
       }
     : null;
 
+const tonFeeWarning = ({state, fee}) => {
+  if (state !== 'ready' || fee?.problem !== BALANCE_PROBLEM) {
+    return null;
+  }
+  const {decimals} = SHOWN_FEES.ton_sendMessage;
+  return {
+    level: 'danger',
+    reason: `Not enough TON: this request needs ${coinAmount(
+      fee.totalUnits,
+      decimals,
+    )} TON ${
+      fee.feeUnits === null ? 'and the network fee' : 'with its network fee'
+    }, and this wallet has ${coinAmount(
+      fee.balanceUnits,
+      decimals,
+      false,
+    )} TON.`,
+  };
+};
+
 const bitcoinFeeWarning = (answer, feeView) => {
   if (feeView.state !== 'ready') {
     return {level: 'warn', reason: BITCOIN_FEE_UNKNOWN_REASON};
@@ -1488,6 +1546,9 @@ const readNetworkFeeWarning = input => {
   }
   if (chain === 'evm') {
     return evmFeeWarning(input, answer, input.nativeCoin?.chain_symbol || '');
+  }
+  if (chain === 'ton') {
+    return tonFeeWarning(answer);
   }
   return chain === 'solana' ? solanaFeeWarning(answer) : null;
 };
@@ -1593,7 +1654,53 @@ const onOneLine = ({first, more, ...rest}) => {
   return {...rest, first: clean(first), more: clean(more)};
 };
 
+export const UNREADABLE_REQUEST_REASON =
+  'This request could not be read, so it cannot be confirmed.';
+
+// A site decides what is in a request. One the wallet cannot show can only be
+// rejected; without this the whole page would be gone instead.
+const unreadableView = input => {
+  const orNull = build => {
+    try {
+      return build();
+    } catch {
+      return null;
+    }
+  };
+  return {
+    title: 'Request',
+    assets: NO_ASSETS,
+    details: {
+      first: [
+        orNull(() => siteRow(input.peer, input.transactionData?.verifyContext)),
+        orNull(() => fromRow(input.nativeCoin?.address, input.signerName)),
+        orNull(() => networkRow(input.nativeCoin)),
+      ].filter(Boolean),
+      more: [],
+    },
+    calls: [],
+    warning: {level: 'danger', reasons: [UNREADABLE_REQUEST_REASON]},
+    needsAcknowledgement: false,
+    blocked: true,
+    isUnreadable: true,
+    raw: orNull(() => rawOf(input)) ?? '',
+    canEditFees: false,
+    networkFee: null,
+    nativeRate: null,
+  };
+};
+
+/** Never throws: the windows build it while they render. */
 export const buildWalletConnectRequestView = input => {
+  try {
+    return buildView(input);
+  } catch (error) {
+    captureError(error, {tags: {area: 'walletconnect', op: 'request_view'}});
+    return unreadableView(input ?? {});
+  }
+};
+
+const buildView = input => {
   const chain = createChainContext(input);
   const {method, evmReview, batchReview, nativeCoin, signerName} = input;
   const site = siteRow(input.peer, input.transactionData?.verifyContext);

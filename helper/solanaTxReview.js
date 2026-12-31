@@ -2,9 +2,9 @@
  * Review of Solana WalletConnect transactions (pure, never throws). The bytes
  * are decoded exactly as SolanaChain signs them (base64 VersionedTransaction).
  * Refused: assigning the wallet account to another program (also by creating
- * an account on its address), handing the owner or close authority of a
- * token account the wallet controls (alone or as one of its signers) to
- * someone else, and giving someone else the right to withdraw from one of its
+ * an account on its address), making it an account for data, handing the owner
+ * or close authority of a token account the wallet controls (alone or as one of
+ * its signers) to someone else, and giving someone else the right to withdraw from one of its
  * stake accounts. SOL leaving the wallet (transfers, new accounts it funds, closed token
  * accounts) is shown; System instructions for the wallet that it cannot read
  * are danger. Token delegations are graded like EVM approvals, and a plain
@@ -114,6 +114,11 @@ const SYSTEM_ASSIGN = 1;
 const SYSTEM_TRANSFER = 2;
 const SYSTEM_CREATE_ACCOUNT_WITH_SEED = 3;
 const SYSTEM_ADVANCE_NONCE = 4;
+const SYSTEM_WITHDRAW_NONCE = 5;
+const SYSTEM_AUTHORIZE_NONCE = 7;
+const SYSTEM_ALLOCATE = 8;
+const SYSTEM_ALLOCATE_WITH_SEED = 9;
+const SYSTEM_TRANSFER_WITH_SEED = 11;
 const SYSTEM_CREATE_ACCOUNT_ALLOW_PREFUND = 13;
 // Instructions that make a program the owner of an account, with the index
 // of that account. Creating an account on an address that holds no SOL (13:
@@ -465,6 +470,17 @@ const takeoverOf = (ix, wallet, instructions = []) => {
     ix.accounts[SYSTEM_SETS_OWNER_OF[readU32(ix.data, 0)]] === wallet
   ) {
     return 'This request assigns your wallet account to another program, which would take control of it.';
+  }
+  // The network takes no payment and no fee from an account that holds data.
+  if (
+    ix.program === SYSTEM_PROGRAM &&
+    ix.data.length >= 4 &&
+    [SYSTEM_ALLOCATE, SYSTEM_ALLOCATE_WITH_SEED].includes(
+      readU32(ix.data, 0),
+    ) &&
+    ix.accounts[0] === wallet
+  ) {
+    return 'This request turns your wallet account into one for data, which can no longer send SOL or pay fees.';
   }
   if (
     TOKEN_PROGRAMS.includes(ix.program) &&
@@ -961,6 +977,45 @@ const reviewOne = (base64Tx, wallet, result, raise, prefix, signOnly) => {
         if (lamports === null) {
           raise('danger', 'This Solana transaction could not be read.');
         }
+      } else if (
+        [SYSTEM_WITHDRAW_NONCE, SYSTEM_TRANSFER_WITH_SEED].includes(index) &&
+        ix.accounts.includes(wallet)
+      ) {
+        // WithdrawNonceAccount: account, receiver. TransferWithSeed: account,
+        // the address it is made from, receiver.
+        const lamports = readLamports(ix.data, 4);
+        const [account, receiver] = shown(
+          ix.accounts[0],
+          ix.accounts[index === SYSTEM_WITHDRAW_NONCE ? 1 : 2],
+        );
+        result.rows.push({
+          label: label('Sends'),
+          value: `${
+            lamports === null
+              ? 'an amount the wallet cannot read'
+              : formatSol(lamports)
+          } of ${account} to ${receiver}`,
+        });
+        raise(
+          'danger',
+          'This sends SOL out of another account. Only continue if you trust this site.',
+        );
+      } else if (
+        index === SYSTEM_AUTHORIZE_NONCE &&
+        ix.accounts.includes(wallet)
+      ) {
+        const [account] = shown(ix.accounts[0]);
+        result.rows.push(
+          {label: label('Nonce account'), value: account},
+          {
+            label: label('New holder'),
+            value: readAddress(ix.data, 4) ?? 'could not be read',
+          },
+        );
+        raise(
+          'danger',
+          'This changes who holds a nonce account and the SOL in it. Only continue if you trust this site.',
+        );
       } else if (!SYSTEM_READ.includes(index) && ix.accounts.includes(wallet)) {
         result.rows.push({
           label: label('System instruction'),

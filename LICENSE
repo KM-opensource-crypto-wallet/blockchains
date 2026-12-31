@@ -246,9 +246,7 @@ and to convey the resulting combined work:
     @reown/walletkit, @walletconnect/core, @walletconnect/sign-client,
     @walletconnect/utils, @walletconnect/types, @walletconnect/pay, and
     @walletconnect/react-native-compat), distributed under the WalletConnect
-    Community License Agreement (Reown, Inc.);
-
-  - BugfenderSDK, distributed under its commercial license (Bugfender S.L.).
+    Community License Agreement (Reown, Inc.).
 
 You may convey a covered work incorporating one or more of these components
 under this exception, provided that:

@@ -28,7 +28,10 @@
  *                              coin's smallest unit
  *                              (estimateWalletConnectFee of the chain), only
  *                              shown: these networks refuse a transaction
- *                              that cannot pay;
+ *                              that cannot pay. TON does not, so it also
+ *                              gives {totalUnits, balanceUnits, problem},
+ *                              with feeUnits null when the amounts alone are
+ *                              more than the balance;
  *          'none'        – the method has no fee to read here (a PSBT's is in
  *                          its review);
  *          'unavailable' – the transaction is of a kind it cannot price;

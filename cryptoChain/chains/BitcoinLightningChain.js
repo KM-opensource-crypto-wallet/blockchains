@@ -13,6 +13,8 @@ import {
   sendLightning,
   waitForLightningConfirmation,
 } from 'myWallet/wallet-lightning.service';
+import {isUnusedSegwitAddress} from 'dok-wallet-blockchain-networks/helper/segwitAddress';
+import {notSentError} from 'dok-wallet-blockchain-networks/helper/sendErrors';
 
 export const BitcoinLightningChain = (_, phrase) => {
   return {
@@ -29,7 +31,10 @@ export const BitcoinLightningChain = (_, phrase) => {
       }
     },
     isValidAddress: async ({address}) => {
-      return await isLightningAddressValid(address, phrase);
+      return (
+        !isUnusedSegwitAddress(address) &&
+        (await isLightningAddressValid(address, phrase))
+      );
     },
     generateInvoiceViaBolt11: async currentPhrase => {
       return await generateLightningInvoiceViaBolt11(phrase ?? currentPhrase);
@@ -58,6 +63,9 @@ export const BitcoinLightningChain = (_, phrase) => {
       );
     },
     getEstimateFee: async ({toAddress, amount}) => {
+      if (isUnusedSegwitAddress(toAddress)) {
+        throw notSentError('The recipient is not a Bitcoin address.');
+      }
       return await prepareLightning(phrase, toAddress, amount);
     },
     // What is being paid is passed on, so the service sends the payment

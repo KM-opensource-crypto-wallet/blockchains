@@ -38,7 +38,19 @@ it.each([
   );
 });
 
-it('does not judge a payment without a form', () => {
-  expect(getChangedOrderProblem({}, FORM)).toBe('');
-  expect(getChangedOrderProblem(null, null)).toBe('');
+// A page left standing under the swap would send to the contract of the swap.
+it('stops any other payment that a swap has replaced', () => {
+  expect(getChangedOrderProblem(ORDER, FORM, false)).toMatch(
+    /A swap was started after this payment/,
+  );
+  expect(getChangedOrderProblem({toAddress: '0x3'}, FORM, false)).toBe('');
+  expect(getChangedOrderProblem(null, null, false)).toBe('');
+});
+
+// A payment opened over the swap page replaces its order.
+it('stops when the payment to confirm is no order of a swap', () => {
+  const problem = /changed after this order was made/;
+  expect(getChangedOrderProblem({toAddress: '0x3'}, FORM)).toMatch(problem);
+  expect(getChangedOrderProblem({}, FORM)).toMatch(problem);
+  expect(getChangedOrderProblem(null, null)).toMatch(problem);
 });

@@ -12,7 +12,6 @@ import {
   Transaction,
   TransactionInstruction,
   TransactionMessage,
-  VersionedMessage,
   VersionedTransaction,
 } from '@solana/web3.js';
 import {
@@ -54,6 +53,7 @@ import {
   getSolanaTakeoverReason,
   SWAP_SOL_ALLOWANCE_LAMPORTS,
 } from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
+import {getSolanaMessageRefusal} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
 import {
   refuseMissingPayout,
   SWAP_REFUSED_PREFIX,
@@ -77,6 +77,8 @@ import {getStakingByChain} from 'dok-wallet-blockchain-networks/service/dokApi';
 import {StakeWiz} from 'dok-wallet-blockchain-networks/service/stakeWiz';
 import {getStakeActivation} from '@anza-xyz/solana-rpc-get-stake-activation';
 import {requireHistory} from 'dok-wallet-blockchain-networks/helper/requireHistory';
+import {serverNameOf} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
+import {isAllZero} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 const defaultDeductionAmount = 20000n;
 
@@ -503,20 +505,6 @@ const refuseSolanaTakeover = (base64Tx, keypair) => {
   }
 };
 
-// True when the bytes deserialize as a legacy or v0 transaction message whose
-// required signers include `publicKey`. Readable text never does: it would
-// need this wallet's 32-byte key at a signer position.
-const isTransactionMessageSignedBy = (bytes, publicKey) => {
-  try {
-    const message = VersionedMessage.deserialize(bytes);
-    return message.staticAccountKeys
-      .slice(0, message.header.numRequiredSignatures)
-      .some(key => key.equals(publicKey));
-  } catch (e) {
-    return false;
-  }
-};
-
 // simulateTransaction returns at most this many accounts.
 const SIMULATE_MAX_ACCOUNTS = 100;
 
@@ -579,6 +567,9 @@ const ownStakeFilter = address => ({
   memcmp: {offset: STAKE_WITHDRAWER_OFFSET, bytes: address},
 });
 
+const isZeroAddress = ({address}) =>
+  isAllZero(new PublicKey(address).toBytes());
+
 export const SolanaChain = () => {
   const retryFunc = async (cb, defaultResponse) => {
     const rpcs = [
@@ -592,7 +583,12 @@ export const SolanaChain = () => {
         });
         return await cb(solanaProvider);
       } catch (e) {
-        console.log('Error for solana rpc', rpcs[i], 'Errors:', e);
+        console.log(
+          'Error for solana rpc',
+          serverNameOf(rpcs[i]),
+          'Errors:',
+          e,
+        );
         if (
           isSwapBlockingError(e?.message) ||
           e?.message?.startsWith(SWAP_REFUSED_PREFIX) ||
@@ -703,7 +699,7 @@ export const SolanaChain = () => {
     failures.forEach(failure =>
       console.log(
         'Error broadcasting solana tx on rpc',
-        failure.rpcUrl,
+        serverNameOf(failure.rpcUrl),
         failure.reason,
       ),
     );
@@ -984,12 +980,13 @@ export const SolanaChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return PublicKey.isOnCurve(address);
+        return PublicKey.isOnCurve(address) && !isZeroAddress({address});
       } catch {
         // Not a Solana address at all.
         return false;
       }
     },
+    isZeroAddress,
     isValidPrivateKey: ({privateKey}) => {
       try {
         const secretKey = readSecretKey(privateKey);
@@ -1102,12 +1099,14 @@ export const SolanaChain = () => {
           skipValidation: true,
         });
         const messageBytes = bs58.decode(message);
-        // As Phantom and Solflare do: bytes that are a transaction message
-        // for this wallet are not signed as a message.
-        if (isTransactionMessageSignedBy(messageBytes, from.publicKey)) {
-          throw new Error(
-            'This message is a Solana transaction, so it was not signed.',
-          );
+        // As Phantom and Solflare do: bytes that can be a transaction of this
+        // wallet are not signed as a message.
+        const refusal = getSolanaMessageRefusal(
+          message,
+          from.publicKey.toBase58(),
+        );
+        if (refusal) {
+          throw new Error(refusal);
         }
         const signature = nacl.sign.detached(messageBytes, from.secretKey);
         const bs58Signature = bs58.encode(signature);
@@ -1338,7 +1337,12 @@ export const SolanaChain = () => {
           }
           return items;
         } catch (e) {
-          console.log('Error for solana simulation rpc', url, 'Errors:', e);
+          console.log(
+            'Error for solana simulation rpc',
+            serverNameOf(url),
+            'Errors:',
+            e,
+          );
           lastError = e;
         }
       }
@@ -1390,7 +1394,12 @@ export const SolanaChain = () => {
             transactions: items,
           });
         } catch (e) {
-          console.log('Error for solana fee rpc', url, 'Errors:', e);
+          console.log(
+            'Error for solana fee rpc',
+            serverNameOf(url),
+            'Errors:',
+            e,
+          );
           lastError = e;
         }
       }

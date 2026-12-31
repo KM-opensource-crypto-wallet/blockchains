@@ -99,4 +99,77 @@ describe('toWalletConnectError', () => {
       message: 'Transaction error',
     });
   });
+
+  const messageOf = error => toWalletConnectError(error).message;
+
+  // What ethers writes: a short sentence, and behind it all it was given.
+  const ethersError = (shortMessage, info) =>
+    Object.assign(new Error(`${shortMessage} (${info}, version=6.17.0)`), {
+      shortMessage,
+    });
+  const key = '4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f3623';
+
+  it.each([
+    [
+      'a value',
+      'invalid BytesLike value',
+      `argument="value", value="0x${key}"`,
+    ],
+    [
+      'the address of a server',
+      'server response 500 Server Error',
+      'info={ "requestUrl": "https://node.test/v2/MYPAIDAPIKEY" }',
+    ],
+    [
+      'a whole transaction',
+      'insufficient funds for intrinsic transaction cost',
+      'transaction={ "from": "0x1111" }',
+    ],
+  ])('gives the site only the sentence, not %s', (_, sentence, info) => {
+    expect(messageOf(ethersError(sentence, info))).toBe(sentence);
+  });
+
+  it.each([
+    ['a key', `Invalid hex string: ${key}`],
+    [
+      'a key with a wrong letter',
+      `Invalid hex string: ${key.slice(0, 40)}zz${key.slice(42)}`,
+    ],
+    [
+      'a key in base58',
+      'bad key L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENZ',
+    ],
+    ['a server', 'request to https://node.test/v3/abc failed'],
+    ['a server by websocket', 'no answer from wss://node.test/abc'],
+    ['a value', 'invalid value (argument="x", value="abc")'],
+    [
+      'a phrase',
+      'invalid mnemonic: abandon ability able about above absent absorb abstract absurd abuse access accident',
+    ],
+    ['a very long text', 'no '.repeat(400)],
+  ])('gives the site a fixed text instead of %s', (_, text) => {
+    expect(messageOf(new Error(text))).toBe('Transaction error');
+    // Also in the short sentence of a library, and in a protocol error.
+    expect(messageOf(ethersError(text, 'x'))).toBe('Transaction error');
+    const e = Object.assign(new Error(text), {
+      jsonRpcError: {code: 9000, message: text, data: '10'},
+    });
+    expect(toWalletConnectError(e)).toEqual({
+      code: 9000,
+      message: 'Transaction error',
+      data: '10',
+    });
+  });
+
+  it.each([
+    'Unsupported WalletConnect method: hedera_signAndExecuteTransaction',
+    'Request changed after review',
+    'Insufficient funds',
+    'The network fee went up. Ask the site to send the request again.',
+    'transaction 0.0.1001@1700000000.123456789 failed precheck with status INVALID_SIGNATURE',
+    'This wallet is on Hedera mainnet; the dApp requested hedera:testnet.',
+    'execution reverted: TRANSFER_AMOUNT_EXCEEDS_BALANCE',
+  ])('keeps "%s"', text => {
+    expect(messageOf(new Error(text))).toBe(text);
+  });
 });

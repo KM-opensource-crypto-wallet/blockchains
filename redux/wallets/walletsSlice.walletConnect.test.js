@@ -185,12 +185,67 @@ describe('walletConnect thunk: review binding for EVM transactions', () => {
     expect(executor.sendRawTransaction).toHaveBeenCalledTimes(1);
     const {payload} = executor.sendRawTransaction.mock.calls[0][0];
     expect(payload.transactionData).toEqual(tx);
+    // The screen had no fee: the signer must know that.
+    expect(executor.sendRawTransaction.mock.calls[0][0].shownFee).toBeNull();
     expect(connector.respondSessionRequest).toHaveBeenCalledWith({
       topic: TOPIC,
       response: {id: REQUEST_ID, result: '0xhash', jsonrpc: '2.0'},
     });
     expect(store.getActions().map(a => a.type)).toContain(
       'walletConnect/clearWalletConnectTransactionData',
+    );
+  });
+
+  it('gives the signer the fee that was on the screen', async () => {
+    const {tx, digest} = reviewed();
+    const shownEvmFee = {gasLimit: '21000', maxPriceWei: '3000000000'};
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          transactionData: tx,
+          reviewedTxDigest: digest,
+          reviewedRequestId: REQUEST_ID,
+          shownEvmFee,
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction.mock.calls[0][0].shownFee).toBe(
+      shownEvmFee,
+    );
+  });
+
+  it.each([
+    ['the fee that was on the screen', '1420'],
+    ['no fee when the screen had none', undefined],
+  ])('gives the signer of a Tezos request %s', async (_name, shownFeeUnits) => {
+    const tezos = {
+      ...coin,
+      _id: 'xtz',
+      chain_name: 'tezos',
+      symbol: 'XTZ',
+      address: 'tz1-own',
+    };
+    store = configureMockStore([thunk])({
+      ...makeState(null),
+      wallets: {
+        allWallets: [{...wallet, coins: [tezos], selectedCoin: 'xtz'}],
+        currentWalletClientId: 'client1',
+      },
+    });
+    await store.dispatch(
+      walletConnect(
+        basePayload({
+          chain_name: 'tezos',
+          chainId: 'tezos:mainnet',
+          method: 'tezos_send',
+          walletAddress: 'tz1-own',
+          shownFeeUnits,
+        }),
+      ),
+    );
+    expect(executor.sendRawTransaction).toHaveBeenCalledTimes(1);
+    expect(executor.sendRawTransaction.mock.calls[0][0].shownFeeUnits).toBe(
+      shownFeeUnits,
     );
   });
 
@@ -684,11 +739,13 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
   };
   const pendingBatch = () =>
     pendingRequest({method: 'wallet_sendCalls', params: [batchParams0]});
+  const shownEvmFee = {gasLimit: '90000', maxPriceWei: '3000000000'};
   const sendCalls = (
     digest = reviewWalletSendCalls(batchParams0, {chainId: CHAIN}).digest,
   ) =>
     walletConnect(
       basePayload({
+        shownEvmFee,
         method: 'wallet_sendCalls',
         // The modal's copy is ignored: only the store's request is sent.
         transactionData: {batchCalls: [{to: FROM, value: '0xffff'}]},
@@ -718,6 +775,9 @@ describe('walletConnect thunk: wallet_sendCalls batch record', () => {
     expect(executor.sendBatchTransaction.mock.calls[0][0].calls).toEqual([
       {to: TO, value: 5n, data: '0x'},
     ]);
+    expect(executor.sendBatchTransaction.mock.calls[0][0].shownFee).toBe(
+      shownEvmFee,
+    );
 
     // The signing wallet: its custom RPC (if any) sent the batch, so status
     // polls must read through it too.

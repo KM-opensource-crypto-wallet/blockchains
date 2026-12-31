@@ -106,20 +106,46 @@ describe('reviewTronTransaction', () => {
   });
 
   it('marks an unlimited TRC-20 approve as danger', () => {
-    const review = reviewTronTransaction(
-      trigger('095ea7b3' + word('22'.repeat(20)) + 'f'.repeat(64)),
-    );
-    expect(review.level).toBe('danger');
-    expect(review.blocked).toBe(false);
-    expect(row(review, 'Amount')).toBe('Unlimited');
+    for (const [knownTokens, label] of [
+      [KNOWN, 'Amount'],
+      [undefined, 'Amount / Token ID'],
+    ]) {
+      const review = reviewTronTransaction(
+        trigger('095ea7b3' + word('22'.repeat(20)) + 'f'.repeat(64)),
+        undefined,
+        knownTokens,
+      );
+      expect(review.level).toBe('danger');
+      expect(review.blocked).toBe(false);
+      expect(row(review, label)).toBe('Unlimited');
+    }
   });
 
   it('marks a bounded TRC-20 approve as a warning', () => {
     const review = reviewTronTransaction(
       trigger('095ea7b3' + word('22'.repeat(20)) + word('64')),
+      undefined,
+      KNOWN,
     );
     expect(review.level).toBe('warn');
     expect(row(review, 'Amount')).toBe('100');
+    expect(review.reasons).toEqual([
+      expect.stringMatching(/spend this amount of the token on your behalf\.$/),
+    ]);
+  });
+
+  it('says that an approve can be for an NFT, when the contract is not known', () => {
+    for (const number of ['64', '0']) {
+      const review = reviewTronTransaction(
+        trigger('095ea7b3' + word('22'.repeat(20)) + word(number)),
+      );
+      expect(review.level).toBe('warn');
+      expect(row(review, 'Amount')).toBeUndefined();
+      expect(row(review, 'Amount / Token ID')).toBe(
+        String(parseInt(number, 16)),
+      );
+      expect(review.reasons.join(' ')).toMatch(/NFT/);
+    }
   });
 
   it('shows a TRC-20 transfer, with a note when the token is not known', () => {

@@ -37,6 +37,9 @@ const getAptosSdk = () => (aptosSdk ??= require('@aptos-labs/ts-sdk'));
 
 const APT_COIN = '0x1::aptos_coin::AptosCoin';
 
+// The library takes it with and without 0x, and with fewer digits.
+const isZeroAddress = ({address}) => /^(0x)?0+$/i.test(address);
+
 export const AptosChain = () => {
   let aptosProviderInstance;
   const aptosProvider = () => {
@@ -227,11 +230,13 @@ export const AptosChain = () => {
   return {
     isValidAddress: ({address}) => {
       try {
-        return !!getAptosSdk().AccountAddress.fromStringStrict(address);
+        getAptosSdk().AccountAddress.fromStringStrict(address);
+        return !isZeroAddress({address});
       } catch {
         return false;
       }
     },
+    isZeroAddress,
     isValidPrivateKey: async ({privateKey}) => {
       try {
         const {Ed25519PrivateKey} = getAptosSdk();

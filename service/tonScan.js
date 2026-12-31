@@ -108,6 +108,48 @@ export const TonScan = {
       return false;
     }
   },
+  // What became of a payment of ours the wallet contract has processed:
+  // 'failed' when it never left the wallet, 'refused' when the wallet's own
+  // token account (`isToken`) did not pass it on, else 'sent'. Null while the
+  // index does not know yet, or gives no answer.
+  getPaymentOutcome: async ({msgHash, isToken}) => {
+    const res = await TonScan.getTransactionsByMessage({msgHash});
+    const payment = res?.data?.[0];
+    if (!Array.isArray(payment?.out_msgs)) {
+      return null;
+    }
+    if (!payment.out_msgs.length) {
+      return 'failed';
+    }
+    if (!isToken) {
+      return 'sent';
+    }
+    try {
+      const resp = await TonScanAPI.get('/api/v3/transactions', {
+        params: {
+          account: payment.out_msgs[0]?.destination,
+          start_lt: payment.lt,
+          sort: 'asc',
+          limit: 20,
+        },
+        timeout: 8000,
+      });
+      const isAborted = (resp?.data?.transactions ?? []).find(
+        item =>
+          !!item?.trace_id &&
+          item.trace_id === payment.trace_id &&
+          item.in_msg?.source === payment.account,
+      )?.description?.aborted;
+      return typeof isAborted === 'boolean'
+        ? isAborted
+          ? 'refused'
+          : 'sent'
+        : null;
+    } catch (e) {
+      console.error('Error in getPaymentOutcome for ton', e);
+      return null;
+    }
+  },
   getMasterchainInfo: async () => {
     try {
       const resp = await TonScanAPI.get('/api/v3/masterchainInfo');

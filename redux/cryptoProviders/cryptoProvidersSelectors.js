@@ -56,9 +56,6 @@ export const getZcashFeeMultiplier = state =>
 export const getAdditionalL1FeePercentage = state =>
   state?.cryptoProvider?.additional_l1_fee_percentages || EMPTY_OBJECT;
 
-export const getGoogleAnalyticsKey = state =>
-  state?.cryptoProvider?.google_analytics_key;
-
 export const getIsMaxWalletLimitReached = state =>
   state?.cryptoProvider?.is_max_wallet_limit_reached;
 

@@ -7,6 +7,7 @@
 import {Connection, PublicKey, SystemProgram} from '@solana/web3.js';
 import {TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID} from '@solana/spl-token';
 import {SolanaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain';
+import {refuseZeroReceiver} from 'dok-wallet-blockchain-networks/helper/zeroAddress';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
   IS_SANDBOX: true,
@@ -68,4 +69,17 @@ it('asks the next node, and stops no payment when none answers', async () => {
   await expect(ask()).resolves.toBe(true);
   getAccountInfo.mockRejectedValue(new Error('timeout'));
   await expect(ask()).resolves.toBe(false);
+});
+
+// See zeroAddress.test.js: nobody has the key of the address of zeros.
+it('refuses the address of zeros as a receiver, and no other', () => {
+  const isValid = address => SolanaChain().isValidAddress({address});
+  expect(isValid(PublicKey.default.toBase58())).toBe(false);
+  expect(isValid('1'.repeat(32))).toBe(false);
+  expect(isValid(ADDRESS)).toBe(true);
+  expect(isValid('hello')).toBe(false);
+  expect(isValid(undefined)).toBe(false);
+  const refuse = to => () => refuseZeroReceiver({chain: SolanaChain(), to});
+  expect(refuse('1'.repeat(32))).toThrow(/address of zeros/);
+  [ADDRESS, 'hello', undefined].forEach(to => expect(refuse(to)).not.toThrow());
 });

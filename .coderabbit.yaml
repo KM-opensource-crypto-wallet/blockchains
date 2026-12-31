@@ -1,0 +1,5 @@
+# CodeRabbit counts only the files it reviews against its limit per pull request.
+reviews:
+  path_filters:
+    - "!**/*.test.js"
+    - "!**/__fixtures__/**"

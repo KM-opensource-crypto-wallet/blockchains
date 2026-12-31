@@ -23,7 +23,6 @@ import {
 } from '@solana/web3.js';
 import bs58 from 'bs58';
 import nacl from 'tweetnacl';
-import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import {SolanaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
@@ -367,9 +366,21 @@ describe('SolanaChain swap checks', () => {
       ],
       [
         'has a System instruction it cannot read',
-        [SystemProgram.allocate({accountPubkey: wallet.publicKey, space: 1})],
+        [
+          SystemProgram.nonceAuthorize({
+            noncePubkey: recipient,
+            authorizedPubkey: wallet.publicKey,
+            newAuthorizedPubkey: recipient,
+          }),
+        ],
         solSwap,
         /stopped: it has a System instruction for your wallet/,
+      ],
+      [
+        'turns the wallet account into one for data',
+        [SystemProgram.allocate({accountPubkey: wallet.publicKey, space: 1})],
+        solSwap,
+        /stopped: this request turns your wallet account into one for data/,
       ],
       [
         'has an amount it cannot read',
@@ -454,15 +465,11 @@ describe('SolanaChain swap checks', () => {
 
     // A provider's transaction takes the tokens from the usual account only.
     it.each([
-      [
-        1400000,
-        /^The swap was stopped: only 1400000 of this token/,
-        /^The swap was stopped: only \[AMOUNT\] of this token \D*$/,
-      ],
-      [2000000, /^expired$/, /^expired$/],
+      [1400000, /^The swap was stopped: only 1400000 of this token/],
+      [2000000, /^expired$/],
     ])(
       'says why the test run failed with %d in the usual account',
-      async (inUsual, reason, inReport) => {
+      async (inUsual, reason) => {
         simulate.mockResolvedValue({value: {err: {InstructionError: [0, 1]}}});
         jest
           .spyOn(Connection.prototype, 'getParsedTokenAccountsByOwner')
@@ -489,7 +496,6 @@ describe('SolanaChain swap checks', () => {
           })
           .catch(e => e);
         expect(message).toMatch(reason);
-        expect(hideAmounts(message)).toMatch(inReport);
       },
     );
 

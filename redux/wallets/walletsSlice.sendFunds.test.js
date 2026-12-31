@@ -43,8 +43,10 @@ import {
   alreadySentError,
   markMaybeSent,
   notSentError,
+  TOKEN_NOT_MOVED_MESSAGE,
 } from 'dok-wallet-blockchain-networks/helper/sendErrors';
 import {SWAP_QUOTE_EXPIRED_ERROR} from 'dok-wallet-blockchain-networks/helper';
+import {getOrderForm} from 'dok-wallet-blockchain-networks/helper/orderFunds';
 import {rememberLocallySignedEvmTransaction} from 'dok-wallet-blockchain-networks/helper/pendingPayment';
 
 jest.mock('dok-wallet-blockchain-networks/cryptoChain', () => ({
@@ -99,6 +101,9 @@ const atomCoin = {
   symbol: 'ATOM',
 };
 const wallet = {clientId: 'client1', phrase: 'x', coins: [ethCoin, atomCoin]};
+
+// The payment of a swap whose form is still the one it was made from.
+const ORDER = {orderForm: getOrderForm()};
 
 const makeStore = () =>
   configureMockStore([thunk])({
@@ -312,6 +317,21 @@ describe('sendFunds after the payment is out', () => {
       status: 'failed',
     }));
     expect(titles()).toContain('Transaction Failed');
+    expect(payload.status).toBe(1);
+  });
+
+  it('gives the reason of a token that did not move', async () => {
+    const {payload} = await sendAndWait(ethCoin, async () => ({
+      status: 'failed',
+      hash: HASH,
+      message: TOKEN_NOT_MOVED_MESSAGE,
+    }));
+    expect(showToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Transaction Failed',
+        message: TOKEN_NOT_MOVED_MESSAGE,
+      }),
+    );
     expect(payload.status).toBe(1);
   });
 
@@ -656,7 +676,9 @@ describe('sendFunds: a second press that finds the first payment', () => {
     const store = configureMockStore([thunk])({
       wallets: {allWallets: [wallet], currentWalletClientId: 'client1'},
       settings: {localCurrency: 'USD'},
-      currentTransfer: {transferData},
+      currentTransfer: {
+        transferData: {...(txData.isExchange && ORDER), ...transferData},
+      },
       customRpc: {},
     });
     getCoin.mockResolvedValue({
@@ -771,7 +793,9 @@ describe('sendFunds: receivers, swaps and the link', () => {
         allWallets: [wallet, second, batchWallet],
         currentWalletClientId: 'client1',
       },
-      currentTransfer: {transferData},
+      currentTransfer: {
+        transferData: {...(txData?.isExchange && ORDER), ...transferData},
+      },
     });
     getCoin.mockResolvedValue({
       send,
@@ -836,6 +860,27 @@ describe('sendFunds: receivers, swaps and the link', () => {
       },
     });
     expect(receivers).toEqual([TO, CUSTOM]);
+  });
+
+  // Opened while the approval of the swap was on its way.
+  it('does not pay the amount of a swap to the receiver of another payment', async () => {
+    const {send} = await pay({
+      txData: {isExchange: true, amount: '1000'},
+      transferData: {toAddress: TO, isSendFunds: true, orderForm: undefined},
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(message()).toMatchObject({
+      title: 'Transaction not sent',
+      message: expect.stringContaining('Go back and press Next again'),
+    });
+  });
+
+  it('does not pay a swap as a plain payment from another page', async () => {
+    const {send} = await pay({
+      transferData: {...ORDER, toAddress: TO, swapData: {to: TO}},
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(message()).toMatchObject({title: 'Transaction not sent'});
   });
 
   const swapPayout = {address: CUSTOM, symbol: 'USDT', amount: '20'};
@@ -903,6 +948,24 @@ describe('sendFunds: receivers, swaps and the link', () => {
     expect(message().message).toBe(
       'Your transaction completed successfully. Your unstaking of 3 ETH went through.',
     );
+  });
+
+  // The provider has only taken the request: the coins come later.
+  it('says when the coins of an unstaking come later', async () => {
+    await pay({
+      txData: {
+        isDeactivateStaking: true,
+        amount: '3',
+        stakingProviderName: 'Maple',
+      },
+      send: jest.fn(async () => `0x${'15'.repeat(32)}`),
+    });
+    expect(message()).toMatchObject({
+      type: 'successToast',
+      title: 'Unstaking requested',
+      message:
+        'Your transaction completed successfully. You asked for 3 ETH back. Maple pays this out later: usually within 2 days, but it can take 30 days or longer.',
+    });
   });
 
   it('does not load stakes after a plain payment', async () => {
@@ -1118,18 +1181,19 @@ describe('sendFunds phrase', () => {
     phrase: 'second words',
     coins: [adaCoin],
   };
-  const makeTwoWalletStore = () =>
+  const makeTwoWalletStore = isExchange =>
     configureMockStore([thunk])({
       ...makeStore().getState(),
       wallets: {
         allWallets: [{...wallet, phrase: 'active words'}, second],
         currentWalletClientId: 'client1',
       },
+      currentTransfer: {transferData: isExchange ? ORDER : {}},
     });
   const phraseUsed = async txData => {
     const nativeCoin = {send: jest.fn(async () => null)};
     getCoin.mockResolvedValue(nativeCoin);
-    await makeTwoWalletStore().dispatch(
+    await makeTwoWalletStore(txData.isExchange).dispatch(
       sendFunds({currentCoin: adaCoin, to: TO, amount: '1', ...txData}),
     );
     return nativeCoin.send.mock.calls[0][0].phrase;

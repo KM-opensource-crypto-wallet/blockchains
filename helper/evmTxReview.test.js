@@ -771,6 +771,7 @@ describe('reviewEvmFeeEstimate', () => {
     gasPrice: (30n * GWEI).toString(),
     maxFeePerGas: (62n * GWEI).toString(), // 2 x 30 base + 2 tip
     maxPriorityFeePerGas: (2n * GWEI).toString(),
+    baseFeePerGas: (30n * GWEI).toString(),
   };
 
   it('says nothing when the site leaves the price to the wallet', () => {

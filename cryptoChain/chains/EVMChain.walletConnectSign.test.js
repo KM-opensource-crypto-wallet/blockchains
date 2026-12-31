@@ -327,6 +327,7 @@ describe('EVMChain WalletConnect signers', () => {
         gasPrice: '30000000000',
         maxFeePerGas: '62000000000',
         maxPriorityFeePerGas: '2000000000',
+        baseFeePerGas: '30000000000',
         nonce: '7',
       });
       // The account's next nonce, counting its pending transactions.
@@ -416,6 +417,7 @@ describe('EVMChain WalletConnect signers', () => {
         gasPrice: '30000000000',
         maxFeePerGas: '62000000000',
         maxPriorityFeePerGas: '2000000000',
+        baseFeePerGas: '30000000000',
         balanceWei: String(10n ** 18n),
         // Only a rollup charges for the bytes.
         l1FeeWei: '0',

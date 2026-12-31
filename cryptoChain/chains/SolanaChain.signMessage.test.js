@@ -16,6 +16,7 @@ import bs58 from 'bs58';
 import nacl from 'tweetnacl';
 import {Buffer} from 'buffer';
 import {SolanaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain';
+import {reviewWalletConnectRequest} from 'dok-wallet-blockchain-networks/helper/walletConnectRequestReview';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
   IS_SANDBOX: true,
@@ -71,6 +72,14 @@ const transfer = (from, payer) =>
 const sign = message =>
   SolanaChain().signMessage({signTypeData: message, privateKey});
 
+// The request screen for the same message.
+const review = message =>
+  reviewWalletConnectRequest({
+    method: 'solana_signMessage',
+    signTypeData: message,
+    walletAddress: signer.publicKey.toBase58(),
+  });
+
 describe('SolanaChain.signMessage', () => {
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -90,6 +99,56 @@ describe('SolanaChain.signMessage', () => {
       ),
     ).toBe(true);
   });
+
+  it.each([
+    ['a sign-in text with the address', signer.publicKey.toBase58()],
+    ['the address in other letters', signer.publicKey.toBuffer()],
+  ])('signs %s', async (_name, part) => {
+    const text = Buffer.from(
+      `Log in to example.com with your Solana account:\n${
+        typeof part === 'string' ? part : part.toString('hex')
+      }\n\nNonce: 12345 – ✅`,
+    );
+    const {signature} = await sign(bs58.encode(text));
+    expect(
+      nacl.sign.detached.verify(
+        text,
+        bs58.decode(signature),
+        signer.publicKey.toBytes(),
+      ),
+    ).toBe(true);
+    expect(review(bs58.encode(text))?.blocked ?? false).toBe(false);
+  });
+
+  it('signs bytes without the key of this wallet, and the off-chain form', async () => {
+    const offchain = Buffer.concat([
+      Buffer.from('\xffsolana offchain', 'latin1'),
+      Buffer.alloc(35),
+      signer.publicKey.toBuffer(),
+      Buffer.from('hello'),
+    ]);
+    for (const bytes of [Buffer.from([0x81, 1, 2, 0xff]), offchain]) {
+      await expect(sign(bs58.encode(bytes))).resolves.toHaveProperty(
+        'signature',
+      );
+      expect(review(bs58.encode(bytes))).toBeNull();
+    }
+  });
+
+  it.each([0, 1, 2])(
+    'refuses a transaction message of version %i, as the screen does',
+    async version => {
+      const bytes = Buffer.from(
+        transfer(signer.publicKey, signer.publicKey)
+          .compileToV0Message()
+          .serialize(),
+      );
+      bytes[0] = 0x80 + version;
+      const message = bs58.encode(bytes);
+      await expect(sign(message)).rejects.toThrow(/transaction/i);
+      expect(review(message)).toMatchObject({level: 'danger', blocked: true});
+    },
+  );
 
   it('refuses a legacy transaction message paid by this wallet', async () => {
     const bytes = transfer(signer.publicKey, signer.publicKey)

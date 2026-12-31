@@ -21,7 +21,10 @@ const isOwnAddress = (address, coin) => {
   );
 };
 
-/** Whether the payment came in. Lightning says it itself (`paymentType`). */
+/**
+ * Whether the payment came in. Lightning says it itself (`paymentType`), and so
+ * does a Solana token row that only cost this wallet something.
+ */
 export const isReceivedPayment = (transaction, coin) =>
   transaction?.paymentType != null
     ? transaction.paymentType === 1
