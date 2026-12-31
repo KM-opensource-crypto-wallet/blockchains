@@ -182,18 +182,24 @@ export const readTokenTransfer = (item, mint, address) => {
     })
     .filter(part => part.amount != null && part.mint === mint);
   const own = sumOwnTransfers(parts, address);
-  const isReceived = own?.to === address && own.from !== address;
+  // Less can arrive than was sent to this wallet, whatever it paid itself.
+  const isFeePossible = parts.some(
+    ({canHaveFee, from, to}) =>
+      canHaveFee && to === address && from !== address,
+  );
   const gain =
-    isReceived && !meta.err && parts.some(({canHaveFee}) => canHaveFee)
-      ? readGain(meta, mint, address)
-      : null;
-  if (gain === null || gain >= BigInt(own.amount)) {
+    isFeePossible && !meta.err ? readGain(meta, mint, address) : null;
+  if (gain === null) {
+    return own;
+  }
+  const amount = BigInt(own.amount);
+  if (gain >= (own.to === address ? amount : -amount)) {
     return own;
   }
   if (gain >= 0n) {
     return {...own, amount: gain.toString()};
   }
-  // It sent less than came in, but more than arrived after the fee.
+  // It sent more than arrived after the fee.
   const sent = sumOwnTransfers(
     parts.filter(({to}) => to !== address),
     address,

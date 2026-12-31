@@ -342,6 +342,18 @@ describe('readBackupWallets', () => {
     expect(idsOf([A, B], existing)).toEqual(expected);
   });
 
+  // The page tells by the id which wallets are already here.
+  it('gives the id of a wallet that is here to no other one', () => {
+    const own = {...C, clientId: 'x', walletName: 'A', phrase: 'a'};
+    const known = [{...B, clientId: 'x'}];
+    expect(idsOf([own], known)).toEqual(['A:new1']);
+    expect(
+      idsOf([own, {...B, clientId: 's'}, {...C, clientId: 's'}], known),
+    ).toEqual(['A:new1', 'B:x', 'C:s']);
+    // Which wallet a hidden one is cannot be told: the id counts.
+    expect(idsOf([own], [{clientId: 'x'}])).toEqual(['A:x']);
+  });
+
   it('gives one without an id its own, or the one it has here', () => {
     const wallets = ['a', 'b'].map(phrase => ({walletName: phrase, phrase}));
     expect(idsOf(wallets, [{...B, clientId: 'y'}])).toEqual(['a:new1', 'b:y']);

@@ -21,7 +21,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Wallet coins pick up name, icon and order changes from the coin catalog when coins are synced ([#121](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/121)).
 - The license exception for the WalletConnect / Reown SDK names exactly the packages it covers ([#123](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/123)).
 
+### Removed
+- Error reporting, analytics and the Support ID: the `errorReporting` setting, the analytics key of a brand, `helper/supportId.js` and `helper/hideAmounts.js` ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- The usage statistics of the WalletConnect library: nothing is sent to them any more ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+
 ### Fixed
+- Restoring a backup: a wallet whose id belongs here to another wallet gets an id of its own ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - An address that consists of zeros only is refused as a receiver on EVM networks, Tron, Solana, Stellar, TON and Aptos: in the forms, when the fee is worked out and before signing ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - The gas limit of an EVM swap is never above the one behind the confirmed fee; if that is too tight, nothing is signed and the page asks for the new fee ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Restoring a backup recognises listed tokens by their contract, joins the copies of a wallet that is in it twice, and gives every wallet an id of its own. Without a backup password, listed coins are described by the coin list; a token without a contract is left out, and an own coin of a network has the ticker and the decimals of that network ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
@@ -39,13 +44,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Connected sites, Tron: an approval on an unknown contract says that it can be for an NFT ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites, XRP: token amounts are read as decimal numbers only and shown in plain digits ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Bitcoin, Litecoin and Lightning: addresses of a SegWit version that is not in use yet are refused ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- Solana: a received token that keeps a fee shows the amount that arrived ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- Solana: a received token that keeps a fee shows the amount that arrived, also when the wallet sent some of it on in the same transaction ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites, TON: a request that has expired or is for another network is refused before it is signed, and so is one that is more than the wallet can pay, when the network tells balance and fee ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Connected sites get a short sentence when something fails, without technical details ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - A token payment on EVM networks, Tron and TON that the token contract refused is shown as failed when that is certain. A TON payment without an answer stays "pending" ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Private keys for Tron and Filecoin must be complete: 64 hex characters. A Filecoin key that an older version showed without its zeros gets a message that says how to complete it ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - BNB Smart Chain and Ethereum: only a text with the form of a name is looked up ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
-- Logs name a server by its host only; in the error texts of libraries, logins and keys in a server address are hidden ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
+- Log lines name a server by its host only ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Unstaking from Maple says that the coins come later ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Tron: an approval that takes longer than the wait says "Approval not confirmed", not "failed" ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).
 - Restoring wallets from the device or a backup brings back addresses with an own path. The message counts the wallets that cannot come back (when restoring from the device their keys stay there), names an address that the phrase no longer gives, and says where to switch the extra EVM, SOL and TRX addresses on again ([#138](https://github.com/KM-opensource-crypto-wallet/blockchains/pull/138)).

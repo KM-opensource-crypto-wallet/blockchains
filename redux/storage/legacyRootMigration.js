@@ -380,14 +380,8 @@ const deepEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 // Failure diagnostics. Everything below describes STRUCTURE only: normalized
 // field names, array lengths, string lengths, counts and wallet indices. No
 // value, address, clientId, derive path or map key ever reaches the output,
-// so the report can go to Sentry as-is. Sentry's scrubObject drops any object
-// KEY that looks sensitive, so callers must put these strings under neutral
-// keys (never key an object by path). Sentry's server-side `@password:filter`
-// additionally replaces any string VALUE containing `privatekey`, `secret`,
-// `password`, ... with `[Filtered]` (`token_type`, `extendedPublicKey` and
-// `session` pass) (it wiped every leakedPathPatterns
-// entry of KIMLWALLET-APP-8), so field names are aliased before they reach
-// any output string.
+// and the names of the secret fields are written as short aliases. It is
+// printed in developer builds and sent nowhere.
 
 const FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,31}$/;
 const MAX_FIELD_DIGITS = 3;
@@ -396,8 +390,8 @@ const MAX_SHAPE_KEYS = 12;
 // A path segment is kept only when it looks like a code-defined field name.
 // Addresses, uuids, derive paths, `chain_symbol_address` keys and session ids
 // fail the shape (length, digits, punctuation) and become `<key>`.
-// Aliases for the secret field names, and the words Sentry's server-side
-// password rule matches anywhere in a string value.
+// Aliases for the secret field names, and the words that mark another name as
+// sensitive.
 export const SECRET_FIELD_ALIASES = Object.freeze({
   privateKey: 'PK',
   extendedPrivateKey: 'XPRV',
@@ -406,7 +400,7 @@ export const SECRET_FIELD_ALIASES = Object.freeze({
   secretCodeSalt: 'SC_SALT',
   secretCodeIterations: 'SC_ITER',
 });
-export const SENTRY_SENSITIVE_VALUE_RE =
+export const SENSITIVE_WORD_RE =
   /pass|secret|auth|credential|private_?key|api_?key|session_?key|mysql_pwd/i;
 
 const normalizeSegment = name => {
@@ -422,7 +416,7 @@ const normalizeSegment = name => {
   if (SECRET_FIELD_ALIASES[name]) {
     return SECRET_FIELD_ALIASES[name];
   }
-  return SENTRY_SENSITIVE_VALUE_RE.test(name) ? '<sens>' : name;
+  return SENSITIVE_WORD_RE.test(name) ? '<sens>' : name;
 };
 
 /** `allWallets[3].coins[12].privateKey` → `allWallets[*].coins[*].privateKey`. */

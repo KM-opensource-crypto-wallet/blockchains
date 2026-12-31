@@ -3,7 +3,7 @@
 // At rest, secrets live only in the vault (security/vault.js). The persisted
 // `wallets` slice carries everything else. These functions are the single
 // definition of "what is a secret" for the persist transform, the vault
-// listener, the migrator, the Sentry scrubber and the tests.
+// listener, the migrator and the tests.
 //
 // Vault payload v1:
 //   { v: 1, wallets: { [clientId]: {

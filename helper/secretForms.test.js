@@ -1,11 +1,9 @@
 import {keys, phrases, addresses} from './__fixtures__/secretForms.json';
 import {
-  ADDRESS_FORM,
   HASH_LIKE_KEY_FORM,
   KEY_FORM,
   WIF_FORM,
   XPRV_FORM,
-  createFormFilter,
   createFormTest,
   hidePhrases,
   isPhrase,
@@ -14,7 +12,6 @@ import {
 // Made-up keys, in the forms in which wallets and libraries write them.
 const isKey = createFormTest([WIF_FORM, XPRV_FORM, KEY_FORM].join('|'));
 const isHashLikeKey = createFormTest(HASH_LIKE_KEY_FORM);
-const hasAddress = createFormTest(ADDRESS_FORM);
 // 64 bytes of base58 are a Solana key or a transaction: told apart elsewhere.
 const isBase58Of64Bytes = text => /^[1-9A-HJ-NP-Za-km-z]{85,88}$/.test(text);
 
@@ -64,42 +61,6 @@ describe('keys', () => {
   it('are not found inside of something longer', () => {
     expect(isKey(`A${keys[0].text}`)).toBe(false);
   });
-});
-
-describe('addresses', () => {
-  it.each(addresses.filter(({name}) => name !== 'TON, raw'))(
-    '$name',
-    ({text}) => {
-      expect(hasAddress(`to ${text}, amount 5`)).toBe(true);
-    },
-  );
-
-  it.each([
-    'calculateEstimateFeeForPendingTransaction',
-    'TypeError: undefined is not an object (evaluating "a.b.c")',
-    'chunk 4bd1b696-f785427dddbba9fb.js',
-    'version 0.0.41 on iPhone18,4',
-    '0123456789abcdef0123456789abcdef',
-    '0xa9059cbb',
-    'binance_smart_chain',
-  ])('"%s" is none', text => {
-    expect(hasAddress(text)).toBe(false);
-  });
-});
-
-it('replaces every one of several, and keeps the text around them', () => {
-  const hide = createFormFilter(ADDRESS_FORM, '[A]');
-  const [one, two] = addresses.map(({text}) => text);
-  expect(hide(`${one},${two} (${one})`)).toBe('[A],[A] ([A])');
-});
-
-it('keeps what stands behind the text to keep', () => {
-  const [{text: address}] = addresses.filter(({name}) => name === 'Solana');
-  const hide = createFormFilter(ADDRESS_FORM, '[A]', 'Program ');
-  expect(hide(`Program ${address} failed for ${address}`)).toBe(
-    `Program ${address} failed for [A]`,
-  );
-  expect(hide(address)).toBe('[A]');
 });
 
 describe('phrases', () => {

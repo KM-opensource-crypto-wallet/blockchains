@@ -111,6 +111,13 @@ describe('a token that keeps a fee', () => {
     ['less than arrived', '850', '550', {from: OTHER, to: ME, amount: '50'}],
     ['more than arrived', '950', '450', {from: ME, to: OTHER, amount: '50'}],
     ['what arrived', '900', '500', {from: OTHER, to: ME, amount: '0'}],
+    ['all of it', '1000', '400', {from: ME, to: OTHER, amount: '100'}],
+    [
+      'more than all of it',
+      '1200',
+      '200',
+      {from: ME, to: OTHER, amount: '300'},
+    ],
   ])('counts the fee when this wallet sent %s', (_, sent, after, row) => {
     const item = payment({after});
     const {instructions} = item.transaction.message;

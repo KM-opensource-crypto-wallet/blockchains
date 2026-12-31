@@ -27,7 +27,6 @@ import {
   getAssociatedTokenAddressSync,
   getExtraAccountMetaAddress,
 } from '@solana/spl-token';
-import {hideAmounts} from 'dok-wallet-blockchain-networks/helper/hideAmounts';
 import bs58 from 'bs58';
 import {
   prepareTokenTransferMessage,
@@ -348,13 +347,8 @@ describe('Solana token payments', () => {
       walletAccounts = Array.from({length: 8}, (_, i) =>
         held(otherAccount(30 + i), 200000),
       );
-      const {message} = await prepare().catch(e => e);
-      expect(message).toMatch(
+      await expect(prepare()).rejects.toThrow(
         /^The tokens are spread over 8 accounts.*You can send up to 1200000 now\.$/,
-      );
-      // An error report keeps the reason, not the amount.
-      expect(hideAmounts(message)).toMatch(
-        /You can send up to \[AMOUNT\] now\.$/,
       );
     });
 

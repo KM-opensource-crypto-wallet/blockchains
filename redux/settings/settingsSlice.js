@@ -13,7 +13,6 @@ const state = {
   isCustomDerivedChecked: false,
   walletsSortOption: 'default',
   hideSmallTransactions: true,
-  errorReporting: null,
 };
 
 export const settingsSlice = createSlice({
@@ -52,9 +51,6 @@ export const settingsSlice = createSlice({
     setHideSmallTransactions(state, {payload}) {
       state.hideSmallTransactions = payload;
     },
-    setErrorReporting(state, {payload}) {
-      state.errorReporting = payload;
-    },
   },
 });
 
@@ -69,5 +65,4 @@ export const {
   setWalletsSortOption,
   updateCustomDerivedChecked,
   setHideSmallTransactions,
-  setErrorReporting,
 } = settingsSlice.actions;

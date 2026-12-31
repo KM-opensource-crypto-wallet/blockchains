@@ -13,7 +13,7 @@ import {
   sanitizeSellCrypto,
   splitLegacyRoot,
   verifyMigration,
-  SENTRY_SENSITIVE_VALUE_RE,
+  SENSITIVE_WORD_RE,
 } from 'dok-wallet-blockchain-networks/redux/storage/legacyRootMigration';
 import {
   assertNoSecrets,
@@ -613,7 +613,7 @@ describe('legacyRootMigration', () => {
       expect(result).toEqual({ok: true, problems: [], details: {}});
     });
 
-    it('passes when a wallet carries a selectedNft coin snapshot (Sentry 7750264661)', () => {
+    it('passes when a wallet carries a selectedNft coin snapshot', () => {
       // setSelectedNft copies the live coin, with its 50 native derive keys,
       // next to the NFT metadata; resetNfts only clears it 2 s after launch,
       // so it is in the legacy blob of anyone who opened an NFT last session.
@@ -712,8 +712,7 @@ describe('legacyRootMigration', () => {
   });
 
   // Diagnostics for a failed self-check: structure, field names, lengths and
-  // counts only. Sentry's scrubObject drops any KEY that looks sensitive, so
-  // every detail is a string VALUE under a neutral key.
+  // counts only, as string values under neutral keys.
   describe('verifyMigration details', () => {
     const WIF = 'L1aW4aubDFB7yfras2S1mN3bqg9nwySY8nkoLmJebSLD5BWv3ENZ';
     const XPRV =
@@ -777,7 +776,7 @@ describe('legacyRootMigration', () => {
       expect(result).toEqual({ok: true, problems: [], details: {}});
     });
 
-    it('the old strip left exactly the 76-char pattern the Sentry event reported', () => {
+    it('the old strip left exactly the 76-char pattern an old version reported', () => {
       const legacy = legacyWithFullCoinChainEntry(150);
       const {slices, vaultPayload} = splitLegacyRoot({wallets: legacy});
       // What the pre-fix strip wrote: the entry's own privateKey omitted, the
@@ -809,7 +808,7 @@ describe('legacyRootMigration', () => {
           'masterClientId: string(8)',
         ]),
       );
-      // Nothing in the report trips Sentry's server-side password filter.
+      // No name of a secret field is in the report.
       for (const line of [
         ...problems,
         ...details.leakedPathPatterns,
@@ -817,7 +816,7 @@ describe('legacyRootMigration', () => {
         ...details.walletFieldInventory,
         ...details.sliceRootInventory,
       ]) {
-        expect(line).not.toMatch(SENTRY_SENSITIVE_VALUE_RE);
+        expect(line).not.toMatch(SENSITIVE_WORD_RE);
       }
     });
 

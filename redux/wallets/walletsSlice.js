@@ -1558,10 +1558,6 @@ export const checkBatchDelegation = createAsyncThunk(
     } catch (e) {
       console.warn('revoke delegation fee estimate failed', e?.message);
     }
-    captureError(new Error('Batch delegation notice shown'), {
-      level: 'info',
-      tags: {kind: 'batch_delegation_notice'},
-    });
     return {
       coinId: coin._id,
       address,
@@ -3666,7 +3662,7 @@ export const refreshAllWalletsCoins = createAsyncThunk(
     } finally {
       thunkAPI.dispatch(setRefreshingWalletClientId(null));
     }
-    // Counts only: wallet names and balances must not reach Sentry.
+    // Counts only: no wallet names and no balances.
     logger.info('wallets.refresh_all', {total: clientIds.length, failed});
     return {total: clientIds.length, failed};
   },

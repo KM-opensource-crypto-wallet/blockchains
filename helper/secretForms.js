@@ -1,8 +1,7 @@
 /*
- * How private keys, recovery phrases and addresses look, for the places that
- * must never let one out: the filter of the error reports
- * (services/logger/scrub.js in both apps) and the support chat of the web
- * wallet. One list, so a network added here is covered in all of them.
+ * How private keys and recovery phrases look, for the places that
+ * must never let one out: the support chat of the web wallet and the errors a
+ * connected site gets.
  * The backend has its own copy of the key forms for its support chat
  * (utils/supportChat/secretDetector.js).
  *
@@ -13,7 +12,6 @@ import englishWords from 'bip39/src/wordlists/english.json';
 const B58 = '[1-9A-HJ-NP-Za-km-z]';
 const HEX = '[0-9a-fA-F]';
 const BECH32 = '[02-9ac-hj-np-z]';
-const BECH32_ANY_CASE = '[02-9ac-hj-np-zAC-HJ-NP-Z]';
 const XRP = '[rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz]';
 
 // WIF: Bitcoin and Zcash (5, K, L), testnet (9, c), Dogecoin (Q) and Litecoin
@@ -57,28 +55,6 @@ export const HASH_LIKE_KEY_FORM = [
   '[A-Za-z0-9+/]{86}==',
 ].join('|');
 
-// Public, but an address links a person to their funds.
-export const ADDRESS_FORM = [
-  // Hex: EVM with and without 0x, Tron (41…).
-  `(?:0[xX])?${HEX}{40,63}`,
-  // Bech32: Bitcoin, Litecoin, Cosmos, THORChain, Cardano, Lightning, …
-  `[a-zA-Z][a-zA-Z0-9_]{0,30}1${BECH32_ANY_CASE}{38,}`,
-  // Bitcoin Cash.
-  `[qpQP]${BECH32_ANY_CASE}{41}`,
-  // Base58: Bitcoin, Dogecoin, Zcash, Tron, XRP, Solana, Polkadot, Tezos, …
-  // A word of a program has no digit, or an l, I, O or 0.
-  `(?=${B58}*[1-9])(?=${B58}*[A-Z])(?=${B58}*[a-z])${B58}{25,}`,
-  // Stellar accounts and contracts, Filecoin.
-  '[GCM][A-Z2-7]{55,68}',
-  '[ft](?:410f|[0-4])[a-z2-7]{38,}',
-  // The id of a Filecoin message.
-  'bafy[a-z2-7]{50,}',
-  // TON, in both spellings.
-  '[EUk0]Q[A-Za-z0-9_+/-]{46}',
-  // Hedera; a version such as 0.0.41 is shorter.
-  '0\\.0\\.\\d{4,}(?:-[a-z]{5})?',
-].join('|');
-
 // A letter or digit beside it means that it is part of something longer. A
 // URL-encoded character (`%22`) or a JSON escape (`\n`) before it does not.
 const bounded = (form, flags) =>
@@ -101,20 +77,6 @@ export const createFormSearch = form => {
       index: match.index + match[1].length,
       value: match[2],
     }));
-};
-
-/**
- * Puts `replacement` in the place of everything of this form, except of what
- * stands right behind the text `keepAfter`.
- */
-export const createFormFilter = (form, replacement, keepAfter) => {
-  const pattern = bounded(form, 'g');
-  return text =>
-    text.replace(pattern, (found, before, value, index) =>
-      keepAfter && text.slice(0, index + before.length).endsWith(keepAfter)
-        ? found
-        : `${before}${replacement}`,
-    );
 };
 
 export const PHRASE_WORDS = new Set(englishWords);

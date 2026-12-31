@@ -63,8 +63,14 @@ export const initWalletConnect = async walletConnectData => {
   const storage = await openWalletConnectStorage();
   const core = new Core({
     projectId: walletConnectData?.id,
+    telemetryEnabled: false,
     ...(storage ? {storage} : {}),
   });
+  // No usage statistics. The switch above does not cover the message the
+  // library sends at every start, so the way out itself is closed.
+  if (core.eventClient) {
+    core.eventClient.sendEvent = async () => ({ok: true});
+  }
   walletConnect = await WalletKit.init({
     core,
     metadata: walletConnectData?.metadata,

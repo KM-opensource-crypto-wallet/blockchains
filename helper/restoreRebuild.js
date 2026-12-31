@@ -127,20 +127,31 @@ export const joinCopies = wallets =>
 /**
  * The wallets of a backup, each with an id of its own: the restore page picks
  * them, and says which ones are already here, by id. An id that comes once
- * stays. Of the wallets that share one, or have none, one whose phrase or key
- * is known (`existing`: the wallets in the app) gets the id it has there; so one
- * that was deleted can be restored although the other is still here. The first
- * of the others keeps the id when nobody has it.
+ * stays, unless another wallet has it here. Of the wallets that share one, or
+ * have none, one whose phrase or key is known (`existing`: the wallets in the
+ * app) gets the id it has there; so one that was deleted can be restored
+ * although the other is still here. The first of the others keeps the id when
+ * nobody has it.
  */
 export const readBackupWallets = (wallets, existing = [], makeId = v4) => {
   const entries = joinCopies(listOf(wallets));
-  const isOwnId = ({clientId}) =>
-    isSecret(clientId) &&
-    entries.filter(item => item.clientId === clientId).length === 1;
+  const isKnown = wallet => secretOf(wallet) && wallet.clientId;
+  const isOfAnother = entry =>
+    isKnown(entry) &&
+    listOf(existing).some(
+      wallet =>
+        isKnown(wallet) &&
+        wallet.clientId === entry.clientId &&
+        secretOf(wallet) !== secretOf(entry),
+    );
+  const isOwnId = entry =>
+    isSecret(entry.clientId) &&
+    entries.filter(item => item.clientId === entry.clientId).length === 1 &&
+    !isOfAnother(entry);
   const unique = entries.filter(isOwnId);
   const knownIds = new Map(
     [...unique, ...listOf(existing)]
-      .filter(wallet => secretOf(wallet) && wallet.clientId)
+      .filter(isKnown)
       .map(wallet => [secretOf(wallet), wallet.clientId]),
   );
   const idOf = createWalletIds(

@@ -37,7 +37,6 @@ const initialState = {
   // The newest versions: of the app on our site, and in the store.
   android_latest_version: '',
   storeVersion: '',
-  google_analytics_key: '',
   exchangeProviders: '',
   bitcoin_fee_multiplier: {...CHAIN_CONFIG.bitcoin.fee_multiplier},
   litecoin_fee_multiplier: {...CHAIN_CONFIG.litecoin.fee_multiplier},
@@ -87,7 +86,6 @@ export const fetchSupportedBuyCryptoCurrency = createAsyncThunk(
       shownOTC: !!data?.shownOtc,
       disableMessage: data?.disableMessage,
       isUpdateRequired: data?.update_required === true,
-      google_analytics_key: data?.google_analytics_key,
       exchangeProviders: data?.exchangeProviders,
       bitcoin_fee_multiplier: data?.bitcoin_fee_multiplier || {},
       litecoin_fee_multiplier: data?.litecoin_fee_multiplier || {},
@@ -223,7 +221,6 @@ export const cryptoProviderSlice = createSlice({
         state.providers = payload?.providers;
         state.sellCryptoProviders = payload?.sellCryptoProviders;
         state.shownOTC = payload?.shownOTC;
-        state.google_analytics_key = payload?.google_analytics_key?.toString();
         state.bitcoin_fee_multiplier = {
           ...state.bitcoin_fee_multiplier,
           ...payload?.bitcoin_fee_multiplier,
