@@ -154,18 +154,25 @@ const createAccountReader = ({deriveCoin, derivePath}) => {
   return {readMain, readOwn};
 };
 
-// An address made from another phrase cannot be this wallet's. A wallet of one
-// key proves that only when this one has its own address on record.
-const hasOtherOwner = async ({readOwn, findOthers}, wallet, chain, address) => {
+// The account of another wallet with this address, or null. An address made from
+// another phrase cannot be this wallet's. A wallet of one key proves that only
+// when this one has its own address on record.
+const findOtherOwner = async (
+  {readOwn, findOthers},
+  wallet,
+  chain,
+  address,
+) => {
   const recorded = wallet.chain_existing_coin?.[chain]?.address;
   for (const other of findOthers(wallet, addressKey(chain, address))) {
     const isProof =
       other.phrase || (recorded && !isSameAddress(chain, recorded, address));
-    if (isProof && (await readOwn(other, chain, {address}))) {
-      return true;
+    const account = isProof && (await readOwn(other, chain, {address}));
+    if (account) {
+      return account;
     }
   }
-  return false;
+  return null;
 };
 
 // The networks whose first address has had the same path in every version: an
@@ -197,7 +204,7 @@ const isKeyLeft = async (reader, {wallet, chain_name, entry}) => {
   if (own !== false) {
     return !own?.privateKey || own.privateKey === entry.privateKey;
   }
-  if (await hasOtherOwner(reader, wallet, chain_name, entry.address)) {
+  if (await findOtherOwner(reader, wallet, chain_name, entry.address)) {
     return false;
   }
   return (
@@ -231,6 +238,23 @@ const withoutPath = (entry, privateKey) =>
     ? entry
     : {address: entry.address, privateKey, isCustom: true};
 
+// Android, iPhones and the web write one hex key in different ways.
+const HEX_KEY = /^(0x)?[0-9a-f]{64}$/i;
+const plainKey = key =>
+  HEX_KEY.test(key) ? key.replace(/^0x/i, '').toLowerCase() : key;
+
+// Whether the key of an address of another wallet is also somewhere else.
+const canDropKey = async (reader, wallet, chain_name, entry, owner) => {
+  const main = await reader.readMain(wallet, chain_name, entry.address);
+  return (
+    !entry.privateKey ||
+    [owner, ...entriesOf(main)].some(
+      account => plainKey(account.privateKey) === plainKey(entry.privateKey),
+    ) ||
+    canReplaceKey(reader, chain_name, entry)
+  );
+};
+
 // The entry with its own key, or null when another wallet here has it. What
 // nobody here owns keeps its key.
 const repairEntry = async (reader, wallet, chain_name, entry) => {
@@ -238,8 +262,11 @@ const repairEntry = async (reader, wallet, chain_name, entry) => {
   if (own !== false) {
     return withOwnKey(reader, chain_name, entry, own);
   }
-  if (await hasOtherOwner(reader, wallet, chain_name, entry.address)) {
-    return null;
+  const owner = await findOtherOwner(reader, wallet, chain_name, entry.address);
+  if (owner) {
+    return (await canDropKey(reader, wallet, chain_name, entry, owner))
+      ? null
+      : withoutPath(entry, entry.privateKey);
   }
   if (!hasFixedPath(wallet, chain_name)) {
     return entry;
@@ -396,6 +423,33 @@ const repairWallet = async (reader, wallet) => {
   }
   return repair;
 };
+
+const heldKeysOf = wallet =>
+  [...coinsOf(wallet), ...recordsOf(wallet)].flatMap(coin =>
+    entriesOf(coin).map(({address, privateKey, extendedPrivateKey}) =>
+      JSON.stringify([
+        !!coin.isRecord,
+        coin.chain_name,
+        address,
+        privateKey,
+        extendedPrivateKey,
+      ]),
+    ),
+  );
+
+/**
+ * Whether the wallets still have every address and key they had `before`:
+ * repairs count on the other places of a key.
+ */
+export const areKeysStillHeld = (before, wallets) =>
+  before.every(wallet => {
+    const now = wallets.find(({clientId}) => clientId === wallet.clientId);
+    if (!now || now === wallet) {
+      return !!now;
+    }
+    const held = new Set(heldKeysOf(now));
+    return heldKeysOf(wallet).every(key => held.has(key));
+  });
 
 /**
  * [{clientId, accounts, records, hasStranger}]: the coins and the `chain_existing_coin`

@@ -2013,6 +2013,40 @@ export const SolanaChain = () => {
         throw new Error('The next part of the swap failed its test run.');
       };
 
+      const checkSwapOutflows = async (solanaProvider, legIndex, built) => {
+        const {message} = built.transaction;
+        const base64 = Buffer.from(built.transaction.serialize()).toString(
+          'base64',
+        );
+        const changes = await simulateAccountChanges({
+          addresses: checked[legIndex].accountKeys.filter((_, i) =>
+            message.isAccountWritable(i),
+          ),
+          message,
+          base64,
+          rpc: createRawSolanaRpc(solanaProvider.rpcEndpoint),
+          commitment: 'confirmed',
+        });
+        if (changes.pre.length !== changes.addresses.length) {
+          throw new Error('The accounts of the swap could not be read');
+        }
+        if (changes.err) {
+          await refuseFailedRun(solanaProvider, legIndex);
+        }
+        refuseNewSpender(changes, from);
+        const feeLamports =
+          changes.feeLamports ?? getSolanaFeeFacts(base64, from)?.feeLamports;
+        outflows[legIndex] = parseSolanaSimulation(
+          [{...changes, feeLamports}],
+          {account: from},
+        );
+        refuseSolanaSwapOutflows({
+          ...shown,
+          results: outflows,
+          allowance: SWAP_SOL_ALLOWANCE_LAMPORTS,
+        });
+      };
+
       // Prepare (reads only): build + simulate may retry across RPCs — this
       // leg has not been broadcast yet, so replays here are harmless.
       const prepareSwapLeg = legIndex =>
@@ -2077,37 +2111,16 @@ export const SolanaChain = () => {
             );
             await refuseFailedRun(solanaProvider, legIndex);
           }
-          const {message} = built.transaction;
-          const base64 = Buffer.from(built.transaction.serialize()).toString(
-            'base64',
-          );
-          const changes = await simulateAccountChanges({
-            addresses: checked[legIndex].accountKeys.filter((_, i) =>
-              message.isAccountWritable(i),
-            ),
-            message,
-            base64,
-            rpc: createRawSolanaRpc(solanaProvider.rpcEndpoint),
-            commitment: 'confirmed',
-          });
-          if (changes.pre.length !== changes.addresses.length) {
-            throw new Error('The accounts of the swap could not be read');
+          // The accounts can be from before the latest transaction and the run
+          // from after it: a refusal counts when a second reading repeats it.
+          try {
+            await checkSwapOutflows(solanaProvider, legIndex, built);
+          } catch (e) {
+            if (!e?.message?.startsWith(SWAP_REFUSED_PREFIX)) {
+              throw e;
+            }
+            await checkSwapOutflows(solanaProvider, legIndex, built);
           }
-          if (changes.err) {
-            await refuseFailedRun(solanaProvider, legIndex);
-          }
-          refuseNewSpender(changes, from);
-          const feeLamports =
-            changes.feeLamports ?? getSolanaFeeFacts(base64, from)?.feeLamports;
-          outflows[legIndex] = parseSolanaSimulation(
-            [{...changes, feeLamports}],
-            {account: from},
-          );
-          refuseSolanaSwapOutflows({
-            ...shown,
-            results: outflows,
-            allowance: SWAP_SOL_ALLOWANCE_LAMPORTS,
-          });
           return built;
         });
 

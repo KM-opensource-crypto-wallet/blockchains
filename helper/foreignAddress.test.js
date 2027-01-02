@@ -548,4 +548,71 @@ describe('a key that no other wallet here has', () => {
       await repair([walletOf('a', PHRASE_A, [coinOf('eth', half)])]),
     ).toEqual([]);
   });
+
+  describe('beside the address of another wallet', () => {
+    const odd = {address: B.address, privateKey: 'unknown'};
+    const keptOdd = {...odd, isCustom: true};
+    const other = walletOf('b', PHRASE_B, [coinOf('eth', B)]);
+
+    it('stays in the list of the coin', async () => {
+      const coins = [
+        coinOf('eth', odd, 'ethereum', undefined),
+        coinOf('eth', A, 'ethereum', [A, odd]),
+      ];
+      for (const coin of coins) {
+        const [{clientId, accounts}, ...others] = await repair([
+          walletOf('a', PHRASE_A, [coin]),
+          other,
+        ]);
+        expect(others).toEqual([]);
+        expect(clientId).toBe('a');
+        expect(accounts).toMatchObject([
+          {privateKey: A.privateKey, deriveAddresses: [A, keptOdd]},
+        ]);
+      }
+    });
+
+    it('stays when two wallets have it and neither is the owner', async () => {
+      const found = await repair([
+        walletOf('a', PHRASE_A, [coinOf('eth', odd)]),
+        keyWalletOf('key', A, [coinOf('eth', odd)]),
+        other,
+      ]);
+      expect(found.flatMap(keysOf)).toContain('unknown');
+    });
+
+    it('stays in the record', async () => {
+      const found = await repair([
+        walletOf('a', PHRASE_A, [coinOf('eth', A)], {
+          chain_existing_coin: {ethereum: odd},
+        }),
+        other,
+      ]);
+      expect(found).toEqual([]);
+    });
+
+    // Android writes keys in capitals, iPhones without the 0x.
+    it('goes when it is the key of the owner, written in another way', async () => {
+      const hex = B.privateKey.slice(2);
+      for (const privateKey of [hex, hex.toUpperCase()]) {
+        const stored = coinOf('eth', {address: B.address, privateKey});
+        const [{accounts, hasStranger}] = await repair([
+          walletOf('a', PHRASE_A, [stored]),
+          walletOf('b', PHRASE_B, [stored]),
+        ]);
+        expect(accounts[0].deriveAddresses).toEqual([A]);
+        expect(hasStranger).toBe(false);
+      }
+    });
+
+    it('goes when the wallet itself leads to it', async () => {
+      const [{accounts}] = await repair([
+        walletOf('a', PHRASE_A, [
+          coinOf('eth', {...B, privateKey: A.privateKey}),
+        ]),
+        other,
+      ]);
+      expect(accounts[0].deriveAddresses).toEqual([A]);
+    });
+  });
 });

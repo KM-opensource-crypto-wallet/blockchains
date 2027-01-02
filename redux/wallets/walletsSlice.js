@@ -40,7 +40,10 @@ import {
   isStaleBeforeRepair,
   repairWalletsContracts,
 } from 'dok-wallet-blockchain-networks/helper/contractRepairs';
-import {findForeignAddressRepairs} from 'dok-wallet-blockchain-networks/helper/foreignAddress';
+import {
+  areKeysStillHeld,
+  findForeignAddressRepairs,
+} from 'dok-wallet-blockchain-networks/helper/foreignAddress';
 import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {
   fetchCoinByChainAPI,
@@ -381,6 +384,7 @@ const CHANGED_MEANWHILE_FIELDS = [
   'isDelegationAvailable',
   'privateKey',
   'extendedPrivateKey',
+  'extendedPublicKey',
 ];
 // What one read of the balance gives.
 const BALANCE_FIELDS = [
@@ -1474,15 +1478,13 @@ const repairForeignAddresses = () => async (dispatch, getState) => {
       getCoin(phrase, coin, null, walletData),
     derivePath: addCustomDeriveAddressToWallet,
   });
-  // An address may have been dropped because a wallet deleted since has it: the
-  // next sign-in looks again.
-  const clientIds = selectVisibleWallets(getState()).map(
-    ({clientId}) => clientId,
-  );
-  const isWalletGone = wallets.some(
-    ({clientId}) => !clientIds.includes(clientId),
-  );
-  if (!repairs.length || isLocked(getState) || isWalletGone) {
+  // A key may have been dropped because another place had it then: when one is
+  // gone since, the next sign-in looks again.
+  if (
+    !repairs.length ||
+    isLocked(getState) ||
+    !areKeysStillHeld(wallets, selectVisibleWallets(getState()))
+  ) {
     return;
   }
   const before = getState().wallets.allWallets;

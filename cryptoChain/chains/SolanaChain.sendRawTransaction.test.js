@@ -191,16 +191,18 @@ describe('SolanaChain swap checks', () => {
   const {
     customFetchWithTimeout,
   } = require('dok-wallet-blockchain-networks/helper');
-  // The accounts a transaction can change, before and after its test run.
+  // The accounts a transaction can change, before and after its test run. The
+  // last run is the answer to every later one, too.
   const answerAccounts = (...runs) => {
     const before = runs.map(run => run.pre);
     const after = runs.map(run => run.post);
+    const next = list => (list.length > 1 ? list.shift() : list[0]);
     customFetchWithTimeout.mockImplementation(async (url, {body}) => {
       const answers = {
         getMultipleAccounts: ([addresses]) =>
-          before.shift() ?? addresses.map(() => null),
+          next(before) ?? addresses.map(() => null),
         simulateTransaction: ([, {accounts}]) => ({
-          accounts: after.shift() ?? accounts.addresses.map(() => null),
+          accounts: next(after) ?? accounts.addresses.map(() => null),
           err: runErrors.shift() ?? null,
         }),
         getFeeForMessage: () => nodeFee,
@@ -822,6 +824,28 @@ describe('SolanaChain swap checks', () => {
     ])('refuses to sign when it also takes %s', async (_, after, reason) => {
       await expect(swapSol(state(100, 20000), after)).resolves.toMatch(reason);
       expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    // The node that read the accounts had not seen the first transaction yet.
+    it('reads the accounts again before it refuses a later transaction', async () => {
+      const [start, paid] = [state(100, 20000), state(99.5, 20000)];
+      const swapTwo = async (...runs) => {
+        answerAccounts(...runs.map(([pre, post]) => ({pre, post})));
+        return SolanaChain().swap({
+          swapData: {svmTransactions: [ownProgram, ownProgram]},
+          from: me,
+          privateKey,
+          amount: '0.5',
+        });
+      };
+      await expect(
+        swapTwo([start, paid], [start, paid], [paid, paid]),
+      ).resolves.toEqual(expect.any(String));
+      expect(sendRaw).toHaveBeenCalledTimes(2);
+      await expect(swapTwo([start, paid], [start, paid])).rejects.toThrow(
+        /stopped: it would move more than/,
+      );
+      expect(sendRaw).toHaveBeenCalledTimes(3);
     });
 
     it('works the network fee out when the node does not know it', async () => {

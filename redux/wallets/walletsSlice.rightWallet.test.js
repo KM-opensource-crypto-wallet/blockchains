@@ -766,6 +766,36 @@ describe('a coin that has the address of another wallet', () => {
     });
   });
 
+  it('stays as it is when the other wallet lost that key meanwhile', async () => {
+    const store = makeStore(damaged());
+    store.dispatch(repairWalletContracts());
+    store.dispatch({
+      type: 'wallets/setRepairedAddresses',
+      payload: [
+        {
+          clientId: 'B',
+          accounts: [
+            {
+              _id: 'eth',
+              replaces: '0xB',
+              knownAddresses: 1,
+              address: '0xC',
+              privateKey: 'key of C',
+              deriveAddresses: [entry('C')],
+            },
+          ],
+          records: {},
+        },
+      ],
+    });
+    await settle();
+    expect(walletIn(store, 'A').coins[0]).toMatchObject({
+      address: '0xB',
+      privateKey: 'key of B',
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
   it('does not come back from the address on record', async () => {
     const [a, b] = damaged();
     const record = {address: '0xB', privateKey: 'key of B', accountId: 'of B'};
@@ -832,9 +862,17 @@ describe('a coin that has the address of another wallet', () => {
         await answered;
         return {...coin, getBalance: async () => '0'};
       }
-      return derive(phrase, coin, ...rest);
+      return {
+        ...(await derive(phrase, coin, ...rest)),
+        extendedPrivateKey: 'account of A',
+        extendedPublicKey: 'public account of A',
+      };
     });
-    const halfSaved = own('A', ETH, {privateKey: 'key of B'});
+    const halfSaved = own('A', ETH, {
+      privateKey: 'key of B',
+      extendedPrivateKey: 'account of B',
+      extendedPublicKey: 'public account of B',
+    });
     const store = makeStore([
       walletOf('A', [], {coins: [halfSaved]}),
       walletOf('B'),
@@ -847,6 +885,10 @@ describe('a coin that has the address of another wallet', () => {
     await refresh;
     await settle();
     expect(list(store, 'A')).toEqual(['ETH 0xA key of A']);
+    expect(walletIn(store, 'A').coins[0]).toMatchObject({
+      extendedPrivateKey: 'account of A',
+      extendedPublicKey: 'public account of A',
+    });
     expect(showToast).not.toHaveBeenCalled();
   });
 
