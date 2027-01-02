@@ -10,6 +10,7 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => {
   ];
   return {
     isEVMChain: chain_name => EVM_CHAINS.includes(chain_name),
+    isBitcoinChain: chain_name => /^bitcoin(_taproot)?$/.test(chain_name),
   };
 });
 
@@ -23,6 +24,13 @@ const record = (addresses, address, chain_name = 'ethereum', max = MAX) =>
   computeNextAddresses(addresses, {chain_name, address}, max);
 
 describe('computeNextAddresses', () => {
+  it('keeps the kinds of Bitcoin address in one list', () => {
+    const state = record({}, 'bc1qone', 'bitcoin');
+    expect(record(state, 'bc1ptwo', 'bitcoin_taproot')).toEqual({
+      bitcoin: ['bc1ptwo', 'bc1qone'],
+    });
+  });
+
   it('keeps one form of an address', () => {
     const state = record({}, A.slice(2));
     expect(state.evm).toEqual([A]);
@@ -66,10 +74,9 @@ describe('computeNextAddresses', () => {
     expect(state.evm).toEqual(['0xabcdef0000000000000000000000000000001234']);
   });
 
-  it('ignores non-EVM chains (returns the same reference)', () => {
-    const addresses = {evm: [A]};
-    const next = record(addresses, 'SoLaNaAddr1111111111', 'solana');
-    expect(next).toBe(addresses);
+  it('keeps the address of another chain as it is written, apart from EVM', () => {
+    const next = record({evm: [A]}, ' SoLaNaAddr1111111111 ', 'solana');
+    expect(next).toEqual({evm: [A], solana: ['SoLaNaAddr1111111111']});
   });
 
   it('ignores empty / missing addresses (returns the same reference)', () => {

@@ -86,7 +86,7 @@ const plainHex = value => {
 
 const wordToBigInt = word => (word ? toBigInt(`0x${word}`) : 0n);
 
-const createTally = () => {
+export const createTally = () => {
   const entries = new Map();
   return {
     add(asset, amount) {

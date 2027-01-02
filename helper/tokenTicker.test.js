@@ -13,6 +13,18 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => ({
   isEVMChain: chain => ['ethereum', 'binance_smart_chain'].includes(chain),
 }));
 
+jest.mock('dok-wallet-blockchain-networks/config/config', () => {
+  const {CHAIN_CONFIG} = jest.requireActual(
+    'dok-wallet-blockchain-networks/config/config',
+  );
+  return {
+    TOKEN_CONTRACTS: {
+      ethereum: CHAIN_CONFIG.ethereum.token_contracts.production,
+      tron: CHAIN_CONFIG.tron.token_contracts.production,
+    },
+  };
+});
+
 const USDT_ETH = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
 const USDT_TRON = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
 const listed = [
@@ -60,7 +72,48 @@ describe('sameContract', () => {
   });
 });
 
+describe('TOKEN_CONTRACTS', () => {
+  it('names the contracts of the main networks, and none of a test network', () => {
+    const {IS_SANDBOX, TOKEN_CONTRACTS} = jest.requireActual(
+      'dok-wallet-blockchain-networks/config/config',
+    );
+    expect(TOKEN_CONTRACTS).toEqual({
+      ethereum: IS_SANDBOX
+        ? {}
+        : {
+            USDT: USDT_ETH.toLowerCase(),
+            USDC: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+          },
+      tron: IS_SANDBOX ? {} : {USDT: USDT_TRON},
+    });
+  });
+});
+
 describe('isTickerTakenByListedCoin', () => {
+  it('knows the real USDT when the list names another contract', () => {
+    const changedList = [token()];
+    expect(isTickerTakenByListedCoin(token(), changedList)).toBe(true);
+    expect(
+      isTickerTakenByListedCoin(
+        token({contractAddress: USDT_ETH}),
+        changedList,
+      ),
+    ).toBe(false);
+  });
+
+  it('accepts a bridged token only when the list has its contract', () => {
+    const contractAddress = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174';
+    const bridged = token({symbol: 'USDC.e', chain_name: 'polygon'});
+    const usdc = {symbol: 'USDC', chain_name: 'ethereum'};
+    const list = [usdc, {...bridged, contractAddress}];
+    expect(isTickerTakenByListedCoin({...bridged, contractAddress}, list)).toBe(
+      false,
+    );
+    expect(isTickerTakenByListedCoin(bridged, list)).toBe(true);
+    expect(isTickerTakenByListedCoin(bridged, [usdc])).toBe(true);
+    expect(isTickerTakenByListedCoin(bridged, [])).toBe(true);
+  });
+
   it('flags a token with a listed ticker and another contract on that network', () => {
     expect(isTickerTakenByListedCoin(token(), listed)).toBe(true);
     expect(isTickerTakenByListedCoin(token({symbol: ' usdt '}), listed)).toBe(
@@ -151,7 +204,7 @@ describe('isTickerTakenByListedCoin', () => {
       ),
     ).toBe(false);
     expect(isTickerTakenByListedCoin(token(), undefined)).toBe(false);
-    expect(isTickerTakenByListedCoin(token(), [])).toBe(false);
+    expect(isTickerTakenByListedCoin(token({symbol: 'ABC'}), [])).toBe(false);
     expect(isTickerTakenByListedCoin(null, listed)).toBe(false);
     expect(isTickerTakenByListedCoin(token({symbol: undefined}), listed)).toBe(
       false,

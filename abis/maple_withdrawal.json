@@ -1,0 +1,4 @@
+[
+  "function withdrawalManager() view returns (address)",
+  "function userEscrowedShares(address owner) view returns (uint256)"
+]

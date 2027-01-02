@@ -24,6 +24,7 @@ import {
 import bs58 from 'bs58';
 import nacl from 'tweetnacl';
 import {SolanaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain';
+import {SWAP_SOL_ALLOWANCE_LAMPORTS} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
   IS_SANDBOX: true,
@@ -169,14 +170,16 @@ describe('SolanaChain swap checks', () => {
     'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
   );
   // As LI.FI sends it: co-signed, so the wallet does not refresh it.
-  const providerTx = (instructions, lookupTables = []) => {
+  const providerTx = (instructions, lookupTables = [], payer = coSigner) => {
     const message = new TransactionMessage({
-      payerKey: coSigner.publicKey,
+      payerKey: payer.publicKey,
       recentBlockhash,
       instructions: [].concat(instructions),
     }).compileToV0Message(lookupTables);
     const tx = new VersionedTransaction(message);
-    tx.sign([coSigner]);
+    if (payer === coSigner) {
+      tx.sign([coSigner]);
+    }
     return {data: Buffer.from(tx.serialize()).toString('base64')};
   };
   const assignWallet = providerTx(
@@ -185,11 +188,40 @@ describe('SolanaChain swap checks', () => {
       programId: recipient,
     }),
   );
+  const {
+    customFetchWithTimeout,
+  } = require('dok-wallet-blockchain-networks/helper');
+  // The accounts a transaction can change, before and after its test run. The
+  // last run is the answer to every later one, too.
+  const answerAccounts = (...runs) => {
+    const before = runs.map(run => run.pre);
+    const after = runs.map(run => run.post);
+    const next = list => (list.length > 1 ? list.shift() : list[0]);
+    customFetchWithTimeout.mockImplementation(async (url, {body}) => {
+      const answers = {
+        getMultipleAccounts: ([addresses]) =>
+          next(before) ?? addresses.map(() => null),
+        simulateTransaction: ([, {accounts}]) => ({
+          accounts: next(after) ?? accounts.addresses.map(() => null),
+          err: runErrors.shift() ?? null,
+        }),
+        getFeeForMessage: () => nodeFee,
+      };
+      const {method, params} = JSON.parse(body);
+      const value = answers[method](params);
+      return {json: async () => ({result: {value}})};
+    });
+  };
   let simulate;
+  let nodeFee;
+  let runErrors;
   beforeEach(() => {
+    nodeFee = 5000;
+    runErrors = [];
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.spyOn(console, 'log').mockImplementation(() => {});
     simulate = jest.spyOn(Connection.prototype, 'simulateTransaction');
+    answerAccounts();
   });
   afterEach(() => {
     jest.restoreAllMocks();
@@ -702,6 +734,181 @@ describe('SolanaChain swap checks', () => {
     });
   });
 
+  // What a provider's own program moves inside its instruction shows only in
+  // the test run.
+  describe('what leaves the wallet inside a program', () => {
+    const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+    const me = wallet.publicKey.toBase58();
+    const tokens = new PublicKey(Uint8Array.from({length: 32}, () => 4));
+    const instruction = {
+      programId: new PublicKey(Uint8Array.from({length: 32}, () => 11)),
+      keys: [
+        {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+        {pubkey: tokens, isSigner: false, isWritable: true},
+      ],
+      data: Buffer.from([1]),
+    };
+    const ownProgram = providerTx(instruction);
+    // The accounts as `ownProgram` lists them: the fee payer, the wallet and
+    // its USDC account.
+    const state = (sol, usdc, rights) => [
+      null,
+      {
+        lamports: Math.round(sol * 1e9),
+        owner: SystemProgram.programId.toBase58(),
+      },
+      {
+        lamports: 2039280,
+        owner: TOKEN_PROGRAM.toBase58(),
+        data: {
+          parsed: {
+            type: 'account',
+            info: {
+              mint: USDC,
+              owner: me,
+              ...rights,
+              tokenAmount: {amount: String(usdc * 1e6), decimals: 6},
+            },
+          },
+        },
+      },
+    ];
+    let sendRaw;
+    beforeEach(() => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      simulate.mockResolvedValue({value: {err: null}});
+      sendRaw = jest
+        .spyOn(Connection.prototype, 'sendRawTransaction')
+        .mockResolvedValue('signature');
+      jest
+        .spyOn(Connection.prototype, 'getSignatureStatuses')
+        .mockResolvedValue({value: [{confirmationStatus: 'finalized'}]});
+    });
+    const swapSol = async (...states) => {
+      answerAccounts(
+        ...states.slice(1).map((post, i) => ({pre: states[i], post})),
+      );
+      const error = await SolanaChain()
+        .swap({
+          swapData: {
+            svmTransactions: Array(states.length - 1).fill(ownProgram),
+          },
+          from: me,
+          privateKey,
+          amount: '0.5',
+        })
+        .catch(e => e);
+      return String(error?.message ?? 'sent');
+    };
+
+    it('signs when only the amount shown leaves', async () => {
+      await expect(
+        swapSol(state(100, 20000), state(99.5, 20000)),
+      ).resolves.toBe('sent');
+      expect(sendRaw).toHaveBeenCalled();
+    });
+
+    it.each([
+      ['more SOL', state(1, 20000), /stopped: it would move more than/],
+      ['a token', state(99.5, 0), /stopped: it would also move a coin/],
+      [
+        'the right to spend a token',
+        state(99.5, 20000, {delegate: recipient.toBase58()}),
+        /stopped: it would let another address spend/,
+      ],
+      [
+        'the right to close a token account',
+        state(99.5, 20000, {closeAuthority: recipient.toBase58()}),
+        /stopped: it would let another address spend/,
+      ],
+    ])('refuses to sign when it also takes %s', async (_, after, reason) => {
+      await expect(swapSol(state(100, 20000), after)).resolves.toMatch(reason);
+      expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    // The node that read the accounts had not seen the first transaction yet.
+    it('reads the accounts again before it refuses a later transaction', async () => {
+      const [start, paid] = [state(100, 20000), state(99.5, 20000)];
+      const swapTwo = async (...runs) => {
+        answerAccounts(...runs.map(([pre, post]) => ({pre, post})));
+        return SolanaChain().swap({
+          swapData: {svmTransactions: [ownProgram, ownProgram]},
+          from: me,
+          privateKey,
+          amount: '0.5',
+        });
+      };
+      await expect(
+        swapTwo([start, paid], [start, paid], [paid, paid]),
+      ).resolves.toEqual(expect.any(String));
+      expect(sendRaw).toHaveBeenCalledTimes(2);
+      await expect(swapTwo([start, paid], [start, paid])).rejects.toThrow(
+        /stopped: it would move more than/,
+      );
+      expect(sendRaw).toHaveBeenCalledTimes(3);
+    });
+
+    it('works the network fee out when the node does not know it', async () => {
+      nodeFee = null;
+      jest.spyOn(Connection.prototype, 'getLatestBlockhash').mockResolvedValue({
+        blockhash: recentBlockhash,
+        lastValidBlockHeight: 1000,
+      });
+      const allSpent = 99.5 - Number(SWAP_SOL_ALLOWANCE_LAMPORTS) / 1e9;
+      const swapTo = async sol => {
+        // The wallet pays the fee, so it is the first account.
+        answerAccounts({
+          pre: state(100, 20000).slice(1),
+          post: state(sol, 20000).slice(1),
+        });
+        return SolanaChain().swap({
+          swapData: providerTx(instruction, [], wallet),
+          from: me,
+          privateKey,
+          amount: '0.5',
+        });
+      };
+      await expect(swapTo(allSpent - 0.000005)).resolves.toEqual(
+        expect.any(String),
+      );
+      await expect(swapTo(allSpent - 0.000006)).rejects.toThrow(
+        /stopped: it would move more than/,
+      );
+    });
+
+    it('does not sign when only the run with the accounts fails', async () => {
+      runErrors = ['failed'];
+      await expect(swapSol(state(100, 20000), state(1, 20000))).resolves.toBe(
+        'expired',
+      );
+      expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    it('does not sign when no node gives the accounts', async () => {
+      answerAccounts({pre: [], post: state(0, 0)});
+      await expect(
+        SolanaChain().swap({
+          swapData: ownProgram,
+          from: me,
+          privateKey,
+          amount: '0.5',
+        }),
+      ).rejects.toThrow();
+      expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    it('lets a later transaction spend only what an earlier one brought', async () => {
+      await expect(
+        swapSol(state(100, 20000), state(99.5, 20080), state(99.5, 20000)),
+      ).resolves.toBe('sent');
+      expect(sendRaw).toHaveBeenCalledTimes(2);
+      await expect(
+        swapSol(state(100, 20000), state(99.5, 20080), state(99.5, 19999)),
+      ).resolves.toMatch(/stopped: it would also move a coin/);
+      expect(sendRaw).toHaveBeenCalledTimes(3);
+    });
+  });
+
   // The user would press again, and the first transaction would run twice.
   describe('a swap whose first transaction went out', () => {
     const legs = [600, 400].map(lamports =>
@@ -747,6 +954,39 @@ describe('SolanaChain swap checks', () => {
       expect(error).toMatchObject({
         maybeSent: true,
         txHash: idOf(sendRaw.mock.calls[0][0]),
+      });
+    });
+
+    describe('and whose second one fails its test run', () => {
+      const passed = {value: {err: null}};
+      const failed = {value: {err: 'no such account'}};
+      const swapLater = async () => {
+        jest.useFakeTimers();
+        const running = swap();
+        await jest.advanceTimersByTimeAsync(60000);
+        const result = await running;
+        jest.useRealTimers();
+        return result;
+      };
+
+      it('goes on once the node has seen the first', async () => {
+        simulate
+          .mockResolvedValue(passed)
+          .mockResolvedValueOnce(passed)
+          .mockResolvedValueOnce(failed)
+          .mockResolvedValueOnce(failed);
+        expect(typeof (await swapLater())).toBe('string');
+        expect(
+          new Set(sendRaw.mock.calls.map(([bytes]) => idOf(bytes))).size,
+        ).toBe(2);
+      });
+
+      it('does not sign the second when it keeps failing', async () => {
+        simulate.mockResolvedValue(failed).mockResolvedValueOnce(passed);
+        const error = await swapLater();
+        const sent = new Set(sendRaw.mock.calls.map(([bytes]) => idOf(bytes)));
+        expect(sent.size).toBe(1);
+        expect(error).toMatchObject({maybeSent: true, txHash: [...sent][0]});
       });
     });
 

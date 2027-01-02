@@ -56,8 +56,11 @@ import {
 import {getSolanaMessageRefusal} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
 import {
   refuseMissingPayout,
+  refuseNewSpender,
+  refuseSolanaSwapOutflows,
   SWAP_REFUSED_PREFIX,
 } from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
+import {parseSolanaSimulation} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {
   isMaybeSent,
   markMaybeSent,
@@ -505,6 +508,10 @@ const refuseSolanaTakeover = (base64Tx, keypair) => {
   }
 };
 
+// A node can need some seconds to see what the transaction before brought.
+const LATER_LEG_TRIES = 5;
+const LATER_LEG_WAIT_MS = 2000;
+
 // simulateTransaction returns at most this many accounts.
 const SIMULATE_MAX_ACCOUNTS = 100;
 
@@ -557,6 +564,43 @@ const getWritableAddresses = async (message, rpc) => {
     }
   }
   return addresses.slice(0, SIMULATE_MAX_ACCOUNTS);
+};
+
+// One transaction and the accounts it can change (`addresses`), before and
+// after a test run: an item for parseSolanaSimulation.
+const simulateAccountChanges = async ({
+  addresses,
+  message,
+  base64,
+  rpc,
+  commitment,
+}) => {
+  const before = await rpc('getMultipleAccounts', [
+    addresses,
+    {encoding: 'jsonParsed', commitment},
+  ]);
+  const simulation = await rpc('simulateTransaction', [
+    base64,
+    {
+      encoding: 'base64',
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+      commitment,
+      accounts: {encoding: 'jsonParsed', addresses},
+    },
+  ]);
+  const fee = await rpc('getFeeForMessage', [
+    Buffer.from(message.serialize()).toString('base64'),
+    {commitment},
+  ]).catch(() => null);
+  return {
+    addresses,
+    pre: before?.value ?? [],
+    post: simulation?.value?.accounts ?? [],
+    err: simulation?.value?.err ?? null,
+    feeLamports: fee?.value == null ? null : String(fee.value),
+    feePayer: message.staticAccountKeys?.[0]?.toBase58() ?? null,
+  };
 };
 
 // The stake accounts whose SOL this address can withdraw. Never ask by the
@@ -1307,33 +1351,15 @@ export const SolanaChain = () => {
           const rpc = createRawSolanaRpc(url);
           const items = [];
           for (const {base64, tx} of decoded) {
-            const addresses = await getWritableAddresses(tx.message, rpc);
-            const before = await rpc('getMultipleAccounts', [
-              addresses,
-              {encoding: 'jsonParsed', commitment: 'finalized'},
-            ]);
-            const simulation = await rpc('simulateTransaction', [
-              base64,
-              {
-                encoding: 'base64',
-                sigVerify: false,
-                replaceRecentBlockhash: true,
+            items.push(
+              await simulateAccountChanges({
+                addresses: await getWritableAddresses(tx.message, rpc),
+                message: tx.message,
+                base64,
+                rpc,
                 commitment: 'finalized',
-                accounts: {encoding: 'jsonParsed', addresses},
-              },
-            ]);
-            const fee = await rpc('getFeeForMessage', [
-              Buffer.from(tx.message.serialize()).toString('base64'),
-              {commitment: 'finalized'},
-            ]).catch(() => null);
-            items.push({
-              addresses,
-              pre: before?.value ?? [],
-              post: simulation?.value?.accounts ?? [],
-              err: simulation?.value?.err ?? null,
-              feeLamports: fee?.value == null ? null : String(fee.value),
-              feePayer: tx.message.staticAccountKeys?.[0]?.toBase58() ?? null,
-            });
+              }),
+            );
           }
           return items;
         } catch (e) {
@@ -1977,82 +2003,149 @@ export const SolanaChain = () => {
       // accounts are read before the first one is sent.
       const payoutAccounts = payout ? await getPayoutAccounts(payout) : null;
       let payoutBefore = null;
+      const outflows = [];
+
+      const refuseFailedRun = async (solanaProvider, legIndex) => {
+        if (legIndex === 0) {
+          await refuseSpreadTokenSwap(solanaProvider, from, shown);
+          throw new Error(SWAP_QUOTE_EXPIRED_ERROR);
+        }
+        throw new Error('The next part of the swap failed its test run.');
+      };
+
+      const checkSwapOutflows = async (solanaProvider, legIndex, built) => {
+        const {message} = built.transaction;
+        const base64 = Buffer.from(built.transaction.serialize()).toString(
+          'base64',
+        );
+        const changes = await simulateAccountChanges({
+          addresses: checked[legIndex].accountKeys.filter((_, i) =>
+            message.isAccountWritable(i),
+          ),
+          message,
+          base64,
+          rpc: createRawSolanaRpc(solanaProvider.rpcEndpoint),
+          commitment: 'confirmed',
+        });
+        if (changes.pre.length !== changes.addresses.length) {
+          throw new Error('The accounts of the swap could not be read');
+        }
+        if (changes.err) {
+          await refuseFailedRun(solanaProvider, legIndex);
+        }
+        refuseNewSpender(changes, from);
+        const feeLamports =
+          changes.feeLamports ?? getSolanaFeeFacts(base64, from)?.feeLamports;
+        outflows[legIndex] = parseSolanaSimulation(
+          [{...changes, feeLamports}],
+          {account: from},
+        );
+        refuseSolanaSwapOutflows({
+          ...shown,
+          results: outflows,
+          allowance: SWAP_SOL_ALLOWANCE_LAMPORTS,
+        });
+      };
+
+      // Prepare (reads only): build + simulate may retry across RPCs — this
+      // leg has not been broadcast yet, so replays here are harmless.
+      const prepareSwapLeg = legIndex =>
+        retryFunc(async solanaProvider => {
+          const built = await buildCheckedSwapLeg({
+            executables,
+            legIndex,
+            checked,
+            fromAddress: from,
+            solanaProvider,
+            shown,
+            // Every leg's tables were read on a second node before the
+            // first leg was sent; a refusal after it landed would leave
+            // the route half done.
+            crossCheck: legIndex === 0,
+          });
+          // The send below skips preflight, so simulate here or an expired
+          // route (stale minOut, or a co-signed transaction whose
+          // quote-time blockhash can't be refreshed) burns the fee
+          // on-chain.
+          if (payoutAccounts && legIndex === 0) {
+            payoutBefore = readPayoutUnits(
+              await solanaProvider.getMultipleAccountsInfo(
+                payoutAccounts,
+                'confirmed',
+              ),
+              payout,
+            );
+          }
+          const isPayoutLeg =
+            payoutAccounts && legIndex === executables.length - 1;
+          const simulation = await solanaProvider.simulateTransaction(
+            built.transaction,
+            {
+              commitment: 'confirmed',
+              ...(isPayoutLeg && {
+                accounts: {
+                  encoding: 'base64',
+                  addresses: payoutAccounts.map(key => key.toBase58()),
+                },
+              }),
+            },
+          );
+          const after = simulation?.value?.accounts;
+          if (isPayoutLeg && after && !simulation.value.err) {
+            refuseMissingPayout({
+              payout,
+              units:
+                readPayoutUnits(after, payout) -
+                payoutBefore +
+                // The wallet's own SOL also pays the fee and new accounts.
+                (!payout.contractAddress && payout.address === from
+                  ? getPayoutAllowance(payout)
+                  : 0n),
+            });
+          }
+          if (simulation?.value?.err) {
+            console.error(
+              'Solana swap simulation failed',
+              JSON.stringify(simulation.value.err),
+              simulation.value.logs?.slice(-5),
+            );
+            await refuseFailedRun(solanaProvider, legIndex);
+          }
+          // The accounts can be from before the latest transaction and the run
+          // from after it: a refusal counts when a second reading repeats it.
+          try {
+            await checkSwapOutflows(solanaProvider, legIndex, built);
+          } catch (e) {
+            if (!e?.message?.startsWith(SWAP_REFUSED_PREFIX)) {
+              throw e;
+            }
+            await checkSwapOutflows(solanaProvider, legIndex, built);
+          }
+          return built;
+        });
+
+      const prepareLaterLeg = async legIndex => {
+        for (let tries = 1; ; tries++) {
+          try {
+            return await prepareSwapLeg(legIndex);
+          } catch (e) {
+            if (
+              tries === LATER_LEG_TRIES ||
+              e?.message?.startsWith(SWAP_REFUSED_PREFIX)
+            ) {
+              throw e;
+            }
+            await new Promise(resolve =>
+              setTimeout(resolve, LATER_LEG_WAIT_MS),
+            );
+          }
+        }
+      };
 
       const executeSwapLeg = async (legIndex, allowRebuild) => {
-        // Prepare (reads only): build + simulate may retry across RPCs —
-        // nothing has been broadcast yet, so replays here are harmless.
-        const {transaction, lastValidBlockHeight} = await retryFunc(
-          async solanaProvider => {
-            const built = await buildCheckedSwapLeg({
-              executables,
-              legIndex,
-              checked,
-              fromAddress: from,
-              solanaProvider,
-              shown,
-              // Every leg's tables were read on a second node before the
-              // first leg was sent; a refusal after it landed would leave
-              // the route half done.
-              crossCheck: legIndex === 0,
-            });
-            // The send below skips preflight, so simulate here or an expired
-            // route (stale minOut, or a co-signed transaction whose
-            // quote-time blockhash can't be refreshed) burns the fee
-            // on-chain. Only the first leg is a hard gate: once leg 0
-            // landed, a later leg's simulation can fail spuriously against
-            // RPC state that hasn't converged on the prior leg, and
-            // throwing mid-route would strand the user's intermediate
-            // tokens.
-            if (payoutAccounts && legIndex === 0) {
-              payoutBefore = readPayoutUnits(
-                await solanaProvider.getMultipleAccountsInfo(
-                  payoutAccounts,
-                  'confirmed',
-                ),
-                payout,
-              );
-            }
-            const isPayoutLeg =
-              payoutAccounts && legIndex === executables.length - 1;
-            const simulation = await solanaProvider.simulateTransaction(
-              built.transaction,
-              {
-                commitment: 'confirmed',
-                ...(isPayoutLeg && {
-                  accounts: {
-                    encoding: 'base64',
-                    addresses: payoutAccounts.map(key => key.toBase58()),
-                  },
-                }),
-              },
-            );
-            const after = simulation?.value?.accounts;
-            if (isPayoutLeg && after && !simulation.value.err) {
-              refuseMissingPayout({
-                payout,
-                units:
-                  readPayoutUnits(after, payout) -
-                  payoutBefore +
-                  // The wallet's own SOL also pays the fee and new accounts.
-                  (!payout.contractAddress && payout.address === from
-                    ? getPayoutAllowance(payout)
-                    : 0n),
-              });
-            }
-            if (simulation?.value?.err) {
-              console.error(
-                'Solana swap simulation failed',
-                JSON.stringify(simulation.value.err),
-                simulation.value.logs?.slice(-5),
-              );
-              if (legIndex === 0) {
-                await refuseSpreadTokenSwap(solanaProvider, from, shown);
-                throw new Error(SWAP_QUOTE_EXPIRED_ERROR);
-              }
-            }
-            return built;
-          },
-        );
+        const {transaction, lastValidBlockHeight} = await (legIndex === 0
+          ? prepareSwapLeg(legIndex)
+          : prepareLaterLeg(legIndex));
         // Sign ONCE. From here the signature is this leg's fixed identity —
         // no code below may rebuild or re-sign this transaction.
         transaction.sign([keypair]);

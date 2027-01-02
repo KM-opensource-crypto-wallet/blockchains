@@ -52,6 +52,8 @@ import {configureStore} from '@reduxjs/toolkit';
 import {
   addHiddenWalletPlaceholders,
   clearWalletSecrets,
+  findHiddenWalletByCode,
+  findSecretCodeProblem,
   forgetMissingAddresses,
   hideWalletWithCode,
   refreshCoins,
@@ -641,6 +643,123 @@ describe('hidden wallet thunks', () => {
       isHiddenPlaceholder: true,
       coins: [],
       hideSettings: {isHidden: true, secretCodeHash: 'x'},
+    });
+  });
+});
+
+describe('findHiddenWalletByCode', () => {
+  const walletsNow = async () =>
+    makeStore([
+      {clientId: 'a', walletName: 'Main wallet', phrase: 'p a', coins: []},
+      {
+        clientId: 'b',
+        walletName: 'Savings',
+        coins: [],
+        hideSettings: await checkValues('code12'),
+      },
+    ]).getState();
+  const findAll = async (state, codes) => {
+    const results = [];
+    for (const code of codes) {
+      results.push(await findHiddenWalletByCode(state, code));
+    }
+    return results;
+  };
+  const guesses = count => Array.from({length: count}, (_, i) => `${i}guess`);
+
+  afterEach(() => Date.now.mockRestore());
+
+  it('stops looking after ten wrong codes, and looks again later', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1e13);
+    const state = await walletsNow();
+    const tries = await findAll(state, guesses(10));
+    expect(tries.some(({isLimited}) => isLimited)).toBe(false);
+    expect(await findHiddenWalletByCode(state, 'code12')).toMatchObject({
+      matched: false,
+      isLimited: true,
+    });
+    Date.now.mockReturnValue(1e13 + 5 * 60 * 1000);
+    expect(await findHiddenWalletByCode(state, 'code12')).toMatchObject({
+      matched: true,
+      clientId: 'b',
+    });
+  });
+
+  it('lets the last code it counts be typed to its end', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1.4e13);
+    const state = await walletsNow();
+    await findAll(state, [...guesses(9), 'code']);
+    expect(await findHiddenWalletByCode(state, 'other1')).toMatchObject({
+      isLimited: true,
+    });
+    await findAll(state, ['code1']);
+    expect(await findHiddenWalletByCode(state, 'code12')).toMatchObject({
+      matched: true,
+      clientId: 'b',
+    });
+  });
+
+  it('counts each guess that goes back to one beginning', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1.5e13);
+    const state = await walletsNow();
+    await findAll(
+      state,
+      guesses(10).flatMap(guess => ['summer', `summer${guess}`]),
+    );
+    expect(await findHiddenWalletByCode(state, 'code12')).toMatchObject({
+      isLimited: true,
+    });
+  });
+
+  it('counts guesses a wallet was named after', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1.6e13);
+    for (const walletName of guesses(10)) {
+      const state = makeStore([
+        {clientId: 'a', walletName, phrase: 'p a', coins: []},
+      ]).getState();
+      await findHiddenWalletByCode(state, walletName);
+    }
+    expect(
+      (await findHiddenWalletByCode(await walletsNow(), 'code12')).isLimited,
+    ).toBe(true);
+  });
+
+  it('forgets the codes with the keys when the wallet locks', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1.8e13);
+    const state = await walletsNow();
+    await findAll(state, guesses(10));
+    resetHiddenWalletVault();
+    expect(await findHiddenWalletByCode(state, 'code12')).toMatchObject({
+      matched: true,
+    });
+  });
+
+  it('has the same limit where a wallet gets its code', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1.7e13);
+    const state = await walletsNow();
+    expect(await findSecretCodeProblem(state, 'code12', 'a')).toMatch(
+      /already used/,
+    );
+    expect(await findSecretCodeProblem(state, 'code12', 'b')).toBeNull();
+    for (const guess of guesses(9)) {
+      await findSecretCodeProblem(state, guess, 'a');
+    }
+    expect(await findSecretCodeProblem(state, 'code12', 'a')).toMatch(
+      /Too many tries/,
+    );
+  });
+
+  it('counts a code that is still being typed, or comes again, once', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(2e13);
+    const state = await walletsNow();
+    const typed = 'my long code 12';
+    await findAll(
+      state,
+      Array.from({length: 11}, (_, i) => typed.slice(0, 5 + i)),
+    );
+    await findAll(state, Array(11).fill('main w'));
+    expect(await findHiddenWalletByCode(state, 'code12')).toMatchObject({
+      matched: true,
     });
   });
 });

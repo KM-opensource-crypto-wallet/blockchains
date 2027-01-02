@@ -1,4 +1,5 @@
 import {CoinMarketCapAPI} from 'dok-wallet-blockchain-networks/config/coinMarketCap';
+import {toPricedTicker} from 'dok-wallet-blockchain-networks/helper/tokenTicker';
 import dayjs from 'dayjs';
 
 // How long one coin's price is used again before it is asked anew.
@@ -27,7 +28,11 @@ export const getPrice = async (symbol, currency) => {
     }
     const askedSymbols = symbol.split(',').map(s => s.trim());
     const cleanedSymbols = askedSymbols
-      .map(s => s.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+      .map(s =>
+        toPricedTicker(s)
+          .toUpperCase()
+          .replace(/[^A-Z0-9]/g, ''),
+      )
       .filter(Boolean)
       .filter((v, i, arr) => arr.indexOf(v) === i) // remove duplicates
       .join(',');
@@ -37,11 +42,12 @@ export const getPrice = async (symbol, currency) => {
     const resp = await CoinMarketCapAPI.get('/cryptocurrency/quotes/latest', {
       params: {symbol: cleanedSymbols, convert: currency},
     });
-    const prices = formatCurrencyPrice(resp?.data?.data, currency);
+    const quotes = formatCurrencyPrice(resp?.data?.data, currency);
+    const prices = {...quotes};
     // The answer names cbBTC as CBBTC. Only the case may differ: with its signs
     // taken out, USD₮0 would get the price of another coin, USD0.
     askedSymbols.forEach(asked => {
-      const price = prices[asked.toUpperCase()];
+      const price = quotes[toPricedTicker(asked).toUpperCase()];
       if (price) {
         prices[asked] = price;
       }

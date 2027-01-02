@@ -202,7 +202,12 @@ export const EvmStakingProvider = {
         let result = provider;
         try {
           const data = await provider.fetchData(
-            {evmProvider, contractAddress, walletAddress, tokenDecimals},
+            {
+              evmProvider,
+              contractAddress,
+              walletAddress,
+              tokenDecimals: Number(tokenDecimals),
+            },
             provider,
           );
           if (data) {
@@ -213,6 +218,9 @@ export const EvmStakingProvider = {
             }
             if (data.totalStaked !== null && data.totalStaked !== undefined) {
               updates.totalStaked = data.totalStaked;
+            }
+            if (data.waitingAmount !== undefined) {
+              updates.waitingAmount = data.waitingAmount;
             }
             result = {...provider, ...updates};
           }

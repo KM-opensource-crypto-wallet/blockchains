@@ -43,6 +43,35 @@ describe('loadStaking', () => {
     expect(getStakingNotice(answer.stakingInfo)).toBe('');
   });
 
+  it('shows coins that wait for their payout apart from what is staked', async () => {
+    const answer = await load({
+      getStaking: async () => [
+        row('Aave', '1500000'),
+        {...row('Maple', '0'), waitingAmount: '2500000'},
+      ],
+      getStakingInfo: async () => [{label: 'Stake'}],
+    });
+    expect(answer.staking.map(item => item.validatorInfo.name)).toEqual([
+      'Aave',
+    ]);
+    expect(answer.stakingInfo).toEqual([
+      {label: 'Stake'},
+      {label: 'Waiting for payout (Maple)', value: '2.5 USDC'},
+    ]);
+  });
+
+  it('says so when it is not known what waits for its payout', async () => {
+    const answer = await load({
+      getStaking: async () => [{...row('Maple', '0'), waitingAmount: null}],
+    });
+    expect(answer).toEqual({
+      staking: [],
+      stakingInfo: [
+        {label: 'Waiting for payout (Maple)', value: 'Could not be loaded'},
+      ],
+    });
+  });
+
   it('is empty without a notice when nothing is staked', async () => {
     const answer = await load({
       getStaking: async () => [],

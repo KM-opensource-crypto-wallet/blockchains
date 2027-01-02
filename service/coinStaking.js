@@ -26,6 +26,18 @@ const LATE_PAYOUT_NOTES = {
     'Maple pays this out later: usually within 2 days, but it can take 30 days or longer.',
 };
 
+/** Coins on their way back from an unstaking; null: that is not known. */
+export const hasWaitingAmount = item =>
+  item?.waitingAmount !== undefined && item.waitingAmount !== '0';
+
+const toWaitingRow = ({waitingAmount, validatorInfo}, coin) => ({
+  label: `Waiting for payout (${validatorInfo?.name})`,
+  value:
+    waitingAmount === null
+      ? 'Could not be loaded'
+      : `${parseBalance(waitingAmount, coin?.decimal)} ${coin?.symbol}`,
+});
+
 /** Text for an unstaking whose coins come later, else ''. */
 export const getUnstakingNote = stakingProviderName =>
   LATE_PAYOUT_NOTES[stakingProviderName] || '';
@@ -95,15 +107,22 @@ export const loadStaking = async ({
     const unread = answer
       .filter(item => item?.isUnread)
       .map(item => item.validatorInfo?.name);
+    const waiting = answer.filter(hasWaitingAmount);
     staking = answer
-      .filter(item => !item?.isUnread)
+      .filter(
+        item =>
+          !item?.isUnread &&
+          (Number(item?.amount) > 0 || !waiting.includes(item)),
+      )
       .map(item => ({
         ...item,
         fiatAmount: calculatePrice(item?.amount, coin?.decimal, price),
         amount: parseBalance(item?.amount, coin?.decimal),
       }));
-    const stakingInfo =
-      (await nativeCoin.getStakingInfo?.({staking, stakingBalance})) || [];
+    const stakingInfo = [
+      ...((await nativeCoin.getStakingInfo?.({staking, stakingBalance})) || []),
+      ...waiting.map(item => toWaitingRow(item, coin)),
+    ];
     return {
       staking,
       stakingInfo: unread.length

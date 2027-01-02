@@ -58,6 +58,7 @@ export const IMMEDIATE_VAULT_WRITE_ACTIONS = Object.freeze([
   'wallets/addEVMAndTronDeriveAddresses/fulfilled',
   'wallets/add50AddressesOnCurrentCoin/fulfilled',
   'wallets/addCustomDeriveAddress/fulfilled',
+  'wallets/setRepairedAddresses',
   'wallets/setWalletHideSettings',
   // A code still in the vault hides the wallet again at the next sign-in.
   'wallets/clearWalletHideSettings',

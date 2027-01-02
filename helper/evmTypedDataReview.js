@@ -43,6 +43,18 @@ const TRANSFER_AUTHORIZATION_TYPES = [
 ];
 // Signatures for the token whose contract the domain names.
 const TOKEN_CONTRACT_TYPES = ['Permit', ...TRANSFER_AUTHORIZATION_TYPES];
+// The fields of a token's Permit. Other contracts use the name for more, such
+// as the calls of the Ethereum Vault Connector.
+const PERMIT_AMOUNT_FIELDS = ['value', 'amount', 'allowed', 'tokenId'];
+const PERMIT_FIELDS = [
+  ...PERMIT_AMOUNT_FIELDS,
+  'owner',
+  'holder',
+  'spender',
+  'nonce',
+  'deadline',
+  'expiry',
+];
 // Signatures that let someone move tokens.
 const TOKEN_MOVE_TYPES = [
   ...TOKEN_CONTRACT_TYPES,
@@ -109,14 +121,76 @@ const INTEGER_TYPE = /^u?int\d*$/;
 // "0b1", "0o7", "0X10" and "12h" are read as other numbers by the mobile
 // signer, so the amount shown would not be the amount signed.
 const INTEGER_TEXT = /^(-?\d+|0x[0-9a-fA-F]+)$/;
+// The signers read other text as another address than the one shown.
+const ADDRESS_TEXT = /^0x[0-9a-fA-F]{40}$/;
+// Any other text, "false" too, is signed as true.
+const BOOLEANS = [true, false, 1, 0, 'true'];
+const HEX_BYTES = /^(0x([0-9a-fA-F]{2})*)?$/;
+const BYTES_TYPE = /^bytes(\d*)$/;
+const BUILT_IN_TYPE = /^(address|bool|string|bytes\d*|u?int\d*)$/;
+// A type and its list endings, such as "Item[][2]".
+const TYPE_TEXT = /^([^[\]]+)(\[\d*\])*$/;
+// Real sites use names like "HyperliquidTransaction:UsdSend".
+const STRUCT_NAME = /^[^\s,()[\]]+$/;
+// With these a name spells out further fields, which the signers sign too.
+const FIELD_SEPARATOR = /[,()]/;
+// Sites of Cosmos networks name no real contract; MetaMask allows these too.
+const NO_CONTRACT = ['cosmos', ''];
+
 const isPlainInteger = value =>
   typeof value === 'number'
     ? Number.isInteger(value)
     : typeof value === 'string' && INTEGER_TEXT.test(value);
 
-// Every declared integer in `value`, through lists and structs. A missing
-// value is left to the signer.
-const hasPlainIntegers = (types, type, value) => {
+const isPlainBytes = (size, value) =>
+  typeof value === 'string' &&
+  HEX_BYTES.test(value) &&
+  (!size || value.length <= 2 + 2 * Number(size));
+
+// A value of a built-in type, written the way every signer reads it.
+const isPlainValue = (type, value) => {
+  const bytes = BYTES_TYPE.exec(type);
+  if (bytes) {
+    return isPlainBytes(bytes[1], value);
+  }
+  switch (type) {
+    case 'address':
+      return typeof value === 'string' && ADDRESS_TEXT.test(value);
+    case 'bool':
+      return BOOLEANS.includes(value);
+    case 'string':
+      return typeof value === 'string';
+    default:
+      return !INTEGER_TYPE.test(type) || isPlainInteger(value);
+  }
+};
+
+// The signers turn any name or type into text and also find types under
+// `__proto__`, so a field the review cannot see could still be signed.
+const hasPlainTypes = types => {
+  const isKnownType = type => {
+    const base = typeof type === 'string' && TYPE_TEXT.exec(type)?.[1];
+    return !!base && (BUILT_IN_TYPE.test(base) || hasOwn(types, base));
+  };
+  const isPlainStruct = name =>
+    name !== '__proto__' &&
+    STRUCT_NAME.test(name) &&
+    !BUILT_IN_TYPE.test(name) &&
+    Array.isArray(types[name]) &&
+    types[name].every(
+      field =>
+        typeof field?.name === 'string' &&
+        !FIELD_SEPARATOR.test(field.name) &&
+        isKnownType(field.type),
+    );
+  return (
+    !types || (isPlainObject(types) && Object.keys(types).every(isPlainStruct))
+  );
+};
+
+// Every declared value of a kind the signers can read differently, through
+// lists and structs. A missing value is left to the signer.
+const hasPlainValues = (types, type, value) => {
   if (value === undefined || value === null) {
     return true;
   }
@@ -124,26 +198,34 @@ const hasPlainIntegers = (types, type, value) => {
   if (array) {
     return (
       !Array.isArray(value) ||
-      value.every(item => hasPlainIntegers(types, array[1], item))
+      value.every(item => hasPlainValues(types, array[1], item))
     );
   }
   if (types && hasOwn(types, type)) {
-    return (
-      !Array.isArray(types[type]) ||
-      types[type].every(
-        field =>
-          typeof field?.name !== 'string' ||
-          !hasOwn(Object(value), field.name) ||
-          hasPlainIntegers(types, field.type, value[field.name]),
-      )
+    return types[type].every(
+      field =>
+        !hasOwn(Object(value), field.name) ||
+        hasPlainValues(types, field.type, value[field.name]),
     );
   }
-  return !INTEGER_TYPE.test(String(type)) || isPlainInteger(value);
+  return isPlainValue(String(type), value);
 };
 
-const hasReadableIntegers = ({types, primaryType, domain, message}) =>
-  hasPlainIntegers(types, 'EIP712Domain', domain) &&
-  hasPlainIntegers(types, primaryType, message) &&
+// The signers read V1 `bytes` without 0x as plain text.
+const isPlainLegacyValue = ({type, value}) =>
+  (type === 'bytes' && typeof value === 'string' && !/^0x/i.test(value)) ||
+  hasPlainValues(null, type, value);
+
+const hasReadableValues = ({types, primaryType, domain, message}) =>
+  hasPlainTypes(types) &&
+  hasPlainValues(
+    types,
+    'EIP712Domain',
+    NO_CONTRACT.includes(domain?.verifyingContract)
+      ? {...domain, verifyingContract: undefined}
+      : domain,
+  ) &&
+  hasPlainValues(types, primaryType, message) &&
   // Shown as the signature's chain also when the domain does not declare it.
   (domain?.chainId === undefined ||
     domain.chainId === null ||
@@ -156,8 +238,8 @@ const hasReadableIntegers = ({types, primaryType, domain, message}) =>
  *   V4 – an object with types, primaryType or domain (EIP-712);
  *   V1 – a JSON string holding the legacy list of {type, name, value}.
  * Anything else (a list passed as the param itself, a number, an object
- * without EIP-712 fields, an integer written in a way the signers read
- * differently) is not typed data and is never signed.
+ * without EIP-712 fields, types or values written in a way the signers
+ * read differently) is not typed data and is never signed.
  */
 export const parseEvmTypedDataParam = raw => {
   let data = raw;
@@ -172,7 +254,7 @@ export const parseEvmTypedDataParam = raw => {
   }
   if (isPlainObject(data)) {
     return (data.types || data.primaryType || data.domain) &&
-      hasReadableIntegers(data)
+      hasReadableValues(data)
       ? {data, version: 'V4'}
       : null;
   }
@@ -183,7 +265,8 @@ export const parseEvmTypedDataParam = raw => {
       item =>
         isPlainObject(item) &&
         typeof item.type === 'string' &&
-        typeof item.name === 'string',
+        typeof item.name === 'string' &&
+        isPlainLegacyValue(item),
     );
   return isLegacyList ? {data, version: 'V1'} : null;
 };
@@ -203,18 +286,14 @@ const signedValue = (types, type, value) => {
       ? value.map(item => signedValue(types, array[1], item))
       : value;
   }
-  const declared =
-    types && hasOwn(types, type) && Array.isArray(types[type])
-      ? types[type]
-      : null;
+  const declared = types && hasOwn(types, type) ? types[type] : null;
   if (!declared || !value || typeof value !== 'object') {
     return value;
   }
   const fields = Object.create(null);
   declared.forEach(field => {
-    const name = field?.name;
-    if (typeof name === 'string' && hasOwn(value, name)) {
-      fields[name] = signedValue(types, field?.type, value[name]);
+    if (hasOwn(value, field.name)) {
+      fields[field.name] = signedValue(types, field.type, value[field.name]);
     }
   });
   return fields;
@@ -225,8 +304,7 @@ const signedValue = (types, type, value) => {
 const signedFields = (data, primaryType) => {
   const types =
     data.types && typeof data.types === 'object' ? data.types : null;
-  const declared =
-    types && hasOwn(types, primaryType) && Array.isArray(types[primaryType]);
+  const declared = types && hasOwn(types, primaryType);
   const message =
     data.message && typeof data.message === 'object' ? data.message : null;
   return declared && message && !Array.isArray(message)
@@ -571,6 +649,14 @@ const reviewBlurOrder = (message, walletAddress, {result, raise}) => {
   }
 };
 
+const isTokenPermit = message => {
+  const names = Object.keys(message);
+  return (
+    names.every(name => PERMIT_FIELDS.includes(name)) &&
+    names.filter(name => PERMIT_AMOUNT_FIELDS.includes(name)).length <= 1
+  );
+};
+
 // 1inch `makerTraits` (v4): the order is filled whole or not at all; it has an
 // extension, which can hold a contract that decides the amounts.
 const NO_PARTIAL_FILLS = 2n ** 255n;
@@ -583,8 +669,13 @@ const readSwapOrder = (primaryType, message) => {
   if (primaryType !== 'Order') {
     return null;
   }
-  // 1inch limit orders (every version).
-  if (hasOwn(message, 'makerAsset') && hasOwn(message, 'takerAsset')) {
+  // 1inch limit orders. The first versions name no maker, and hide who is paid
+  // in `takerAssetData`.
+  if (
+    hasOwn(message, 'maker') &&
+    hasOwn(message, 'makerAsset') &&
+    hasOwn(message, 'takerAsset')
+  ) {
     // Null before v4, where a contract could always decide the amounts.
     const traits = readAmount(message.makerTraits);
     return {
@@ -716,8 +807,16 @@ const reviewSafeTransaction = (
   }
   const gasPrice = readAmount(message.gasPrice ?? 0);
   if (gasPrice !== 0n) {
+    // `dataGas` is the name in the first Safe versions.
+    const baseGas = message.baseGas ?? message.dataGas ?? 0;
+    const fixedRefund = new BigNumber(message.gasPrice)
+      .times(baseGas)
+      .toFixed();
     result.rows.push(
       {label: 'Gas refund price', value: describeAmount(message.gasPrice)},
+      ZERO_ADDRESS.test(String(message.gasToken))
+        ? {label: 'Fixed gas refund', value: describeNative(fixedRefund)}
+        : tokenAmountRow('Fixed gas refund', message.gasToken, fixedRefund),
       {label: 'Gas refund token', value: String(message.gasToken)},
       {label: 'Gas refund to', value: String(message.refundReceiver)},
     );
@@ -827,7 +926,7 @@ export const reviewEvmTypedData = (
           `Lets ${spender} move up to this amount of the token from your wallet without another approval.`,
         );
 
-  if (primaryType === 'Permit') {
+  if (primaryType === 'Permit' && isTokenPermit(message)) {
     result.kind = 'permit';
     const spender = message.spender;
     // `message` holds declared fields only, so DAI's `allowed` counts only
@@ -863,8 +962,6 @@ export const reviewEvmTypedData = (
       {label: 'Spender', value: String(spender)},
       {label: 'Token', value: String(tokenLabel)},
       {label: 'Amount', value: isDai ? 'Unlimited' : describeAmount(amount)},
-      // Neither an amount nor an NFT: every signed field too.
-      ...(isDai || amount !== undefined ? [] : fieldRows(message)),
       {
         label: 'Signature valid until',
         value: isDai

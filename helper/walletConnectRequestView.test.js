@@ -113,9 +113,15 @@ const typedPermit2 = amount =>
     types: {
       EIP712Domain: [{name: 'chainId', type: 'uint256'}],
       PermitSingle: [
-        {name: 'details', type: 'string'},
-        {name: 'spender', type: 'string'},
-        {name: 'sigDeadline', type: 'string'},
+        {name: 'details', type: 'PermitDetails'},
+        {name: 'spender', type: 'address'},
+        {name: 'sigDeadline', type: 'uint256'},
+      ],
+      PermitDetails: [
+        {name: 'token', type: 'address'},
+        {name: 'amount', type: 'uint160'},
+        {name: 'expiration', type: 'uint48'},
+        {name: 'nonce', type: 'uint48'},
       ],
     },
     primaryType: 'PermitSingle',
@@ -2599,11 +2605,13 @@ describe('typed data without a domain or message', () => {
   });
 
   it('names no token whose contract is not signed', () => {
+    const CHAIN_ID = {name: 'chainId', type: 'uint256'};
+    const CONTRACT = {name: 'verifyingContract', type: 'address'};
     const view = domainFields =>
       typedView(
         JSON.stringify({
           types: {
-            EIP712Domain: domainFields.map(name => ({name, type: 'address'})),
+            EIP712Domain: domainFields,
             Permit: [{name: 'value', type: 'uint256'}],
           },
           primaryType: 'Permit',
@@ -2611,8 +2619,8 @@ describe('typed data without a domain or message', () => {
           message: {value: '5'},
         }),
       ).details.first.find(row => row.label === 'Token');
-    expect(view(['chainId', 'verifyingContract']).kind).toBe('token');
-    expect(view(['chainId']).value).toBe('contract not named');
+    expect(view([CHAIN_ID, CONTRACT]).kind).toBe('token');
+    expect(view([CHAIN_ID]).value).toBe('contract not named');
   });
 });
 

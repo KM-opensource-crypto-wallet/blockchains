@@ -59,6 +59,18 @@ it('keeps those that could not be read apart from those without a stake', async 
   ]);
 });
 
+it('keeps one that only has coins waiting for their payout', async () => {
+  EvmStakingProvider.getlistOfProviders.mockResolvedValue([
+    {...row('Maple', '0'), waitingAmount: '2500000'},
+    {...row('Spark', '0'), waitingAmount: '0'},
+  ]);
+  const staking = await EVMChain('ethereum').getStaking({
+    address: '0x1',
+    contractAddress: '0x2',
+  });
+  expect(staking.map(item => item.waitingAmount)).toEqual(['2500000']);
+});
+
 it('asks the next node when one can read none', async () => {
   EvmStakingProvider.getlistOfProviders
     .mockResolvedValueOnce([unread('Aave'), unread('Morpho')])

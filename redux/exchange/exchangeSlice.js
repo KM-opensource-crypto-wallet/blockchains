@@ -532,7 +532,7 @@ const getSwapPayout = ({
   slippage,
 }) =>
   isDexSwap(swapData) &&
-  swapData.type !== 'TriggerSmartContract' &&
+  !(swapData.type === 'TriggerSmartContract' && from?.chain_name === 'tron') &&
   providerName?.toLowerCase() !== 'bridgers' &&
   from?.chain_name === to?.chain_name
     ? {

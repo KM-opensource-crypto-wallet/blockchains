@@ -32,6 +32,13 @@ const DERIVED_FIELDS = [
   'extendedPrivateKey',
 ];
 
+export const pickDerivedFields = derived =>
+  Object.fromEntries(
+    DERIVED_FIELDS.filter(
+      field => derived[field] !== undefined && derived[field] !== null,
+    ).map(field => [field, derived[field]]),
+  );
+
 /**
  * The ids of wallets restored together. The vault keeps the keys of a wallet
  * under its id, so an id that comes twice, or that every object has as a name
@@ -340,14 +347,11 @@ export const rebuildWalletFromSecret = async (
         skippedCoins += 1;
         continue;
       }
-      const fresh = {...definition};
-      DERIVED_FIELDS.forEach(field => {
-        if (derived[field] !== undefined && derived[field] !== null) {
-          fresh[field] = derived[field];
-        }
+      rebuilt.push({
+        ...definition,
+        ...pickDerivedFields(derived),
+        deriveAddresses: plainDeriveAddresses(derived.deriveAddresses),
       });
-      fresh.deriveAddresses = plainDeriveAddresses(derived.deriveAddresses);
-      rebuilt.push(fresh);
     } catch (e) {
       skippedCoins += 1;
     }

@@ -37,8 +37,13 @@ import {
   zeroBytes,
 } from 'dok-wallet-blockchain-networks/security/bytes';
 
+const MAX_WRONG_CODES = 10;
+const WRONG_CODES_AGE_MS = 5 * 60 * 1000;
+
 let sealed = {};
 const openKeys = new Map();
+// Typed into the wallet search.
+let wrongCodes = [];
 
 const isPlainObject = value =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -73,6 +78,28 @@ export const resetHiddenWalletVault = () => {
     closeKey(clientId);
   }
   sealed = {};
+  wrongCodes = [];
+};
+
+const isTypedOn = code => {
+  const last = wrongCodes[wrongCodes.length - 1];
+  return !!last && code.startsWith(last.code);
+};
+
+/** A code that is still being typed counts once. */
+export const noteWrongCode = code => {
+  wrongCodes = [
+    ...(isTypedOn(code) ? wrongCodes.slice(0, -1) : wrongCodes),
+    {code, at: Date.now()},
+  ];
+};
+
+/** Whether `code` is one too many: the last one may be typed to its end. */
+export const hasTooManyWrongCodes = code => {
+  wrongCodes = wrongCodes.filter(
+    ({at}) => Date.now() - at < WRONG_CODES_AGE_MS,
+  );
+  return wrongCodes.length >= MAX_WRONG_CODES && !isTypedOn(code);
 };
 
 /** At unlock: the sealed entries the vault holds. */

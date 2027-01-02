@@ -53,12 +53,15 @@ import {
   refreshCoins,
   refreshCurrentCoin,
   removeEVMDeriveAddresses,
+  repairWalletContracts,
   resetCoinsToDefaultAddressForPrivacyMode,
   resetWallet,
   setCurrentWalletClientId,
+  setWalletRevealed,
   syncCoinsWithServer,
   walletsSlice,
 } from 'dok-wallet-blockchain-networks/redux/wallets/walletsSlice';
+import {extractVaultPayload} from 'dok-wallet-blockchain-networks/redux/wallets/walletSecrets';
 import {vaultUnlocked} from 'dok-wallet-blockchain-networks/redux/auth/authSlice';
 import {settingsSlice} from 'dok-wallet-blockchain-networks/redux/settings/settingsSlice';
 import {getCoin} from 'dok-wallet-blockchain-networks/cryptoChain';
@@ -663,5 +666,292 @@ describe('deleting a wallet', () => {
     expect(
       store.getState().wallets.allWallets.map(wallet => wallet.clientId),
     ).toEqual(['A']);
+  });
+});
+
+describe('a coin that has the address of another wallet', () => {
+  const entry = (owner, derivePath = "m/44'/60'/0'/0/0") => ({
+    address: `0x${owner}`,
+    privateKey: `key of ${owner}`,
+    derivePath,
+  });
+  const withEntry = (owner, coin, extra) =>
+    own(owner, coin, {deriveAddresses: [entry(owner)], ...extra});
+  const damaged = () => [
+    walletOf('A', [], {
+      coins: [
+        withEntry('B', ETH, {totalAmount: '5', transactions: [{txid: 'b'}]}),
+        withEntry('A', USDT, {
+          deriveAddresses: [{...entry('A'), privateKey: 'key of B'}],
+        }),
+      ],
+    }),
+    walletOf('B', [], {coins: [withEntry('B', ETH)]}),
+  ];
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+  const ownerOf = phrase => phrase.replace('phrase of ', '');
+
+  beforeEach(() => {
+    getCoin.mockImplementation(async phrase => ({
+      ...entry(ownerOf(phrase)),
+      deriveAddresses: [entry(ownerOf(phrase))],
+      getBalance: async () => '0',
+    }));
+    addCustomDeriveAddressToWallet.mockImplementation(
+      async (_chain, phrase, path) => ({account: entry(ownerOf(phrase), path)}),
+    );
+  });
+
+  it('gets its own one after sign-in, and the user is told', async () => {
+    const store = makeStore(damaged());
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A', 'USDT 0xA key of A']);
+    expect(list(store, 'B')).toEqual(['ETH 0xB key of B']);
+    const [eth, usdt] = walletIn(store, 'A').coins;
+    expect(eth.transactions).toEqual([]);
+    expect(eth.deriveAddresses).toEqual([entry('A')]);
+    expect(usdt.deriveAddresses).toEqual([entry('A')]);
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast.mock.calls[0][0].message).toMatch(/in the other wallet/);
+
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(showToast).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an address nobody here owns, with its key, beside the own one', async () => {
+    const [a] = damaged();
+    const store = makeStore([a]);
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A', 'USDT 0xA key of A']);
+    expect(walletIn(store, 'A').coins[0].deriveAddresses).toEqual([
+      entry('A'),
+      {address: '0xB', privateKey: 'key of B', isCustom: true},
+    ]);
+    const payload = extractVaultPayload(store.getState().wallets.allWallets);
+    store.dispatch(clearWalletSecrets());
+    store.dispatch(hydrateWalletSecrets(payload));
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A', 'USDT 0xA key of A']);
+    expect(walletIn(store, 'A').coins[0].deriveAddresses[1].privateKey).toBe(
+      'key of B',
+    );
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(showToast).toHaveBeenCalledTimes(1);
+    store.dispatch(removeEVMDeriveAddresses({clientId: 'A'}));
+    expect(walletIn(store, 'A').coins[0].deriveAddresses[1].privateKey).toBe(
+      'key of B',
+    );
+  });
+
+  it('stays as it is when the wallet was locked meanwhile', async () => {
+    const store = makeStore(damaged());
+    store.dispatch(repairWalletContracts());
+    store.dispatch(clearWalletSecrets());
+    await settle();
+    expect(walletIn(store, 'A').coins[0].address).toBe('0xB');
+    expect(walletIn(store, 'A').coins[0].privateKey).toBeUndefined();
+  });
+
+  it('stays as it is when the other wallet was deleted meanwhile', async () => {
+    const store = makeStore(damaged());
+    store.dispatch(repairWalletContracts());
+    store.dispatch(deleteWallet('B'));
+    await settle();
+    expect(walletIn(store, 'A').coins[0]).toMatchObject({
+      address: '0xB',
+      privateKey: 'key of B',
+    });
+  });
+
+  it('stays as it is when the other wallet lost that key meanwhile', async () => {
+    const store = makeStore(damaged());
+    store.dispatch(repairWalletContracts());
+    store.dispatch({
+      type: 'wallets/setRepairedAddresses',
+      payload: [
+        {
+          clientId: 'B',
+          accounts: [
+            {
+              _id: 'eth',
+              replaces: '0xB',
+              knownAddresses: 1,
+              address: '0xC',
+              privateKey: 'key of C',
+              deriveAddresses: [entry('C')],
+            },
+          ],
+          records: {},
+        },
+      ],
+    });
+    await settle();
+    expect(walletIn(store, 'A').coins[0]).toMatchObject({
+      address: '0xB',
+      privateKey: 'key of B',
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('does not come back from the address on record', async () => {
+    const [a, b] = damaged();
+    const record = {address: '0xB', privateKey: 'key of B', accountId: 'of B'};
+    const store = makeStore([
+      {...a, chain_existing_coin: {ethereum: record}},
+      b,
+    ]);
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(walletIn(store, 'A').chain_existing_coin.ethereum).toEqual({
+      address: '0xA',
+      privateKey: 'key of A',
+    });
+  });
+
+  it('looks for coins on its older addresses again', async () => {
+    const [a, b] = damaged();
+    a.coins[0].isLegacyScanDone = true;
+    const store = makeStore([a, b]);
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(walletIn(store, 'A').coins[0].isLegacyScanDone).toBe(false);
+  });
+
+  it('keeps an address that was added meanwhile', async () => {
+    const answer = getCoin.getMockImplementation();
+    getCoin.mockImplementation(async (...args) => {
+      await settle();
+      return answer(...args);
+    });
+    addCustomDeriveAddressToWallet.mockImplementation(
+      async (_chain, _phrase, derivePath) => ({
+        account: {address: '0xA5', privateKey: 'key of A5', derivePath},
+      }),
+    );
+    const store = makeStore(damaged());
+    store.dispatch(repairWalletContracts());
+    await store.dispatch(
+      addCustomDeriveAddress({
+        clientId: 'A',
+        chain_name: 'ethereum',
+        derivePath: "m/44'/60'/5'/0/0",
+      }),
+    );
+    await new Promise(resolve => setTimeout(resolve, 200));
+    walletIn(store, 'A').coins.forEach(coin =>
+      expect(coin.deriveAddresses.map(item => item.derivePath)).toContain(
+        "m/44'/60'/5'/0/0",
+      ),
+    );
+  });
+
+  it.each([
+    ['all coins', () => refreshCoins()],
+    ['the open coin', () => refreshCurrentCoin()],
+  ])('keeps its repaired key during a refresh of %s', async (_n, run) => {
+    let answer;
+    const answered = new Promise(resolve => {
+      answer = resolve;
+    });
+    const derive = getCoin.getMockImplementation();
+    getCoin.mockImplementation(async (phrase, coin, ...rest) => {
+      if (coin._id) {
+        await answered;
+        return {...coin, getBalance: async () => '0'};
+      }
+      return {
+        ...(await derive(phrase, coin, ...rest)),
+        extendedPrivateKey: 'account of A',
+        extendedPublicKey: 'public account of A',
+      };
+    });
+    const halfSaved = own('A', ETH, {
+      privateKey: 'key of B',
+      extendedPrivateKey: 'account of B',
+      extendedPublicKey: 'public account of B',
+    });
+    const store = makeStore([
+      walletOf('A', [], {coins: [halfSaved]}),
+      walletOf('B'),
+    ]);
+    const refresh = store.dispatch(run());
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A']);
+    answer();
+    await refresh;
+    await settle();
+    expect(list(store, 'A')).toEqual(['ETH 0xA key of A']);
+    expect(walletIn(store, 'A').coins[0]).toMatchObject({
+      extendedPrivateKey: 'account of A',
+      extendedPublicKey: 'public account of A',
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('says nothing when the coin changed meanwhile and still shows the other one', async () => {
+    const answer = getCoin.getMockImplementation();
+    getCoin.mockImplementation(async (...args) => {
+      await settle();
+      return answer(...args);
+    });
+    addCustomDeriveAddressToWallet.mockImplementation(
+      async (_chain, _phrase, derivePath) => ({
+        account: {address: '0xA5', privateKey: 'key of A5', derivePath},
+      }),
+    );
+    const [a, b] = damaged();
+    const store = makeStore([
+      {
+        ...a,
+        coins: [a.coins[0]],
+        chain_existing_coin: {ethereum: {address: '0xB'}},
+      },
+      b,
+    ]);
+    store.dispatch(repairWalletContracts());
+    await store.dispatch(
+      addCustomDeriveAddress({
+        clientId: 'A',
+        chain_name: 'ethereum',
+        derivePath: "m/44'/60'/5'/0/0",
+      }),
+    );
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const {coins, chain_existing_coin} = walletIn(store, 'A');
+    expect(coins[0].address).toBe('0xB');
+    expect(chain_existing_coin.ethereum.address).toBe('0xA');
+    expect(showToast).not.toHaveBeenCalledWith(
+      expect.objectContaining({title: 'Wallet address corrected'}),
+    );
+  });
+
+  it('says nothing when the wallet was hidden meanwhile', async () => {
+    const store = makeStore(damaged().reverse());
+    store.dispatch(repairWalletContracts());
+    store.dispatch({
+      type: 'wallets/setWalletHideSettings',
+      payload: {clientId: 'A', secretCodeHash: 'h', secretCodeSalt: 's'},
+    });
+    await settle();
+    expect(walletIn(store, 'A').coins[0].address).toBe('0xB');
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('does not name the other wallet while that one is hidden', async () => {
+    const [a, b] = damaged();
+    const store = makeStore([a, {...b, hideSettings: {isHidden: true}}]);
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(walletIn(store, 'A').coins[0].address).toBe('0xA');
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast.mock.calls[0][0].message).not.toMatch(/wallets/);
+    store.dispatch(setWalletRevealed({clientId: 'B', isHidden: false}));
+    store.dispatch(repairWalletContracts());
+    await settle();
+    expect(walletIn(store, 'A').coins[0].deriveAddresses).toEqual([entry('A')]);
   });
 });

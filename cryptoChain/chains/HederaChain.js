@@ -96,6 +96,8 @@ export const isHederaAccountId = value =>
 export const isHederaEvmAddress = value =>
   typeof value === 'string' && EVM_ADDRESS_REGEX.test(value);
 
+const LEDGER = IS_SANDBOX ? 'testnet' : 'mainnet';
+
 // A receiver: an account id, an EVM address (ethers checks mixed case; the
 // zero address is nobody), or an id that names a public key (`0.0.302a…`) or
 // an EVM address (`0.0.<40 hex digits>`, as the library writes it).
@@ -104,7 +106,7 @@ const isHederaReceiver = address => {
     if (isHederaEvmAddress(address)) {
       return ethers.getAddress(address) !== ethers.ZeroAddress;
     }
-    if (isHederaAccountIdText(address, IS_SANDBOX ? 'testnet' : 'mainnet')) {
+    if (isHederaAccountIdText(address, LEDGER)) {
       return true;
     }
     const {aliasKey, evmAddress} = AccountId.fromString(address);
@@ -579,7 +581,11 @@ export const HederaChain = (chain_name = 'hedera', phrase, customRpcUrl) => {
      * `inputType` tells the caller which form the user typed. Never throws.
      */
     lookupAddressIdentifiers: async ({address}) => {
-      const value = typeof address === 'string' ? address.trim() : '';
+      const typed = typeof address === 'string' ? address.trim() : '';
+      // The ledger knows an id without its check letters.
+      const value = isHederaAccountIdText(typed, LEDGER)
+        ? typed.split('-')[0]
+        : typed;
       const none = {
         inputType: 'unknown',
         accountId: null,

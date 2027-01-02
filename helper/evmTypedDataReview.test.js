@@ -27,20 +27,31 @@ const DOMAIN = [
   {name: 'verifyingContract', type: 'address'},
 ];
 
-// Declares every message field on the primary type, as real payloads do.
-const typed = (primaryType, message, domain = {}) =>
-  JSON.stringify({
-    types: {
-      EIP712Domain: DOMAIN,
-      [primaryType]:
-        message && typeof message === 'object'
-          ? Object.keys(message).map(name => ({name, type: 'string'}))
-          : [],
-    },
+// Declares every field of `value` in `types`, and returns its type.
+const declare = (types, name, value) => {
+  if (Array.isArray(value)) {
+    return `${declare(types, name, value[0])}[]`;
+  }
+  if (value && typeof value === 'object') {
+    types[name] = Object.keys(value).map(key => ({
+      name: key,
+      type: declare(types, `${name}_${key}`, value[key]),
+    }));
+    return name;
+  }
+  return {number: 'uint256', boolean: 'bool'}[typeof value] ?? 'string';
+};
+// Declares every message field, as real payloads do.
+const typed = (primaryType, message, domain = {}) => {
+  const types = {EIP712Domain: DOMAIN, [primaryType]: []};
+  declare(types, primaryType, message);
+  return JSON.stringify({
+    types,
     primaryType,
     domain: {chainId: 1, ...domain},
     message,
   });
+};
 const row = (review, label) => review.rows.find(r => r.label === label)?.value;
 
 describe('reviewEvmTypedData', () => {
@@ -180,11 +191,16 @@ describe('reviewEvmTypedData', () => {
         operation: 1,
         data: '0xdeadbeef',
         gasPrice: '5',
+        baseGas: '2000000000000',
+        gasToken: TOKEN,
         refundReceiver: SPENDER,
       });
       expect(row(review, 'Type')).toBe('Delegate call');
       expect(row(review, 'Call data')).toBe('0xdeadbeef');
       expect(row(review, 'Gas refund to')).toBe(SPENDER);
+      expect(row(review, 'Fixed gas refund')).toBe(
+        `10000000000000 of ${TOKEN}`,
+      );
       const text = review.reasons.join(' ');
       expect(text).toMatch(/full control over the Safe/);
       expect(text).toMatch(/gas refund out of the Safe/);
@@ -797,7 +813,7 @@ describe('reviewEvmTypedData', () => {
   });
 
   it('treats an amount that cannot be read as unlimited', () => {
-    for (const value of ['lots', 1.5, -1]) {
+    for (const value of ['lots', '1.5', -1]) {
       const review = reviewEvmTypedData(
         typed(
           'Permit',
@@ -1193,6 +1209,34 @@ describe('reviewEvmTypedData', () => {
     expect(review.reasons.join(' ')).toMatch(/take NFT number 4242/);
   });
 
+  it.each([
+    // The Ethereum Vault Connector: `data` is a call on the account.
+    [{signer: OWNER, sender: SPENDER, value: '0', data: '0x12345678'}, 'data'],
+    // ERC-7604: an amount of one token number.
+    [{spender: SPENDER, tokenId: '12', value: '900000'}, 'value'],
+  ])('does not read another Permit as a token approval', (message, name) => {
+    const review = reviewEvmTypedData(
+      typed('Permit', message, {verifyingContract: TOKEN}),
+      {chainId: 'eip155:1'},
+    );
+    expect(review.kind).toBe('typedData');
+    expect(review.level).toBe('danger');
+    expect(row(review, name)).toBe(message[name]);
+  });
+
+  it('does not name a payee for an old 1inch order without a maker', () => {
+    const review = reviewEvmTypedData(
+      typed('Order', {
+        makerAsset: TOKEN,
+        takerAsset: TOKEN,
+        takerAssetData: '0x12345678',
+      }),
+      {chainId: 'eip155:1', walletAddress: OWNER},
+    );
+    expect(row(review, 'Paid to')).toBeUndefined();
+    expect(row(review, 'takerAssetData')).toBe('0x12345678');
+  });
+
   it('shows every field of a permit that names neither amount nor NFT', () => {
     const review = reviewEvmTypedData(
       typed(
@@ -1203,7 +1247,7 @@ describe('reviewEvmTypedData', () => {
       {chainId: 'eip155:1', walletAddress: OWNER},
     );
     expect(review.level).toBe('danger');
-    expect(row(review, 'Amount')).toMatch(/could not be read/);
+    expect(row(review, 'spender')).toBe(SPENDER);
     expect(row(review, 'everything')).toBe('yes');
   });
 
@@ -1258,6 +1302,20 @@ describe('reviewEvmTypedData', () => {
     expect(parseEvmTypedDataParam(legacy).version).toBe('V1');
     // The list itself as the param, or a list of other things, is not read.
     expect(parseEvmTypedDataParam(JSON.parse(legacy))).toBeNull();
+    for (const [type, value] of [
+      ['bool', 'false'],
+      ['uint256', '0b1'],
+      ['string', [72, 105]],
+    ]) {
+      const item = {type, name: 'x', value};
+      expect(parseEvmTypedDataParam(JSON.stringify([item]))).toBeNull();
+    }
+    // The signers read V1 bytes without 0x as plain text.
+    const bytes = value => JSON.stringify([{type: 'bytes', name: 'x', value}]);
+    expect(parseEvmTypedDataParam(bytes('hello')).version).toBe('V1');
+    ['0x123', '0xzz', [9, 94], 5].forEach(value =>
+      expect(parseEvmTypedDataParam(bytes(value))).toBeNull(),
+    );
     expect(parseEvmTypedDataParam('[]')).toBeNull();
     expect(parseEvmTypedDataParam('["a"]')).toBeNull();
   });
@@ -1365,7 +1423,8 @@ describe('reviewEvmTypedData', () => {
       {chainId: 'eip155:1'},
     );
     expect(review.level).toBe('danger');
-    expect(row(review, 'Amount')).toMatch(/could not be read/);
+    expect(row(review, '__proto__.nonce')).toBe('0');
+    expect(row(review, '__proto__.value')).toBeUndefined();
   });
 
   it('never throws when a permit message is not an object', () => {
@@ -1377,9 +1436,8 @@ describe('reviewEvmTypedData', () => {
   });
 });
 
-// The review (BigInt) and the signers read an integer written as "0b1" or
-// "12h" as different numbers, so only spellings both read the same are signed.
-describe('integers in typed data', () => {
+// Only spellings that the review and both signers read the same are signed.
+describe('types and values the signers read differently', () => {
   const UINT = name => ({name, type: 'uint256'});
   const ADDRESS = name => ({name, type: 'address'});
   const permit = (message, domain) =>
@@ -1452,6 +1510,142 @@ describe('integers in typed data', () => {
     expect(parseEvmTypedDataParam(permit({}, {chainId}))).toBeNull();
   });
 
+  const request = (types, message, domain) => ({
+    types: {
+      EIP712Domain: [UINT('chainId'), ADDRESS('verifyingContract')],
+      ...types,
+    },
+    primaryType: Object.keys(types)[0],
+    domain: {chainId: 1, verifyingContract: TOKEN, ...domain},
+    message,
+  });
+  const BYTES = {name: 'data', type: 'bytes'};
+  const BOOL = {name: 'approved', type: 'bool'};
+  const SALT = {name: 'salt', type: 'bytes32'};
+  const NOTE = {name: 'note', type: 'string'};
+
+  // The signers would sign these fields, and the screen cannot show them.
+  it('refuses a field whose name or type is not plain text', () => {
+    for (const field of [
+      {name: ['receiver'], type: 'address'},
+      {name: 'receiver', type: ['address']},
+      {name: 'receiver'},
+      null,
+      // Spells out further fields and structs of the real contract.
+      {name: 'receiver,uint256 amount', type: 'address'},
+      {name: 'receiver)Item(uint256 amount', type: 'address'},
+    ]) {
+      const order = request(
+        {Order: [ADDRESS('sellToken'), field]},
+        {sellToken: TOKEN, receiver: SPENDER},
+      );
+      expect(parseEvmTypedDataParam(order)).toBeNull();
+    }
+  });
+
+  it.each([
+    'Order[2]',
+    'address',
+    'uint256',
+    'bytes32',
+    'Order ',
+    'Order,Item',
+    'Order(',
+  ])('refuses a struct named %j', name => {
+    const order = request(
+      {Order: [UINT('id')], [name]: [UINT('id')]},
+      {id: '1'},
+    );
+    expect(parseEvmTypedDataParam(order)).toBeNull();
+  });
+
+  it('refuses a type that is not declared or not written plainly', () => {
+    for (const type of [
+      'Item',
+      'address[ ]',
+      'address payable',
+      'uint256 ',
+      'constructor',
+    ]) {
+      const order = request({Order: [{name: 'x', type}]}, {x: [SPENDER]});
+      expect(parseEvmTypedDataParam(order)).toBeNull();
+    }
+  });
+
+  it('refuses types hidden under __proto__', () => {
+    const raw = permit2('0b1').replace(
+      /"PermitDetails":(\[[^\]]*\])/,
+      '"__proto__":{"PermitDetails":$1}',
+    );
+    expect(raw).toContain('__proto__');
+    expect(parseEvmTypedDataParam(raw)).toBeNull();
+  });
+
+  it.each(['false', '0', '', 'TRUE', 2, []])(
+    'refuses a yes or no written as %j',
+    approved => {
+      const order = request({Order: [BOOL]}, {approved});
+      expect(parseEvmTypedDataParam(order)).toBeNull();
+    },
+  );
+
+  it.each(['0x123', '0X1234', '0x12zz', 'hello', [9, 94], 5])(
+    'refuses bytes written as %j',
+    data => {
+      const order = request({Order: [BYTES]}, {data});
+      expect(parseEvmTypedDataParam(order)).toBeNull();
+    },
+  );
+
+  it.each([`0x${'0'.repeat(61)}89`, `0x${'00'.repeat(33)}`, 137, [137]])(
+    'refuses a bytes32 written as %j',
+    salt => {
+      const order = request({Order: [SALT]}, {salt});
+      expect(parseEvmTypedDataParam(order)).toBeNull();
+    },
+  );
+
+  it.each([959459376, true, [48, 120], {x: 1}])(
+    'refuses a text written as %j',
+    note => {
+      const order = request({Order: [NOTE]}, {note});
+      expect(parseEvmTypedDataParam(order)).toBeNull();
+    },
+  );
+
+  it('answers at once for a very long type', () => {
+    const type = `uint8${'[1]'.repeat(40000)}x`;
+    const started = Date.now();
+    const order = request({Order: [{name: 'x', type}]}, {});
+    expect(parseEvmTypedDataParam(order)).toBeNull();
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('still reads what real sites send', () => {
+    for (const order of [
+      request({'HyperliquidTransaction:UsdSend': [UINT('time')]}, {time: 1}),
+      request({Order: [BOOL]}, {approved: false}),
+      request({Order: [BOOL]}, {approved: 1}),
+      request({Order: [BYTES]}, {data: '0x'}),
+      request({Order: [BYTES]}, {data: '0x1234'}),
+      request({Order: [BYTES]}, {data: ''}),
+      request({Order: [SALT]}, {salt: '0x12'}),
+      request({Order: [SALT]}, {salt: `0x${'12'.repeat(32)}`}),
+      request({Order: [NOTE]}, {note: ''}),
+      request(
+        {
+          Order: [{name: 'items', type: 'Item[][2]'}],
+          Item: [ADDRESS('token')],
+        },
+        {items: [[{token: TOKEN}], []]},
+      ),
+      request({Order: [UINT('id')]}, {id: 1}, {verifyingContract: 'cosmos'}),
+      request({Order: [UINT('id')]}, {id: 1}, {verifyingContract: ''}),
+    ]) {
+      expect(parseEvmTypedDataParam(order)).not.toBeNull();
+    }
+  });
+
   it('refuses one inside a list of structs', () => {
     expect(parseEvmTypedDataParam(permit2('0b1'))).toBeNull();
     expect(parseEvmTypedDataParam(permit2('1'))).not.toBeNull();
@@ -1463,6 +1657,40 @@ describe('integers in typed data', () => {
       expect(parseEvmTypedDataParam(permit({value}))).not.toBeNull();
     },
   );
+
+  // The signers turn such text into an address of their own: blanks before the
+  // shown address can spell another one.
+  const ODD_ADDRESSES = [
+    `${'\u2003'.repeat(63)}${SPENDER}`,
+    ` ${SPENDER}`,
+    `${SPENDER} `,
+    SPENDER.slice(2),
+    `0x${'0'.repeat(40)}${SPENDER.slice(2)}`,
+    SPENDER.slice(0, -1),
+    `0x${'Z'.repeat(40)}`,
+    '',
+    5,
+    [SPENDER],
+  ];
+
+  it.each(ODD_ADDRESSES)('refuses a spender written as %j', spender => {
+    expect(parseEvmTypedDataParam(permit({spender}))).toBeNull();
+    const review = reviewEvmTypedData(permit({spender}), {chainId: 'eip155:1'});
+    expect(review.blocked).toBe(true);
+  });
+
+  it('refuses such an address in the domain and in a list', () => {
+    const [verifyingContract] = ODD_ADDRESSES;
+    expect(parseEvmTypedDataParam(permit({}, {verifyingContract}))).toBeNull();
+    expect(
+      parseEvmTypedDataParam({
+        types: {EIP712Domain: [], List: [{name: 'to', type: 'address[]'}]},
+        primaryType: 'List',
+        domain: {},
+        message: {to: [SPENDER, verifyingContract]},
+      }),
+    ).toBeNull();
+  });
 
   it('leaves text fields and missing values alone', () => {
     const data = {
