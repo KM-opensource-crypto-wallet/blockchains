@@ -10,6 +10,7 @@ import {
   PERMIT2_ADDRESS,
   refuseChangedTronSwap,
   refuseMissingPayout,
+  refuseSolanaSwapOutflows,
   refuseSwapOutflows,
   refuseTronSwapOutflows,
   refuseUnpaidEvmSwap,
@@ -473,6 +474,51 @@ describe('refuseTronSwapOutflows', () => {
     expect(() =>
       refuseTronSwapOutflows({result: null, amount: '2'}),
     ).not.toThrow();
+  });
+});
+
+describe('refuseSolanaSwapOutflows', () => {
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const WSOL = 'So11111111111111111111111111111111111111112';
+  const sol = delta => ({asset: {type: 'native', contract: null}, delta});
+  const spl = (contract, delta) => ({asset: {type: 'spl', contract}, delta});
+  const outflows =
+    (changes, extra = {}, status = 'success') =>
+    () =>
+      refuseSolanaSwapOutflows({
+        results: [{status, changes}],
+        allowance: 10000000n,
+        amount: '1',
+        ...extra,
+      });
+  const ofUsdc = {contractAddress: USDC, decimal: 6};
+
+  it('lets the amount shown leave, with room for rent and tips', () => {
+    expect(outflows([sol('-1010000000')])).not.toThrow();
+    expect(outflows([sol('-1010000001')])).toThrow(/more than the amount/);
+    expect(
+      outflows([spl(USDC, '-1000000'), sol('-10000000')], ofUsdc),
+    ).not.toThrow();
+    expect(outflows([spl(USDC, '-1000001')], ofUsdc)).toThrow(
+      /more than the amount/,
+    );
+    expect(outflows([sol('-10000001')], ofUsdc)).toThrow(/other than the one/);
+  });
+
+  it('counts SOL and wrapped SOL as one coin', () => {
+    const unwrapped = [spl(WSOL, '-3000000000'), sol('2000000000')];
+    expect(outflows(unwrapped)).not.toThrow();
+    expect(
+      outflows(unwrapped, {contractAddress: WSOL, decimal: 9}),
+    ).not.toThrow();
+    expect(outflows([spl(WSOL, '-3000000000')])).toThrow(
+      /more than the amount/,
+    );
+  });
+
+  it('refuses an unreadable run and leaves a reverted one alone', () => {
+    expect(outflows([], {}, 'unreadable')).toThrow(/could not be read/);
+    expect(outflows([sol('-9000000000')], {}, 'reverted')).not.toThrow();
   });
 });
 

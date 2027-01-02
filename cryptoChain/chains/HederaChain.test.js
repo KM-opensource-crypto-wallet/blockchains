@@ -11,6 +11,8 @@ import {
   resolveHederaAccountId,
   toMirrorTransactionId,
 } from 'dok-wallet-blockchain-networks/cryptoChain/chains/HederaChain';
+import {IS_SANDBOX} from 'dok-wallet-blockchain-networks/config/config';
+import {getHederaChecksum} from 'dok-wallet-blockchain-networks/helper/hederaAddress';
 import {HEDERA} from 'dok-wallet-blockchain-networks/service/Hedera';
 import {createWallet} from 'myWallet/wallet.service';
 import {
@@ -296,6 +298,20 @@ describe('HederaChain', () => {
         evmAddress: EVM,
         exists: true,
       });
+    });
+
+    it('looks an id with check letters up without them', async () => {
+      HEDERA.getAccountInfo.mockResolvedValue({
+        data: {account: ACCOUNT_ID, evm_address: EVM_CHECKSUMMED},
+      });
+      const ledger = IS_SANDBOX ? 'testnet' : 'mainnet';
+      const letters = getHederaChecksum(ACCOUNT_ID, ledger);
+      await expect(
+        HederaChain().lookupAddressIdentifiers({
+          address: `${ACCOUNT_ID}-${letters}`,
+        }),
+      ).resolves.toMatchObject({accountId: ACCOUNT_ID, exists: true});
+      expect(HEDERA.getAccountInfo).toHaveBeenLastCalledWith(ACCOUNT_ID);
     });
 
     it('reports a missing 0.0.N account and ignores garbage', async () => {

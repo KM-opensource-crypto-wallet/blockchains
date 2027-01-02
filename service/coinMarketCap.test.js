@@ -53,6 +53,19 @@ describe('getPrice', () => {
     expect(CoinMarketCapAPI.get).toHaveBeenCalledTimes(2);
   });
 
+  it('gives a bridged token the price of the coin it stands for', async () => {
+    Object.assign(RATES.USD, {USDC: 0.9998, WETH: 3990});
+    const prices = await getPrice('ETH,USDC.e,WETH.e', 'USD');
+    expect(prices).toMatchObject({
+      ETH: 4000,
+      'USDC.e': 0.9998,
+      'WETH.e': 3990,
+    });
+    expect(CoinMarketCapAPI.get.mock.calls[0][1].params.symbol).toBe(
+      'ETH,USDC,WETH',
+    );
+  });
+
   it('asks nothing for a name without any letter or digit it could ask for', async () => {
     const prices = await getPrice('柴犬', 'USD');
     expect(prices).toEqual({});

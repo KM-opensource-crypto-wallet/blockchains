@@ -66,10 +66,9 @@ describe('computeNextAddresses', () => {
     expect(state.evm).toEqual(['0xabcdef0000000000000000000000000000001234']);
   });
 
-  it('ignores non-EVM chains (returns the same reference)', () => {
-    const addresses = {evm: [A]};
-    const next = record(addresses, 'SoLaNaAddr1111111111', 'solana');
-    expect(next).toBe(addresses);
+  it('keeps the address of another chain as it is written, apart from EVM', () => {
+    const next = record({evm: [A]}, ' SoLaNaAddr1111111111 ', 'solana');
+    expect(next).toEqual({evm: [A], solana: ['SoLaNaAddr1111111111']});
   });
 
   it('ignores empty / missing addresses (returns the same reference)', () => {

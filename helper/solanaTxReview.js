@@ -564,7 +564,7 @@ export const getSolanaTakeoverReason = (base64Tx, walletAddress) => {
   return null;
 };
 
-const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
+export const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
 // SOL a swap may send besides the amount shown: rent for the accounts it
 // opens (about 0.002 SOL each) and a small tip.
 export const SWAP_SOL_ALLOWANCE_LAMPORTS = 10000000n;

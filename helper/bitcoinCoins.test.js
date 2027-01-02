@@ -66,6 +66,16 @@ describe('pickCoins', () => {
     expect(pickCoins([], 1)).toEqual([]);
   });
 
+  it('leaves Bitcoin coins of an inscription’s size alone while others are enough', () => {
+    const coins = [coin('a', 546), coin('a', 10000), coin('a', 90000)];
+    expect(ids(pickCoins(coins, 5000, 'bitcoin_taproot'))).toEqual(['a-90000']);
+    expect(ids(pickCoins(coins, 95000, 'bitcoin'))).toEqual([
+      'a-10000',
+      'a-90000',
+    ]);
+    expect(ids(pickCoins(coins, 5000, 'dogecoin'))).toEqual(['a-10000']);
+  });
+
   it('reads values that come as text, also large ones', () => {
     const coins = [coin('a', '9007199254740993'), coin('a', '1')];
     expect(sumCoins(pickCoins(coins, '9007199254740994'))).toBe(
@@ -96,9 +106,9 @@ describe('pickCoinsForEstimate', () => {
     Array.from({length: count}, (_, i) => coin('a', value, `a${i}`));
 
   it('counts the fee: the coin that is enough only without it is not taken alone', () => {
-    const coins = [coin('a', 10000), coin('b', 50000)];
-    expect(ids(estimate(coins, 9900).picked)).toEqual(['b-50000']);
-    expect(ids(estimate(coins, 8000).picked)).toEqual(['a-10000']);
+    const coins = [coin('a', 20000), coin('b', 50000)];
+    expect(ids(estimate(coins, 19900).picked)).toEqual(['b-50000']);
+    expect(ids(estimate(coins, 18000).picked)).toEqual(['a-20000']);
   });
 
   it('counts the fee of every coin it takes', () => {

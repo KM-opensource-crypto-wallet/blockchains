@@ -12,6 +12,14 @@ const DEFAULT_DUST_LIMIT = 546n;
 export const getDustLimit = chain_name =>
   DUST_LIMITS[chain_name] ?? DEFAULT_DUST_LIMIT;
 
+// An inscription or a rune usually sits on a coin of at most this size.
+const INSCRIPTION_COIN_MAX = {
+  bitcoin: 10000n,
+  bitcoin_legacy: 10000n,
+  bitcoin_segwit: 10000n,
+  bitcoin_taproot: 10000n,
+};
+
 /**
  * What is left after amount and fee: `change` goes back to the wallet; a rest
  * too small to send is added to the fee (`extraFee`).
@@ -74,15 +82,7 @@ const withoutSpare = (coins, needed) => {
     .reverse();
 };
 
-/**
- * The coins for a payment that needs `needed` (amount and fee), or [] when all
- * together are not enough. Every coin costs fee, and coins of several addresses
- * in one payment show that these addresses belong together, so:
- *   1. one coin, the smallest that is enough;
- *   2. else the coins of one address, where the fewest are needed;
- *   3. else address by address, the one with the most money first.
- */
-export const pickCoins = (coins, needed) => {
+const pickFrom = (coins, needed) => {
   const target = BigInt(needed);
   const sorted = [...coins].sort(byValue);
   const single = sorted.filter(coin => BigInt(coin.value) >= target).pop();
@@ -103,6 +103,25 @@ export const pickCoins = (coins, needed) => {
     .flatMap(({group}) => group);
   const taken = takeUntil(richestFirst, target);
   return taken ? withoutSpare(taken.sort(byValue), target) : [];
+};
+
+/**
+ * The coins for a payment that needs `needed` (amount and fee), or [] when all
+ * together are not enough. Every coin costs fee, and coins of several addresses
+ * in one payment show that these addresses belong together, so:
+ *   1. one coin, the smallest that is enough;
+ *   2. else the coins of one address, where the fewest are needed;
+ *   3. else address by address, the one with the most money first.
+ * Coins that may hold an inscription are taken only when the others are not
+ * enough.
+ */
+export const pickCoins = (coins, needed, chain_name) => {
+  const largest = INSCRIPTION_COIN_MAX[chain_name] ?? 0n;
+  const picked = pickFrom(
+    coins.filter(({value}) => BigInt(value) > largest),
+    needed,
+  );
+  return picked.length ? picked : pickFrom(coins, needed);
 };
 
 /**
@@ -144,7 +163,7 @@ export const pickCoinsForEstimate = ({
   const useful = coins.filter(({value}) => BigInt(value) > coinCost);
   let count = 1;
   for (;;) {
-    const picked = pickCoins(useful, target + feeOf(count, false));
+    const picked = pickCoins(useful, target + feeOf(count, false), chain_name);
     if (!picked.length) {
       break;
     }

@@ -185,11 +185,34 @@ describe('SolanaChain swap checks', () => {
       programId: recipient,
     }),
   );
+  const {
+    customFetchWithTimeout,
+  } = require('dok-wallet-blockchain-networks/helper');
+  // The accounts a transaction can change, before and after its test run.
+  const answerAccounts = (...runs) => {
+    const before = runs.map(run => run.pre);
+    const after = runs.map(run => run.post);
+    customFetchWithTimeout.mockImplementation(async (url, {body}) => {
+      const answers = {
+        getMultipleAccounts: ([addresses]) =>
+          before.shift() ?? addresses.map(() => null),
+        simulateTransaction: ([, {accounts}]) => ({
+          accounts: after.shift() ?? accounts.addresses.map(() => null),
+          err: null,
+        }),
+        getFeeForMessage: () => 5000,
+      };
+      const {method, params} = JSON.parse(body);
+      const value = answers[method](params);
+      return {json: async () => ({result: {value}})};
+    });
+  };
   let simulate;
   beforeEach(() => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.spyOn(console, 'log').mockImplementation(() => {});
     simulate = jest.spyOn(Connection.prototype, 'simulateTransaction');
+    answerAccounts();
   });
   afterEach(() => {
     jest.restoreAllMocks();
@@ -699,6 +722,119 @@ describe('SolanaChain swap checks', () => {
       readAccounts.mockResolvedValue(accounts({}));
       simulate.mockResolvedValue({value: {err: null}});
       await expect(swap({before: {}, runs: []})).resolves.toBe('sent');
+    });
+  });
+
+  // What a provider's own program moves inside its instruction shows only in
+  // the test run.
+  describe('what leaves the wallet inside a program', () => {
+    const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+    const me = wallet.publicKey.toBase58();
+    const tokens = new PublicKey(Uint8Array.from({length: 32}, () => 4));
+    const ownProgram = providerTx({
+      programId: new PublicKey(Uint8Array.from({length: 32}, () => 11)),
+      keys: [
+        {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
+        {pubkey: tokens, isSigner: false, isWritable: true},
+      ],
+      data: Buffer.from([1]),
+    });
+    // The accounts as `ownProgram` lists them: the fee payer, the wallet and
+    // its USDC account.
+    const state = (sol, usdc, rights) => [
+      null,
+      {lamports: sol * 1e9, owner: SystemProgram.programId.toBase58()},
+      {
+        lamports: 2039280,
+        owner: TOKEN_PROGRAM.toBase58(),
+        data: {
+          parsed: {
+            type: 'account',
+            info: {
+              mint: USDC,
+              owner: me,
+              ...rights,
+              tokenAmount: {amount: String(usdc * 1e6), decimals: 6},
+            },
+          },
+        },
+      },
+    ];
+    let sendRaw;
+    beforeEach(() => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      simulate.mockResolvedValue({value: {err: null}});
+      sendRaw = jest
+        .spyOn(Connection.prototype, 'sendRawTransaction')
+        .mockResolvedValue('signature');
+      jest
+        .spyOn(Connection.prototype, 'getSignatureStatuses')
+        .mockResolvedValue({value: [{confirmationStatus: 'finalized'}]});
+    });
+    const swapSol = async (...states) => {
+      answerAccounts(
+        ...states.slice(1).map((post, i) => ({pre: states[i], post})),
+      );
+      const error = await SolanaChain()
+        .swap({
+          swapData: {
+            svmTransactions: Array(states.length - 1).fill(ownProgram),
+          },
+          from: me,
+          privateKey,
+          amount: '0.5',
+        })
+        .catch(e => e);
+      return String(error?.message ?? 'sent');
+    };
+
+    it('signs when only the amount shown leaves', async () => {
+      await expect(
+        swapSol(state(100, 20000), state(99.5, 20000)),
+      ).resolves.toBe('sent');
+      expect(sendRaw).toHaveBeenCalled();
+    });
+
+    it.each([
+      ['more SOL', state(1, 20000), /stopped: it would move more than/],
+      ['a token', state(99.5, 0), /stopped: it would also move a coin/],
+      [
+        'the right to spend a token',
+        state(99.5, 20000, {delegate: recipient.toBase58()}),
+        /stopped: it would let another address spend/,
+      ],
+      [
+        'the right to close a token account',
+        state(99.5, 20000, {closeAuthority: recipient.toBase58()}),
+        /stopped: it would let another address spend/,
+      ],
+    ])('refuses to sign when it also takes %s', async (_, after, reason) => {
+      await expect(swapSol(state(100, 20000), after)).resolves.toMatch(reason);
+      expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    it('does not sign when no node gives the accounts', async () => {
+      answerAccounts({pre: [], post: state(0, 0)});
+      await expect(
+        SolanaChain().swap({
+          swapData: ownProgram,
+          from: me,
+          privateKey,
+          amount: '0.5',
+        }),
+      ).rejects.toThrow();
+      expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    it('lets a later transaction spend only what an earlier one brought', async () => {
+      await expect(
+        swapSol(state(100, 20000), state(99.5, 20080), state(99.5, 20000)),
+      ).resolves.toBe('sent');
+      expect(sendRaw).toHaveBeenCalledTimes(2);
+      await expect(
+        swapSol(state(100, 20000), state(99.5, 20080), state(99.5, 19999)),
+      ).resolves.toMatch(/stopped: it would also move a coin/);
+      expect(sendRaw).toHaveBeenCalledTimes(3);
     });
   });
 

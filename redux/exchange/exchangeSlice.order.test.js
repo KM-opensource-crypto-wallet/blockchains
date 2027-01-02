@@ -121,6 +121,18 @@ describe('the order', () => {
     }
   });
 
+  // Only Relay on Tron pays out in a transaction of its own.
+  it('keeps what must arrive whatever type an EVM order names', async () => {
+    const {kept} = await order({
+      data: {
+        amount: '0.01',
+        amountTo: '20',
+        swapData: {...CALL, type: 'TriggerSmartContract'},
+      },
+    });
+    expect(kept.swapPayout).toMatchObject({address: OWN, amount: '20'});
+  });
+
   it('keeps the form it was made from', async () => {
     const {kept} = await order({exchange: {amountTo: '20'}});
     expect(kept.orderForm).toBeTruthy();
@@ -151,6 +163,10 @@ describe('the order', () => {
           amount: '0.01',
           amountTo: '20',
           swapData: {type: 'TriggerSmartContract', parameter: {}},
+        },
+        to: {...TETHER, chain_name: 'tron'},
+        exchange: {
+          selectedFromAsset: {...ETH, chain_name: 'tron', symbol: 'TRX'},
         },
       },
     ],

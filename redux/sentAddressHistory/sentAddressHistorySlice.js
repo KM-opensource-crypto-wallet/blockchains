@@ -6,8 +6,8 @@ const MAX_ADDRESSES_PER_GROUP = 1000;
 
 const initialState = {
   // Trusted recipient addresses the user has successfully sent funds to,
-  // bucketed by group key. EVM-only for now: all EVM chains share the 'evm'
-  // bucket (their addresses are case-insensitive, so we store them lowercased).
+  // bucketed by group key: all EVM chains share the 'evm' bucket (their
+  // addresses are case-insensitive, so we store them lowercased).
   addresses: {},
 };
 

@@ -279,7 +279,7 @@ const fill = (target, source, fields) => {
   return out;
 };
 
-const isSameAddress = (chain_name, a, b) =>
+export const isSameAddress = (chain_name, a, b) =>
   isEVMChain(chain_name)
     ? String(a).toLowerCase() === String(b).toLowerCase()
     : a === b;

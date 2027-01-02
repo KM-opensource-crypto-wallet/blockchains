@@ -1207,7 +1207,8 @@ const buildUTXO = async ({
       });
     }
     const usedUTXOs =
-      estimate?.picked ?? (spendAllSelected ? coins : pickCoins(coins, needed));
+      estimate?.picked ??
+      (spendAllSelected ? coins : pickCoins(coins, needed, chain_name));
     const rest = sumCoins(usedUTXOs) - needed;
     if (!usedUTXOs.length || (!estimate && rest < 0n)) {
       throw Object.assign(

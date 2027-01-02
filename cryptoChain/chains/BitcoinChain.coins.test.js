@@ -217,6 +217,15 @@ describe('the coins', () => {
     expect(sent().spent).toEqual([100000000]);
   });
 
+  it('leaves a coin of an inscription’s size alone while others are enough', async () => {
+    arrange([
+      [A, 10000],
+      [A, 100000],
+    ]);
+    await send({amount: '0.00005'});
+    expect(sent().spent).toEqual([100000]);
+  });
+
   it('spends no second coin when the first covers amount and fee exactly', async () => {
     arrange([
       [A, 51000],

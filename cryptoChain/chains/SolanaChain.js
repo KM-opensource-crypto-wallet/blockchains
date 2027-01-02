@@ -56,8 +56,11 @@ import {
 import {getSolanaMessageRefusal} from 'dok-wallet-blockchain-networks/helper/signMessageReview';
 import {
   refuseMissingPayout,
+  refuseNewSpender,
+  refuseSolanaSwapOutflows,
   SWAP_REFUSED_PREFIX,
 } from 'dok-wallet-blockchain-networks/helper/swapTxGuard';
+import {parseSolanaSimulation} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 import {
   isMaybeSent,
   markMaybeSent,
@@ -557,6 +560,43 @@ const getWritableAddresses = async (message, rpc) => {
     }
   }
   return addresses.slice(0, SIMULATE_MAX_ACCOUNTS);
+};
+
+// One transaction and the accounts it can change (`addresses`), before and
+// after a test run: an item for parseSolanaSimulation.
+const simulateAccountChanges = async ({
+  addresses,
+  message,
+  base64,
+  rpc,
+  commitment,
+}) => {
+  const before = await rpc('getMultipleAccounts', [
+    addresses,
+    {encoding: 'jsonParsed', commitment},
+  ]);
+  const simulation = await rpc('simulateTransaction', [
+    base64,
+    {
+      encoding: 'base64',
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+      commitment,
+      accounts: {encoding: 'jsonParsed', addresses},
+    },
+  ]);
+  const fee = await rpc('getFeeForMessage', [
+    Buffer.from(message.serialize()).toString('base64'),
+    {commitment},
+  ]).catch(() => null);
+  return {
+    addresses,
+    pre: before?.value ?? [],
+    post: simulation?.value?.accounts ?? [],
+    err: simulation?.value?.err ?? null,
+    feeLamports: fee?.value == null ? null : String(fee.value),
+    feePayer: message.staticAccountKeys?.[0]?.toBase58() ?? null,
+  };
 };
 
 // The stake accounts whose SOL this address can withdraw. Never ask by the
@@ -1307,33 +1347,15 @@ export const SolanaChain = () => {
           const rpc = createRawSolanaRpc(url);
           const items = [];
           for (const {base64, tx} of decoded) {
-            const addresses = await getWritableAddresses(tx.message, rpc);
-            const before = await rpc('getMultipleAccounts', [
-              addresses,
-              {encoding: 'jsonParsed', commitment: 'finalized'},
-            ]);
-            const simulation = await rpc('simulateTransaction', [
-              base64,
-              {
-                encoding: 'base64',
-                sigVerify: false,
-                replaceRecentBlockhash: true,
+            items.push(
+              await simulateAccountChanges({
+                addresses: await getWritableAddresses(tx.message, rpc),
+                message: tx.message,
+                base64,
+                rpc,
                 commitment: 'finalized',
-                accounts: {encoding: 'jsonParsed', addresses},
-              },
-            ]);
-            const fee = await rpc('getFeeForMessage', [
-              Buffer.from(tx.message.serialize()).toString('base64'),
-              {commitment: 'finalized'},
-            ]).catch(() => null);
-            items.push({
-              addresses,
-              pre: before?.value ?? [],
-              post: simulation?.value?.accounts ?? [],
-              err: simulation?.value?.err ?? null,
-              feeLamports: fee?.value == null ? null : String(fee.value),
-              feePayer: tx.message.staticAccountKeys?.[0]?.toBase58() ?? null,
-            });
+              }),
+            );
           }
           return items;
         } catch (e) {
@@ -1977,6 +1999,7 @@ export const SolanaChain = () => {
       // accounts are read before the first one is sent.
       const payoutAccounts = payout ? await getPayoutAccounts(payout) : null;
       let payoutBefore = null;
+      const outflows = [];
 
       const executeSwapLeg = async (legIndex, allowRebuild) => {
         // Prepare (reads only): build + simulate may retry across RPCs —
@@ -2050,6 +2073,30 @@ export const SolanaChain = () => {
                 throw new Error(SWAP_QUOTE_EXPIRED_ERROR);
               }
             }
+            const {message} = built.transaction;
+            const changes = await simulateAccountChanges({
+              addresses: checked[legIndex].accountKeys.filter((_, i) =>
+                message.isAccountWritable(i),
+              ),
+              message,
+              base64: Buffer.from(built.transaction.serialize()).toString(
+                'base64',
+              ),
+              rpc: createRawSolanaRpc(solanaProvider.rpcEndpoint),
+              commitment: 'confirmed',
+            });
+            if (changes.pre.length !== changes.addresses.length) {
+              throw new Error('The accounts of the swap could not be read');
+            }
+            refuseNewSpender(changes, from);
+            outflows[legIndex] = parseSolanaSimulation([changes], {
+              account: from,
+            });
+            refuseSolanaSwapOutflows({
+              ...shown,
+              results: outflows,
+              allowance: SWAP_SOL_ALLOWANCE_LAMPORTS,
+            });
             return built;
           },
         );

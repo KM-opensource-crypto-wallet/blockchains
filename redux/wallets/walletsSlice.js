@@ -40,6 +40,8 @@ import {
   isStaleBeforeRepair,
   repairWalletsContracts,
 } from 'dok-wallet-blockchain-networks/helper/contractRepairs';
+import {findForeignAddressRepairs} from 'dok-wallet-blockchain-networks/helper/foreignAddress';
+import {stripCoinKeyMaterial} from 'dok-wallet-blockchain-networks/helper/catalogCoin';
 import {
   fetchCoinByChainAPI,
   fetchCurrenciesAPI,
@@ -97,7 +99,9 @@ import {
 import {
   closeWallet,
   entryHasKeys,
+  hasTooManyWrongCodes,
   isWalletSealed,
+  noteWrongCode,
   openWallet,
   sealWallet,
 } from 'dok-wallet-blockchain-networks/security/hiddenWalletVault';
@@ -364,7 +368,7 @@ const keepCatalogFields = (snapshot, stored) =>
 const byCoinId = coins => new Map((coins || []).map(coin => [coin?._id, coin]));
 
 // What the user, or the coin's own page, can change while a refresh of all
-// coins runs. That refresh asks for none of these lists, so a change is newer.
+// coins runs. That refresh asks for none of them, so a change is newer.
 const CHANGED_MEANWHILE_FIELDS = [
   'isInWallet',
   'deriveAddresses',
@@ -375,6 +379,8 @@ const CHANGED_MEANWHILE_FIELDS = [
   'UTXOs',
   'listOfUnClaimedDeposits',
   'isDelegationAvailable',
+  'privateKey',
+  'extendedPrivateKey',
 ];
 // What one read of the balance gives.
 const BALANCE_FIELDS = [
@@ -1457,11 +1463,53 @@ export const revokeDelegation = createAsyncThunk(
 const BATCH_DELEGATION_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 const lastBatchDelegationCheck = {};
 
+// Gives coins that hold an address that is not their wallet's their own one
+// again (helper/foreignAddress.js). Nothing is lost: another wallet here has
+// that address and its key, or both stay in the list of the coin. Hidden
+// wallets wait until they are open at sign-in.
+const repairForeignAddresses = () => async (dispatch, getState) => {
+  const wallets = selectVisibleWallets(getState());
+  const repairs = await findForeignAddressRepairs(wallets, {
+    deriveCoin: (phrase, coin, walletData) =>
+      getCoin(phrase, coin, null, walletData),
+    derivePath: addCustomDeriveAddressToWallet,
+  });
+  if (!repairs.length || isLocked(getState)) {
+    return;
+  }
+  const before = getState().wallets.allWallets;
+  dispatch(walletsSlice.actions.setRepairedAddresses(repairs));
+  if (getState().wallets.allWallets === before) {
+    return;
+  }
+  logger.info('wallet.address_repair', {wallets: repairs.length});
+  const after = getState().wallets.allWallets;
+  const isAddressChanged = before.some((wallet, index) =>
+    wallet.coins?.some(
+      (coin, place) => coin?.address !== after[index].coins[place]?.address,
+    ),
+  );
+  if (!isAddressChanged) {
+    return;
+  }
+  showToast({
+    type: 'warningToast',
+    title: 'Wallet address corrected',
+    message: repairs.some(({hasStranger}) => hasStranger)
+      ? 'A wallet showed an address that is not its own. It has its own address again. The old one is in the address list of the coin.'
+      : 'A wallet showed the address of another of your wallets. It has its own address again. Coins sent to the old one are in the other wallet.',
+  });
+  dispatch(refreshCoins());
+};
+
 // Fixes coins that stored a contract address from the tampered catalog
 // (helper/contractRepairs.js). Runs after every unlock in both apps; does
 // nothing once repaired. Scheduled payments follow through their slice's
 // extraReducer on repairKnownBadContracts. Logs counts only, no addresses.
 export const repairWalletContracts = () => (dispatch, getState) => {
+  dispatch(repairForeignAddresses()).catch(e =>
+    console.error('Error in repairForeignAddresses', e),
+  );
   const state = getState();
   const counts = countContractRepairs(
     state?.wallets?.allWallets,
@@ -2676,7 +2724,7 @@ const buildPendingTransaction = ({
   }),
 });
 
-// Everyone a payment went to, for the look-alike warning (EVM only, see
+// Everyone a payment went to, for the look-alike warning (see
 // computeNextAddresses).
 const getReceivers = ({txData, transferData}) =>
   [
@@ -3951,11 +3999,19 @@ export const searchCoinFromCurrency = createAsyncThunk(
   },
 );
 
-export const findHiddenWalletByCode = async (state, code) => {
+/**
+ * The hidden wallet other than `exceptClientId` that `code` opens. After too
+ * many wrong codes nothing is looked up for some minutes (`isLimited`), whether
+ * a hidden wallet exists or not.
+ */
+export const findHiddenWalletByCode = async (state, code, exceptClientId) => {
+  if (hasTooManyWrongCodes()) {
+    return {matched: false, clientId: null, walletName: null, isLimited: true};
+  }
   const allWallets = selectAllWallets(state) || [];
   for (let index = 0; index < allWallets.length; index++) {
     const hideSettings = allWallets[index]?.hideSettings;
-    if (!hideSettings) {
+    if (!hideSettings || allWallets[index].clientId === exceptClientId) {
       continue;
     }
     const matched = await verifySecretCode(
@@ -3972,30 +4028,21 @@ export const findHiddenWalletByCode = async (state, code) => {
       };
     }
   }
+  noteWrongCode(normalizeSecretCode(code));
   return {matched: false, clientId: null, walletName: null};
 };
 
-export const isSecretCodeInUseByOtherWallet = async (state, code, clientId) => {
-  const allWallets = selectAllWallets(state) || [];
-  for (let index = 0; index < allWallets.length; index++) {
-    if (allWallets[index]?.clientId === clientId) {
-      continue;
-    }
-    const hideSettings = allWallets[index]?.hideSettings;
-    if (!hideSettings) {
-      continue;
-    }
-    const matched = await verifySecretCode(
-      code,
-      hideSettings.secretCodeSalt,
-      hideSettings.secretCodeIterations,
-      hideSettings.secretCodeHash,
-    );
-    if (matched) {
-      return true;
-    }
+/** Why `code` cannot hide the wallet `clientId`, or null. */
+export const findSecretCodeProblem = async (state, code, clientId) => {
+  const {matched, isLimited} = await findHiddenWalletByCode(
+    state,
+    code,
+    clientId,
+  );
+  if (isLimited) {
+    return 'Too many tries. Try again in a few minutes.';
   }
-  return false;
+  return matched ? 'This code is already used by another hidden wallet' : null;
 };
 
 export const walletsSlice = createSlice({
@@ -4096,6 +4143,40 @@ export const walletsSlice = createSlice({
         throw e;
       }
       currentWallet.selectedCoin = id;
+    },
+    setRepairedAddresses: (state, {payload}) => {
+      payload.forEach(({clientId, accounts, records}) => {
+        const wallet = findAnsweredWallet(state, clientId);
+        if (!wallet) {
+          return;
+        }
+        const accountById = byCoinId(accounts);
+        wallet.coins.forEach((coin, index) => {
+          const {replaces, knownAddresses, ...account} =
+            accountById.get(coin?._id) || {};
+          if (
+            !replaces ||
+            replaces !== coin.address ||
+            knownAddresses !== coin.deriveAddresses?.length
+          ) {
+            return;
+          }
+          wallet.coins[index] =
+            account.address === replaces
+              ? {...coin, ...account}
+              : {
+                  ...stripCoinKeyMaterial(coin),
+                  ...NOTHING_LOADED,
+                  UTXOs: [],
+                  recentTransaction: null,
+                  isLegacyScanDone: false,
+                  ...account,
+                };
+        });
+        Object.entries(records).forEach(([chain_name, record]) => {
+          wallet.chain_existing_coin[chain_name] = toChainExistingEntry(record);
+        });
+      });
     },
     repairKnownBadContracts: state => {
       repairWalletsContracts(state.allWallets);

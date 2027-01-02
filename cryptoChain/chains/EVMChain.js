@@ -83,6 +83,7 @@ import {
 import {serverNameOf} from 'dok-wallet-blockchain-networks/helper/rpcUrlFilter';
 import contractABI from 'dok-wallet-blockchain-networks/abis/contractABI.json';
 import {EvmStakingProvider} from 'dok-wallet-blockchain-networks/service/stakingProvider';
+import {hasWaitingAmount} from 'dok-wallet-blockchain-networks/service/coinStaking';
 
 // Created on first decode so merely loading this module doesn't load ethers.
 let errorDecoderInstance;
@@ -4029,12 +4030,15 @@ export const EVMChain = (chain_name, _phrase, customRpcUrl) => {
           .filter(
             provider =>
               provider?.isUnread ||
-              (provider?.stakedAmountRaw && provider?.stakedAmountRaw !== '0'),
+              (provider?.stakedAmountRaw &&
+                provider?.stakedAmountRaw !== '0') ||
+              hasWaitingAmount(provider),
           )
           .map(provider => ({
             isUnread: provider.isUnread,
             staking_address: provider.poolContractAddress,
             amount: provider?.stakedAmountRaw,
+            waitingAmount: provider?.waitingAmount,
             validator_address: contractAddress,
             owner_address: address,
             validatorInfo: {

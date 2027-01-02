@@ -188,15 +188,77 @@ describe('findLookalikeAddress', () => {
     ).toBe(TRUSTED.toLowerCase());
   });
 
-  it('returns null for non-EVM chains (out of scope)', () => {
-    expect(
+  describe('on a chain whose addresses depend on upper and lower case', () => {
+    const TRUSTED_TRON = 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE';
+    const find = (inputAddress, sources) =>
+      findLookalikeAddress({inputAddress, chain_name: 'tron', ...sources});
+
+    it('flags a lookalike of a past receiver or a contact', () => {
+      const lookalike = 'TQn9Y2mB7xPvRz4kHd8uTfJw3NaGKcbLSE';
+      expect(find(lookalike, {sentHistory: {tron: [TRUSTED_TRON]}})).toBe(
+        TRUSTED_TRON,
+      );
+      expect(
+        find(lookalike, {
+          addressBook: [{address: TRUSTED_TRON, chain_name: 'tron'}],
+        }),
+      ).toBe(TRUSTED_TRON);
+    });
+
+    it('flags the same first 3 and last 4 characters', () => {
+      const sentHistory = {tron: [TRUSTED_TRON]};
+      expect(find('TQnxP2mB7xPvRz4kHd8uTfJw3NaGt7bLSE', {sentHistory})).toBe(
+        TRUSTED_TRON,
+      );
+      expect(
+        find('TQmxP2mB7xPvRz4kHd8uTfJw3NaGt7bLSE', {sentHistory}),
+      ).toBeNull();
+      expect(
+        find('TQnxP2mB7xPvRz4kHd8uTfJw3NaGt7cLSE', {sentHistory}),
+      ).toBeNull();
+    });
+
+    it('does not flag the same address, or one that differs in case only', () => {
+      const sentHistory = {tron: [TRUSTED_TRON]};
+      expect(find(TRUSTED_TRON, {sentHistory})).toBeNull();
+      expect(find(TRUSTED_TRON.toLowerCase(), {sentHistory})).toBeNull();
+    });
+  });
+
+  describe('on a chain that writes one address in several ways', () => {
+    const find = (chain_name, inputAddress, sent) =>
       findLookalikeAddress({
-        inputAddress: LOOKALIKE,
-        chain_name: 'solana',
-        sentHistory: {solana: [TRUSTED.toLowerCase()]},
-        addressBook: [],
-      }),
-    ).toBeNull();
+        inputAddress,
+        chain_name,
+        sentHistory: {[chain_name]: [sent]},
+      });
+    const BCH = 'qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a';
+    const BCH_FAKE = 'qpm2qszzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz2gdx6a';
+    const BTC = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    const BTC_FAKE = 'bc1qw5zzzzzzzzzzzzzzzzzzzzzzzzzzzzzv8f3t4';
+
+    it('flags a lookalike in another form', () => {
+      expect(find('bitcoin_cash', `bitcoincash:${BCH_FAKE}`, BCH)).toBe(BCH);
+      expect(find('bitcoin_cash', BCH_FAKE, `bitcoincash:${BCH}`)).toBe(BCH);
+      expect(find('bitcoin', BTC_FAKE.toUpperCase(), BTC)).toBe(BTC);
+      expect(find('hedera', LOOKALIKE.toLowerCase(), TRUSTED)).toBe(
+        TRUSTED.toLowerCase(),
+      );
+    });
+
+    it('shows a Stellar address the way it is written', () => {
+      const XLM = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
+      const fake = `GAAZI4${'A'.repeat(44)}OCCWN7`;
+      expect(find('stellar', fake, XLM)).toBe(XLM);
+    });
+
+    it('does not flag the same address in another form', () => {
+      expect(find('bitcoin_cash', `bitcoincash:${BCH}`, BCH)).toBeNull();
+      expect(find('bitcoin', BTC.toUpperCase(), BTC)).toBeNull();
+      const account = '0x1234aabb11111111111111111111111111123456';
+      const inCapitals = `0x${account.slice(2).toUpperCase()}`;
+      expect(find('hedera', inCapitals, account)).toBeNull();
+    });
   });
 
   it('flags a lookalike of an EVM Address Book contact', () => {

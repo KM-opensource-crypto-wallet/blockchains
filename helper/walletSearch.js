@@ -1,5 +1,10 @@
 import {normalizeSecretCode} from 'utils/hideWallet';
 
+export const SEARCH_LIMITED = {
+  title: 'Search paused',
+  message: 'Too many searches without a result. Try again in a few minutes.',
+};
+
 /**
  * The rows the Wallets screen lists for a search: the visible wallets whose
  * name contains the query, plus the hidden wallet the query opened as a code

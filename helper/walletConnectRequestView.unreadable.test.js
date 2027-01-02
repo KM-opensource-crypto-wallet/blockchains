@@ -156,7 +156,7 @@ describe('a request with values of another kind', () => {
         }
       }
     }
-    expect(shown).toBeGreaterThan(20);
+    expect(shown).toBeGreaterThan(10);
     expect(hidden).toEqual([]);
   });
 

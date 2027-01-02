@@ -8,7 +8,9 @@
 import BigNumber from 'bignumber.js';
 import {AbiCoder} from 'ethers';
 import {getLeastPayout} from 'dok-wallet-blockchain-networks/helper/slippage';
+import {WRAPPED_SOL_MINT} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
 import {toTronAddress} from 'dok-wallet-blockchain-networks/helper/tronTxReview';
+import {createTally} from 'dok-wallet-blockchain-networks/helper/walletConnectAssetChanges';
 
 // Calls that give another address access to tokens or to the wallet's
 // lending positions, or move tokens in a way the screen does not show. A swap
@@ -416,6 +418,59 @@ export const refuseTronSwapOutflows = shown =>
     tokenType: 'trc20',
     same: sameTron,
   });
+
+const SOL = {type: 'native', contract: null};
+
+// Solana: `results` from parseSolanaSimulation, one for each transaction up to
+// this one, added up: a later one may spend what an earlier one brought. SOL
+// and wrapped SOL are one coin; `allowance` of it may leave for rent and tips.
+export const refuseSolanaSwapOutflows = ({
+  results,
+  allowance,
+  contractAddress,
+  ...shown
+}) => {
+  if (results.some(({status}) => status === 'reverted')) {
+    return;
+  }
+  results.forEach(refuseUnreadable);
+  const tally = createTally();
+  tally.add(SOL, allowance);
+  for (const {asset, delta} of results.flatMap(({changes}) => changes)) {
+    tally.add(asset.contract === WRAPPED_SOL_MINT ? SOL : asset, BigInt(delta));
+  }
+  refuseOutflows({
+    ...shown,
+    contractAddress:
+      contractAddress === WRAPPED_SOL_MINT ? null : contractAddress,
+    result: {status: 'success', changes: tally.changes()},
+    coinDecimals: 9,
+    tokenType: 'spl',
+    same: (a, b) => a === b,
+  });
+};
+
+// `pre` / `post`: the jsonParsed accounts of a Solana test run. A program can
+// let somebody spend from a token account of the wallet, or close it (which
+// pays out wrapped SOL), without moving anything.
+export const refuseNewSpender = ({pre, post}, wallet) => {
+  const infoOf = account => account?.data?.parsed?.info;
+  const isNamed = post.some((account, i) => {
+    const info = infoOf(account);
+    return (
+      info?.owner === wallet &&
+      ['delegate', 'closeAuthority'].some(
+        right =>
+          info[right] &&
+          info[right] !== wallet &&
+          info[right] !== infoOf(pre[i])?.[right],
+      )
+    );
+  });
+  if (isNamed) {
+    refuse('it would let another address spend tokens from your wallet.');
+  }
+};
 
 // call = the TriggerSmartContract value: {owner_address, contract_address,
 // data, call_value, call_token_value, token_id}.

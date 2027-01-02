@@ -1,6 +1,7 @@
 import {ethers, formatUnits} from 'ethers';
 import maplePoolABI from '../../abis/maple_pool.json';
 import mapleSyrupRouterABI from '../../abis/maple_syrup_router.json';
+import mapleWithdrawalABI from '../../abis/maple_withdrawal.json';
 import {readApy} from './apy';
 import {estimateDepositGas} from './depositGas';
 
@@ -79,6 +80,27 @@ const fetchMapleAPY = async poolAddress => {
   if (raw == null) return null;
   // Maple returns raw integer; APY % = rawValue / 1e28
   return (parseFloat(raw) / 1e28).toFixed(2);
+};
+
+// What an unstaking has not paid out yet: its shares wait in Maple's queue.
+// null: it could not be read.
+const readWaitingAmount = async (pool, walletAddress, evmProvider) => {
+  const contractAt = address =>
+    new ethers.Contract(address, mapleWithdrawalABI, evmProvider);
+  try {
+    const queueAddress = await contractAt(
+      await pool.manager(),
+    ).withdrawalManager();
+    const shares = await contractAt(queueAddress).userEscrowedShares(
+      walletAddress,
+    );
+    return shares === 0n
+      ? '0'
+      : (await pool.convertToExitAssets(shares)).toString();
+  } catch (error) {
+    console.warn('[mapleProvider] queue not read:', error?.message);
+    return null;
+  }
 };
 
 // A wallet that is no lender yet authorizes itself in the same transaction.
@@ -342,10 +364,13 @@ export const mapleProvider = {
         evmProvider,
       );
 
-      const [totalAssets, userShares, apy] = await Promise.all([
+      const [totalAssets, userShares, apy, waitingAmount] = await Promise.all([
         pool.totalAssets(),
         walletAddress ? pool.balanceOf(walletAddress) : Promise.resolve(null),
         readApy(fetchMapleAPY(config.poolAddress)),
+        walletAddress
+          ? readWaitingAmount(pool, walletAddress, evmProvider)
+          : Promise.resolve(undefined),
       ]);
 
       const totalStaked = formatUnits(totalAssets, tokenDecimals);
@@ -358,7 +383,7 @@ export const mapleProvider = {
         stakedAmount = formatUnits(assets, tokenDecimals);
       }
 
-      return {apy, stakedAmount, stakedAmountRaw, totalStaked};
+      return {apy, stakedAmount, stakedAmountRaw, totalStaked, waitingAmount};
     } catch (error) {
       console.warn('[mapleProvider] fetchData error:', error);
       throw error;
