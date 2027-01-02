@@ -516,9 +516,9 @@ describe('refuseSolanaSwapOutflows', () => {
     );
   });
 
-  it('refuses an unreadable run and leaves a reverted one alone', () => {
+  it('refuses a run that is unreadable or reverted', () => {
     expect(outflows([], {}, 'unreadable')).toThrow(/could not be read/);
-    expect(outflows([sol('-9000000000')], {}, 'reverted')).not.toThrow();
+    expect(outflows([], {}, 'reverted')).toThrow(/could not be read/);
   });
 });
 

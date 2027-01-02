@@ -1310,6 +1310,12 @@ describe('reviewEvmTypedData', () => {
       const item = {type, name: 'x', value};
       expect(parseEvmTypedDataParam(JSON.stringify([item]))).toBeNull();
     }
+    // The signers read V1 bytes without 0x as plain text.
+    const bytes = value => JSON.stringify([{type: 'bytes', name: 'x', value}]);
+    expect(parseEvmTypedDataParam(bytes('hello')).version).toBe('V1');
+    ['0x123', '0xzz', [9, 94], 5].forEach(value =>
+      expect(parseEvmTypedDataParam(bytes(value))).toBeNull(),
+    );
     expect(parseEvmTypedDataParam('[]')).toBeNull();
     expect(parseEvmTypedDataParam('["a"]')).toBeNull();
   });

@@ -89,6 +89,13 @@ export const CHAIN_CONFIG = {
       sandbox: '0x0E79A1C95Ac489634f9aCfc33C914663bBc9FC60',
       production: '0xDA1333D76a1B9883022513c089a0ca84043cF079',
     },
+    token_contracts: {
+      sandbox: {},
+      production: {
+        USDT: '0xdac17f958d2ee523a2206206994597c13d831ec7',
+        USDC: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+      },
+    },
     logo: require('assets/chain_logo/ethereum.png'),
     add_token: {
       label: 'Ethereum',
@@ -1058,6 +1065,10 @@ export const CHAIN_CONFIG = {
       label: 'Tron',
       order: 34,
     },
+    token_contracts: {
+      sandbox: {},
+      production: {USDT: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'},
+    },
     staking_keys: ['trx'],
     staking_resources: [
       {
@@ -1862,6 +1873,12 @@ export const OLD_BATCH_CONTRACT_ADDRESS = Object.fromEntries(
       ([, cfg]) => cfg.old_batch_contract && forEnv(cfg.old_batch_contract),
     )
     .map(([chain_name, cfg]) => [chain_name, forEnv(cfg.old_batch_contract)]),
+);
+// The real contract of a token by its ticker. The coin list cannot replace these.
+export const TOKEN_CONTRACTS = Object.fromEntries(
+  Object.entries(CHAIN_CONFIG)
+    .filter(([, cfg]) => cfg.token_contracts)
+    .map(([chain_name, cfg]) => [chain_name, forEnv(cfg.token_contracts)]),
 );
 // Ethereum accounts still delegated to the ethereum old_batch_contract. Home
 // asks these accounts to switch it off; no other address is checked.

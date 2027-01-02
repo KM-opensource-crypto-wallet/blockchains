@@ -66,6 +66,15 @@ describe('getPrice', () => {
     );
   });
 
+  it('takes the ending of a bridged token off once, in any order', async () => {
+    Object.assign(RATES.USD, {USDC: 0.9998, USDCE: undefined});
+    for (const asked of ['USDC.E,USDC.E.E', 'USDC.E.E,USDC.E']) {
+      const prices = await getPrice(asked, 'USD');
+      expect(prices['USDC.E']).toBe(0.9998);
+      expect(prices['USDC.E.E']).toBeUndefined();
+    }
+  });
+
   it('asks nothing for a name without any letter or digit it could ask for', async () => {
     const prices = await getPrice('柴犬', 'USD');
     expect(prices).toEqual({});

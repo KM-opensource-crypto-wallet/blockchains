@@ -72,6 +72,23 @@ describe('sameContract', () => {
   });
 });
 
+describe('TOKEN_CONTRACTS', () => {
+  it('names the contracts of the main networks, and none of a test network', () => {
+    const {IS_SANDBOX, TOKEN_CONTRACTS} = jest.requireActual(
+      'dok-wallet-blockchain-networks/config/config',
+    );
+    expect(TOKEN_CONTRACTS).toEqual({
+      ethereum: IS_SANDBOX
+        ? {}
+        : {
+            USDT: USDT_ETH.toLowerCase(),
+            USDC: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+          },
+      tron: IS_SANDBOX ? {} : {USDT: USDT_TRON},
+    });
+  });
+});
+
 describe('isTickerTakenByListedCoin', () => {
   it('knows the real USDT when the list names another contract', () => {
     const changedList = [token()];
@@ -94,6 +111,7 @@ describe('isTickerTakenByListedCoin', () => {
     );
     expect(isTickerTakenByListedCoin(bridged, list)).toBe(true);
     expect(isTickerTakenByListedCoin(bridged, [usdc])).toBe(true);
+    expect(isTickerTakenByListedCoin(bridged, [])).toBe(true);
   });
 
   it('flags a token with a listed ticker and another contract on that network', () => {

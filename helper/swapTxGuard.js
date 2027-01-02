@@ -430,9 +430,6 @@ export const refuseSolanaSwapOutflows = ({
   contractAddress,
   ...shown
 }) => {
-  if (results.some(({status}) => status === 'reverted')) {
-    return;
-  }
   results.forEach(refuseUnreadable);
   const tally = createTally();
   tally.add(SOL, allowance);

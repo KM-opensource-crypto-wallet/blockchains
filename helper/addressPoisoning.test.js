@@ -26,6 +26,13 @@ jest.mock('dok-wallet-blockchain-networks/helper', () => {
   ];
   return {
     isEVMChain: chain_name => EVM_CHAINS.includes(chain_name),
+    isBitcoinChain: chain_name =>
+      [
+        'bitcoin',
+        'bitcoin_legacy',
+        'bitcoin_segwit',
+        'bitcoin_taproot',
+      ].includes(chain_name),
   };
 });
 
@@ -52,6 +59,13 @@ describe('getAddressGroupKey', () => {
   it('keys non-EVM chains by chain_name', () => {
     expect(getAddressGroupKey('solana')).toBe('solana');
     expect(getAddressGroupKey('tron')).toBe('tron');
+    expect(getAddressGroupKey('bitcoin_cash')).toBe('bitcoin_cash');
+  });
+
+  it('buckets the kinds of Bitcoin address together', () => {
+    ['bitcoin', 'bitcoin_legacy', 'bitcoin_segwit', 'bitcoin_taproot'].forEach(
+      chain => expect(getAddressGroupKey(chain)).toBe('bitcoin'),
+    );
   });
 });
 
@@ -244,6 +258,17 @@ describe('findLookalikeAddress', () => {
       expect(find('hedera', LOOKALIKE.toLowerCase(), TRUSTED)).toBe(
         TRUSTED.toLowerCase(),
       );
+    });
+
+    it('flags a lookalike of an address paid from another kind of Bitcoin', () => {
+      expect(
+        findLookalikeAddress({
+          inputAddress: BTC_FAKE,
+          chain_name: 'bitcoin',
+          // Kept under its own name by older versions.
+          sentHistory: {bitcoin: [], bitcoin_taproot: [BTC]},
+        }),
+      ).toBe(BTC);
     });
 
     it('shows a Stellar address the way it is written', () => {

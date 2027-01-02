@@ -1474,7 +1474,15 @@ const repairForeignAddresses = () => async (dispatch, getState) => {
       getCoin(phrase, coin, null, walletData),
     derivePath: addCustomDeriveAddressToWallet,
   });
-  if (!repairs.length || isLocked(getState)) {
+  // An address may have been dropped because a wallet deleted since has it: the
+  // next sign-in looks again.
+  const clientIds = selectVisibleWallets(getState()).map(
+    ({clientId}) => clientId,
+  );
+  const isWalletGone = wallets.some(
+    ({clientId}) => !clientIds.includes(clientId),
+  );
+  if (!repairs.length || isLocked(getState) || isWalletGone) {
     return;
   }
   const before = getState().wallets.allWallets;
@@ -4005,7 +4013,8 @@ export const searchCoinFromCurrency = createAsyncThunk(
  * a hidden wallet exists or not.
  */
 export const findHiddenWalletByCode = async (state, code, exceptClientId) => {
-  if (hasTooManyWrongCodes()) {
+  const normalizedCode = normalizeSecretCode(code);
+  if (hasTooManyWrongCodes(normalizedCode)) {
     return {matched: false, clientId: null, walletName: null, isLimited: true};
   }
   const allWallets = selectAllWallets(state) || [];
@@ -4028,7 +4037,7 @@ export const findHiddenWalletByCode = async (state, code, exceptClientId) => {
       };
     }
   }
-  noteWrongCode(normalizeSecretCode(code));
+  noteWrongCode(normalizedCode);
   return {matched: false, clientId: null, walletName: null};
 };
 

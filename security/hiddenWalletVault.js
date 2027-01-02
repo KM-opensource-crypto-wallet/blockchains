@@ -81,21 +81,25 @@ export const resetHiddenWalletVault = () => {
   wrongCodes = [];
 };
 
+const isTypedOn = code => {
+  const last = wrongCodes[wrongCodes.length - 1];
+  return !!last && code.startsWith(last.code);
+};
+
 /** A code that is still being typed counts once. */
 export const noteWrongCode = code => {
-  const last = wrongCodes[wrongCodes.length - 1];
-  const isTypedOn = last && code.startsWith(last.code);
   wrongCodes = [
-    ...(isTypedOn ? wrongCodes.slice(0, -1) : wrongCodes),
+    ...(isTypedOn(code) ? wrongCodes.slice(0, -1) : wrongCodes),
     {code, at: Date.now()},
   ];
 };
 
-export const hasTooManyWrongCodes = () => {
+/** Whether `code` is one too many: the last one may be typed to its end. */
+export const hasTooManyWrongCodes = code => {
   wrongCodes = wrongCodes.filter(
     ({at}) => Date.now() - at < WRONG_CODES_AGE_MS,
   );
-  return wrongCodes.length >= MAX_WRONG_CODES;
+  return wrongCodes.length >= MAX_WRONG_CODES && !isTypedOn(code);
 };
 
 /** At unlock: the sealed entries the vault holds. */

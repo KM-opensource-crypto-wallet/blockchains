@@ -64,11 +64,7 @@ export const isTickerTakenByListedCoin = (coin, listedCoins) => {
       upper(listed.symbol) === ticker,
   );
   if (!sameTicker.length) {
-    const priced = toPricedTicker(ticker);
-    return (
-      priced !== ticker &&
-      listedCoins.some(listed => upper(listed?.symbol) === priced)
-    );
+    return toPricedTicker(ticker) !== ticker;
   }
   // Never by `_id`: only the contract says which token it is.
   return !sameTicker.some(listed =>

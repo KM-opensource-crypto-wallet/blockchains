@@ -211,6 +211,11 @@ const hasPlainValues = (types, type, value) => {
   return isPlainValue(String(type), value);
 };
 
+// The signers read V1 `bytes` without 0x as plain text.
+const isPlainLegacyValue = ({type, value}) =>
+  (type === 'bytes' && typeof value === 'string' && !/^0x/i.test(value)) ||
+  hasPlainValues(null, type, value);
+
 const hasReadableValues = ({types, primaryType, domain, message}) =>
   hasPlainTypes(types) &&
   hasPlainValues(
@@ -261,7 +266,7 @@ export const parseEvmTypedDataParam = raw => {
         isPlainObject(item) &&
         typeof item.type === 'string' &&
         typeof item.name === 'string' &&
-        hasPlainValues(null, item.type, item.value),
+        isPlainLegacyValue(item),
     );
   return isLegacyList ? {data, version: 'V1'} : null;
 };

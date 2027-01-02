@@ -685,6 +685,20 @@ describe('findHiddenWalletByCode', () => {
     });
   });
 
+  it('lets the last code it counts be typed to its end', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(1.4e13);
+    const state = await walletsNow();
+    await findAll(state, [...guesses(9), 'code']);
+    expect(await findHiddenWalletByCode(state, 'other1')).toMatchObject({
+      isLimited: true,
+    });
+    await findAll(state, ['code1']);
+    expect(await findHiddenWalletByCode(state, 'code12')).toMatchObject({
+      matched: true,
+      clientId: 'b',
+    });
+  });
+
   it('counts each guess that goes back to one beginning', async () => {
     jest.spyOn(Date, 'now').mockReturnValue(1.5e13);
     const state = await walletsNow();

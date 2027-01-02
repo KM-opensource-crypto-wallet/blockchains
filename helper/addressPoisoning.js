@@ -1,11 +1,19 @@
 import {getAddress, isAddress} from 'ethers';
-import {isEVMChain} from 'dok-wallet-blockchain-networks/helper';
+import {
+  isBitcoinChain,
+  isEVMChain,
+} from 'dok-wallet-blockchain-networks/helper';
 
 // Group key under which a chain's trusted addresses are compared. EVM chains
 // share a single 'evm' bucket because they all use the same (case-insensitive)
-// address space; non-EVM chains are keyed by their own chain_name.
-export const getAddressGroupKey = chain_name =>
-  isEVMChain(chain_name) ? 'evm' : chain_name;
+// address space, and the kinds of Bitcoin address share one; other chains are
+// keyed by their own chain_name.
+export const getAddressGroupKey = chain_name => {
+  if (isEVMChain(chain_name)) {
+    return 'evm';
+  }
+  return isBitcoinChain(chain_name) ? 'bitcoin' : chain_name;
+};
 
 export const PREFIX_LENGTH = 6;
 export const SUFFIX_LENGTH = 6;
@@ -92,11 +100,15 @@ export const findLookalikeAddress = ({
   }
   const groupKey = getAddressGroupKey(chain_name);
 
-  // Previously-sent addresses. Older versions kept them as they were typed.
-  const sentBucket = Array.isArray(sentHistory?.[groupKey])
-    ? sentHistory[groupKey]
-    : [];
-  for (const candidate of sentBucket) {
+  // Previously-sent addresses. Older versions kept them as they were typed, and
+  // each kind of Bitcoin address in a bucket of its own.
+  const sentAddresses = Object.entries(sentHistory || {})
+    .filter(
+      ([key, bucket]) =>
+        getAddressGroupKey(key) === groupKey && Array.isArray(bucket),
+    )
+    .flatMap(([, bucket]) => bucket);
+  for (const candidate of sentAddresses) {
     const address = toComparableAddress(candidate, chain_name);
     if (isLookalike(address, input)) {
       return address;

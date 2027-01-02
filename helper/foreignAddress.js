@@ -41,22 +41,27 @@ const listOf = coin =>
 
 const entriesOf = coin => [coin, ...listOf(coin)];
 
-// Which wallets have an address or a key, and which addresses a key is with.
+// Which wallets have an address or a key, and which entries of coins a key is
+// in. A record does not count: its key can be replaced with that of the coin.
 const createIndex = wallets => {
   const owners = new Map();
-  const addresses = new Map();
+  const places = new Map();
   const add = (index, key, value) =>
     index.set(key, (index.get(key) || new Set()).add(value));
   wallets.forEach(wallet =>
-    coinsOf(wallet).forEach(coin =>
-      entriesOf(coin).forEach(({address, privateKey}) => {
-        const key = addressKey(coin.chain_name, address);
-        add(owners, key, wallet);
-        if (privateKey) {
-          add(owners, privateKey, wallet);
-          add(addresses, privateKey, key);
-        }
-      }),
+    [...coinsOf(wallet), ...recordsOf(wallet)].forEach(
+      ({chain_name, isRecord, ...coin}) =>
+        entriesOf(coin).forEach(entry => {
+          const {address, privateKey} = entry;
+          const key = addressKey(chain_name, address);
+          add(owners, key, wallet);
+          if (privateKey) {
+            add(owners, privateKey, wallet);
+            if (!isRecord) {
+              add(places, privateKey, {wallet, chain_name, entry});
+            }
+          }
+        }),
     ),
   );
   return {
@@ -64,9 +69,11 @@ const createIndex = wallets => {
       [...(owners.get(key) || [])].filter(
         other => !isSameSecret(wallet, other),
       ),
-    isKeyElsewhere: (chain_name, {address, privateKey}) =>
-      [...(addresses.get(privateKey) || [])].some(
-        key => key !== addressKey(chain_name, address),
+    findOtherPlaces: (chain_name, {address, privateKey}) =>
+      [...(places.get(privateKey) || [])].filter(
+        place =>
+          addressKey(place.chain_name, place.entry.address) !==
+          addressKey(chain_name, address),
       ),
   };
 };
@@ -166,14 +173,6 @@ const hasOtherOwner = async ({readOwn, findOthers}, wallet, chain, address) => {
 const hasFixedPath = (wallet, chain_name) =>
   !!wallet.phrase && ['evm', 'tron'].includes(getDeriveFamily(chain_name));
 
-// A wrong key that is stored nowhere else stays: it may be the only copy.
-const withOwnKey = (reader, chain_name, entry, own) =>
-  own?.privateKey &&
-  own.privateKey !== entry.privateKey &&
-  reader.isKeyElsewhere(chain_name, entry)
-    ? {...entry, privateKey: own.privateKey}
-    : entry;
-
 // Coins can name different keys for one address, and the vault keeps one: the
 // key that leads to the address.
 const findKey = async ({readMain}, wallet, chain_name, entry) => {
@@ -191,6 +190,38 @@ const findKey = async ({readMain}, wallet, chain_name, entry) => {
   }
   return privateKey;
 };
+
+// Whether the repairs leave the key of this entry where it is.
+const isKeyLeft = async (reader, {wallet, chain_name, entry}) => {
+  const own = await reader.readOwn(wallet, chain_name, entry);
+  if (own !== false) {
+    return !own?.privateKey || own.privateKey === entry.privateKey;
+  }
+  if (await hasOtherOwner(reader, wallet, chain_name, entry.address)) {
+    return false;
+  }
+  return (
+    !hasFixedPath(wallet, chain_name) ||
+    (await findKey(reader, wallet, chain_name, entry)) === entry.privateKey
+  );
+};
+
+// A wrong key that no other entry keeps stays: it may be the only copy.
+const canReplaceKey = async (reader, chain_name, entry) => {
+  for (const place of reader.findOtherPlaces(chain_name, entry)) {
+    if (await isKeyLeft(reader, place)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const withOwnKey = async (reader, chain_name, entry, own) =>
+  own?.privateKey &&
+  own.privateKey !== entry.privateKey &&
+  (await canReplaceKey(reader, chain_name, entry))
+    ? {...entry, privateKey: own.privateKey}
+    : entry;
 
 // The vault keeps one key for each path: an address the path does not lead to
 // would name the key of an own one. As a custom one it also stays when the
@@ -210,9 +241,15 @@ const repairEntry = async (reader, wallet, chain_name, entry) => {
   if (await hasOtherOwner(reader, wallet, chain_name, entry.address)) {
     return null;
   }
-  return hasFixedPath(wallet, chain_name)
-    ? withoutPath(entry, await findKey(reader, wallet, chain_name, entry))
-    : entry;
+  if (!hasFixedPath(wallet, chain_name)) {
+    return entry;
+  }
+  const key = await findKey(reader, wallet, chain_name, entry);
+  const isReplaced =
+    !entry.privateKey ||
+    key === entry.privateKey ||
+    (await canReplaceKey(reader, chain_name, entry));
+  return withoutPath(entry, isReplaced ? key : entry.privateKey);
 };
 
 // The first address of the wallet comes first, and each address once.
@@ -281,7 +318,10 @@ const readRepair = async (reader, wallet, coin) => {
   return {
     address,
     privateKey: shown.privateKey,
-    ...(isAccountKeyWrong && {extendedPrivateKey: main.extendedPrivateKey}),
+    ...(isAccountKeyWrong && {
+      extendedPrivateKey: main.extendedPrivateKey,
+      extendedPublicKey: main.extendedPublicKey,
+    }),
     ...(!isListRight && {
       deriveAddresses: withMainEntry(chain_name, main, list),
     }),

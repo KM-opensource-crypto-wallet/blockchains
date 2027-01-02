@@ -42,11 +42,12 @@ export const getPrice = async (symbol, currency) => {
     const resp = await CoinMarketCapAPI.get('/cryptocurrency/quotes/latest', {
       params: {symbol: cleanedSymbols, convert: currency},
     });
-    const prices = formatCurrencyPrice(resp?.data?.data, currency);
+    const quotes = formatCurrencyPrice(resp?.data?.data, currency);
+    const prices = {...quotes};
     // The answer names cbBTC as CBBTC. Only the case may differ: with its signs
     // taken out, USD₮0 would get the price of another coin, USD0.
     askedSymbols.forEach(asked => {
-      const price = prices[toPricedTicker(asked).toUpperCase()];
+      const price = quotes[toPricedTicker(asked).toUpperCase()];
       if (price) {
         prices[asked] = price;
       }

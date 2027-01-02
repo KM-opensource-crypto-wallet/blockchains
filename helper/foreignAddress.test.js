@@ -280,15 +280,37 @@ it('repairs Zcash, which has no paths of the user to work out', async () => {
   });
 });
 
+it('knows the owner of an address from the record of a coin it removed', async () => {
+  const [{clientId, accounts}, ...others] = await repair([
+    walletOf('a', PHRASE_A, [coinOf('eth', B)]),
+    walletOf('b', PHRASE_B, [], {
+      chain_existing_coin: {
+        ethereum: {address: B.address, privateKey: B.privateKey},
+      },
+    }),
+  ]);
+  expect(others).toEqual([]);
+  expect(clientId).toBe('a');
+  expect(accounts[0]).toMatchObject({
+    address: A.address,
+    deriveAddresses: [A],
+  });
+});
+
 it('puts the own account key back beside the own address', async () => {
   const deriveAccount = async phrase => {
     const account = accountAt(phrase, PATH);
-    const extendedPrivateKey = `account of ${phrase}`;
-    return {...account, extendedPrivateKey, deriveAddresses: [account]};
+    return {
+      ...account,
+      extendedPrivateKey: `account of ${phrase}`,
+      extendedPublicKey: `public account of ${phrase}`,
+      deriveAddresses: [account],
+    };
   };
   const withAccountOf = (phrase, account) => ({
     ...coinOf('btc', account, 'bitcoin'),
     extendedPrivateKey: `account of ${phrase}`,
+    extendedPublicKey: `public account of ${phrase}`,
   });
   const mixed = {...withAccountOf(PHRASE_B, A), privateKey: B.privateKey};
   const wallets = [
@@ -303,6 +325,7 @@ it('puts the own account key back beside the own address', async () => {
     address: A.address,
     privateKey: A.privateKey,
     extendedPrivateKey: `account of ${PHRASE_A}`,
+    extendedPublicKey: `public account of ${PHRASE_A}`,
   });
 });
 
@@ -491,6 +514,34 @@ describe('a list that was switched off', () => {
 });
 
 describe('a key that no other wallet here has', () => {
+  const keysOf = ({accounts = []} = {}) =>
+    accounts.flatMap(({privateKey, deriveAddresses}) => [
+      privateKey,
+      ...(deriveAddresses || []).map(entry => entry.privateKey),
+    ]);
+
+  it('is not overwritten when only a record has it, too', async () => {
+    const {address, privateKey} = new Wallet(`0x${'5'.repeat(64)}`);
+    const found = await repair([
+      walletOf('a', PHRASE_A, [coinOf('eth', {...A, privateKey})], {
+        chain_existing_coin: {ethereum: {address, privateKey}},
+      }),
+    ]);
+    expect(found.flatMap(({accounts}) => accounts)).toEqual([]);
+  });
+
+  it('is not overwritten in every place that has it', async () => {
+    const withUnknownKey = account => ({...account, privateKey: 'unknown'});
+    const first = withUnknownKey(A);
+    const second = withUnknownKey(A2);
+    const found = await repair([
+      walletOf('a', PHRASE_A, [
+        coinOf('eth', first, 'ethereum', [first, second]),
+      ]),
+    ]);
+    expect(found.length ? keysOf(found[0]) : ['unknown']).toContain('unknown');
+  });
+
   it('is not overwritten', async () => {
     const half = {...A, privateKey: accountAt(PHRASE_B, PATH).privateKey};
     expect(

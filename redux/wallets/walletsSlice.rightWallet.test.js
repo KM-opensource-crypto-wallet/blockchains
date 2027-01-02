@@ -755,6 +755,17 @@ describe('a coin that has the address of another wallet', () => {
     expect(walletIn(store, 'A').coins[0].privateKey).toBeUndefined();
   });
 
+  it('stays as it is when the other wallet was deleted meanwhile', async () => {
+    const store = makeStore(damaged());
+    store.dispatch(repairWalletContracts());
+    store.dispatch(deleteWallet('B'));
+    await settle();
+    expect(walletIn(store, 'A').coins[0]).toMatchObject({
+      address: '0xB',
+      privateKey: 'key of B',
+    });
+  });
+
   it('does not come back from the address on record', async () => {
     const [a, b] = damaged();
     const record = {address: '0xB', privateKey: 'key of B', accountId: 'of B'};

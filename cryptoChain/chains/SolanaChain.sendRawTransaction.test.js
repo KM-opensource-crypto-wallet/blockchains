@@ -24,6 +24,7 @@ import {
 import bs58 from 'bs58';
 import nacl from 'tweetnacl';
 import {SolanaChain} from 'dok-wallet-blockchain-networks/cryptoChain/chains/SolanaChain';
+import {SWAP_SOL_ALLOWANCE_LAMPORTS} from 'dok-wallet-blockchain-networks/helper/solanaTxReview';
 
 jest.mock('dok-wallet-blockchain-networks/config/config', () => ({
   IS_SANDBOX: true,
@@ -169,14 +170,16 @@ describe('SolanaChain swap checks', () => {
     'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
   );
   // As LI.FI sends it: co-signed, so the wallet does not refresh it.
-  const providerTx = (instructions, lookupTables = []) => {
+  const providerTx = (instructions, lookupTables = [], payer = coSigner) => {
     const message = new TransactionMessage({
-      payerKey: coSigner.publicKey,
+      payerKey: payer.publicKey,
       recentBlockhash,
       instructions: [].concat(instructions),
     }).compileToV0Message(lookupTables);
     const tx = new VersionedTransaction(message);
-    tx.sign([coSigner]);
+    if (payer === coSigner) {
+      tx.sign([coSigner]);
+    }
     return {data: Buffer.from(tx.serialize()).toString('base64')};
   };
   const assignWallet = providerTx(
@@ -198,9 +201,9 @@ describe('SolanaChain swap checks', () => {
           before.shift() ?? addresses.map(() => null),
         simulateTransaction: ([, {accounts}]) => ({
           accounts: after.shift() ?? accounts.addresses.map(() => null),
-          err: null,
+          err: runErrors.shift() ?? null,
         }),
-        getFeeForMessage: () => 5000,
+        getFeeForMessage: () => nodeFee,
       };
       const {method, params} = JSON.parse(body);
       const value = answers[method](params);
@@ -208,7 +211,11 @@ describe('SolanaChain swap checks', () => {
     });
   };
   let simulate;
+  let nodeFee;
+  let runErrors;
   beforeEach(() => {
+    nodeFee = 5000;
+    runErrors = [];
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.spyOn(console, 'log').mockImplementation(() => {});
     simulate = jest.spyOn(Connection.prototype, 'simulateTransaction');
@@ -731,19 +738,23 @@ describe('SolanaChain swap checks', () => {
     const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
     const me = wallet.publicKey.toBase58();
     const tokens = new PublicKey(Uint8Array.from({length: 32}, () => 4));
-    const ownProgram = providerTx({
+    const instruction = {
       programId: new PublicKey(Uint8Array.from({length: 32}, () => 11)),
       keys: [
         {pubkey: wallet.publicKey, isSigner: true, isWritable: true},
         {pubkey: tokens, isSigner: false, isWritable: true},
       ],
       data: Buffer.from([1]),
-    });
+    };
+    const ownProgram = providerTx(instruction);
     // The accounts as `ownProgram` lists them: the fee payer, the wallet and
     // its USDC account.
     const state = (sol, usdc, rights) => [
       null,
-      {lamports: sol * 1e9, owner: SystemProgram.programId.toBase58()},
+      {
+        lamports: Math.round(sol * 1e9),
+        owner: SystemProgram.programId.toBase58(),
+      },
       {
         lamports: 2039280,
         owner: TOKEN_PROGRAM.toBase58(),
@@ -810,6 +821,42 @@ describe('SolanaChain swap checks', () => {
       ],
     ])('refuses to sign when it also takes %s', async (_, after, reason) => {
       await expect(swapSol(state(100, 20000), after)).resolves.toMatch(reason);
+      expect(sendRaw).not.toHaveBeenCalled();
+    });
+
+    it('works the network fee out when the node does not know it', async () => {
+      nodeFee = null;
+      jest.spyOn(Connection.prototype, 'getLatestBlockhash').mockResolvedValue({
+        blockhash: recentBlockhash,
+        lastValidBlockHeight: 1000,
+      });
+      const allSpent = 99.5 - Number(SWAP_SOL_ALLOWANCE_LAMPORTS) / 1e9;
+      const swapTo = async sol => {
+        // The wallet pays the fee, so it is the first account.
+        answerAccounts({
+          pre: state(100, 20000).slice(1),
+          post: state(sol, 20000).slice(1),
+        });
+        return SolanaChain().swap({
+          swapData: providerTx(instruction, [], wallet),
+          from: me,
+          privateKey,
+          amount: '0.5',
+        });
+      };
+      await expect(swapTo(allSpent - 0.000005)).resolves.toEqual(
+        expect.any(String),
+      );
+      await expect(swapTo(allSpent - 0.000006)).rejects.toThrow(
+        /stopped: it would move more than/,
+      );
+    });
+
+    it('does not sign when only the run with the accounts fails', async () => {
+      runErrors = ['failed'];
+      await expect(swapSol(state(100, 20000), state(1, 20000))).resolves.toBe(
+        'expired',
+      );
       expect(sendRaw).not.toHaveBeenCalled();
     });
 
@@ -883,6 +930,39 @@ describe('SolanaChain swap checks', () => {
       expect(error).toMatchObject({
         maybeSent: true,
         txHash: idOf(sendRaw.mock.calls[0][0]),
+      });
+    });
+
+    describe('and whose second one fails its test run', () => {
+      const passed = {value: {err: null}};
+      const failed = {value: {err: 'no such account'}};
+      const swapLater = async () => {
+        jest.useFakeTimers();
+        const running = swap();
+        await jest.advanceTimersByTimeAsync(60000);
+        const result = await running;
+        jest.useRealTimers();
+        return result;
+      };
+
+      it('goes on once the node has seen the first', async () => {
+        simulate
+          .mockResolvedValue(passed)
+          .mockResolvedValueOnce(passed)
+          .mockResolvedValueOnce(failed)
+          .mockResolvedValueOnce(failed);
+        expect(typeof (await swapLater())).toBe('string');
+        expect(
+          new Set(sendRaw.mock.calls.map(([bytes]) => idOf(bytes))).size,
+        ).toBe(2);
+      });
+
+      it('does not sign the second when it keeps failing', async () => {
+        simulate.mockResolvedValue(failed).mockResolvedValueOnce(passed);
+        const error = await swapLater();
+        const sent = new Set(sendRaw.mock.calls.map(([bytes]) => idOf(bytes)));
+        expect(sent.size).toBe(1);
+        expect(error).toMatchObject({maybeSent: true, txHash: [...sent][0]});
       });
     });
 
